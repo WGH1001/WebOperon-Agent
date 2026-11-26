@@ -134,3 +134,33 @@
   - `@staticmethod def parse_placeholder(raw: str) -> tuple[str, str] | None`（匹配 `{{vault.<credential_id>.<field_name>}}`）
   - `async def fill_login_credentials(session, credential_id, *, username_selector, password_selector, actor_role, task_id, now=None) -> BlindInjectionResult`
   - `async def fill_value_or_placeholder(session, selector, value, *, actor_role, task_id, now=None) -> BlindInjectionResult | None`
+
+## 10. `core/perception_models.py`（W04）
+
+- `VLMTriggerReason = Literal["SEMANTIC_VACUUM", "STAGNATION_HEAL", "CAPTCHA_OR_AUTH_CHALLENGE", "L3_PRE_SUBMIT_EVIDENCE"]`
+- `@dataclass(frozen=True)`: `BoundingBox`, `AXNode`, `AXSnapshot`, `VLMTriggerDecision`, `VisionFrame`, `PerceptionBundle`
+
+## 11. `core/axtree_extractor.py`（W04）
+
+- **内核范围显式声明**：本模块基于 Chromium CDP（`Accessibility.getFullAXTree`）配合 `page.frames` 实现全框架（含同源/跨域 `iframe`）统一编号无障碍抽取，**仅支持 Chromium 内核**（与容器化浏览器农场锁定 Chromium 架构一致；非 Chromium 页面调用将直接抛出 `ChromiumCDPRequiredError`）。
+- 异常：`ChromiumCDPRequiredError(RuntimeError)`
+- `class AXTreeExtractor`:
+  - `async def extract(self, page: Any) -> AXSnapshot`（只读抽取，零 DOM 写入污染）
+- `def evaluate_vlm_triggers(snapshot: AXSnapshot, *, recent_dom_hashes: Sequence[str] = (), recent_urls: Sequence[str] = (), pending_l3_target_id: int | None = None, stagnation_threshold: int = 2) -> VLMTriggerDecision`
+
+## 12. `core/som_vision.py`（W04）
+
+- `def compute_roi_box(snapshot: AXSnapshot, focus_element_ids: Sequence[int], *, margin_px: int = 120, use_parent_container: bool = True) -> BoundingBox`
+- `class SoMVisionRenderer`（纯服务端 `Pillow` 离线渲染，零网页 DOM 注入）：
+  - `render_full(self, clean_png_bytes: bytes, snapshot: AXSnapshot, *, max_long_edge: int = 1280) -> VisionFrame`
+  - `render_roi(self, clean_png_bytes: bytes, snapshot: AXSnapshot, focus_element_ids: Sequence[int], *, margin_px: int = 120, use_parent_container: bool = True) -> VisionFrame`
+
+## 13. `core/vlm_benchmark.py`（W04）
+
+- **评测可追溯与采样契约**：VLM 选型统一锁定 `BENCHMARK_TEMPERATURE = 0.0`；候选模型 100% 从 `LLMGateway.list_vision_candidates()` 动态读取；输出报告强制记录每个候选的真实 `model_name`、`evaluated_at_iso` 跑分时间、`temperature=0.0`、三大指标（`som_hit_rate`、`hallucination_rate`、`honest_refusal_rate`）与 `Decimal` 精确 `total_cost_rmb` 以便追溯与实弹重跑。
+- `BENCHMARK_TEMPERATURE = 0.0`
+- `class VLMActionDecisionSchema(BaseModel)`
+- `@dataclass(frozen=True)`: `BenchmarkCase`, `ModelBenchmarkMetrics`, `BenchmarkReport`
+- `async def build_24_case_corpus(output_dir: Path | None = None, *, headless: bool = True) -> list[BenchmarkCase]`
+- `class VLMSelectionBenchmark`:
+  - `evaluate(self, corpus: Sequence[BenchmarkCase], *, candidate_keys: Sequence[str] | None = None) -> BenchmarkReport`

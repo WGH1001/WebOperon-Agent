@@ -14,14 +14,15 @@
   - `docs/cards/`：`00-全量串行任务卡总览与里程碑依赖.md` 与 `W01~W14` 任务卡
   - `tests/`：纯离线自动化回归测试套件
 
-## 2. 当前基线（截至 W03 验收）
+## 2. 当前基线（截至 W04 验收）
 
-- **开发阶段**：已完成 `W01`（`d6cdb56`）、`W02`（`ac6170e`）与 `W03` 代码实现（`W03` 实跑验收通过后待用户确认 commit 入库）。
+- **开发阶段**：已完成 `W01`（`d6cdb56`）、`W02`（`ac6170e`）、`W03`（`2cd2624`）与 `W04`（已验收并入库），下一步待起草 **`W05`（底层动作执行器、Decimal 反读与 L3 物理硬拦截卡）**。
 - **已实现模块**：
   - `W01`：工程骨架、新项目 `AGENTS.md`、`INTERFACE.md`、`HANDOVER.md`、`README.md`、`config/models.yaml`、`core/settings.py`、`core/privacy_sanitizer.py`、`core/llm_gateway.py`；
   - `W02`：双轨域名白名单硬门禁（`config/domain_allowlist.yaml` + `core/domain_allowlist.py`）、全离线高仿真测试靶场与本地可编程服务（`range/mock_portal.py` + `range/server.py`）；
-  - `W03`：异步隔离 Playwright 浏览器池（`core/browser_pool.py`，含并发信号量、`reap` 回收与网络层白名单 `route.abort` 物理阻断）、企业凭证隔离保险柜（`core/credential_vault.py`，四表按字段分行 `AES-256-GCM` 独立 nonce+AAD 加密与 `rewrap_all_secrets` 主密钥轮换）与内存盲填注入器（`core/blind_injector.py`）。
-- **最新验收基线**：`test_w01_settings_and_gateway.py`（11 项）+ `test_w02_range_and_allowlist.py`（17 项）+ `test_w03_browser_pool_and_vault.py`（8 项，含真 Chromium 并发隔离/网络层白名单拦截/Vault 盲填登录实弹）全量实跑 **36 passed, 0 skipped, 0 failed**，全部 W03 10 文件通过 UTF-8 无 BOM + LF 与 `AGENTS.md` 红线机检。
+  - `W03`：异步隔离 Playwright 浏览器池（`core/browser_pool.py`）、按字段分行加密凭证保险柜（`core/credential_vault.py`）与内存盲填注入器（`core/blind_injector.py`）；
+  - `W04`：CDP 无障碍树全框架抽取与 4 类唤醒门控（`core/perception_models.py` + `core/axtree_extractor.py`，显式声明仅支持 Chromium）、离线 Pillow SoM 与 `+120px` ROI 局部裁剪（`core/som_vision.py`）、24 图真 Chromium VLM 选型套件与 CLI（`core/vlm_benchmark.py` + `scripts/run_vlm_benchmark.py`，统一 `temperature=0.0`）。
+- **最新验收基线**：`test_w01_settings_and_gateway.py`（11 项）+ `test_w02_range_and_allowlist.py`（17 项）+ `test_w03_browser_pool_and_vault.py`（8 项）+ `test_w04_perception_and_vlm_benchmark.py`（8 项，含真 Chromium 全框架 CDP 抽取/跨域 OOPIF `iframe` 平移/Pillow ROI SoM/24 图选型套件）全量实跑 **44 passed, 0 skipped, 0 failed**，全部 W04 11 文件通过 UTF-8 无 BOM + LF 与 `AGENTS.md` 红线机检。
 
 ## 3. 里程碑依赖路线（不定工期、不砍功能）
 
