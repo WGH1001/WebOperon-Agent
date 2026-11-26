@@ -43,6 +43,15 @@ class AppSettings(BaseModel):
     # 服务器并发与 Chromium 实例池（4C8G 起步建议 1~2 并发，按服务器配置动态扩缩）
     browser_pool_max_sessions: int = Field(default=2, ge=1)
     browser_headless: bool = Field(default=True)
+    browser_ws_endpoint: str = Field(default="")
+    browser_executable_path: str = Field(default="")
+    browser_session_idle_ttl_sec: int = Field(default=300, ge=10)
+    browser_session_max_age_sec: int = Field(default=1800, ge=30)
+    browser_reap_interval_sec: int = Field(default=30, ge=1)
+
+    # Credential Vault 凭证隔离保险柜配置
+    vault_db_path: str = Field(default="data/vault/vault.db")
+    vault_master_key_env: str = Field(default="VAULT_MASTER_KEY")
 
     # 夜间低谷批量路由时段（北京时间 HH:MM）
     offpeak_enabled: bool = Field(default=True)
@@ -81,6 +90,13 @@ class AppSettings(BaseModel):
             inner_model_extra_hosts=extra_hosts,
             browser_pool_max_sessions=int((src.get("BROWSER_POOL_MAX_SESSIONS") or "2").strip()),
             browser_headless=_parse_bool(src.get("BROWSER_HEADLESS"), True),
+            browser_ws_endpoint=(src.get("BROWSER_WS_ENDPOINT") or "").strip(),
+            browser_executable_path=(src.get("BROWSER_EXECUTABLE_PATH") or "").strip(),
+            browser_session_idle_ttl_sec=int((src.get("BROWSER_SESSION_IDLE_TTL_SEC") or "300").strip()),
+            browser_session_max_age_sec=int((src.get("BROWSER_SESSION_MAX_AGE_SEC") or "1800").strip()),
+            browser_reap_interval_sec=int((src.get("BROWSER_REAP_INTERVAL_SEC") or "30").strip()),
+            vault_db_path=(src.get("VAULT_DB_PATH") or "data/vault/vault.db").strip() or "data/vault/vault.db",
+            vault_master_key_env=(src.get("VAULT_MASTER_KEY_ENV") or "VAULT_MASTER_KEY").strip() or "VAULT_MASTER_KEY",
             offpeak_enabled=_parse_bool(src.get("OFFPEAK_ENABLED"), True),
             offpeak_start_hhmm=(src.get("OFFPEAK_START_HHMM") or "02:00").strip(),
             offpeak_end_hhmm=(src.get("OFFPEAK_END_HHMM") or "08:00").strip(),

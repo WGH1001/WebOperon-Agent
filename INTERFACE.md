@@ -14,6 +14,13 @@
   - `inner_model_extra_hosts: tuple[str, ...] = ()`
   - `browser_pool_max_sessions: int = 2`（`>= 1`，4C8G 起步建议 `1~2`）
   - `browser_headless: bool = True`
+  - `browser_ws_endpoint: str = ""`
+  - `browser_executable_path: str = ""`
+  - `browser_session_idle_ttl_sec: int = 300`（`>= 10`）
+  - `browser_session_max_age_sec: int = 1800`（`>= 30`）
+  - `browser_reap_interval_sec: int = 30`（`>= 1`）
+  - `vault_db_path: str = "data/vault/vault.db"`
+  - `vault_master_key_env: str = "VAULT_MASTER_KEY"`
   - `offpeak_enabled: bool = True`
   - `offpeak_start_hhmm: str = "02:00"`
   - `offpeak_end_hhmm: str = "08:00"`
@@ -89,3 +96,41 @@
   - `start(self, startup_timeout_sec: float = 5.0) -> "RangeServer"`
   - `stop(self) -> None`
   - 上下文管理器 `__enter__` / `__exit__` 与 CLI `python -m range.server --host 127.0.0.1 --port 18900`
+
+## 7. `core/credential_vault.py`（W03）
+
+- **加密架构约定**：采用 SQLAlchemy 2.0 四表模型（`authorization_records`、`vault_credentials`、`vault_secret_fields`、`vault_access_audit`）；凭证秘密**按字段分行加密落盘**（`vault_secret_fields`），每字段独立生成 96-bit（12 字节）随机 `nonce`，并使用 `AES-256-GCM` 绑定固定 AAD `weboperon-vault-v1|{credential_id}|{allowlist_profile_id}|{field_name}`。
+- **主密钥备份与轮换契约**：主密钥 `VAULT_MASTER_KEY` 必须为 32 字节（URL-safe Base64 或 64 位 hex），严禁与 `vault.db` 同目录裸存，须离线冷备份；主密钥轮换通过 `rewrap_all_secrets()` 在单事务内原子重加密全部字段并更新 `key_id`。
+- 异常：`VaultConfigurationError(ValueError)`, `VaultAuthorizationError(PermissionError)`, `VaultIntegrityError(RuntimeError)`
+- 数据对象：`AuthorizationSpec`, `VaultCredentialSummary`, `VaultAuditEntry`
+- ORM 模型：`AuthorizationRecordModel`, `VaultCredentialModel`, `VaultSecretFieldModel`, `VaultAccessAuditModel`
+- `class CredentialVault`:
+  - `@staticmethod def generate_master_key() -> str`
+  - `register_authorization(...) -> AuthorizationSpec` / `revoke_authorization(authorization_id, *, actor_role="SCRIPT_ADMIN") -> None`
+  - `store_credential(...) -> VaultCredentialSummary` / `rotate_credential(...) -> VaultCredentialSummary`
+  - `rewrap_all_secrets(new_master_key, *, new_key_id, actor_role="SCRIPT_ADMIN", task_id="admin-rewrap") -> int`
+  - `get_credential_summary(credential_id) -> VaultCredentialSummary` / `list_credentials(profile_id=None) -> list[VaultCredentialSummary]`
+  - `resolve_secret_for_injection(credential_id, *, field_name, target_url, actor_role, task_id, allowlist_guard, now=None) -> tuple[str, str]`
+  - `get_forbidden_secrets(credential_id) -> tuple[str, ...]`
+  - `list_audit_logs(*, credential_id=None, task_id=None) -> list[VaultAuditEntry]`
+
+## 8. `core/browser_pool.py`（W03）
+
+- **网络层拦截与 `reap` 回收机制**：每个独立 `BrowserContext` 注册 `context.route("**/*", ...)` 物理拦截超域导航与越权子请求；会话受空闲 TTL（默认 `300s`）、最大存活时长（默认 `1800s`）、后台巡检（每 `30s`）及满槽 `acquire()` 即时抢占 `reap` 四重回收控制。
+- 异常：`BrowserPoolExhaustedError(TimeoutError)`, `BrowserSessionClosedError(RuntimeError)`
+- `def resolve_chromium_executable(explicit_path: str = "") -> str | None`
+- `class BrowserSession`: `session_id`, `task_id`, `profile_id`, `context`, `page`, `allowlist_guard`, `current_url`, `touch()`, `is_alive()`, `async def goto(...)`
+- `class AsyncBrowserPool`:
+  - `async def start() -> "AsyncBrowserPool"` / `async def close() -> None`
+  - `async def acquire(task_id, profile_id, *, timeout_sec=10.0) -> BrowserSession`
+  - `async def release(session_id) -> None`
+  - `async def reap_stale_sessions(now=None) -> list[str]`
+  - `def pool_status() -> dict[str, Any]`
+
+## 9. `core/blind_injector.py`（W03）
+
+- `@dataclass(frozen=True) class BlindInjectionResult`: `credential_id`, `authorization_id`, `target_url`, `injected_fields`, `masked_preview`（固定 `"********"`，零明文残留）
+- `class BlindCredentialInjector`:
+  - `@staticmethod def parse_placeholder(raw: str) -> tuple[str, str] | None`（匹配 `{{vault.<credential_id>.<field_name>}}`）
+  - `async def fill_login_credentials(session, credential_id, *, username_selector, password_selector, actor_role, task_id, now=None) -> BlindInjectionResult`
+  - `async def fill_value_or_placeholder(session, selector, value, *, actor_role, task_id, now=None) -> BlindInjectionResult | None`
