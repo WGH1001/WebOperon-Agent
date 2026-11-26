@@ -30,6 +30,8 @@
   - `audit_max_disk_gb: Decimal = Decimal("10.00")`（`> 0`）
   - `audit_image_format: AuditImageFormat = "webp"`
   - `audit_image_quality: int = 75`（`1..100`）
+  - `audit_frames_dir: str = "data/audit_frames"`
+  - `audit_db_path: str = "data/audit/audit.db"`
   - `default_tier: TierMode = "balanced"`
   - `tier_budgets_path: str = "config/tier_budgets.yaml"`
   - `@classmethod def from_env(cls, env: Mapping[str, str] | None = None) -> "AppSettings"`
@@ -227,3 +229,45 @@
   - `async def resume_after_clarification(self, session: BrowserSession, state: AgentRunState, answers: str | Mapping[str, str], *, extra_expected_fields: Sequence[FieldExpectation] = (), actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
   - `async def resume_after_takeover(self, session: BrowserSession, state: AgentRunState, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
   - `async def resume_after_l3_decision(self, session: BrowserSession, state: AgentRunState, signature: ApprovalSignature, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
+
+## 22. `core/audit_models.py`（W07）
+
+- `AuditEventKind`（`StrEnum`：`TASK_STARTED`, `ACTION_PLANNED`, `ACTION_EXECUTED`, `FRAME_CAPTURED`, `L3_APPROVAL_REQUESTED`, `L3_APPROVAL_DECISION`, `HUMAN_TAKEOVER`, `SECURITY_ALERT`, `FRAME_RECLAIMED`, `TASK_COMPLETED`, `TASK_FAILED`）
+- `SensitiveRegionKind`（`StrEnum`：`PASSWORD`, `ID_CARD`, `BANK_CARD`, `PHONE`, `SECRET`）
+- `ReclaimReason`（`StrEnum`：`TTL`, `QUOTA`）
+- `FrameStatusKind`（`StrEnum`：`ON_DISK`, `TAMPERED`, `RECLAIMED_BY_POLICY`, `MISSING_UNEXPLAINED`）
+- `@dataclass(frozen=True) class SensitiveMaskBox`
+- `@dataclass(frozen=True) class AuditFrameArtifact`
+- `@dataclass(frozen=True) class DiskReclaimReport`（含 `unchained_reclaims: int = 0`）
+- `@dataclass(frozen=True) class AuditChainEntry`
+- `@dataclass(frozen=True) class ChainVerificationReport`
+- `@dataclass(frozen=True) class FrameRetentionStatus`
+- `@dataclass(frozen=True) class TaskAuditBundle`
+
+## 23. `core/audit_frame_store.py`（W07）
+
+- `MIN_BLUR_RADIUS = 8.0`、`LARGE_BOX_SHORT_EDGE_PX = 96`、`PIXELATE_BLOCK_PX = 14`
+- `class AuditChainRequiredError(RuntimeError)`
+- `def compute_blur_radius(box: tuple[int, int, int, int] | SensitiveMaskBox | BoundingBox) -> float`
+- `class AuditFrameStore`:
+  - `resolve_frame_path(self, rel_path: str) -> Path`
+  - `async def detect_sensitive_boxes(self, page: Any, *, snapshot: AXSnapshot | None = None) -> list[SensitiveMaskBox]`（字段身份优先，值正则兜底，支持跨 iframe 坐标偏置）
+  - `def mask_and_compress(self, image_bytes: bytes, boxes: Sequence[SensitiveMaskBox], *, image_format: AuditImageFormat | None = None, quality: int | None = None) -> tuple[bytes, int, int, tuple[SensitiveMaskBox, ...]]`
+  - `def save_frame(self, task_id: str, image_bytes: bytes, *, boxes: Sequence[SensitiveMaskBox] = (), step_index: int = 0, frame_id: str | None = None, captured_at: datetime | None = None, image_format: AuditImageFormat | None = None, quality: int | None = None) -> AuditFrameArtifact`
+  - `async def capture_and_save_page_frame(...) -> AuditFrameArtifact`
+  - `def disk_usage_bytes(self) -> int`
+  - `def reclaim_storage(self, *, chain_store: Any | None = None, now: datetime | None = None, retention_days: int | None = None, max_disk_bytes: int | None = None, allow_unchained_delete: bool = False) -> DiskReclaimReport`
+
+## 24. `core/audit_chain_store.py`（W07）
+
+- `GENESIS_HASH = "0" * 64`
+- `class AuditChainEntryModel(Base)`（映射表 `audit_chain_entries`）
+- `def ensure_append_only_triggers(engine: Engine) -> None`
+- `def compute_entry_hash(...) -> str`
+- `class AuditChainStore`（WAL + `busy_timeout=5000` + `threading.Lock` + `BEGIN IMMEDIATE` + 指数退避重试）:
+  - `recreate_schema(self) -> None`
+  - `append_event(...) -> AuditChainEntry`
+  - `list_entries(self, *, task_id: str | None = None) -> tuple[AuditChainEntry, ...]`
+  - `verify_chain(self) -> ChainVerificationReport`
+  - `get_task_audit_bundle(self, task_id: str, *, frame_store: AuditFrameStore | None = None) -> TaskAuditBundle`
+  - `close(self) -> None`

@@ -66,6 +66,8 @@ class AppSettings(BaseModel):
     audit_max_disk_gb: Decimal = Field(default=Decimal("10.00"), gt=Decimal("0"))
     audit_image_format: AuditImageFormat = Field(default="webp")
     audit_image_quality: int = Field(default=75, ge=1, le=100)
+    audit_frames_dir: str = Field(default="data/audit_frames")
+    audit_db_path: str = Field(default="data/audit/audit.db")
 
     # 默认降级策略档位与预算配置
     default_tier: TierMode = Field(default="balanced")
@@ -114,6 +116,8 @@ class AppSettings(BaseModel):
             audit_max_disk_gb=Decimal(raw_disk),
             audit_image_format=((src.get("AUDIT_IMAGE_FORMAT") or "webp").strip().lower()),  # type: ignore[arg-type]
             audit_image_quality=int((src.get("AUDIT_IMAGE_QUALITY") or "75").strip()),
+            audit_frames_dir=(src.get("AUDIT_FRAMES_DIR") or "data/audit_frames").strip() or "data/audit_frames",
+            audit_db_path=(src.get("AUDIT_DB_PATH") or "data/audit/audit.db").strip() or "data/audit/audit.db",
             default_tier=((src.get("DEFAULT_TIER") or "balanced").strip().lower()),  # type: ignore[arg-type]
             tier_budgets_path=(
                 (src.get("TIER_BUDGETS_PATH") or "config/tier_budgets.yaml").strip() or "config/tier_budgets.yaml"
