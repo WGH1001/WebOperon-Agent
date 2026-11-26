@@ -1,0 +1,97 @@
+# 行者 · WebOperon 运营侧确定性安全闸门策略配置（W05）
+# 注意：本文件由运维/轨迹管理员（SCRIPT_ADMIN）在服务端受控维护，被测页面 DOM 零修改权。
+
+allowed_approver_roles:
+  - "APPROVER"
+
+# L3 不可逆高危动词词库（命中任一即强制物理挂起 PENDING_HUMAN_APPROVAL）
+high_risk_verbs:
+  - "提交"
+  - "正式提交"
+  - "确认提交"
+  - "确认下单"
+  - "立即下单"
+  - "付款"
+  - "支付"
+  - "打款"
+  - "转账"
+  - "签署"
+  - "盖章"
+  - "作废"
+  - "删除"
+  - "清空"
+  - "注销"
+  - "正式上报"
+  - "发布"
+  - "结算"
+  - "submit"
+  - "checkout"
+  - "pay"
+  - "transfer"
+  - "delete"
+  - "revoke"
+  - "publish"
+
+# 高危提交端点特征（用于点击前目标校验与 L1/L2 点击后补偿监控）
+high_risk_endpoint_patterns:
+  - "/api/declarations/submit"
+  - "/submit"
+  - "/pay"
+  - "/transfer"
+  - "/checkout"
+  - "/delete"
+  - "/publish"
+  - "/revoke"
+
+# 不可逆结果页 URL 特征与 DOM 回执标记（L1/L2 动作触发任一即判 HIGH_RISK_VIOLATION 并锁死会话）
+high_risk_result_url_patterns:
+  - "/portal/receipt/"
+  - "/receipt/"
+  - "/pay/success"
+  - "/order/confirmed"
+
+irreversible_dom_markers:
+  - "正式申报受理回执"
+  - "WO-RCPT-"
+  - "支付成功回执"
+  - "转账成功回执"
+
+# 服务端 AUTH 阶段可信认证路径（优先以 CredentialVault.login_url_pattern 为准，此处作无凭证单步校验兜底）
+auth_login_rules:
+  builtin_range:
+    login_url_patterns:
+      - "/login"
+    form_id: "login-form"
+  bidguard_demo:
+    login_url_patterns:
+      - "/login"
+      - "/auth/login"
+    form_id: ""
+
+# 运营侧显式授权的 L2 可逆点击白名单（必须同时匹配 profile_id + origin + url_path_prefix + form_id + role + name/testid，且非 submit、零高危词）
+l2_safe_click_rules:
+  - rule_id: "range_save_draft_l2"
+    profile_id: "builtin_range"
+    origins:
+      - "http://127.0.0.1"
+      - "http://localhost"
+    url_path_prefixes:
+      - "/portal/declaration"
+    form_id: "decl-form"
+    role: "button"
+    accessible_name: "保存草稿（L2）"
+    testid: ""
+    allow_semantic_vacuum: false
+
+  - rule_id: "range_sync_upload_calc_l2"
+    profile_id: "builtin_range"
+    origins:
+      - "http://127.0.0.1"
+      - "http://localhost"
+    url_path_prefixes:
+      - "/portal/declaration"
+    form_id: "decl-form"
+    role: "button"
+    accessible_name: ""
+    testid: "icon-calc-btn"
+    allow_semantic_vacuum: true

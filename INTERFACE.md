@@ -21,6 +21,8 @@
   - `browser_reap_interval_sec: int = 30`（`>= 1`）
   - `vault_db_path: str = "data/vault/vault.db"`
   - `vault_master_key_env: str = "VAULT_MASTER_KEY"`
+  - `approval_hmac_secret_env: str = "APPROVAL_HMAC_SECRET"`
+  - `safety_policy_path: str = "config/safety_policy.yaml"`
   - `offpeak_enabled: bool = True`
   - `offpeak_start_hhmm: str = "02:00"`
   - `offpeak_end_hhmm: str = "08:00"`
@@ -164,3 +166,34 @@
 - `async def build_24_case_corpus(output_dir: Path | None = None, *, headless: bool = True) -> list[BenchmarkCase]`
 - `class VLMSelectionBenchmark`:
   - `evaluate(self, corpus: Sequence[BenchmarkCase], *, candidate_keys: Sequence[str] | None = None) -> BenchmarkReport`
+
+## 14. `core/executor_models.py`（W05）
+
+- `ActionKind = Literal["click", "fill", "select_option", "upload_file", "scroll", "wait_network_idle", "switch_tab", "extract_table", "pause_for_human"]`
+- `ExecutionPhase = Literal["AUTH", "BUSINESS"]`
+- `ActionLevel = Literal["L1", "L2", "L3"]`
+- `ExecutionStatus = Literal["SUCCESS", "PENDING_HUMAN_APPROVAL", "WAITING_HUMAN_TAKEOVER", "BLOCKED_ALLOWLIST", "REJECTED", "HIGH_RISK_VIOLATION", "FAILED"]`
+- `@dataclass(frozen=True)`: `FieldExpectation`, `FieldComparison`, `ReconciliationReport`, `BrowserAction`, `GateDecision`, `ApprovalChallenge`, `ApprovalSignature`, `L3ApprovalPacket`, `HumanTakeoverPacket`, `HighRiskViolationAlert`, `ExecutionResult`
+
+## 15. `core/decimal_reconciler.py`（W05）
+
+- `def parse_decimal_yuan(raw: Any) -> Decimal`（严禁 `float`，统一 `ROUND_HALF_UP` 量化至 `0.01` 元）
+- `class DecimalReconciler`:
+  - `async def read_field_value(self, page: Any, expectation: FieldExpectation, *, snapshot: AXSnapshot | None = None) -> tuple[bool, str, str]`
+  - `async def reconcile(self, page: Any, expectations: Sequence[FieldExpectation], *, snapshot: AXSnapshot | None = None, now: datetime | None = None) -> ReconciliationReport`
+
+## 16. `core/safety_gate.py`（W05）
+
+- **不可绕过安全契约**：① `APPROVAL_HMAC_SECRET` 至少 `32` 字节，缺失或过短 fail-closed 抛 `SafetyConfigurationError`；② 页面 `action_level_hint` 单向只升不降（`L2`/`L1` 不构成豁免），未知 `click` 默认 fail-closed 判 `L3`；③ 认证豁免绑定服务端 `AUTH` 阶段与 `login_url_pattern` 单次生效；④ L1/L2 点击后执行请求观测与 DOM 回读补偿控制，命中终局提交信号即判 `HIGH_RISK_VIOLATION` 并锁死会话；⑤ `ApprovalAuthority` 强制校验 `approver_role == "APPROVER"` 且与发起人分离、一次性核销防重放与实时 DOM 指纹一致。
+- 异常：`SafetyConfigurationError(ValueError)`, `SafetyGateBlockedError(PermissionError)`, `InvalidApprovalSignatureError(PermissionError)`, `DecimalReconciliationError(ValueError)`, `HumanTakeoverRequiredError(RuntimeError)`
+- `class SafetyPolicyStore`: 加载 `config/safety_policy.yaml`
+- `class ApprovalAuthority`: `generate_hmac_secret()`, `issue_challenge(...)`, `sign_approval(...)`, `verify_and_consume(...)`
+- `class SafetyGate`: `validate_authorization(...)`, `detect_human_takeover(...)`, `classify_action(...)`, `check_post_action_violation(...)`, `get_violation_alerts()`
+
+## 17. `core/action_executor.py`（W05）
+
+- `class ActionExecutor`:
+  - `get_session_phase(self, session_id: str) -> ExecutionPhase`
+  - `async def execute_action(self, session: BrowserSession, action: BrowserAction, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", task_id: str | None = None, snapshot_before: AXSnapshot | None = None, authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> ExecutionResult`
+  - `async def resume_l3_approved(self, session: BrowserSession, packet: L3ApprovalPacket, signature: ApprovalSignature, *, authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> ExecutionResult`
+  - `async def resume_after_human_takeover(self, session: BrowserSession, packet: HumanTakeoverPacket) -> AXSnapshot`

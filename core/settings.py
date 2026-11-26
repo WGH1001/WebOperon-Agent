@@ -49,9 +49,11 @@ class AppSettings(BaseModel):
     browser_session_max_age_sec: int = Field(default=1800, ge=30)
     browser_reap_interval_sec: int = Field(default=30, ge=1)
 
-    # Credential Vault 凭证隔离保险柜配置
+    # Credential Vault 凭证隔离保险柜与 L3 一次性审批签章配置
     vault_db_path: str = Field(default="data/vault/vault.db")
     vault_master_key_env: str = Field(default="VAULT_MASTER_KEY")
+    approval_hmac_secret_env: str = Field(default="APPROVAL_HMAC_SECRET")
+    safety_policy_path: str = Field(default="config/safety_policy.yaml")
 
     # 夜间低谷批量路由时段（北京时间 HH:MM）
     offpeak_enabled: bool = Field(default=True)
@@ -97,6 +99,12 @@ class AppSettings(BaseModel):
             browser_reap_interval_sec=int((src.get("BROWSER_REAP_INTERVAL_SEC") or "30").strip()),
             vault_db_path=(src.get("VAULT_DB_PATH") or "data/vault/vault.db").strip() or "data/vault/vault.db",
             vault_master_key_env=(src.get("VAULT_MASTER_KEY_ENV") or "VAULT_MASTER_KEY").strip() or "VAULT_MASTER_KEY",
+            approval_hmac_secret_env=(
+                (src.get("APPROVAL_HMAC_SECRET_ENV") or "APPROVAL_HMAC_SECRET").strip() or "APPROVAL_HMAC_SECRET"
+            ),
+            safety_policy_path=(
+                (src.get("SAFETY_POLICY_PATH") or "config/safety_policy.yaml").strip() or "config/safety_policy.yaml"
+            ),
             offpeak_enabled=_parse_bool(src.get("OFFPEAK_ENABLED"), True),
             offpeak_start_hhmm=(src.get("OFFPEAK_START_HHMM") or "02:00").strip(),
             offpeak_end_hhmm=(src.get("OFFPEAK_END_HHMM") or "08:00").strip(),

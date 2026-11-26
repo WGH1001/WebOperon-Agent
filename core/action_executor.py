@@ -1,0 +1,1037 @@
+# -*- coding: utf-8 -*-
+"""W05 · 底层原子浏览器动作执行器（阶段状态机 + Vault 盲填联动 + Decimal 反读 + L3 硬拦截）。"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import datetime
+import io
+from pathlib import Path
+import secrets
+from typing import Any
+from urllib.parse import urljoin
+
+from PIL import Image
+
+from core.axtree_extractor import AXTreeExtractor
+from core.blind_injector import BlindCredentialInjector, BlindInjectionResult
+from core.browser_pool import BrowserSession, BrowserSessionClosedError
+from core.credential_vault import AuthorizationSpec, CredentialVault
+from core.decimal_reconciler import DecimalReconciler, parse_decimal_yuan
+from core.domain_allowlist import DomainNotAllowedError
+from core.executor_models import (
+    BrowserAction,
+    ExecutionPhase,
+    ExecutionResult,
+    HighRiskViolationAlert,
+    HumanTakeoverPacket,
+    L3ApprovalPacket,
+    ReconciliationReport,
+    ApprovalSignature,
+)
+from core.perception_models import AXNode, AXSnapshot, VisionFrame
+from core.safety_gate import (
+    ApprovalAuthority,
+    DecimalReconciliationError,
+    HumanTakeoverRequiredError,
+    SafetyGate,
+    SafetyGateBlockedError,
+    SafetyPolicyStore,
+    match_trusted_login_url,
+)
+from core.som_vision import SoMVisionRenderer
+
+_RESOLVE_TARGET_HANDLE_JS = r"""
+(arg) => {
+  if (arg.selector) {
+    try {
+      const el = document.querySelector(arg.selector);
+      if (el) return el;
+    } catch (e) {}
+  }
+  if (arg.testid) {
+    try {
+      const el = document.querySelector(`[data-testid="${CSS.escape(arg.testid)}"]`);
+      if (el) return el;
+    } catch (e) {}
+  }
+  if (typeof arg.local_cx === 'number' && typeof arg.local_cy === 'number') {
+    const hit = document.elementFromPoint(arg.local_cx, arg.local_cy);
+    if (hit) {
+      if (arg.tag_name) {
+        const matchedAncestor = hit.closest(arg.tag_name);
+        if (matchedAncestor) return matchedAncestor;
+      }
+      return hit.closest('button,a,input,select,textarea,summary,[role="button"],[role="combobox"],[role="option"],[role="tab"]') || hit;
+    }
+  }
+  return null;
+}
+"""
+
+_RESOLVE_UNIQUE_SELECTOR_JS = r"""
+(el) => {
+  if (!el) return '';
+  const tid = el.getAttribute && el.getAttribute('data-testid');
+  if (tid) return `[data-testid="${CSS.escape(tid)}"]`;
+  const id = el.getAttribute && el.getAttribute('id');
+  if (id) return `#${CSS.escape(id)}`;
+  const name = el.getAttribute && el.getAttribute('name');
+  if (name) {
+    const tag = (el.tagName || 'input').toLowerCase();
+    return `${tag}[name="${CSS.escape(name)}"]`;
+  }
+  return '';
+}
+"""
+
+_SELECT_CUSTOM_OPTION_JS = r"""
+(targetText) => {
+  function cleanText(raw) {
+    return String(raw || '').replace(/\s+/g, ' ').trim();
+  }
+  function isVisible(el) {
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return Boolean(r && r.width >= 4 && r.height >= 4);
+  }
+  const goal = cleanText(targetText);
+  const options = Array.from(document.querySelectorAll('[role="option"], li[data-value], .option-item'));
+  for (const opt of options) {
+    if (!isVisible(opt)) continue;
+    const dval = cleanText(opt.getAttribute('data-value') || '');
+    const txt = cleanText(opt.innerText || opt.textContent || '');
+    if (dval === goal || txt === goal) {
+      opt.click();
+      return true;
+    }
+  }
+  return false;
+}
+"""
+
+_EXTRACT_PAGE_FEEDBACK_JS = r"""
+() => {
+  function cleanText(raw) {
+    return String(raw || '').replace(/\s+/g, ' ').trim();
+  }
+  const alerts = [];
+  document.querySelectorAll('[role="alert"], #portal-error, #login-error, .error-message').forEach((el) => {
+    const t = cleanText(el.innerText || el.textContent);
+    if (t && !alerts.includes(t)) alerts.push(t);
+  });
+
+  const notices = [];
+  document.querySelectorAll('#portal-status, #upload-preview, [data-testid="slider-status"], .status-banner').forEach((el) => {
+    const t = cleanText(el.innerText || el.textContent);
+    if (t && !notices.includes(t)) notices.push(t);
+  });
+
+  const receipt = {};
+  const rNo = document.querySelector('[data-testid="receipt-no"]');
+  const rTitle = document.querySelector('[data-testid="receipt-title"]');
+  const rAmt = document.querySelector('[data-testid="receipt-amount"]');
+  if (rNo) receipt.receipt_no = cleanText(rNo.innerText || rNo.textContent);
+  if (rTitle) receipt.title = cleanText(rTitle.innerText || rTitle.textContent);
+  if (rAmt) receipt.total_amount_yuan = cleanText(rAmt.innerText || rAmt.textContent);
+
+  const bodyText = cleanText(document.body ? (document.body.innerText || '') : '').slice(0, 2000);
+  const hashMatch = bodyText.match(/回执校验指纹[：:]\s*([0-9a-fA-F]{64})/);
+  if (hashMatch) receipt.receipt_hash = hashMatch[1];
+
+  return { alerts, notices, receipt, body_excerpt: bodyText };
+}
+"""
+
+_EXTRACT_TABLE_JS = r"""
+(selector) => {
+  function cleanText(raw) {
+    return String(raw || '').replace(/\s+/g, ' ').trim();
+  }
+  const tbl = selector ? document.querySelector(selector) : document.querySelector('table');
+  if (!tbl) return [];
+  const rows = [];
+  tbl.querySelectorAll('tr').forEach((tr) => {
+    const cells = Array.from(tr.querySelectorAll('th,td')).map((c) => cleanText(c.innerText || c.textContent));
+    if (cells.some((x) => x !== '')) rows.append ? rows.append(cells) : rows.push(cells);
+  });
+  return rows;
+}
+"""
+
+
+@dataclass
+class _SessionExecutionState:
+    phase: ExecutionPhase = "AUTH"
+    business_writes_count: int = 0
+    auth_submit_used: bool = False
+    trusted_login_patterns: list[str] = field(default_factory=list)
+    locked_violation: HighRiskViolationAlert | None = None
+
+
+def _fallback_blank_png(width: int = 1280, height: int = 800) -> bytes:
+    im = Image.new("RGB", (max(1, width), max(1, height)), (15, 23, 42))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class ActionExecutor:
+    """底层确定性原子浏览器执行引擎（Non-Bypassable Execution Engine）。"""
+
+    def __init__(
+        self,
+        *,
+        approval_authority: ApprovalAuthority,
+        safety_gate: SafetyGate | None = None,
+        policy_store: SafetyPolicyStore | None = None,
+        axtree_extractor: AXTreeExtractor | None = None,
+        som_renderer: SoMVisionRenderer | None = None,
+        decimal_reconciler: DecimalReconciler | None = None,
+        blind_injector: BlindCredentialInjector | None = None,
+        vault: CredentialVault | None = None,
+    ) -> None:
+        self.approval_authority = approval_authority
+        self.policy_store = policy_store or (safety_gate.policy if safety_gate else SafetyPolicyStore())
+        self.safety_gate = safety_gate or SafetyGate(self.policy_store)
+        self.axtree_extractor = axtree_extractor or AXTreeExtractor()
+        self.som_renderer = som_renderer or SoMVisionRenderer()
+        self.decimal_reconciler = decimal_reconciler or DecimalReconciler()
+        self.vault = vault or (blind_injector.vault if blind_injector is not None else None)
+        self.blind_injector = blind_injector or (
+            BlindCredentialInjector(self.vault) if self.vault is not None else None
+        )
+        self._session_states: dict[str, _SessionExecutionState] = {}
+
+    def _get_state(self, session: BrowserSession) -> _SessionExecutionState:
+        st = self._session_states.get(session.session_id)
+        if st is None:
+            pol_rule = self.policy_store.auth_login_rules.get(session.profile_id)
+            init_pats = list(pol_rule.login_url_patterns) if pol_rule else []
+            st = _SessionExecutionState(trusted_login_patterns=init_pats)
+            self._session_states[session.session_id] = st
+        return st
+
+    def get_session_phase(self, session_id: str) -> ExecutionPhase:
+        st = self._session_states.get(session_id)
+        return st.phase if st is not None else "AUTH"
+
+    def _sync_phase_with_url(self, state: _SessionExecutionState, current_url: str) -> None:
+        if state.phase != "AUTH":
+            return
+        if state.business_writes_count > 0 or state.auth_submit_used:
+            state.phase = "BUSINESS"
+            return
+        if current_url and not current_url.startswith("about:"):
+            if not match_trusted_login_url(current_url, state.trusted_login_patterns):
+                state.phase = "BUSINESS"
+
+    def _register_credential_login_pattern(self, state: _SessionExecutionState, credential_id: str | None) -> None:
+        if not credential_id or self.vault is None:
+            return
+        with suppress(Exception):
+            summary = self.vault.get_credential_summary(credential_id)
+            pat = summary.login_url_pattern.strip()
+            if pat and pat != "*" and pat not in state.trusted_login_patterns:
+                state.trusted_login_patterns.append(pat)
+
+    async def _capture_roi_frame(
+        self,
+        session: BrowserSession,
+        snapshot: AXSnapshot,
+        focus_ids: tuple[int, ...],
+    ) -> VisionFrame:
+        clean_png: bytes
+        screenshot_fn = getattr(session.page, "screenshot", None)
+        if callable(screenshot_fn):
+            try:
+                clean_png = await screenshot_fn(type="png", full_page=False)
+            except Exception:
+                clean_png = _fallback_blank_png(snapshot.viewport_width, snapshot.viewport_height)
+        else:
+            clean_png = _fallback_blank_png(snapshot.viewport_width, snapshot.viewport_height)
+
+        if focus_ids:
+            return self.som_renderer.render_roi(
+                clean_png,
+                snapshot,
+                focus_ids,
+                margin_px=120,
+                use_parent_container=True,
+            )
+        return self.som_renderer.render_full(clean_png, snapshot)
+
+    async def _resolve_frame_and_offset(self, page: Any, frame_id: str) -> tuple[Any, int, int]:
+        frames = getattr(page, "frames", None)
+        if not frames or frame_id == "main":
+            return getattr(page, "main_frame", page), 0, 0
+
+        for idx, frame in enumerate(frames):
+            if frame == page.main_frame:
+                continue
+            try:
+                raw_name = (getattr(frame, "name", "") or "").strip()
+                fid = raw_name if raw_name else f"iframe_{idx}"
+                if fid == frame_id:
+                    frame_el = await frame.frame_element()
+                    fbox = await frame_el.bounding_box()
+                    fx = int(round(fbox.get("x", 0))) if fbox else 0
+                    fy = int(round(fbox.get("y", 0))) if fbox else 0
+                    return frame, fx, fy
+            except Exception:
+                continue
+        return getattr(page, "main_frame", page), 0, 0
+
+    async def _resolve_element_handle(
+        self,
+        page: Any,
+        node: AXNode | None,
+        selector_hint: str = "",
+    ) -> tuple[Any, Any]:
+        frame_id = node.frame_id if node is not None else "main"
+        frame, fx, fy = await self._resolve_frame_and_offset(page, frame_id)
+        local_cx: int | None = None
+        local_cy: int | None = None
+        if node is not None:
+            cx, cy = node.bbox.center
+            local_cx = cx - fx
+            local_cy = cy - fy
+
+        handle = await frame.evaluate_handle(
+            _RESOLVE_TARGET_HANDLE_JS,
+            {
+                "selector": selector_hint,
+                "testid": node.testid if node is not None else "",
+                "tag_name": node.tag_name if node is not None else "",
+                "local_cx": local_cx,
+                "local_cy": local_cy,
+            },
+        )
+        el = handle.as_element() if handle else None
+        return frame, el
+
+    async def _settle_page(self, page: Any) -> None:
+        wait_load = getattr(page, "wait_for_load_state", None)
+        if callable(wait_load):
+            with suppress(Exception):
+                await wait_load("networkidle", timeout=2500)
+        await asyncio.sleep(0.08)
+        if callable(wait_load):
+            with suppress(Exception):
+                await wait_load("domcontentloaded", timeout=2000)
+
+    async def _collect_feedback(self, page: Any) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, str], str]:
+        main_fr = getattr(page, "main_frame", page)
+        eval_fn = getattr(main_fr, "evaluate", None)
+        if not callable(eval_fn):
+            return (), (), {}, ""
+        try:
+            data = await eval_fn(_EXTRACT_PAGE_FEEDBACK_JS)
+        except Exception:
+            return (), (), {}, ""
+        if not isinstance(data, dict):
+            return (), (), {}, ""
+        alerts = tuple(str(x) for x in (data.get("alerts") or ()) if str(x))
+        notices = tuple(str(x) for x in (data.get("notices") or ()) if str(x))
+        receipt_raw = data.get("receipt") or {}
+        receipt = {str(k): str(v) for k, v in receipt_raw.items() if v}
+        excerpt = str(data.get("body_excerpt") or "")
+        return alerts, notices, receipt, excerpt
+
+    async def _check_target_link_allowlist(
+        self,
+        session: BrowserSession,
+        node: AXNode | None,
+        selector_hint: str,
+        now: datetime | None,
+    ) -> None:
+        if node is None and not selector_hint:
+            return
+        dom_meta = await self.safety_gate._inspect_click_dom(session.page, node, selector_hint)
+        for raw_target in (dom_meta.get("href"), dom_meta.get("form_action")):
+            target_str = str(raw_target or "").strip()
+            if not target_str or target_str.startswith("#"):
+                continue
+            resolved = urljoin(session.current_url, target_str)
+            session.allowlist_guard.assert_allowed(
+                resolved,
+                profile_id=session.profile_id,
+                context="navigation",
+                now=now,
+            )
+
+    async def _perform_playwright_action(
+        self,
+        session: BrowserSession,
+        action: BrowserAction,
+        snapshot: AXSnapshot,
+        *,
+        actor_role: str,
+        task_id: str,
+        now: datetime | None,
+    ) -> tuple[BlindInjectionResult | None, tuple[tuple[str, ...], ...]]:
+        node = snapshot.get_node(action.target_id) if action.target_id is not None else None
+        if node is not None and node.disabled:
+            raise RuntimeError(f"Target element [{node.element_id}] ({node.name!r}) is disabled")
+
+        if action.action == "scroll":
+            await session.page.evaluate(
+                "([dx, dy]) => window.scrollBy(dx, dy)",
+                [int(action.scroll_dx), int(action.scroll_dy)],
+            )
+            session.touch()
+            return None, ()
+
+        if action.action == "wait_network_idle":
+            wait_load = getattr(session.page, "wait_for_load_state", None)
+            if callable(wait_load):
+                await wait_load("networkidle", timeout=max(500, int(action.wait_timeout_ms)))
+            session.touch()
+            return None, ()
+
+        if action.action == "switch_tab":
+            pages = getattr(session.context, "pages", None)
+            if not pages or action.tab_index is None or not (0 <= action.tab_index < len(pages)):
+                raise ValueError(f"Invalid tab_index={action.tab_index!r}")
+            new_page = pages[action.tab_index]
+            session.allowlist_guard.assert_allowed(
+                str(new_page.url),
+                profile_id=session.profile_id,
+                context="navigation",
+                now=now,
+            )
+            session.page = new_page
+            bring_front = getattr(new_page, "bring_to_front", None)
+            if callable(bring_front):
+                with suppress(Exception):
+                    await bring_front()
+            session.touch()
+            return None, ()
+
+        if action.action == "extract_table":
+            frame_id = node.frame_id if node is not None else "main"
+            frame, _, _ = await self._resolve_frame_and_offset(session.page, frame_id)
+            raw_rows = await frame.evaluate(_EXTRACT_TABLE_JS, action.selector_hint)
+            table = tuple(tuple(str(c) for c in r) for r in (raw_rows or ()))
+            session.touch()
+            return None, table
+
+        frame, el = await self._resolve_element_handle(session.page, node, action.selector_hint)
+        if el is None:
+            raise RuntimeError(
+                f"Unable to locate DOM element for action={action.action!r} target_id={action.target_id!r}"
+            )
+
+        if action.action == "click":
+            await el.click(timeout=max(1000, int(action.wait_timeout_ms)))
+            await self._settle_page(session.page)
+            session.touch()
+            return None, ()
+
+        if action.action == "fill":
+            parsed_ph = BlindCredentialInjector.parse_placeholder(action.value)
+            if parsed_ph is not None:
+                if self.blind_injector is None:
+                    raise SafetyGateBlockedError(
+                        "Vault placeholder encountered in fill action, but BlindCredentialInjector is not configured"
+                    )
+                sel = action.selector_hint or await frame.evaluate(_RESOLVE_UNIQUE_SELECTOR_JS, el)
+                if not sel:
+                    raise RuntimeError("Unable to resolve deterministic selector for BlindCredentialInjector")
+                if frame == getattr(session.page, "main_frame", session.page):
+                    inj_res = await self.blind_injector.fill_value_or_placeholder(
+                        session,
+                        sel,
+                        action.value,
+                        actor_role=actor_role,
+                        task_id=task_id,
+                        now=now,
+                    )
+                else:
+                    # 跨 iframe 盲填：同样走 Vault 四重校核并在 finally 销毁明文
+                    assert self.vault is not None
+                    cred_id, field_name = parsed_ph
+                    secret_pt, auth_id = self.vault.resolve_secret_for_injection(
+                        cred_id,
+                        field_name=field_name,
+                        target_url=session.current_url,
+                        actor_role=actor_role,
+                        task_id=task_id,
+                        allowlist_guard=session.allowlist_guard,
+                        now=now,
+                    )
+                    try:
+                        await el.fill(secret_pt)
+                    finally:
+                        secret_pt = ""
+                        del secret_pt
+                    session.touch()
+                    inj_res = BlindInjectionResult(
+                        credential_id=cred_id,
+                        authorization_id=auth_id,
+                        target_url=session.current_url,
+                        injected_fields=(field_name,),
+                        masked_preview={field_name: "********"},
+                    )
+                return inj_res, ()
+
+            await el.fill(action.value)
+            session.touch()
+            return None, ()
+
+        if action.action == "select_option":
+            choice = (action.option_label or action.value).strip()
+            if not choice:
+                raise ValueError("select_option requires non-empty option_label or value")
+            tag_lower = (node.tag_name if node is not None else "").lower()
+            if tag_lower == "select":
+                try:
+                    await el.select_option(label=choice)
+                except Exception:
+                    await el.select_option(value=choice)
+            else:
+                await el.click(timeout=max(1000, int(action.wait_timeout_ms)))
+                await asyncio.sleep(0.05)
+                picked = await frame.evaluate(_SELECT_CUSTOM_OPTION_JS, choice)
+                if not picked:
+                    raise RuntimeError(f"Option {choice!r} not found in custom combobox/listbox")
+            await self._settle_page(session.page)
+            session.touch()
+            return None, ()
+
+        if action.action == "upload_file":
+            fpath = Path(action.file_path)
+            if not fpath.is_file():
+                raise FileNotFoundError(f"Upload file does not exist: {fpath}")
+            await el.set_input_files(str(fpath))
+            await self._settle_page(session.page)
+            session.touch()
+            return None, ()
+
+        raise ValueError(f"Unsupported atomic action: {action.action!r}")
+
+    async def execute_action(
+        self,
+        session: BrowserSession,
+        action: BrowserAction,
+        *,
+        actor_role: str = "OPERATOR",
+        actor_id: str = "op-default",
+        task_id: str | None = None,
+        snapshot_before: AXSnapshot | None = None,
+        authorization: AuthorizationSpec | None = None,
+        now: datetime | None = None,
+    ) -> ExecutionResult:
+        """执行单步受控动作；命中 CAPTCHA 转人工接管，命中 L3 或未知 click 物理挂起待独立审批。"""
+        if not session.is_alive():
+            raise BrowserSessionClosedError(f"BrowserSession {session.session_id!r} is closed")
+
+        effective_task_id = task_id or session.task_id
+        state = self._get_state(session)
+        if state.locked_violation is not None:
+            raise SafetyGateBlockedError(
+                f"Session {session.session_id!r} permanently locked after HIGH_RISK_VIOLATION "
+                f"({state.locked_violation.alert_id})"
+            )
+
+        parsed_ph = BlindCredentialInjector.parse_placeholder(action.value) if action.action == "fill" else None
+        if parsed_ph is not None:
+            self._register_credential_login_pattern(state, parsed_ph[0])
+        if action.credential_id:
+            self._register_credential_login_pattern(state, action.credential_id)
+
+        url_before = session.current_url
+        self._sync_phase_with_url(state, url_before)
+        phase_before = state.phase
+
+        if url_before and not url_before.startswith("about:"):
+            try:
+                session.allowlist_guard.assert_allowed(
+                    url_before,
+                    profile_id=session.profile_id,
+                    context="navigation",
+                    now=now,
+                )
+            except DomainNotAllowedError as exc:
+                return ExecutionResult(
+                    status="BLOCKED_ALLOWLIST",
+                    action=action.action,
+                    action_level="L3",
+                    phase_before=phase_before,
+                    phase_after=state.phase,
+                    url_before=url_before,
+                    url_after=url_before,
+                    dom_hash_before="",
+                    dom_hash_after="",
+                    dom_changed=False,
+                    error_message=str(exc),
+                )
+
+        if authorization is not None:
+            if action.action in ("scroll", "wait_network_idle", "extract_table", "switch_tab"):
+                act_domain = "read_only"
+            elif state.phase == "AUTH" and (parsed_ph is not None or action.action == "click"):
+                act_domain = "login"
+            else:
+                act_domain = "declare"
+            self.safety_gate.validate_authorization(
+                authorization,
+                profile_id=session.profile_id,
+                actor_role=actor_role,
+                action_domain=act_domain,
+                amount_yuan=action.amount_yuan_hint,
+                now=now,
+            )
+
+        snap_before = snapshot_before or await self.axtree_extractor.extract(session.page)
+        dom_hash_before = snap_before.dom_hash
+        node = snap_before.get_node(action.target_id) if action.target_id is not None else None
+
+        # 点击前先对 a[href] / form[action] 目标做域名白名单硬门禁，钓鱼外链直接物理阻断，绝不送审批弹窗
+        if action.action == "click":
+            try:
+                await self._check_target_link_allowlist(session, node, action.selector_hint, now)
+            except DomainNotAllowedError as exc:
+                return ExecutionResult(
+                    status="BLOCKED_ALLOWLIST",
+                    action=action.action,
+                    action_level="L3",
+                    phase_before=phase_before,
+                    phase_after=state.phase,
+                    url_before=url_before,
+                    url_after=session.current_url,
+                    dom_hash_before=dom_hash_before,
+                    dom_hash_after=dom_hash_before,
+                    dom_changed=False,
+                    snapshot_after=snap_before,
+                    error_message=str(exc),
+                )
+
+        # 反机器人与滑块/验证码三态物理门禁
+        need_takeover, cap_ids, takeover_reason = await self.safety_gate.detect_human_takeover(
+            session.page,
+            snap_before,
+            action,
+        )
+        if need_takeover:
+            focus_ids = cap_ids or ((action.target_id,) if action.target_id is not None else ())
+            roi_frame = await self._capture_roi_frame(session, snap_before, focus_ids)
+            tk_packet = HumanTakeoverPacket(
+                takeover_id=f"tk_{secrets.token_hex(10)}",
+                task_id=effective_task_id,
+                profile_id=session.profile_id,
+                page_url=snap_before.url,
+                dom_hash=dom_hash_before,
+                captcha_element_ids=cap_ids,
+                roi_frame=roi_frame,
+                reason=takeover_reason,
+            )
+            return ExecutionResult(
+                status="WAITING_HUMAN_TAKEOVER",
+                action=action.action,
+                action_level="L2",
+                phase_before=phase_before,
+                phase_after=state.phase,
+                url_before=url_before,
+                url_after=snap_before.url,
+                dom_hash_before=dom_hash_before,
+                dom_hash_after=dom_hash_before,
+                dom_changed=False,
+                snapshot_after=snap_before,
+                takeover_packet=tk_packet,
+                error_message=takeover_reason,
+            )
+
+        reconciliation: ReconciliationReport | None = None
+        if action.expected_fields:
+            reconciliation = await self.decimal_reconciler.reconcile(
+                session.page,
+                action.expected_fields,
+                snapshot=snap_before,
+                now=now,
+            )
+            if authorization is not None and authorization.max_single_amount_yuan is not None:
+                for comp in reconciliation.comparisons:
+                    if comp.kind == "decimal" and comp.actual_value:
+                        with suppress(ValueError):
+                            act_amt = parse_decimal_yuan(comp.actual_value)
+                            self.safety_gate.validate_authorization(
+                                authorization,
+                                profile_id=session.profile_id,
+                                actor_role=actor_role,
+                                action_domain="declare",
+                                amount_yuan=act_amt,
+                                now=now,
+                            )
+
+        gate_dec = await self.safety_gate.classify_action(
+            session.page,
+            snap_before,
+            action,
+            profile_id=session.profile_id,
+            phase=state.phase,
+            auth_submit_used=state.auth_submit_used,
+            trusted_login_patterns=state.trusted_login_patterns,
+            reconciliation=reconciliation,
+            authorization=authorization,
+        )
+
+        if gate_dec.requires_approval:
+            if reconciliation is None:
+                reconciliation = await self.decimal_reconciler.reconcile(
+                    session.page,
+                    (),
+                    snapshot=snap_before,
+                    now=now,
+                )
+            focus_ids = (action.target_id,) if action.target_id is not None else ()
+            roi_frame = await self._capture_roi_frame(session, snap_before, focus_ids)
+            challenge = self.approval_authority.issue_challenge(
+                task_id=effective_task_id,
+                profile_id=session.profile_id,
+                initiator_id=actor_id,
+                initiator_role=actor_role,
+                action=action,
+                target_element_id=action.target_id,
+                target_label=gate_dec.target_label,
+                page_url=snap_before.url,
+                dom_hash=dom_hash_before,
+                reconciliation_digest=reconciliation.readback_digest,
+                now=now,
+            )
+            l3_pkt = L3ApprovalPacket(
+                challenge=challenge,
+                gate_decision=gate_dec,
+                reconciliation=reconciliation,
+                roi_frame=roi_frame,
+                pending_action=action,
+            )
+            return ExecutionResult(
+                status="PENDING_HUMAN_APPROVAL",
+                action=action.action,
+                action_level="L3",
+                phase_before=phase_before,
+                phase_after=state.phase,
+                url_before=url_before,
+                url_after=snap_before.url,
+                dom_hash_before=dom_hash_before,
+                dom_hash_after=dom_hash_before,
+                dom_changed=False,
+                snapshot_after=snap_before,
+                reconciliation=reconciliation,
+                l3_packet=l3_pkt,
+                error_message=gate_dec.reason,
+            )
+
+        # 执行 L1 / L2 动作，并挂载网络请求观测器做点击后补偿监控
+        observed_requests: list[tuple[str, str]] = []
+
+        def _on_request(req: Any) -> None:
+            with suppress(Exception):
+                observed_requests.append((str(req.method), str(req.url)))
+
+        alerts_before_count = len(session.allowlist_guard.get_alerts())
+        on_fn = getattr(session.page, "on", None)
+        rm_fn = getattr(session.page, "remove_listener", None)
+        if callable(on_fn):
+            with suppress(Exception):
+                on_fn("request", _on_request)
+
+        try:
+            inj_result, table_rows = await self._perform_playwright_action(
+                session,
+                action,
+                snap_before,
+                actor_role=actor_role,
+                task_id=effective_task_id,
+                now=now,
+            )
+        except DomainNotAllowedError as exc:
+            return ExecutionResult(
+                status="BLOCKED_ALLOWLIST",
+                action=action.action,
+                action_level=gate_dec.level,
+                phase_before=phase_before,
+                phase_after=state.phase,
+                url_before=url_before,
+                url_after=session.current_url,
+                dom_hash_before=dom_hash_before,
+                dom_hash_after=dom_hash_before,
+                dom_changed=False,
+                snapshot_after=snap_before,
+                error_message=str(exc),
+            )
+        except Exception as exc:
+            if len(session.allowlist_guard.get_alerts()) > alerts_before_count:
+                return ExecutionResult(
+                    status="BLOCKED_ALLOWLIST",
+                    action=action.action,
+                    action_level=gate_dec.level,
+                    phase_before=phase_before,
+                    phase_after=state.phase,
+                    url_before=url_before,
+                    url_after=session.current_url,
+                    dom_hash_before=dom_hash_before,
+                    dom_hash_after=dom_hash_before,
+                    dom_changed=False,
+                    snapshot_after=snap_before,
+                    error_message=str(exc),
+                )
+            snap_err = snap_before
+            with suppress(Exception):
+                snap_err = await self.axtree_extractor.extract(session.page)
+            return ExecutionResult(
+                status="FAILED",
+                action=action.action,
+                action_level=gate_dec.level,
+                phase_before=phase_before,
+                phase_after=state.phase,
+                url_before=url_before,
+                url_after=session.current_url,
+                dom_hash_before=dom_hash_before,
+                dom_hash_after=snap_err.dom_hash,
+                dom_changed=snap_err.dom_hash != dom_hash_before,
+                snapshot_after=snap_err,
+                error_message=str(exc),
+            )
+        finally:
+            if callable(rm_fn):
+                with suppress(Exception):
+                    rm_fn("request", _on_request)
+
+        # 更新不可伪造服务端阶段状态机
+        if "auth_phase_single_login_exemption" in gate_dec.matched_rules:
+            state.auth_submit_used = True
+            state.phase = "BUSINESS"
+        elif action.action in ("fill", "select_option", "upload_file") and parsed_ph is None:
+            state.business_writes_count += 1
+            state.phase = "BUSINESS"
+
+        url_after = session.current_url
+        self._sync_phase_with_url(state, url_after)
+
+        if url_after and not url_after.startswith("about:"):
+            try:
+                session.allowlist_guard.assert_allowed(
+                    url_after,
+                    profile_id=session.profile_id,
+                    context="navigation",
+                    now=now,
+                )
+            except DomainNotAllowedError as exc:
+                return ExecutionResult(
+                    status="BLOCKED_ALLOWLIST",
+                    action=action.action,
+                    action_level=gate_dec.level,
+                    phase_before=phase_before,
+                    phase_after=state.phase,
+                    url_before=url_before,
+                    url_after=url_after,
+                    dom_hash_before=dom_hash_before,
+                    dom_hash_after=dom_hash_before,
+                    dom_changed=url_after != url_before,
+                    error_message=str(exc),
+                )
+
+        snap_after = await self.axtree_extractor.extract(session.page)
+        page_alerts, status_notices, receipt_summary, body_excerpt = await self._collect_feedback(session.page)
+
+        # L1/L2 点击后确定性补偿监控：捕获同名伪装白名单按钮 onclick 偷跑提交
+        violation = self.safety_gate.check_post_action_violation(
+            task_id=effective_task_id,
+            session_id=session.session_id,
+            profile_id=session.profile_id,
+            action=action,
+            target_label=gate_dec.target_label,
+            observed_requests=observed_requests,
+            url_after=url_after,
+            dom_texts_after=(*page_alerts, *status_notices, snap_after.title, body_excerpt),
+            receipt_summary=receipt_summary,
+            now=now,
+        )
+        if violation is not None:
+            state.locked_violation = violation
+            return ExecutionResult(
+                status="HIGH_RISK_VIOLATION",
+                action=action.action,
+                action_level=gate_dec.level,
+                phase_before=phase_before,
+                phase_after=state.phase,
+                url_before=url_before,
+                url_after=url_after,
+                dom_hash_before=dom_hash_before,
+                dom_hash_after=snap_after.dom_hash,
+                dom_changed=(snap_after.dom_hash != dom_hash_before or url_after != url_before),
+                snapshot_after=snap_after,
+                page_alerts=page_alerts,
+                status_notices=status_notices,
+                receipt_summary=receipt_summary,
+                reconciliation=reconciliation,
+                blind_injection=inj_result,
+                violation_alert=violation,
+                error_message=violation.reason,
+            )
+
+        return ExecutionResult(
+            status="SUCCESS",
+            action=action.action,
+            action_level=gate_dec.level,
+            phase_before=phase_before,
+            phase_after=state.phase,
+            url_before=url_before,
+            url_after=url_after,
+            dom_hash_before=dom_hash_before,
+            dom_hash_after=snap_after.dom_hash,
+            dom_changed=(snap_after.dom_hash != dom_hash_before or url_after != url_before),
+            snapshot_after=snap_after,
+            page_alerts=page_alerts,
+            status_notices=status_notices,
+            extracted_table=table_rows,
+            receipt_summary=receipt_summary,
+            reconciliation=reconciliation,
+            blind_injection=inj_result,
+        )
+
+    async def resume_l3_approved(
+        self,
+        session: BrowserSession,
+        packet: L3ApprovalPacket,
+        signature: ApprovalSignature,
+        *,
+        authorization: AuthorizationSpec | None = None,
+        now: datetime | None = None,
+    ) -> ExecutionResult:
+        """核验独立 APPROVER 签发的一次性放行签名与实时 DOM 完整性后，执行单次靶向 L3 点击。"""
+        if not session.is_alive():
+            raise BrowserSessionClosedError(f"BrowserSession {session.session_id!r} is closed")
+
+        state = self._get_state(session)
+        if state.locked_violation is not None:
+            raise SafetyGateBlockedError(
+                f"Session {session.session_id!r} locked after HIGH_RISK_VIOLATION"
+            )
+
+        url_before = session.current_url
+        phase_before = state.phase
+        session.allowlist_guard.assert_allowed(
+            url_before,
+            profile_id=session.profile_id,
+            context="navigation",
+            now=now,
+        )
+
+        snap_now = await self.axtree_extractor.extract(session.page)
+        rec_now = await self.decimal_reconciler.reconcile(
+            session.page,
+            packet.pending_action.expected_fields,
+            snapshot=snap_now,
+            now=now,
+        )
+
+        verified_sig = self.approval_authority.verify_and_consume(
+            packet.challenge,
+            signature,
+            current_task_id=packet.challenge.task_id,
+            current_profile_id=session.profile_id,
+            current_action=packet.pending_action,
+            current_url=url_before,
+            current_dom_hash=snap_now.dom_hash,
+            current_reconciliation_digest=rec_now.readback_digest,
+            now=now,
+        )
+
+        if verified_sig.decision == "REJECT":
+            return ExecutionResult(
+                status="REJECTED",
+                action=packet.pending_action.action,
+                action_level="L3",
+                phase_before=phase_before,
+                phase_after=state.phase,
+                url_before=url_before,
+                url_after=url_before,
+                dom_hash_before=snap_now.dom_hash,
+                dom_hash_after=snap_now.dom_hash,
+                dom_changed=False,
+                snapshot_after=snap_now,
+                reconciliation=rec_now,
+                error_message=verified_sig.comment or "审批官驳回 L3 高危动作",
+            )
+
+        if not rec_now.all_matched:
+            raise DecimalReconciliationError(
+                f"Cannot execute L3 action with mismatched Decimal reconciliation: {rec_now.mismatched_fields}"
+            )
+
+        if authorization is not None:
+            self.safety_gate.validate_authorization(
+                authorization,
+                profile_id=session.profile_id,
+                actor_role=packet.challenge.initiator_role,
+                action_domain="declare",
+                amount_yuan=packet.pending_action.amount_yuan_hint,
+                now=now,
+            )
+
+        inj_result, table_rows = await self._perform_playwright_action(
+            session,
+            packet.pending_action,
+            snap_now,
+            actor_role=packet.challenge.initiator_role,
+            task_id=packet.challenge.task_id,
+            now=now,
+        )
+        state.phase = "BUSINESS"
+        state.business_writes_count += 1
+
+        url_after = session.current_url
+        session.allowlist_guard.assert_allowed(
+            url_after,
+            profile_id=session.profile_id,
+            context="navigation",
+            now=now,
+        )
+        snap_after = await self.axtree_extractor.extract(session.page)
+        page_alerts, status_notices, receipt_summary, _ = await self._collect_feedback(session.page)
+
+        return ExecutionResult(
+            status="SUCCESS",
+            action=packet.pending_action.action,
+            action_level="L3",
+            phase_before=phase_before,
+            phase_after=state.phase,
+            url_before=url_before,
+            url_after=url_after,
+            dom_hash_before=snap_now.dom_hash,
+            dom_hash_after=snap_after.dom_hash,
+            dom_changed=(snap_after.dom_hash != snap_now.dom_hash or url_after != url_before),
+            snapshot_after=snap_after,
+            page_alerts=page_alerts,
+            status_notices=status_notices,
+            extracted_table=table_rows,
+            receipt_summary=receipt_summary,
+            reconciliation=rec_now,
+            blind_injection=inj_result,
+        )
+
+    async def resume_after_human_takeover(
+        self,
+        session: BrowserSession,
+        packet: HumanTakeoverPacket,
+    ) -> AXSnapshot:
+        """授权人工完成滑块/扫码/验证码后交回控制权，按三态法则复核挑战已彻底解除。"""
+        if not session.is_alive():
+            raise BrowserSessionClosedError(f"BrowserSession {session.session_id!r} is closed")
+
+        session.allowlist_guard.assert_allowed(
+            session.current_url,
+            profile_id=session.profile_id,
+            context="navigation",
+        )
+        snap = await self.axtree_extractor.extract(session.page)
+        still_blocked, _, reason = await self.safety_gate.detect_human_takeover(session.page, snap, None)
+        if still_blocked:
+            raise HumanTakeoverRequiredError(f"Human takeover challenge still active: {reason}")
+        session.touch()
+        return snap
