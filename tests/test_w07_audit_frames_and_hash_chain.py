@@ -10,6 +10,7 @@ from io import BytesIO
 from pathlib import Path
 import re
 import sqlite3
+from types import SimpleNamespace
 
 from PIL import Image, ImageDraw, ImageStat
 import pytest
@@ -31,8 +32,10 @@ from core.audit_models import (
     SensitiveMaskBox,
     SensitiveRegionKind,
 )
+from core.axtree_extractor import AXTreeExtractor
 from core.browser_pool import AsyncBrowserPool, resolve_chromium_executable
 from core.domain_allowlist import DomainAllowlistGuard
+from core.perception_models import AXNode, AXSnapshot, BoundingBox
 from core.privacy_sanitizer import SecretLeakBlockedError
 from core.settings import AppSettings
 from range.mock_portal import RANGE_DEFAULT_PASSWORD, RANGE_DEFAULT_USERNAME, RangeStateStore
@@ -469,6 +472,12 @@ def test_e2e_range_chromium_audit_capture_and_full_task_bundle_verification(tmp_
                         )
                         assert any(b.kind == SensitiveRegionKind.PASSWORD for b in art1.masked_regions)
                         assert Path(art1.abs_path).read_bytes()[:4] == b"RIFF"
+                        real_snap = await AXTreeExtractor().extract(sess.page)
+                        snap_boxes = await frame_store.detect_sensitive_boxes(
+                            sess.page,
+                            snapshot=real_snap,
+                        )
+                        assert any(b.kind == SensitiveRegionKind.PASSWORD for b in snap_boxes)
 
                         chain_store.append_event(
                             task_id=task_id,
@@ -510,6 +519,97 @@ def test_e2e_range_chromium_audit_capture_and_full_task_bundle_verification(tmp_
             chain_store.close()
 
     asyncio.run(_run())
+
+
+def test_detect_sensitive_boxes_with_ax_snapshot_masks_fields_and_values(tmp_path: Path) -> None:
+    store = AuditFrameStore(base_dir=tmp_path / "frames")
+
+    id_node = AXNode(
+        element_id=1,
+        role="textbox",
+        name="身份证号",
+        tag_name="input",
+        value=None,
+        placeholder="请输入18位身份证号",
+        testid="id_card_input",
+        bbox=BoundingBox(x=40, y=40, width=220, height=36),
+    )
+    phone_node = AXNode(
+        element_id=2,
+        role="textbox",
+        name="备注信息",
+        tag_name="input",
+        value="联系人 13812345678",
+        testid="remark_note",
+        bbox=BoundingBox(x=40, y=110, width=220, height=36),
+    )
+    zero_area_node = AXNode(
+        element_id=3,
+        role="textbox",
+        name="密码",
+        tag_name="input",
+        testid="hidden_pwd",
+        bbox=BoundingBox(x=40, y=200, width=0, height=0),
+    )
+    no_bbox_node = AXNode(
+        element_id=4,
+        role="textbox",
+        name="银行卡号",
+        tag_name="input",
+        testid="no_bbox_bank",
+        bbox=None,
+    )
+    snapshot = AXSnapshot(
+        url="https://example.invalid/form",
+        title="申报表",
+        viewport_width=640,
+        viewport_height=400,
+        nodes=(id_node, phone_node, zero_area_node, no_bbox_node),
+        compact_text="",
+        dom_hash="snap_w07_fix",
+        semantic_vacuum_ids=(),
+        has_canvas=False,
+        has_captcha_challenge=False,
+        captcha_element_ids=(),
+        frame_count=1,
+        cdp_node_count=4,
+    )
+
+    dummy_page = SimpleNamespace(main_frame=None, frames=())
+    boxes = asyncio.run(store.detect_sensitive_boxes(dummy_page, snapshot=snapshot))
+    assert len(boxes) == 2
+    assert any(
+        b.kind == SensitiveRegionKind.ID_CARD
+        and b.source == "field_identity"
+        and b.label == "id_card_input"
+        for b in boxes
+    )
+    assert any(
+        b.kind == SensitiveRegionKind.PHONE
+        and b.source == "value_regex"
+        and b.label == "remark_note"
+        for b in boxes
+    )
+    assert not any(b.label in {"hidden_pwd", "no_bbox_bank"} for b in boxes)
+
+    canvas = Image.new("RGB", (640, 400), color=(255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([(60, 48), (180, 68)], fill=(10, 20, 30))
+    draw.rectangle([(60, 118), (180, 138)], fill=(15, 25, 35))
+    raw_buf = BytesIO()
+    canvas.save(raw_buf, format="PNG")
+
+    masked_bytes, width, height, applied = store.mask_and_compress(raw_buf.getvalue(), boxes)
+    assert (width, height) == (640, 400)
+    assert len(applied) == 2
+
+    with Image.open(BytesIO(masked_bytes)) as masked_img:
+        rgb_masked = masked_img.convert("RGB")
+        # 原始区域内部中心含深色像素（min <= 35），经 radius >= 8 高斯模糊扩散白底后最小值显著抬升
+        id_stat = ImageStat.Stat(rgb_masked.crop((60, 48, 180, 68)))
+        phone_stat = ImageStat.Stat(rgb_masked.crop((60, 118, 180, 138)))
+        assert min(id_stat.extrema[0][0], id_stat.extrema[1][0], id_stat.extrema[2][0]) > 45
+        assert min(phone_stat.extrema[0][0], phone_stat.extrema[1][0], phone_stat.extrema[2][0]) > 45
 
 
 def test_w07_whitelist_utf8_lf_no_bom_no_print_and_interface_hygiene() -> None:

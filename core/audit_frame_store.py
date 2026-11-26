@@ -373,12 +373,12 @@ class AuditFrameStore:
 
         if snapshot is not None:
             for node in snapshot.nodes:
-                if node.bbox is None or not node.visible:
+                if node.bbox is None or node.bbox.area <= 0:
                     continue
                 node_kind = _classify_field_identity(
                     {
                         "inputType": "password" if node.role == "password" else node.role,
-                        "id": node.dom_id or "",
+                        "id": node.testid or "",
                         "name": node.name or "",
                         "testid": node.testid or "",
                         "placeholder": node.placeholder or "",
@@ -388,7 +388,7 @@ class AuditFrameStore:
                 )
                 source = "field_identity"
                 if node_kind is None:
-                    node_kind = _classify_value_regex(node.value_preview or node.name or "")
+                    node_kind = _classify_value_regex(node.value or node.name or "")
                     source = "value_regex"
                 if node_kind is None:
                     continue
@@ -402,7 +402,7 @@ class AuditFrameStore:
                         source=source,
                         blur_radius=compute_blur_radius(node.bbox),
                         pixelated_solid=min(int(node.bbox.width), int(node.bbox.height)) >= LARGE_BOX_SHORT_EDGE_PX,
-                        label=(node.dom_id or node.name or "")[:40],
+                        label=(node.testid or node.name or "")[:40],
                     )
                 )
 
