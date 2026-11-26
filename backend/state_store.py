@@ -1,0 +1,913 @@
+# -*- coding: utf-8 -*-
+"""W08 · 后端多租户业务投影库（backend.db）、Vault 租户隔离过滤与审计链统一出口网关。"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime
+from decimal import Decimal
+import json
+from pathlib import Path
+import threading
+from typing import Any, Mapping, Sequence
+
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, create_engine, event, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+from backend.models import ApprovalRecordStatus, BackendTaskStatus
+from core.audit_chain_store import AuditChainStore
+from core.audit_frame_store import AuditFrameStore
+from core.audit_models import (
+    AuditChainEntry,
+    AuditEventKind,
+    FrameRetentionStatus,
+    FrameStatusKind,
+    TaskAuditBundle,
+)
+from core.credential_vault import AuthorizationSpec, VaultAuditEntry
+
+
+class AuditTenantMissingError(ValueError):
+    """写链时缺少有效 tenant_id 即物理拒写（fail-closed）。"""
+
+
+class TenantIsolationViolationError(PermissionError):
+    """跨租户访问任务、审批单、取证包或未隔离审计数据时抛出。"""
+
+
+class AuditPersistenceError(RuntimeError):
+    """审计链写入失败或防篡改入链受阻时抛出（fail-closed 中止任务）。"""
+
+
+class _StateBase(DeclarativeBase):
+    pass
+
+
+class BackendTaskModel(_StateBase):
+    """任务运行态投影表（以 audit.db 为唯一权威账本的可重建投影，预留 PG16 口径）。"""
+
+    __tablename__ = "backend_tasks"
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    initiator_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    initiator_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    profile_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    credential_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tier: Mapped[str] = mapped_column(String(32), nullable=False)
+    instruction: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(48), index=True, nullable=False)
+    circuit_break_reason: Mapped[str] = mapped_column(String(32), nullable=False, default="NONE")
+    steps_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    vision_calls_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_cost_rmb: Mapped[str] = mapped_column(String(32), nullable=False, default="0.0000")
+    amount_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    quantity_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    attachment_paths_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    expected_fields_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    clarification_questions_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    receipt_summary_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    pending_approval_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    active_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    suspended_since_iso: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    security_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class BackendApprovalModel(_StateBase):
+    """L3 高危拦截审批单投影表（支持单审与租户双人复核会签 + 语义指纹重定位）。"""
+
+    __tablename__ = "backend_approvals"
+
+    approval_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    profile_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    initiator_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    initiator_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    dual_review_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    approval_stage: Mapped[str] = mapped_column(String(32), nullable=False, default="AWAITING_FIRST")
+    first_approver_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    first_approver_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    first_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    first_signed_at_iso: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    second_approver_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    second_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    second_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    second_signed_at_iso: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_label: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    page_url: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    target_semantic_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    challenge_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    reconciliation_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    roi_image_base64: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    pending_action_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    reissued_from: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class TenantVaultBindingModel(_StateBase):
+    """凭证/电子授权与租户归属映射表（供 /api/v1/audit/vault 执行 default-deny 过滤）。"""
+
+    __tablename__ = "tenant_vault_bindings"
+    __table_args__ = (UniqueConstraint("resource_type", "resource_id", name="uq_vault_res_binding"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    resource_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    resource_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class FrameTaskBindingModel(_StateBase):
+    """审计帧 frame_id -> (task_id, tenant_id) 反查索引，服务 FRAME_RECLAIMED 唯一豁免归属核验。"""
+
+    __tablename__ = "frame_task_bindings"
+
+    frame_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    frame_rel_path: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class BackendAuthorizationModel(_StateBase):
+    """租户电子授权书投影表（避免越过 W03 接口直接读 vault 私有表，并绑定 tenant_id）。"""
+
+    __tablename__ = "backend_authorizations"
+
+    authorization_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    grantor_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    grantee_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    allowlist_profile_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    allowed_actions_json: Mapped[str] = mapped_column(Text, nullable=False)
+    max_single_amount_yuan: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    valid_from_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    valid_until_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+def _ensure_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(UTC)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+class BackendStateStore:
+    """多租户任务、审批、Vault 归属与帧索引持久化存储。"""
+
+    def __init__(self, *, db_path: Path | str | None = None, engine: Engine | None = None) -> None:
+        self._lock = threading.Lock()
+        self._audit_gateway: Any | None = None
+        if engine is not None:
+            self._engine = engine
+            self._owns_engine = False
+        else:
+            path = Path(db_path or "data/backend/backend.db")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._engine = create_engine(
+                f"sqlite:///{path.as_posix()}",
+                future=True,
+                connect_args={"check_same_thread": False},
+            )
+
+            @event.listens_for(self._engine, "connect")
+            def _configure_pragmas(dbapi_conn: Any, _record: Any) -> None:
+                cur = dbapi_conn.cursor()
+                cur.execute("PRAGMA journal_mode=WAL;")
+                cur.execute("PRAGMA synchronous=NORMAL;")
+                cur.execute("PRAGMA busy_timeout=5000;")
+                cur.close()
+
+            self._owns_engine = True
+
+        _StateBase.metadata.create_all(self._engine)
+        self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False, future=True)
+
+    def close(self) -> None:
+        if self._owns_engine:
+            self._engine.dispose()
+
+    def bind_vault_resource(
+        self,
+        *,
+        resource_type: str,
+        resource_id: str,
+        tenant_id: str,
+        now: datetime | None = None,
+    ) -> None:
+        clean_tid = tenant_id.strip()
+        clean_rid = resource_id.strip()
+        if not clean_tid or not clean_rid or clean_rid == "*":
+            raise ValueError("绑定 Vault 资源归属禁止空值或通配符 '*'")
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            existing = db.scalar(
+                select(TenantVaultBindingModel).where(
+                    TenantVaultBindingModel.resource_type == resource_type,
+                    TenantVaultBindingModel.resource_id == clean_rid,
+                )
+            )
+            if existing is not None:
+                if existing.tenant_id != clean_tid:
+                    raise TenantIsolationViolationError(
+                        f"Vault {resource_type}={clean_rid!r} 已绑定至其他租户"
+                    )
+                return
+            db.add(
+                TenantVaultBindingModel(
+                    resource_type=resource_type,
+                    resource_id=clean_rid,
+                    tenant_id=clean_tid,
+                    created_at_iso=now_iso,
+                )
+            )
+            db.commit()
+
+    def get_resource_tenant(self, resource_type: str, resource_id: str) -> str | None:
+        clean_rid = (resource_id or "").strip()
+        if not clean_rid or clean_rid == "*":
+            return None
+        with self._lock, self._session_factory() as db:
+            row = db.scalar(
+                select(TenantVaultBindingModel).where(
+                    TenantVaultBindingModel.resource_type == resource_type,
+                    TenantVaultBindingModel.resource_id == clean_rid,
+                )
+            )
+            return row.tenant_id if row is not None else None
+
+    def save_authorization_projection(self, tenant_id: str, spec: AuthorizationSpec) -> None:
+        with self._lock, self._session_factory() as db:
+            existing = db.get(BackendAuthorizationModel, spec.authorization_id)
+            if existing is None:
+                db.add(
+                    BackendAuthorizationModel(
+                        authorization_id=spec.authorization_id,
+                        tenant_id=tenant_id.strip(),
+                        grantor_name=spec.grantor_name,
+                        grantee_role=spec.grantee_role,
+                        allowlist_profile_id=spec.allowlist_profile_id,
+                        allowed_actions_json=json.dumps(list(spec.allowed_actions), ensure_ascii=False),
+                        max_single_amount_yuan=(
+                            f"{spec.max_single_amount_yuan:.2f}" if spec.max_single_amount_yuan is not None else None
+                        ),
+                        valid_from_iso=_ensure_utc(spec.valid_from).isoformat(),
+                        valid_until_iso=_ensure_utc(spec.valid_until).isoformat(),
+                        revoked=spec.revoked,
+                        created_at_iso=_ensure_utc(spec.created_at).isoformat(),
+                    )
+                )
+            else:
+                if existing.tenant_id != tenant_id.strip():
+                    raise TenantIsolationViolationError(
+                        f"Authorization {spec.authorization_id!r} 归属其他租户"
+                    )
+                existing.revoked = spec.revoked
+            db.commit()
+
+    def mark_authorization_revoked(self, authorization_id: str, *, tenant_id: str) -> None:
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendAuthorizationModel, authorization_id)
+            if row is None or row.tenant_id != tenant_id:
+                raise TenantIsolationViolationError(f"无权吊销非本租户授权 {authorization_id!r}")
+            row.revoked = True
+            db.commit()
+
+    def get_authorization_for_tenant(self, authorization_id: str, *, tenant_id: str) -> AuthorizationSpec | None:
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendAuthorizationModel, authorization_id)
+        if row is None:
+            return None
+        if row.tenant_id != tenant_id:
+            raise TenantIsolationViolationError(f"跨租户越权读取授权 {authorization_id!r}")
+        return AuthorizationSpec(
+            authorization_id=row.authorization_id,
+            grantor_name=row.grantor_name,
+            grantee_role=row.grantee_role,
+            allowlist_profile_id=row.allowlist_profile_id,
+            allowed_actions=tuple(json.loads(row.allowed_actions_json)),
+            max_single_amount_yuan=Decimal(row.max_single_amount_yuan) if row.max_single_amount_yuan else None,
+            valid_from=_ensure_utc(datetime.fromisoformat(row.valid_from_iso)),
+            valid_until=_ensure_utc(datetime.fromisoformat(row.valid_until_iso)),
+            revoked=bool(row.revoked),
+            created_at=_ensure_utc(datetime.fromisoformat(row.created_at_iso)),
+        )
+
+    def list_authorizations_for_tenant(self, tenant_id: str) -> list[BackendAuthorizationModel]:
+        with self._lock, self._session_factory() as db:
+            stmt = (
+                select(BackendAuthorizationModel)
+                .where(BackendAuthorizationModel.tenant_id == tenant_id.strip())
+                .order_by(BackendAuthorizationModel.created_at_iso.asc())
+            )
+            return list(db.scalars(stmt).all())
+
+    def filter_vault_audit_logs_for_tenant(
+        self,
+        tenant_id: str,
+        entries: Sequence[VaultAuditEntry],
+    ) -> list[dict[str, Any]]:
+        """对无 tenant_id 的底层 Vault 日志执行 default-deny 过滤，拦截通配符 '*' 与无主记录。"""
+        clean_tid = tenant_id.strip()
+        out: list[dict[str, Any]] = []
+        with self._lock, self._session_factory() as db:
+            rows = list(db.scalars(select(TenantVaultBindingModel).where(TenantVaultBindingModel.tenant_id == clean_tid)).all())
+        owned_creds = {r.resource_id for r in rows if r.resource_type == "credential"}
+        owned_auths = {r.resource_id for r in rows if r.resource_type == "authorization"}
+
+        for e in entries:
+            if e.credential_id == "*":
+                continue
+            cred_ok = bool(e.credential_id and e.credential_id in owned_creds)
+            auth_ok = bool(e.authorization_id and e.authorization_id in owned_auths)
+            if not cred_ok:
+                continue
+            if e.authorization_id and e.authorization_id != "*" and not auth_ok:
+                continue
+            out.append(
+                {
+                    "audit_id": e.audit_id,
+                    "timestamp_iso": e.timestamp_iso,
+                    "task_id": e.task_id,
+                    "actor_role": e.actor_role,
+                    "credential_id": e.credential_id,
+                    "authorization_id": e.authorization_id,
+                    "target_url": e.target_url,
+                    "action": e.action,
+                    "outcome": e.outcome,
+                    "reason": e.reason,
+                    "tenant_id": clean_tid,
+                }
+            )
+        return out
+
+    def bind_frame_task(
+        self,
+        *,
+        frame_id: str,
+        task_id: str,
+        tenant_id: str,
+        frame_rel_path: str = "",
+        now: datetime | None = None,
+    ) -> None:
+        if not frame_id or not task_id or not tenant_id:
+            return
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            if db.get(FrameTaskBindingModel, frame_id) is None:
+                db.add(
+                    FrameTaskBindingModel(
+                        frame_id=frame_id,
+                        task_id=task_id,
+                        tenant_id=tenant_id,
+                        frame_rel_path=frame_rel_path,
+                        created_at_iso=now_iso,
+                    )
+                )
+                db.commit()
+
+    def resolve_frame_tenant(
+        self,
+        frame_id: str | None,
+        task_id: str,
+        *,
+        expected_tenant_id: str | None = None,
+        audit_gateway: Any | None = None,
+    ) -> str | None:
+        """严格三分支反查录像帧真实归属租户（严禁使用 task.tenant_id 兜底）。"""
+        clean_fid = str(frame_id or "").strip()
+        if not clean_fid:
+            return None
+        with self._lock, self._session_factory() as db:
+            fb = db.get(FrameTaskBindingModel, clean_fid)
+            task = db.get(BackendTaskModel, task_id)
+
+        if fb is None:
+            return None
+
+        task_tid = task.tenant_id if task is not None else ""
+        if (
+            fb.task_id == task_id
+            and task is not None
+            and fb.tenant_id == task.tenant_id
+            and (expected_tenant_id is None or fb.tenant_id == expected_tenant_id)
+        ):
+            return fb.tenant_id
+
+        gw = audit_gateway or self._audit_gateway
+        alert_tid = (expected_tenant_id or task_tid or fb.tenant_id).strip()
+        if gw is not None and alert_tid:
+            gw.append_tenant_event(
+                tenant_id=alert_tid,
+                task_id=task_id,
+                actor_role="SYSTEM",
+                actor_id="audit-guard",
+                event_kind=AuditEventKind.SECURITY_ALERT,
+                payload={
+                    "reason": "TENANT_ISOLATION_VIOLATION",
+                    "frame_id": clean_fid,
+                    "task_id": task_id,
+                    "bound_task_id": fb.task_id,
+                    "bound_tenant_id": fb.tenant_id,
+                    "expected_tenant_id": expected_tenant_id or task_tid,
+                },
+            )
+        return None
+
+    def create_task(
+        self,
+        *,
+        task_id: str,
+        tenant_id: str,
+        initiator_id: str,
+        initiator_role: str,
+        profile_id: str,
+        credential_id: str | None,
+        tier: str,
+        instruction: str,
+        amount_columns: Sequence[str] = (),
+        quantity_columns: Sequence[str] = (),
+        attachment_paths: Sequence[str] = (),
+        expected_fields: Sequence[dict[str, Any]] = (),
+        now: datetime | None = None,
+    ) -> BackendTaskModel:
+        now_iso = _ensure_utc(now).isoformat()
+        row = BackendTaskModel(
+            task_id=task_id,
+            tenant_id=tenant_id.strip(),
+            initiator_id=initiator_id.strip(),
+            initiator_role=initiator_role.strip(),
+            profile_id=profile_id.strip(),
+            credential_id=credential_id,
+            tier=tier,
+            instruction=instruction,
+            status="QUEUED",
+            circuit_break_reason="NONE",
+            steps_used=0,
+            vision_calls_used=0,
+            total_cost_rmb="0.0000",
+            amount_columns_json=json.dumps(list(amount_columns), ensure_ascii=False),
+            quantity_columns_json=json.dumps(list(quantity_columns), ensure_ascii=False),
+            attachment_paths_json=json.dumps(list(attachment_paths), ensure_ascii=False),
+            expected_fields_json=json.dumps(list(expected_fields), ensure_ascii=False),
+            clarification_questions_json="[]",
+            receipt_summary_json="{}",
+            pending_approval_id=None,
+            active_session_id=None,
+            suspended_since_iso=None,
+            error_message="",
+            security_reason="",
+            created_at_iso=now_iso,
+            updated_at_iso=now_iso,
+        )
+        with self._lock, self._session_factory() as db:
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def get_task(self, task_id: str) -> BackendTaskModel | None:
+        with self._lock, self._session_factory() as db:
+            return db.get(BackendTaskModel, task_id)
+
+    def get_task_for_tenant(self, task_id: str, *, tenant_id: str) -> BackendTaskModel:
+        task = self.get_task(task_id)
+        if task is None:
+            raise KeyError(f"Task {task_id!r} not found")
+        if task.tenant_id != tenant_id:
+            raise TenantIsolationViolationError(
+                f"跨租户越权访问任务 {task_id!r}"
+            )
+        return task
+
+    def list_tasks(self, tenant_id: str, *, status_filter: str | None = None) -> list[BackendTaskModel]:
+        with self._lock, self._session_factory() as db:
+            stmt = select(BackendTaskModel).where(BackendTaskModel.tenant_id == tenant_id)
+            if status_filter:
+                stmt = stmt.where(BackendTaskModel.status == status_filter)
+            stmt = stmt.order_by(BackendTaskModel.created_at_iso.desc())
+            return list(db.scalars(stmt).all())
+
+    def list_suspended_tasks(self) -> list[BackendTaskModel]:
+        with self._lock, self._session_factory() as db:
+            stmt = select(BackendTaskModel).where(
+                BackendTaskModel.status.in_(("WAITING_HUMAN_TAKEOVER", "PENDING_HUMAN_APPROVAL"))
+            )
+            return list(db.scalars(stmt).all())
+
+    def list_all_tasks(self) -> list[BackendTaskModel]:
+        with self._lock, self._session_factory() as db:
+            stmt = select(BackendTaskModel).order_by(BackendTaskModel.created_at_iso.asc())
+            return list(db.scalars(stmt).all())
+
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        status: BackendTaskStatus | None = None,
+        circuit_break_reason: str | None = None,
+        steps_used: int | None = None,
+        vision_calls_used: int | None = None,
+        total_cost_rmb: Decimal | str | None = None,
+        clarification_questions: Sequence[str] | None = None,
+        receipt_summary: Mapping[str, str] | None = None,
+        pending_approval_id: str | None = "__KEEP__",
+        active_session_id: str | None = "__KEEP__",
+        suspended_since_iso: str | None = "__KEEP__",
+        error_message: str | None = None,
+        security_reason: str | None = None,
+        now: datetime | None = None,
+    ) -> BackendTaskModel:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendTaskModel, task_id)
+            if row is None:
+                raise KeyError(f"Task {task_id!r} not found")
+            if status is not None:
+                row.status = status
+            if circuit_break_reason is not None:
+                row.circuit_break_reason = circuit_break_reason
+            if steps_used is not None:
+                row.steps_used = steps_used
+            if vision_calls_used is not None:
+                row.vision_calls_used = vision_calls_used
+            if total_cost_rmb is not None:
+                dec = total_cost_rmb if isinstance(total_cost_rmb, Decimal) else Decimal(str(total_cost_rmb))
+                row.total_cost_rmb = f"{dec:.4f}"
+            if clarification_questions is not None:
+                row.clarification_questions_json = json.dumps(list(clarification_questions), ensure_ascii=False)
+            if receipt_summary is not None:
+                row.receipt_summary_json = json.dumps(dict(receipt_summary), ensure_ascii=False)
+            if pending_approval_id != "__KEEP__":
+                row.pending_approval_id = pending_approval_id
+            if active_session_id != "__KEEP__":
+                row.active_session_id = active_session_id
+            if suspended_since_iso != "__KEEP__":
+                row.suspended_since_iso = suspended_since_iso
+            if error_message is not None:
+                row.error_message = error_message
+            if security_reason is not None:
+                row.security_reason = security_reason
+            row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def create_approval(
+        self,
+        *,
+        approval_id: str,
+        task_id: str,
+        tenant_id: str,
+        profile_id: str,
+        initiator_id: str,
+        initiator_role: str,
+        dual_review_required: bool,
+        target_label: str,
+        page_url: str,
+        target_semantic: Mapping[str, Any],
+        challenge_dict: Mapping[str, Any],
+        reconciliation_dict: Mapping[str, Any],
+        roi_image_base64: str,
+        pending_action_dict: Mapping[str, Any],
+        expires_at_iso: str,
+        reissued_from: str | None = None,
+        now: datetime | None = None,
+    ) -> BackendApprovalModel:
+        now_iso = _ensure_utc(now).isoformat()
+        row = BackendApprovalModel(
+            approval_id=approval_id,
+            task_id=task_id,
+            tenant_id=tenant_id,
+            profile_id=profile_id,
+            initiator_id=initiator_id,
+            initiator_role=initiator_role,
+            status="PENDING",
+            dual_review_required=dual_review_required,
+            approval_stage="AWAITING_FIRST",
+            first_approver_id=None,
+            first_approver_role=None,
+            first_comment="",
+            first_signed_at_iso=None,
+            second_approver_id=None,
+            second_decision=None,
+            second_comment="",
+            second_signed_at_iso=None,
+            target_label=target_label,
+            page_url=page_url,
+            target_semantic_json=json.dumps(dict(target_semantic), ensure_ascii=False),
+            challenge_json=json.dumps(dict(challenge_dict), ensure_ascii=False),
+            reconciliation_json=json.dumps(dict(reconciliation_dict), ensure_ascii=False),
+            roi_image_base64=roi_image_base64,
+            pending_action_json=json.dumps(dict(pending_action_dict), ensure_ascii=False),
+            reissued_from=reissued_from,
+            created_at_iso=now_iso,
+            expires_at_iso=expires_at_iso,
+            updated_at_iso=now_iso,
+        )
+        with self._lock, self._session_factory() as db:
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def get_approval_for_tenant(self, approval_id: str, *, tenant_id: str) -> BackendApprovalModel:
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendApprovalModel, approval_id)
+        if row is None:
+            raise KeyError(f"Approval {approval_id!r} not found")
+        if row.tenant_id != tenant_id:
+            raise TenantIsolationViolationError(
+                f"跨租户越权访问审批单 {approval_id!r}"
+            )
+        return row
+
+    def list_pending_approvals(self, tenant_id: str) -> list[BackendApprovalModel]:
+        with self._lock, self._session_factory() as db:
+            stmt = (
+                select(BackendApprovalModel)
+                .where(
+                    BackendApprovalModel.tenant_id == tenant_id,
+                    BackendApprovalModel.status.in_(("PENDING", "AWAITING_SECOND_APPROVER")),
+                )
+                .order_by(BackendApprovalModel.created_at_iso.asc())
+            )
+            return list(db.scalars(stmt).all())
+
+    def mark_approval_first_approved(
+        self,
+        approval_id: str,
+        *,
+        approver_id: str,
+        approver_role: str,
+        comment: str,
+        now: datetime | None = None,
+    ) -> BackendApprovalModel:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendApprovalModel, approval_id)
+            if row is None:
+                raise KeyError(f"Approval {approval_id!r} not found")
+            if row.status != "PENDING":
+                raise ValueError(f"Approval {approval_id!r} status is {row.status!r}, expected 'PENDING'")
+            row.status = "AWAITING_SECOND_APPROVER"
+            row.approval_stage = "AWAITING_SECOND_APPROVER"
+            row.first_approver_id = approver_id
+            row.first_approver_role = approver_role
+            row.first_comment = comment
+            row.first_signed_at_iso = now_iso
+            row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def mark_approval_resolved(
+        self,
+        approval_id: str,
+        *,
+        status: ApprovalRecordStatus,
+        approver_id: str | None = None,
+        decision: str | None = None,
+        comment: str = "",
+        is_second_stage: bool = False,
+        expected_statuses: Sequence[ApprovalRecordStatus] | None = ("PENDING", "AWAITING_SECOND_APPROVER"),
+        now: datetime | None = None,
+    ) -> BackendApprovalModel:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendApprovalModel, approval_id)
+            if row is None:
+                raise KeyError(f"Approval {approval_id!r} not found")
+            if expected_statuses is not None and row.status not in expected_statuses:
+                raise ValueError(
+                    f"Approval {approval_id!r} status is {row.status!r}, expected one of {tuple(expected_statuses)}"
+                )
+            row.status = status
+            row.approval_stage = "RESOLVED"
+            if approver_id:
+                if is_second_stage or row.first_approver_id is not None:
+                    row.second_approver_id = approver_id
+                    row.second_decision = decision
+                    row.second_comment = comment
+                    row.second_signed_at_iso = now_iso
+                else:
+                    row.first_approver_id = approver_id
+                    row.first_comment = comment
+                    row.first_signed_at_iso = now_iso
+            row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+
+class TenantAuditGateway:
+    """强制绑定 tenant_id 的审计写链/读链与三库事实源投影回填统一网关。"""
+
+    def __init__(self, chain_store: AuditChainStore, state_store: BackendStateStore) -> None:
+        self.chain_store = chain_store
+        self.state_store = state_store
+        state_store._audit_gateway = self
+
+    def append_tenant_event(
+        self,
+        *,
+        tenant_id: str | None,
+        task_id: str,
+        step_index: int = 0,
+        actor_role: str = "SYSTEM",
+        actor_id: str = "backend",
+        event_kind: AuditEventKind,
+        target_url: str = "",
+        payload: Mapping[str, Any] | None = None,
+        frame_id: str | None = None,
+        frame_rel_path: str | None = None,
+        frame_sha256: str | None = None,
+        forbidden_secrets: Sequence[str] = (),
+        created_at: datetime | None = None,
+    ) -> AuditChainEntry:
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_tid:
+            raise AuditTenantMissingError("审计写链强制要求非空 tenant_id（fail-closed）")
+
+        enriched = dict(payload or {})
+        enriched["tenant_id"] = clean_tid
+        entry = self.chain_store.append_event(
+            task_id=task_id,
+            step_index=step_index,
+            actor_role=actor_role,
+            actor_id=actor_id,
+            event_kind=event_kind,
+            target_url=target_url,
+            payload=enriched,
+            frame_id=frame_id,
+            frame_rel_path=frame_rel_path,
+            frame_sha256=frame_sha256,
+            forbidden_secrets=forbidden_secrets,
+            created_at=created_at,
+        )
+        if frame_id:
+            self.state_store.bind_frame_task(
+                frame_id=frame_id,
+                task_id=task_id,
+                tenant_id=clean_tid,
+                frame_rel_path=frame_rel_path or "",
+                now=created_at,
+            )
+        return entry
+
+    def get_tenant_task_audit_bundle(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        frame_store: AuditFrameStore,
+    ) -> TaskAuditBundle:
+        """导出单租户单任务取证包，严格按 tenant_id 双重校核（FRAME_RECLAIMED 走唯一豁免反查）。"""
+        self.state_store.get_task_for_tenant(task_id, tenant_id=tenant_id)
+        raw_bundle = self.chain_store.get_task_audit_bundle(task_id, frame_store=frame_store)
+
+        verified_entries: list[AuditChainEntry] = []
+        owned_frame_ids: set[str] = set()
+        for entry in raw_bundle.entries:
+            if entry.event_kind == AuditEventKind.FRAME_RECLAIMED:
+                owner_tid = self.state_store.resolve_frame_tenant(
+                    entry.frame_id,
+                    entry.task_id,
+                    expected_tenant_id=tenant_id,
+                    audit_gateway=self,
+                )
+                if owner_tid == tenant_id:
+                    verified_entries.append(entry)
+                    if entry.frame_id:
+                        owned_frame_ids.add(entry.frame_id)
+                continue
+
+            try:
+                payload_obj = json.loads(entry.payload_json)
+            except Exception:
+                payload_obj = {}
+            entry_tid = str(payload_obj.get("tenant_id") or "").strip()
+            if entry_tid != tenant_id:
+                raise TenantIsolationViolationError(
+                    f"审计链记录 seq={entry.seq} 缺少或不匹配当前租户 tenant_id={tenant_id!r}"
+                )
+            verified_entries.append(entry)
+            if entry.frame_id:
+                owned_frame_ids.add(entry.frame_id)
+
+        filtered_statuses: list[FrameRetentionStatus] = [
+            st for st in raw_bundle.frame_statuses if st.frame_id in owned_frame_ids
+        ]
+        return TaskAuditBundle(
+            task_id=task_id,
+            entries=tuple(verified_entries),
+            frame_statuses=tuple(filtered_statuses),
+            chain_verification=raw_bundle.chain_verification,
+        )
+
+    def resolve_frame_path_for_tenant(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        frame_id: str,
+        frame_store: AuditFrameStore,
+    ) -> tuple[Path, FrameStatusKind]:
+        """核验帧文件归属当前租户并检查盘上 SHA-256 完整性。"""
+        bundle = self.get_tenant_task_audit_bundle(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            frame_store=frame_store,
+        )
+        for st in bundle.frame_statuses:
+            if st.frame_id == frame_id:
+                return frame_store.resolve_frame_path(st.frame_rel_path), st.status
+        raise KeyError(f"Frame {frame_id!r} not found in task {task_id!r}")
+
+    def reconcile_task_projection_from_chain(
+        self,
+        *,
+        task_id: str,
+        tenant_id: str,
+    ) -> BackendTaskStatus | None:
+        """三库一致性口径：以 audit.db 审计链权威事实源重建/回填 backend.db 任务投影态。"""
+        task = self.state_store.get_task_for_tenant(task_id, tenant_id=tenant_id)
+        entries = self.chain_store.list_entries(task_id=task_id)
+        inferred: BackendTaskStatus | None = None
+        for entry in entries:
+            if entry.event_kind == AuditEventKind.FRAME_RECLAIMED:
+                continue
+            try:
+                pay = json.loads(entry.payload_json)
+            except Exception:
+                pay = {}
+            if pay.get("tenant_id") != tenant_id:
+                continue
+            if entry.event_kind == AuditEventKind.TASK_STARTED:
+                inferred = "RUNNING"
+            elif entry.event_kind == AuditEventKind.ACTION_PLANNED:
+                if pay.get("plan_status") == "NEEDS_CLARIFICATION":
+                    inferred = "NEEDS_CLARIFICATION"
+                elif pay.get("plan_status") == "READY":
+                    inferred = "RUNNING"
+            elif entry.event_kind == AuditEventKind.HUMAN_TAKEOVER:
+                stage = pay.get("takeover_stage")
+                if stage == "SUSPENDED":
+                    inferred = "WAITING_HUMAN_TAKEOVER"
+                elif stage == "RESUMED":
+                    inferred = "RUNNING"
+            elif entry.event_kind == AuditEventKind.L3_APPROVAL_REQUESTED:
+                inferred = "PENDING_HUMAN_APPROVAL"
+            elif entry.event_kind == AuditEventKind.L3_APPROVAL_DECISION:
+                if pay.get("decision") == "REJECT" or pay.get("approval_stage") in ("SINGLE", "SECOND"):
+                    inferred = "RUNNING"
+            elif entry.event_kind == AuditEventKind.SECURITY_ALERT and pay.get("reason") == "TERMINATED_SECURITY":
+                inferred = "TERMINATED_SECURITY"
+            elif entry.event_kind == AuditEventKind.TASK_COMPLETED:
+                inferred = "COMPLETED"
+            elif entry.event_kind == AuditEventKind.TASK_FAILED:
+                r = str(pay.get("reason") or "")
+                if r == "CIRCUIT_BROKEN":
+                    inferred = "CIRCUIT_BROKEN"
+                elif r == "SUSPEND_TIMEOUT_REQUIRES_RERUN":
+                    inferred = "NEEDS_RERUN"
+                elif r == "CANCELLED":
+                    inferred = "CANCELLED"
+                else:
+                    inferred = "FAILED"
+
+        if inferred is not None and inferred != task.status:
+            if inferred in ("COMPLETED", "FAILED", "CANCELLED", "CIRCUIT_BROKEN", "TERMINATED_SECURITY", "NEEDS_RERUN"):
+                updated = self.state_store.update_task(
+                    task_id,
+                    status=inferred,
+                    pending_approval_id=None,
+                    suspended_since_iso=None,
+                )
+            else:
+                updated = self.state_store.update_task(task_id, status=inferred)
+            return updated.status  # type: ignore[return-value]
+        return task.status  # type: ignore[return-value]
+
+    def reconcile_all_task_projections(self) -> int:
+        """启动或巡检时遍历 backend_tasks，以 audit.db 权威链回填不一致投影，返回修正条数。"""
+        fixed = 0
+        for task in self.state_store.list_all_tasks():
+            prev_status = task.status
+            cur_status = self.reconcile_task_projection_from_chain(
+                task_id=task.task_id,
+                tenant_id=task.tenant_id,
+            )
+            if cur_status is not None and cur_status != prev_status:
+                fixed += 1
+        return fixed

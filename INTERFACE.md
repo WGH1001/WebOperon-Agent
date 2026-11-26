@@ -34,6 +34,16 @@
   - `audit_db_path: str = "data/audit/audit.db"`
   - `default_tier: TierMode = "balanced"`
   - `tier_budgets_path: str = "config/tier_budgets.yaml"`
+  - `backend_db_path: str = "data/backend/backend.db"`
+  - `upload_dir: str = "data/uploads"`
+  - `jwt_secret_key_env: str = "JWT_SECRET_KEY"`
+  - `jwt_expire_minutes: int = 480`（`>= 5`）
+  - `stream_ticket_ttl_sec: int = 60`（`>= 5`）
+  - `live_stream_interval_ms: int = 500`（`200..5000`）
+  - `suspended_task_max_hold_sec: int = 900`（`>= 10`）
+  - `suspended_reap_interval_sec: int = 10`（`>= 1`）
+  - `cors_allowed_origins: tuple[str, ...]`
+  - `max_upload_file_mb: int = 20`（`>= 1`）
   - `@classmethod def from_env(cls, env: Mapping[str, str] | None = None) -> "AppSettings"`
   - `def is_offpeak_time(self, now_local: datetime | None = None) -> bool`
 
@@ -221,14 +231,16 @@
 - `class TierPolicyStore`: 加载 `config/tier_budgets.yaml`，`get_spec(tier: TierMode) -> TierBudgetSpec`
 - `class TierCircuitBreaker`: 单任务独立记账与先检后调硬熔断（`check_before_step()`, `check_vision_allowed(trigger)`, `record_llm_responses(...)`, `record_heal_or_progress(...)`, `snapshot_metrics()`）
 
-## 21. `core/task_planner.py`（W06）
+## 21. `core/task_planner.py`（W06 / W08 扩展）
 
+- `TaskEventCallback = Callable[[dict[str, Any]], Any]`
+- `TaskAuditCallback = Callable[[dict[str, Any]], Any]`
 - `class TaskPlanner`: `create_plan(instruction, *, attachments=(), credential_summary=None, clarification_answers=(), forbidden_secrets=(), max_repair_rounds=2) -> tuple[TaskPlanSchema, list[LLMResponse]]`
-- `class AgentOrchestrator`:
-  - `async def run_task(self, session: BrowserSession, *, instruction: str, attachments: Sequence[Path | str] = (), amount_columns: Sequence[str] = (), quantity_columns: Sequence[str] = (), extra_expected_fields: Sequence[FieldExpectation] = (), tier: TierMode | None = None, credential_id: str | None = None, authorization: AuthorizationSpec | None = None, actor_role: str = "OPERATOR", actor_id: str = "op-default", task_id: str | None = None, now: datetime | None = None) -> AgentRunState`
-  - `async def resume_after_clarification(self, session: BrowserSession, state: AgentRunState, answers: str | Mapping[str, str], *, extra_expected_fields: Sequence[FieldExpectation] = (), actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
-  - `async def resume_after_takeover(self, session: BrowserSession, state: AgentRunState, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
-  - `async def resume_after_l3_decision(self, session: BrowserSession, state: AgentRunState, signature: ApprovalSignature, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
+- `class AgentOrchestrator`（双回调隔离：`on_event` 仅用于 SSE 且内部吞异常降级 `logging.warning`；`on_audit` 严格 fail-closed 写审计链，失败直接抛出中止任务）：
+  - `async def run_task(self, session: BrowserSession, *, instruction: str, attachments: Sequence[Path | str] = (), amount_columns: Sequence[str] = (), quantity_columns: Sequence[str] = (), extra_expected_fields: Sequence[FieldExpectation] = (), tier: TierMode | None = None, credential_id: str | None = None, authorization: AuthorizationSpec | None = None, actor_role: str = "OPERATOR", actor_id: str = "op-default", task_id: str | None = None, now: datetime | None = None, on_event: TaskEventCallback | None = None, on_audit: TaskAuditCallback | None = None) -> AgentRunState`
+  - `async def resume_after_clarification(self, session: BrowserSession, state: AgentRunState, answers: str | Mapping[str, str], *, extra_expected_fields: Sequence[FieldExpectation] = (), actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None, on_event: TaskEventCallback | None = None, on_audit: TaskAuditCallback | None = None) -> AgentRunState`
+  - `async def resume_after_takeover(self, session: BrowserSession, state: AgentRunState, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None, on_event: TaskEventCallback | None = None, on_audit: TaskAuditCallback | None = None) -> AgentRunState`
+  - `async def resume_after_l3_decision(self, session: BrowserSession, state: AgentRunState, signature: ApprovalSignature, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None, on_event: TaskEventCallback | None = None, on_audit: TaskAuditCallback | None = None) -> AgentRunState`
 
 ## 22. `core/audit_models.py`（W07）
 
@@ -271,3 +283,34 @@
   - `verify_chain(self) -> ChainVerificationReport`
   - `get_task_audit_bundle(self, task_id: str, *, frame_store: AuditFrameStore | None = None) -> TaskAuditBundle`
   - `close(self) -> None`
+
+## 25. `backend/models.py`、`backend/auth_store.py` 与 `backend/rbac.py`（W08）
+
+- `RoleKind = Literal["OPERATOR", "APPROVER", "SCRIPT_ADMIN", "AUDITOR"]`
+- `AuthenticatedUser`, `WSIncomingMessage`（严格禁用自动计算偏移字段）
+- 异常：`AuthConfigurationError(ValueError)`, `AuthenticationError(PermissionError)`
+- `class AuthStore`（`scrypt` + HS256 JWT >= 32B fail-closed + `60s` TTL 同作用域可续连流票据 + `prune_expired_tickets()`）
+- `ROLE_PERMISSIONS`, `assert_permission(...)`, `authenticate_bearer_request`, `authenticate_stream_or_bearer`, `authenticate_websocket_user`
+
+## 26. `backend/state_store.py`（W08）
+
+- 异常：`AuditTenantMissingError(ValueError)`, `TenantIsolationViolationError(PermissionError)`, `AuditPersistenceError(RuntimeError)`
+- `class BackendStateStore`（任务/审批/Vault 租户映射/`frame_id->task_id` 索引；`resolve_frame_tenant(...)` 严格三分支反查，禁止用 `task.tenant_id` 兜底，错配即写 `TENANT_ISOLATION_VIOLATION`）
+- `class TenantAuditGateway`：
+  - `append_tenant_event(...) -> AuditChainEntry`
+  - `get_tenant_task_audit_bundle(...) -> TaskAuditBundle`（`FRAME_RECLAIMED` 唯一豁免 `payload.tenant_id`，按 `frame_id -> task_id -> resolve_frame_tenant` 三分支反查）
+  - `resolve_frame_path_for_tenant(...) -> tuple[Path, FrameStatusKind]`
+  - `reconcile_task_projection_from_chain(...) -> BackendTaskStatus | None`（以 `audit.db` 为唯一事实源回填重建 `backend.db` 任务投影）
+  - `reconcile_all_task_projections() -> int`（启动巡检全量回填不一致投影）
+
+## 27. `backend/sse_bus.py` 与 `backend/live_stream.py`（W08）
+
+- `class TaskEventBus`（有界环形缓冲、脱敏过滤、`Last-Event-ID` 补发）
+- `class LiveStreamHub`（`clean`/`som`/`axtree` 全景与秘钥脱敏渲染、单连接有界队列背压丢旧帧、`WAITING_HUMAN_TAKEOVER` + `OPERATOR` 任务级异步锁、先写 `HUMAN_TAKEOVER` 审计链再 1:1 纯透传 `points`）
+
+## 28. `backend/task_manager.py` 与 `backend/app.py`（W08）
+
+- `class TaskConflictError(RuntimeError)`
+- `class BackendTaskManager`（任务级 `asyncio.Lock` 串行互斥、双人复核会签、先链后投影与写链失败挂起 `ESCALATED_TO_HUMAN`、全异常路径浏览器池零泄漏、L3 过期/DOM 漂移纯只读语义重定位重签 `phase=executor.get_session_phase(session_id)` 与挂起超时槽位释放；提供 `get_task_lock(...)`, `get_forbidden_secrets_for_task(...)`）
+- `class BackendContext`
+- `def create_backend_app(...) -> FastAPI`（全量 REST + `GET /api/v1/tasks/{task_id}/events` SSE + `WS /api/v1/ws/tasks/{task_id}/live` WebSocket；启动时自动执行 `reconcile_all_task_projections()`；附件流式分块限额上传防 OOM）

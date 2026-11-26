@@ -1,0 +1,1258 @@
+# -*- coding: utf-8 -*-
+"""W08 · 企业级多租户 FastAPI 后端应用装配与全量 REST / SSE / WebSocket 路由。"""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+import json
+import logging
+from pathlib import Path
+import re
+import secrets
+import shutil
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from backend.auth_store import AuthenticationError, AuthStore
+from backend.live_stream import LiveStreamHub
+from backend.models import (
+    AllowlistCheckRequest,
+    ApprovalDecisionRequest,
+    AuthorizationResponse,
+    CancelTaskRequest,
+    ClarifyTaskRequest,
+    CreateAuthorizationRequest,
+    CreateCredentialRequest,
+    CreateTaskResponse,
+    CreateUserRequest,
+    CredentialSummaryResponse,
+    LoginRequest,
+    RotateCredentialRequest,
+    StorageReclaimRequest,
+    StreamTicketRequest,
+    StreamTicketResponse,
+    TakeoverCompleteRequest,
+    TenantPolicyResponse,
+    TenantPolicyUpdateRequest,
+    TokenResponse,
+    UserProfileResponse,
+)
+from backend.rbac import (
+    PERM_ALLOWLIST_CHECK,
+    PERM_ALLOWLIST_READ,
+    PERM_APPROVAL_DECIDE,
+    PERM_APPROVAL_READ,
+    PERM_AUDIT_READ,
+    PERM_LIVE_VIEW,
+    PERM_STORAGE_RECLAIM,
+    PERM_STREAM_TICKET,
+    PERM_TASK_CANCEL,
+    PERM_TASK_CLARIFY,
+    PERM_TASK_CREATE,
+    PERM_TASK_READ,
+    PERM_TASK_TAKEOVER,
+    PERM_TENANT_MANAGE,
+    PERM_VAULT_MANAGE,
+    assert_permission,
+    authenticate_bearer_request,
+    authenticate_stream_or_bearer,
+    authenticate_websocket_user,
+)
+from backend.sse_bus import TaskEventBus
+from backend.state_store import (
+    AuditPersistenceError,
+    BackendStateStore,
+    TenantAuditGateway,
+    TenantIsolationViolationError,
+)
+from backend.task_manager import (
+    BackendTaskManager,
+    TaskConflictError,
+    to_approval_detail,
+    to_approval_summary,
+    to_task_summary,
+)
+from core.action_executor import ActionExecutor
+from core.audit_chain_store import AuditChainStore
+from core.audit_frame_store import AuditFrameStore
+from core.audit_models import AuditEventKind, FrameStatusKind
+from core.browser_pool import AsyncBrowserPool
+from core.credential_vault import CredentialVault
+from core.domain_allowlist import DomainAllowlistGuard, DomainNotAllowedError
+from core.executor_models import FieldExpectation
+from core.llm_gateway import LLMGateway
+from core.safety_gate import ApprovalAuthority, SafetyGate, SafetyPolicyStore
+from core.settings import AppSettings, TierMode
+from core.task_planner import AgentOrchestrator
+
+_ALLOWED_UPLOAD_EXTENSIONS = frozenset({".xlsx", ".csv", ".pdf", ".docx", ".txt", ".json"})
+_SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._\u4e00-\u9fff-]+")
+_LOGGER = logging.getLogger(__name__)
+
+
+class BackendContext:
+    """集中持有后端全部运行时实例与共享句柄，便于测试与运维注入。"""
+
+    def __init__(
+        self,
+        *,
+        settings: AppSettings,
+        auth_store: AuthStore,
+        state_store: BackendStateStore,
+        audit_gateway: TenantAuditGateway,
+        sse_bus: TaskEventBus,
+        live_hub: LiveStreamHub,
+        browser_pool: AsyncBrowserPool,
+        vault: CredentialVault,
+        executor: ActionExecutor,
+        orchestrator: AgentOrchestrator,
+        frame_store: AuditFrameStore,
+        chain_store: AuditChainStore,
+        task_manager: BackendTaskManager,
+    ) -> None:
+        self.settings = settings
+        self.auth_store = auth_store
+        self.state_store = state_store
+        self.audit_gateway = audit_gateway
+        self.sse_bus = sse_bus
+        self.live_hub = live_hub
+        self.browser_pool = browser_pool
+        self.vault = vault
+        self.executor = executor
+        self.orchestrator = orchestrator
+        self.frame_store = frame_store
+        self.chain_store = chain_store
+        self.task_manager = task_manager
+
+
+def _get_ctx(request: Request) -> BackendContext:
+    return request.app.state.backend_ctx
+
+
+def _handle_tenant_violation(
+    ctx: BackendContext,
+    user_tenant: str,
+    user_id: str,
+    user_role: str,
+    exc: TenantIsolationViolationError,
+    *,
+    task_id: str = "cross-tenant-probe",
+) -> HTTPException:
+    try:
+        ctx.audit_gateway.append_tenant_event(
+            tenant_id=user_tenant,
+            task_id=task_id,
+            actor_role=user_role,
+            actor_id=user_id,
+            event_kind=AuditEventKind.SECURITY_ALERT,
+            payload={"reason": "TENANT_ISOLATION_VIOLATION", "detail": str(exc)},
+        )
+    except Exception as audit_exc:
+        _LOGGER.error("Failed to persist TENANT_ISOLATION_VIOLATION alert on task %s: %s", task_id, audit_exc)
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+
+
+def _sanitize_upload_filename(raw_name: str | None) -> str:
+    base = Path(raw_name or "upload.bin").name
+    cleaned = _SAFE_FILENAME_RE.sub("_", base).strip(".")
+    if not cleaned or cleaned in {".", ".."}:
+        cleaned = f"upload_{secrets.token_hex(4)}.bin"
+    return cleaned
+
+
+def _parse_json_str_list(raw: str) -> tuple[str, ...]:
+    clean = (raw or "").strip()
+    if not clean:
+        return ()
+    if clean.startswith("["):
+        try:
+            arr = json.loads(clean)
+            if not isinstance(arr, list):
+                raise ValueError("必须为 JSON 字符串数组")
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"列表参数 JSON 格式非法: {exc}",
+            ) from None
+        return tuple(str(x).strip() for x in arr if str(x).strip())
+    return tuple(x.strip() for x in clean.split(",") if x.strip())
+
+
+def _parse_expected_fields(raw: str) -> tuple[FieldExpectation, ...]:
+    clean = (raw or "").strip()
+    if not clean:
+        return ()
+    try:
+        arr = json.loads(clean)
+        if not isinstance(arr, list):
+            raise ValueError("extra_expected_fields 必须为 JSON 数组")
+        return tuple(
+            FieldExpectation(
+                field_key=str(item["field_key"]),
+                label=str(item["label"]),
+                expected_value=str(item["expected_value"]),
+                kind=item.get("kind", "text"),
+                element_id=item.get("element_id"),
+                selector=str(item.get("selector") or ""),
+            )
+            for item in arr
+        )
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"extra_expected_fields 参数格式非法: {exc}",
+        ) from None
+
+
+def create_backend_app(
+    *,
+    settings: AppSettings | None = None,
+    jwt_secret: str | bytes | None = None,
+    approval_hmac_secret: str | bytes | None = None,
+    vault_master_key: str | bytes | None = None,
+    llm_gateway: LLMGateway | None = None,
+    allowlist_guard: DomainAllowlistGuard | None = None,
+    browser_pool: AsyncBrowserPool | None = None,
+    vault: CredentialVault | None = None,
+    executor: ActionExecutor | None = None,
+    orchestrator: AgentOrchestrator | None = None,
+    frame_store: AuditFrameStore | None = None,
+    chain_store: AuditChainStore | None = None,
+    start_background_reaper: bool = True,
+) -> FastAPI:
+    """构建 W08 多租户 FastAPI 后端应用；JWT/Vault/HMAC 任一主密钥缺失或过短将 fail-closed 拒启。"""
+    cfg = settings or AppSettings.from_env()
+    auth_store = AuthStore(db_path=cfg.backend_db_path, jwt_secret=jwt_secret, settings=cfg)
+    state_store = BackendStateStore(engine=auth_store.engine)
+    eff_chain_store = chain_store or AuditChainStore(settings=cfg)
+    eff_frame_store = frame_store or AuditFrameStore(settings=cfg)
+    audit_gateway = TenantAuditGateway(eff_chain_store, state_store)
+
+    eff_guard = allowlist_guard or DomainAllowlistGuard()
+    eff_vault = vault or CredentialVault(
+        cfg.vault_db_path,
+        master_key=vault_master_key,
+        master_key_env=cfg.vault_master_key_env,
+    )
+    if executor is not None:
+        eff_executor = executor
+    else:
+        authority = ApprovalAuthority(
+            approval_hmac_secret,
+            env_name=cfg.approval_hmac_secret_env,
+        )
+        eff_executor = ActionExecutor(
+            approval_authority=authority,
+            safety_gate=SafetyGate(SafetyPolicyStore(cfg.safety_policy_path)),
+            vault=eff_vault,
+        )
+
+    eff_gateway = llm_gateway or LLMGateway(settings=cfg)
+    eff_orchestrator = orchestrator or AgentOrchestrator(
+        llm_gateway=eff_gateway,
+        action_executor=eff_executor,
+        default_tier=cfg.default_tier,
+    )
+    eff_pool = browser_pool or AsyncBrowserPool(cfg, eff_guard)
+    sse_bus = TaskEventBus()
+    task_lock_holder: list[BackendTaskManager] = []
+    live_hub = LiveStreamHub(
+        frame_store=eff_frame_store,
+        state_store=state_store,
+        audit_gateway=audit_gateway,
+        som_renderer=eff_executor.som_renderer,
+        axtree_extractor=eff_executor.axtree_extractor,
+        stream_interval_ms=cfg.live_stream_interval_ms,
+        get_task_lock_fn=lambda tid: task_lock_holder[0].get_task_lock(tid),
+        get_forbidden_secrets_fn=lambda tid: task_lock_holder[0].get_forbidden_secrets_for_task(tid),
+    )
+    task_manager = BackendTaskManager(
+        settings=cfg,
+        auth_store=auth_store,
+        state_store=state_store,
+        audit_gateway=audit_gateway,
+        sse_bus=sse_bus,
+        live_hub=live_hub,
+        browser_pool=eff_pool,
+        vault=eff_vault,
+        executor=eff_executor,
+        orchestrator=eff_orchestrator,
+        frame_store=eff_frame_store,
+    )
+    task_lock_holder.append(task_manager)
+    ctx = BackendContext(
+        settings=cfg,
+        auth_store=auth_store,
+        state_store=state_store,
+        audit_gateway=audit_gateway,
+        sse_bus=sse_bus,
+        live_hub=live_hub,
+        browser_pool=eff_pool,
+        vault=eff_vault,
+        executor=eff_executor,
+        orchestrator=eff_orchestrator,
+        frame_store=eff_frame_store,
+        chain_store=eff_chain_store,
+        task_manager=task_manager,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            audit_gateway.reconcile_all_task_projections()
+        except Exception as exc:
+            _LOGGER.warning("Startup chain projection reconciliation skipped: %s", exc)
+        if start_background_reaper:
+            await task_manager.start_reaper()
+        try:
+            yield
+        finally:
+            await task_manager.stop()
+            await eff_pool.close()
+            eff_vault.close()
+            eff_chain_store.close()
+            auth_store.close()
+
+    app = FastAPI(title="行者 · WebOperon Multi-Tenant Backend", version="0.8.0", lifespan=_lifespan)
+    app.state.backend_ctx = ctx
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(cfg.cors_allowed_origins),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # ---------- 系统与健康 ----------
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/api/v1/system/status")
+    def system_status(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        cur_ctx = _get_ctx(request)
+        return {
+            "status": "running",
+            "tenant_id": user.tenant_id,
+            "model_env": cur_ctx.settings.model_env,
+            "browser_pool": cur_ctx.browser_pool.pool_status(),
+            "audit_disk_bytes": cur_ctx.frame_store.disk_usage_bytes(),
+        }
+
+    # ---------- 认证与 60s 可续连流票据 ----------
+
+    @app.post("/api/v1/auth/login", response_model=TokenResponse)
+    def auth_login(req: LoginRequest, request: Request) -> TokenResponse:
+        cur_ctx = _get_ctx(request)
+        try:
+            user_row = cur_ctx.auth_store.authenticate_user(req.tenant_id, req.username, req.password)
+        except AuthenticationError as exc:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from None
+        token, exp_iso = cur_ctx.auth_store.issue_access_token(user_row)
+        return TokenResponse(
+            access_token=token,
+            expires_at_iso=exp_iso,
+            user=UserProfileResponse(
+                user_id=user_row.user_id,
+                username=user_row.username,
+                tenant_id=user_row.tenant_id,
+                role=user_row.role,  # type: ignore[arg-type]
+                display_name=user_row.display_name,
+                active=user_row.active,
+            ),
+        )
+
+    @app.get("/api/v1/auth/me", response_model=UserProfileResponse)
+    def auth_me(user=Depends(authenticate_bearer_request)) -> UserProfileResponse:
+        return UserProfileResponse(
+            user_id=user.user_id,
+            username=user.username,
+            tenant_id=user.tenant_id,
+            role=user.role,
+            display_name=user.display_name,
+            active=user.active,
+        )
+
+    @app.post("/api/v1/auth/stream-ticket", response_model=StreamTicketResponse)
+    def issue_stream_ticket(
+        req: StreamTicketRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> StreamTicketResponse:
+        assert_permission(user, PERM_STREAM_TICKET)
+        if req.channel == "ws":
+            assert_permission(user, PERM_LIVE_VIEW)
+        else:
+            assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            cur_ctx.state_store.get_task_for_tenant(req.task_id, tenant_id=user.tenant_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=req.task_id)
+
+        ticket, ttl_sec, exp_iso = cur_ctx.auth_store.issue_stream_ticket(
+            user,
+            task_id=req.task_id,
+            channel=req.channel,
+        )
+        return StreamTicketResponse(
+            ticket=ticket,
+            task_id=req.task_id,
+            channel=req.channel,
+            ttl_sec=ttl_sec,
+            expires_at_iso=exp_iso,
+        )
+
+    # ---------- 租户治理与白名单 ----------
+
+    @app.get("/api/v1/tenant/policy", response_model=TenantPolicyResponse)
+    def get_tenant_policy(request: Request, user=Depends(authenticate_bearer_request)) -> TenantPolicyResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        pol = _get_ctx(request).auth_store.get_tenant_policy(user.tenant_id)
+        return TenantPolicyResponse(
+            tenant_id=pol.tenant_id,
+            name=pol.name,
+            dual_review_enabled=pol.dual_review_enabled,
+            dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
+            updated_at_iso=pol.updated_at_iso,
+        )
+
+    @app.patch("/api/v1/tenant/policy", response_model=TenantPolicyResponse)
+    def update_tenant_policy(
+        req: TenantPolicyUpdateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantPolicyResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        clear_thresh = "dual_review_amount_threshold_yuan" in req.model_fields_set and req.dual_review_amount_threshold_yuan is None
+        pol = _get_ctx(request).auth_store.update_tenant_policy(
+            user.tenant_id,
+            dual_review_enabled=req.dual_review_enabled,
+            dual_review_amount_threshold_yuan=req.dual_review_amount_threshold_yuan,  # type: ignore[arg-type]
+            clear_threshold=clear_thresh,
+        )
+        return TenantPolicyResponse(
+            tenant_id=pol.tenant_id,
+            name=pol.name,
+            dual_review_enabled=pol.dual_review_enabled,
+            dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
+            updated_at_iso=pol.updated_at_iso,
+        )
+
+    @app.get("/api/v1/tenant/users", response_model=list[UserProfileResponse])
+    def list_tenant_users(request: Request, user=Depends(authenticate_bearer_request)) -> list[UserProfileResponse]:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        rows = _get_ctx(request).auth_store.list_users(user.tenant_id)
+        return [
+            UserProfileResponse(
+                user_id=r.user_id,
+                username=r.username,
+                tenant_id=r.tenant_id,
+                role=r.role,  # type: ignore[arg-type]
+                display_name=r.display_name,
+                active=r.active,
+            )
+            for r in rows
+        ]
+
+    @app.post("/api/v1/tenant/users", response_model=UserProfileResponse, status_code=201)
+    def create_tenant_user(
+        req: CreateUserRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> UserProfileResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        try:
+            row = _get_ctx(request).auth_store.create_user(
+                tenant_id=user.tenant_id,
+                username=req.username,
+                password=req.password,
+                role=req.role,
+                display_name=req.display_name,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        return UserProfileResponse(
+            user_id=row.user_id,
+            username=row.username,
+            tenant_id=row.tenant_id,
+            role=row.role,  # type: ignore[arg-type]
+            display_name=row.display_name,
+            active=row.active,
+        )
+
+    @app.get("/api/v1/allowlist/profiles")
+    def list_allowlist_profiles(request: Request, user=Depends(authenticate_bearer_request)) -> list[dict[str, Any]]:
+        assert_permission(user, PERM_ALLOWLIST_READ)
+        profiles = _get_ctx(request).browser_pool.allowlist_guard.list_profiles()
+        return [
+            {
+                "profile_id": p.profile_id,
+                "name": p.name,
+                "track": p.track,
+                "enabled": p.enabled,
+                "authorization_id": p.authorization_id,
+                "valid_until": p.valid_until.isoformat(),
+                "path_prefixes": list(p.path_prefixes),
+            }
+            for p in profiles
+        ]
+
+    @app.post("/api/v1/allowlist/check")
+    def check_allowlist(
+        req: AllowlistCheckRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_ALLOWLIST_CHECK)
+        guard = _get_ctx(request).browser_pool.allowlist_guard
+        try:
+            dec = guard.assert_allowed(req.url, profile_id=req.profile_id, context=req.context)
+            return {
+                "allowed": dec.allowed,
+                "profile_id": dec.profile_id,
+                "matched_scope": dec.matched_scope,
+                "reason": dec.reason,
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        except DomainNotAllowedError as exc:
+            return {
+                "allowed": False,
+                "profile_id": exc.decision.profile_id,
+                "matched_scope": exc.decision.matched_scope,
+                "reason": exc.decision.reason,
+            }
+
+    # ---------- 授权与 Vault 托管（零明文回显） ----------
+
+    @app.get("/api/v1/vault/authorizations", response_model=list[AuthorizationResponse])
+    def list_vault_authorizations(request: Request, user=Depends(authenticate_bearer_request)) -> list[AuthorizationResponse]:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        rows = _get_ctx(request).state_store.list_authorizations_for_tenant(user.tenant_id)
+        return [
+            AuthorizationResponse(
+                authorization_id=r.authorization_id,
+                tenant_id=r.tenant_id,
+                grantor_name=r.grantor_name,
+                grantee_role=r.grantee_role,
+                allowlist_profile_id=r.allowlist_profile_id,
+                allowed_actions=json.loads(r.allowed_actions_json),
+                max_single_amount_yuan=r.max_single_amount_yuan,
+                valid_from_iso=r.valid_from_iso,
+                valid_until_iso=r.valid_until_iso,
+                revoked=bool(r.revoked),
+                created_at_iso=r.created_at_iso,
+            )
+            for r in rows
+        ]
+
+    @app.post("/api/v1/vault/authorizations", response_model=AuthorizationResponse, status_code=201)
+    def create_vault_authorization(
+        req: CreateAuthorizationRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> AuthorizationResponse:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        now_dt = datetime.now(UTC)
+        try:
+            spec = cur_ctx.task_manager.register_tenant_authorization(
+                tenant_id=user.tenant_id,
+                authorization_id=req.authorization_id,
+                grantor_name=req.grantor_name,
+                grantee_role=req.grantee_role,
+                allowlist_profile_id=req.allowlist_profile_id,
+                allowed_actions=req.allowed_actions,
+                max_single_amount_yuan=req.max_single_amount_yuan,
+                valid_from=now_dt - timedelta(minutes=5),
+                valid_until=now_dt + timedelta(days=req.valid_days),
+                now=now_dt,
+            )
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+
+        return AuthorizationResponse(
+            authorization_id=spec.authorization_id,
+            tenant_id=user.tenant_id,
+            grantor_name=spec.grantor_name,
+            grantee_role=spec.grantee_role,
+            allowlist_profile_id=spec.allowlist_profile_id,
+            allowed_actions=list(spec.allowed_actions),
+            max_single_amount_yuan=(
+                f"{spec.max_single_amount_yuan:.2f}" if spec.max_single_amount_yuan is not None else None
+            ),
+            valid_from_iso=spec.valid_from.isoformat(),
+            valid_until_iso=spec.valid_until.isoformat(),
+            revoked=spec.revoked,
+            created_at_iso=spec.created_at.isoformat(),
+        )
+
+    @app.post("/api/v1/vault/authorizations/{auth_id}/revoke")
+    def revoke_vault_authorization(
+        auth_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        try:
+            cur_ctx.state_store.mark_authorization_revoked(auth_id, tenant_id=user.tenant_id)
+            cur_ctx.vault.revoke_authorization(auth_id, actor_role=user.role)
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        return {"authorization_id": auth_id, "revoked": True}
+
+    @app.get("/api/v1/vault/credentials", response_model=list[CredentialSummaryResponse])
+    def list_vault_credentials(
+        request: Request,
+        profile_id: str | None = Query(default=None),
+        user=Depends(authenticate_bearer_request),
+    ) -> list[CredentialSummaryResponse]:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        all_creds = cur_ctx.vault.list_credentials(profile_id=profile_id)
+        out: list[CredentialSummaryResponse] = []
+        for c in all_creds:
+            if cur_ctx.state_store.get_resource_tenant("credential", c.credential_id) != user.tenant_id:
+                continue
+            out.append(
+                CredentialSummaryResponse(
+                    credential_id=c.credential_id,
+                    tenant_id=user.tenant_id,
+                    display_name=c.display_name,
+                    allowlist_profile_id=c.allowlist_profile_id,
+                    authorization_id=c.authorization_id,
+                    login_url_pattern=c.login_url_pattern,
+                    allowed_roles=list(c.allowed_roles),
+                    field_names=list(c.field_names),
+                    placeholders=dict(c.placeholders),
+                    created_at=c.created_at,
+                    updated_at=c.updated_at,
+                )
+            )
+        return out
+
+    @app.post("/api/v1/vault/credentials", response_model=CredentialSummaryResponse, status_code=201)
+    def create_vault_credential(
+        req: CreateCredentialRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> CredentialSummaryResponse:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        try:
+            c = cur_ctx.task_manager.register_tenant_credential(
+                tenant_id=user.tenant_id,
+                credential_id=req.credential_id,
+                display_name=req.display_name,
+                allowlist_profile_id=req.allowlist_profile_id,
+                authorization_id=req.authorization_id,
+                login_url_pattern=req.login_url_pattern,
+                username=req.username,
+                password=req.password,
+                extra_fields=req.extra_fields,
+                allowed_roles=req.allowed_roles,
+                actor_role=user.role,
+            )
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+        return CredentialSummaryResponse(
+            credential_id=c.credential_id,
+            tenant_id=user.tenant_id,
+            display_name=c.display_name,
+            allowlist_profile_id=c.allowlist_profile_id,
+            authorization_id=c.authorization_id,
+            login_url_pattern=c.login_url_pattern,
+            allowed_roles=list(c.allowed_roles),
+            field_names=list(c.field_names),
+            placeholders=dict(c.placeholders),
+            created_at=c.created_at,
+            updated_at=c.updated_at,
+        )
+
+    @app.post("/api/v1/vault/credentials/{credential_id}/rotate", response_model=CredentialSummaryResponse)
+    def rotate_vault_credential(
+        credential_id: str,
+        req: RotateCredentialRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> CredentialSummaryResponse:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        if cur_ctx.state_store.get_resource_tenant("credential", credential_id) != user.tenant_id:
+            raise _handle_tenant_violation(
+                cur_ctx,
+                user.tenant_id,
+                user.user_id,
+                user.role,
+                TenantIsolationViolationError(f"跨租户轮换凭证 {credential_id!r}"),
+            )
+        try:
+            c = cur_ctx.vault.rotate_credential(
+                credential_id,
+                username=req.username,
+                password=req.password,
+                extra_fields=req.extra_fields or None,
+                actor_role=user.role,
+                task_id=f"admin-rotate-{user.tenant_id}",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+        return CredentialSummaryResponse(
+            credential_id=c.credential_id,
+            tenant_id=user.tenant_id,
+            display_name=c.display_name,
+            allowlist_profile_id=c.allowlist_profile_id,
+            authorization_id=c.authorization_id,
+            login_url_pattern=c.login_url_pattern,
+            allowed_roles=list(c.allowed_roles),
+            field_names=list(c.field_names),
+            placeholders=dict(c.placeholders),
+            created_at=c.created_at,
+            updated_at=c.updated_at,
+        )
+
+    # ---------- 任务全生命周期 ----------
+
+    @app.post("/api/v1/tasks", response_model=CreateTaskResponse, status_code=201)
+    async def create_task(
+        request: Request,
+        instruction: str = Form(...),
+        profile_id: str = Form(...),
+        start_url: str = Form(default=""),
+        credential_id: str = Form(default=""),
+        tier: str = Form(default=""),
+        amount_columns: str = Form(default=""),
+        quantity_columns: str = Form(default=""),
+        extra_expected_fields: str = Form(default=""),
+        wait_for_initial_pause: bool = Form(default=True),
+        files: list[UploadFile] = File(default=[]),
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_TASK_CREATE)
+        cur_ctx = _get_ctx(request)
+        max_bytes = cur_ctx.settings.max_upload_file_mb * 1024 * 1024
+        stage_id = f"upl_{secrets.token_hex(6)}"
+        upload_root = Path(cur_ctx.settings.upload_dir) / user.tenant_id / stage_id
+        saved_files: list[Path] = []
+
+        try:
+            for up in files:
+                safe_name = _sanitize_upload_filename(up.filename)
+                ext = Path(safe_name).suffix.lower()
+                if ext not in _ALLOWED_UPLOAD_EXTENSIONS:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"不支持的附件扩展名 {ext!r}，仅允许 {sorted(_ALLOWED_UPLOAD_EXTENSIONS)}",
+                    )
+                upload_root.mkdir(parents=True, exist_ok=True)
+                dest = (upload_root / safe_name).resolve()
+                if dest.parent != upload_root.resolve():
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="非法附件路径")
+                total_read = 0
+                with dest.open("wb") as out_fh:
+                    while True:
+                        chunk = await up.read(65536)
+                        if not chunk:
+                            break
+                        total_read += len(chunk)
+                        if total_read > max_bytes:
+                            raise HTTPException(
+                                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                                detail=f"附件 {safe_name} 超过上限 {cur_ctx.settings.max_upload_file_mb}MB",
+                            )
+                        out_fh.write(chunk)
+                saved_files.append(dest)
+
+            parsed_amt_cols = _parse_json_str_list(amount_columns)
+            parsed_qty_cols = _parse_json_str_list(quantity_columns)
+            parsed_expected = _parse_expected_fields(extra_expected_fields)
+        except Exception:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            raise
+
+        eff_tier: TierMode | None = tier.strip().lower() if tier.strip() else None  # type: ignore[assignment]
+        eff_cred = credential_id.strip() or None
+        try:
+            task_summary = await cur_ctx.task_manager.start_task(
+                user=user,
+                instruction=instruction,
+                profile_id=profile_id,
+                start_url=start_url.strip(),
+                credential_id=eff_cred,
+                tier=eff_tier,
+                attachments=saved_files,
+                amount_columns=parsed_amt_cols,
+                quantity_columns=parsed_qty_cols,
+                extra_expected_fields=parsed_expected,
+                wait_for_initial_pause=wait_for_initial_pause,
+            )
+        except TenantIsolationViolationError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        except DomainNotAllowedError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except KeyError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        except AuditPersistenceError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+            )
+
+        return CreateTaskResponse(task=task_summary)
+
+    @app.get("/api/v1/tasks")
+    def list_tasks(
+        request: Request,
+        status_filter: str | None = Query(default=None),
+        user=Depends(authenticate_bearer_request),
+    ) -> list[dict[str, Any]]:
+        assert_permission(user, PERM_TASK_READ)
+        rows = _get_ctx(request).state_store.list_tasks(user.tenant_id, status_filter=status_filter)
+        return [to_task_summary(r).model_dump() for r in rows]
+
+    @app.get("/api/v1/tasks/{task_id}")
+    def get_task(task_id: str, request: Request, user=Depends(authenticate_bearer_request)) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        return to_task_summary(row).model_dump()
+
+    @app.post("/api/v1/tasks/{task_id}/clarify")
+    async def clarify_task(
+        task_id: str,
+        req: ClarifyTaskRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CLARIFY)
+        cur_ctx = _get_ctx(request)
+        try:
+            summary = await cur_ctx.task_manager.submit_clarification(
+                user=user,
+                task_id=task_id,
+                answers=req.answers,
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        except TaskConflictError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail, **exc.extra},
+            )
+        except AuditPersistenceError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+            )
+        return {"task": summary.model_dump()}
+
+    @app.post("/api/v1/tasks/{task_id}/takeover/complete")
+    async def complete_takeover(
+        task_id: str,
+        _req: TakeoverCompleteRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_TAKEOVER)
+        cur_ctx = _get_ctx(request)
+        try:
+            summary = await cur_ctx.task_manager.complete_takeover(user=user, task_id=task_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        except TaskConflictError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail, **exc.extra},
+            )
+        except AuditPersistenceError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+            )
+        return {"task": summary.model_dump()}
+
+    @app.post("/api/v1/tasks/{task_id}/cancel")
+    async def cancel_task(
+        task_id: str,
+        req: CancelTaskRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CANCEL)
+        cur_ctx = _get_ctx(request)
+        try:
+            summary = await cur_ctx.task_manager.cancel_task(user=user, task_id=task_id, reason=req.reason)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        except AuditPersistenceError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+            )
+        return {"task": summary.model_dump()}
+
+    # ---------- L3 不可逆审批闸门 ----------
+
+    @app.get("/api/v1/approvals/pending")
+    def list_pending_approvals(request: Request, user=Depends(authenticate_bearer_request)) -> list[dict[str, Any]]:
+        assert_permission(user, PERM_APPROVAL_READ)
+        rows = _get_ctx(request).state_store.list_pending_approvals(user.tenant_id)
+        return [to_approval_summary(r).model_dump() for r in rows]
+
+    @app.get("/api/v1/approvals/{approval_id}")
+    def get_approval_detail(
+        approval_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_APPROVAL_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            row = cur_ctx.state_store.get_approval_for_tenant(approval_id, tenant_id=user.tenant_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="审批单不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        return to_approval_detail(row).model_dump()
+
+    @app.post("/api/v1/approvals/{approval_id}/decision")
+    async def decide_approval(
+        approval_id: str,
+        req: ApprovalDecisionRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_APPROVAL_DECIDE)
+        cur_ctx = _get_ctx(request)
+        try:
+            res = await cur_ctx.task_manager.decide_approval(
+                user=user,
+                approval_id=approval_id,
+                decision=req.decision,
+                comment=req.comment,
+            )
+            return res.model_dump()
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="审批单不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except TaskConflictError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail, **exc.extra},
+            )
+        except AuditPersistenceError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+            )
+
+    # ---------- SSE 实时步流与 WebSocket 直播接管 ----------
+
+    @app.get("/api/v1/tasks/{task_id}/events")
+    async def stream_task_events(
+        task_id: str,
+        request: Request,
+        ticket: str | None = Query(default=None),
+        once: bool = Query(default=False),
+        authorization: str | None = Header(default=None),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        user = authenticate_stream_or_bearer(
+            request,
+            task_id=task_id,
+            channel="sse",
+            authorization=authorization,
+            ticket=ticket,
+        )
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+
+        parsed_last_id: int | None = None
+        if last_event_id is not None and last_event_id.strip():
+            with suppress(ValueError):
+                parsed_last_id = int(last_event_id.strip())
+
+        if once:
+            replay_events = cur_ctx.sse_bus.history_since(
+                task_id,
+                tenant_id=user.tenant_id,
+                last_event_id=parsed_last_id,
+            )
+
+            async def _replay_only():
+                for evt in replay_events:
+                    yield evt.format_sse_frame()
+
+            return StreamingResponse(
+                _replay_only(),
+                media_type="text/event-stream; charset=utf-8",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
+        return StreamingResponse(
+            cur_ctx.sse_bus.subscribe_stream(
+                task_id,
+                tenant_id=user.tenant_id,
+                last_event_id=parsed_last_id,
+            ),
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.websocket("/api/v1/ws/tasks/{task_id}/live")
+    async def ws_live_stream(
+        websocket: WebSocket,
+        task_id: str,
+        ticket: str | None = Query(default=None),
+    ) -> None:
+        cur_ctx: BackendContext = websocket.app.state.backend_ctx
+        try:
+            user = authenticate_websocket_user(websocket, task_id=task_id, ticket=ticket)
+            assert_permission(user, PERM_LIVE_VIEW)
+            cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        except AuthenticationError:
+            await websocket.close(code=4401)
+            return
+        except HTTPException:
+            await websocket.close(code=4403)
+            return
+        except KeyError:
+            await websocket.close(code=4404)
+            return
+        except TenantIsolationViolationError as exc:
+            try:
+                cur_ctx.audit_gateway.append_tenant_event(
+                    tenant_id=user.tenant_id,
+                    task_id=task_id,
+                    actor_role=user.role,
+                    actor_id=user.user_id,
+                    event_kind=AuditEventKind.SECURITY_ALERT,
+                    payload={"reason": "TENANT_ISOLATION_VIOLATION", "detail": str(exc)},
+                )
+            except Exception as audit_exc:
+                _LOGGER.error("Failed to append WS TENANT_ISOLATION_VIOLATION alert on task %s: %s", task_id, audit_exc)
+            await websocket.close(code=4403)
+            return
+
+        await cur_ctx.live_hub.serve_websocket(
+            websocket=websocket,
+            task_id=task_id,
+            user=user,
+            get_session_fn=cur_ctx.task_manager.get_session,
+        )
+
+    # ---------- 合规审计与取证（严格只读 AUDITOR / 管理员回收） ----------
+
+    @app.get("/api/v1/audit/tasks/{task_id}")
+    def get_task_audit_bundle(
+        task_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_AUDIT_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            bundle = cur_ctx.audit_gateway.get_tenant_task_audit_bundle(
+                tenant_id=user.tenant_id,
+                task_id=task_id,
+                frame_store=cur_ctx.frame_store,
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+
+        return {
+            "task_id": bundle.task_id,
+            "chain_verification": {
+                "valid": bundle.chain_verification.valid,
+                "first_broken_seq": bundle.chain_verification.first_broken_seq,
+                "reason": bundle.chain_verification.reason,
+            },
+            "entries": [
+                {
+                    "seq": e.seq,
+                    "event_id": e.event_id,
+                    "task_id": e.task_id,
+                    "step_index": e.step_index,
+                    "actor_role": e.actor_role,
+                    "actor_id": e.actor_id,
+                    "event_kind": e.event_kind.value,
+                    "target_url": e.target_url,
+                    "payload_json": e.payload_json,
+                    "frame_id": e.frame_id,
+                    "frame_rel_path": e.frame_rel_path,
+                    "frame_sha256": e.frame_sha256,
+                    "prev_hash": e.prev_hash,
+                    "entry_hash": e.entry_hash,
+                    "created_at": e.created_at,
+                }
+                for e in bundle.entries
+            ],
+            "frame_statuses": [
+                {
+                    "frame_id": fs.frame_id,
+                    "frame_rel_path": fs.frame_rel_path,
+                    "recorded_sha256": fs.recorded_sha256,
+                    "actual_sha256": fs.actual_sha256,
+                    "status": fs.status.value,
+                    "reclaim_reason": fs.reclaim_reason.value if fs.reclaim_reason else None,
+                    "reclaimed_at": fs.reclaimed_at,
+                }
+                for fs in bundle.frame_statuses
+            ],
+        }
+
+    @app.get("/api/v1/audit/tasks/{task_id}/frames/{frame_id}")
+    def get_task_audit_frame(
+        task_id: str,
+        frame_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Response:
+        assert_permission(user, PERM_AUDIT_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            frame_path, frame_status = cur_ctx.audit_gateway.resolve_frame_path_for_tenant(
+                tenant_id=user.tenant_id,
+                task_id=task_id,
+                frame_id=frame_id,
+                frame_store=cur_ctx.frame_store,
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="审计帧不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+
+        if frame_status == FrameStatusKind.TAMPERED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "AUDIT_FRAME_TAMPERED", "detail": "磁盘审计帧校验失败，文件内容已被篡改"},
+            )
+        if frame_status != FrameStatusKind.ON_DISK or not frame_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": frame_status.value, "detail": "审计帧已按策略回收或不在磁盘"},
+            )
+
+        suffix = frame_path.suffix.lower()
+        media_type = "image/jpeg" if suffix in (".jpeg", ".jpg") else "image/webp"
+        return Response(content=frame_path.read_bytes(), media_type=media_type)
+
+    @app.get("/api/v1/audit/chain/verify")
+    def verify_audit_chain(request: Request, user=Depends(authenticate_bearer_request)) -> dict[str, Any]:
+        assert_permission(user, PERM_AUDIT_READ)
+        cur_ctx = _get_ctx(request)
+        report = cur_ctx.chain_store.verify_chain()
+        tenant_tasks = {t.task_id for t in cur_ctx.state_store.list_tasks(user.tenant_id)}
+        tenant_entries = 0
+        for e in cur_ctx.chain_store.list_entries():
+            if e.task_id in tenant_tasks:
+                if e.event_kind == AuditEventKind.FRAME_RECLAIMED:
+                    if (
+                        cur_ctx.state_store.resolve_frame_tenant(
+                            e.frame_id,
+                            e.task_id,
+                            expected_tenant_id=user.tenant_id,
+                            audit_gateway=cur_ctx.audit_gateway,
+                        )
+                        == user.tenant_id
+                    ):
+                        tenant_entries += 1
+                    continue
+                with suppress(Exception):
+                    if json.loads(e.payload_json).get("tenant_id") == user.tenant_id:
+                        tenant_entries += 1
+        return {
+            "valid": report.valid,
+            "tenant_id": user.tenant_id,
+            "tenant_entry_count": tenant_entries,
+            "first_broken_seq": report.first_broken_seq,
+            "reason": report.reason,
+        }
+
+    @app.get("/api/v1/audit/vault")
+    def list_tenant_vault_audit(
+        request: Request,
+        credential_id: str | None = Query(default=None),
+        task_id: str | None = Query(default=None),
+        user=Depends(authenticate_bearer_request),
+    ) -> list[dict[str, Any]]:
+        assert_permission(user, PERM_AUDIT_READ)
+        cur_ctx = _get_ctx(request)
+        raw_logs = cur_ctx.vault.list_audit_logs(credential_id=credential_id, task_id=task_id)
+        return cur_ctx.state_store.filter_vault_audit_logs_for_tenant(user.tenant_id, raw_logs)
+
+    @app.post("/api/v1/audit/storage/reclaim")
+    def reclaim_audit_storage(
+        req: StorageReclaimRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_STORAGE_RECLAIM)
+        cur_ctx = _get_ctx(request)
+        rep = cur_ctx.frame_store.reclaim_storage(
+            chain_store=cur_ctx.chain_store,
+            retention_days=req.retention_days,
+            max_disk_bytes=req.max_disk_bytes,
+        )
+        return {
+            "deleted_files": rep.deleted_files,
+            "freed_bytes": rep.freed_bytes,
+            "remaining_bytes": rep.remaining_bytes,
+            "ttl_deleted": rep.ttl_deleted,
+            "quota_deleted": rep.quota_deleted,
+            "unchained_reclaims": rep.unchained_reclaims,
+            "reclaimed_frame_ids": list(rep.reclaimed_frame_ids),
+        }
+
+    return app

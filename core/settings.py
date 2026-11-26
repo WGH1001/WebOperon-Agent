@@ -73,6 +73,20 @@ class AppSettings(BaseModel):
     default_tier: TierMode = Field(default="balanced")
     tier_budgets_path: str = Field(default="config/tier_budgets.yaml")
 
+    # 后端多租户服务、流票据、直播画布与挂起超时释放配置（W08）
+    backend_db_path: str = Field(default="data/backend/backend.db")
+    upload_dir: str = Field(default="data/uploads")
+    jwt_secret_key_env: str = Field(default="JWT_SECRET_KEY")
+    jwt_expire_minutes: int = Field(default=480, ge=5)
+    stream_ticket_ttl_sec: int = Field(default=60, ge=5)
+    live_stream_interval_ms: int = Field(default=500, ge=200, le=5000)
+    suspended_task_max_hold_sec: int = Field(default=900, ge=10)
+    suspended_reap_interval_sec: int = Field(default=10, ge=1)
+    cors_allowed_origins: tuple[str, ...] = Field(
+        default=("http://127.0.0.1:5173", "http://localhost:5173")
+    )
+    max_upload_file_mb: int = Field(default=20, ge=1)
+
     @field_validator("offpeak_start_hhmm", "offpeak_end_hhmm")
     @classmethod
     def _validate_hhmm(cls, value: str) -> str:
@@ -89,6 +103,8 @@ class AppSettings(BaseModel):
         extra_hosts = tuple(h.strip().lower() for h in raw_hosts.split(",") if h.strip())
 
         raw_disk = (src.get("AUDIT_MAX_DISK_GB") or "10.00").strip()
+        raw_cors = (src.get("CORS_ALLOWED_ORIGINS") or "http://127.0.0.1:5173,http://localhost:5173").strip()
+        cors_origins = tuple(o.strip() for o in raw_cors.split(",") if o.strip())
         return cls(
             model_env=(src.get("MODEL_ENV") or "demo").strip() or "demo",
             strict_inner_model_only=_parse_bool(src.get("STRICT_INNER_MODEL_ONLY"), False),
@@ -122,6 +138,16 @@ class AppSettings(BaseModel):
             tier_budgets_path=(
                 (src.get("TIER_BUDGETS_PATH") or "config/tier_budgets.yaml").strip() or "config/tier_budgets.yaml"
             ),
+            backend_db_path=(src.get("BACKEND_DB_PATH") or "data/backend/backend.db").strip() or "data/backend/backend.db",
+            upload_dir=(src.get("UPLOAD_DIR") or "data/uploads").strip() or "data/uploads",
+            jwt_secret_key_env=(src.get("JWT_SECRET_KEY_ENV") or "JWT_SECRET_KEY").strip() or "JWT_SECRET_KEY",
+            jwt_expire_minutes=int((src.get("JWT_EXPIRE_MINUTES") or "480").strip()),
+            stream_ticket_ttl_sec=int((src.get("STREAM_TICKET_TTL_SEC") or "60").strip()),
+            live_stream_interval_ms=int((src.get("LIVE_STREAM_INTERVAL_MS") or "500").strip()),
+            suspended_task_max_hold_sec=int((src.get("SUSPENDED_TASK_MAX_HOLD_SEC") or "900").strip()),
+            suspended_reap_interval_sec=int((src.get("SUSPENDED_REAP_INTERVAL_SEC") or "10").strip()),
+            cors_allowed_origins=cors_origins,
+            max_upload_file_mb=int((src.get("MAX_UPLOAD_FILE_MB") or "20").strip()),
         )
 
     @staticmethod
