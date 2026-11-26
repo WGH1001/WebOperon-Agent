@@ -37,19 +37,23 @@ class _ActionPlanSchema(BaseModel):
     amount_yuan: str
 
 
-def test_default_text_channel_routes_to_glm53_flash() -> None:
+def test_default_text_channel_routes_to_deepseek_v41_flash() -> None:
     prod_settings = AppSettings.from_env({"MODEL_ENV": "prod"})
     gw_prod = LLMGateway(settings=prod_settings, transport=lambda r, m, t, to: {"content": "ok"})
     route_prod = gw_prod.resolve_route("text")
     assert route_prod.channel == "text"
-    assert route_prod.model_name == "GLM-5.3-Flash"
+    assert route_prod.model_name == "DeepSeek-V4.1-Flash-1017"
     assert route_prod.base_url == "http://10.0.2.81:3000/v1"
+    prod_glm = gw_prod.resolve_route("text", model_override="glm53_flash_inner")
+    assert prod_glm.model_name == "GLM-5.3-Flash"
 
     demo_settings = AppSettings.from_env({"MODEL_ENV": "demo"})
     gw_demo = LLMGateway(settings=demo_settings, transport=lambda r, m, t, to: {"content": "ok"})
     route_demo = gw_demo.resolve_route("text")
-    assert route_demo.model_name == "zai-org/GLM-5.3-Flash"
+    assert route_demo.model_name == "deepseek-ai/DeepSeek-V4.1-Flash"
     assert route_demo.base_url == "https://api.siliconflow.cn/v1"
+    demo_glm = gw_demo.resolve_route("text", model_override="sf_glm53_flash")
+    assert demo_glm.model_name == "zai-org/GLM-5.3-Flash"
 
 
 def test_vision_channel_supports_candidate_model_override() -> None:
@@ -60,22 +64,23 @@ def test_vision_channel_supports_candidate_model_override() -> None:
     candidates = gw.list_vision_candidates()
     assert len(candidates) >= 2
     assert {c["model_name"] for c in candidates} >= {
-        "zai-org/GLM-5.3-Flash",
         "deepseek-ai/DeepSeek-V4.1-Flash",
+        "zai-org/GLM-5.3-Flash",
     }
     default_route = gw.resolve_route("vision")
-    assert default_route.model_name == "zai-org/GLM-5.3-Flash"
-    override_route = gw.resolve_route("vision", model_override="sf_deepseek_v41_flash")
-    assert override_route.model_key == "sf_deepseek_v41_flash"
-    assert override_route.model_name == "deepseek-ai/DeepSeek-V4.1-Flash"
+    assert default_route.model_key == "sf_deepseek_v41_flash"
+    assert default_route.model_name == "deepseek-ai/DeepSeek-V4.1-Flash"
+    override_route = gw.resolve_route("vision", model_override="sf_glm53_flash")
+    assert override_route.model_key == "sf_glm53_flash"
+    assert override_route.model_name == "zai-org/GLM-5.3-Flash"
     assert override_route.model_key != default_route.model_key
 
     resp = gw.chat_vision(
         [{"role": "user", "content": "点击编号 14"}],
         image_bytes_list=[b"fake-png-bytes"],
-        model_override="sf_deepseek_v41_flash",
+        model_override="sf_glm53_flash",
     )
-    assert resp.route.model_name == "deepseek-ai/DeepSeek-V4.1-Flash"
+    assert resp.route.model_name == "zai-org/GLM-5.3-Flash"
     assert resp.vision_tokens == 500
 
     gw_prod = LLMGateway(
@@ -85,14 +90,14 @@ def test_vision_channel_supports_candidate_model_override() -> None:
     prod_candidates = gw_prod.list_vision_candidates()
     assert len(prod_candidates) >= 2
     assert {c["model_name"] for c in prod_candidates} >= {
-        "GLM-5.3-Flash",
         "DeepSeek-V4.1-Flash-1017",
+        "GLM-5.3-Flash",
     }
     prod_default = gw_prod.resolve_route("vision")
-    assert prod_default.model_key == "glm53_flash_inner"
-    assert prod_default.model_name == "GLM-5.3-Flash"
-    prod_override = gw_prod.resolve_route("vision", model_override="deepseek_v41_flash_inner")
-    assert prod_override.model_name == "DeepSeek-V4.1-Flash-1017"
+    assert prod_default.model_key == "deepseek_v41_flash_inner"
+    assert prod_default.model_name == "DeepSeek-V4.1-Flash-1017"
+    prod_override = gw_prod.resolve_route("vision", model_override="glm53_flash_inner")
+    assert prod_override.model_name == "GLM-5.3-Flash"
 
 
 def test_offpeak_batch_routes_to_deepseek_and_daytime_falls_back() -> None:
@@ -115,7 +120,9 @@ def test_offpeak_batch_routes_to_deepseek_and_daytime_falls_back() -> None:
         r_fallback = gw.resolve_route("batch_offpeak", now_local=non_offpeak_dt)
         assert r_fallback.channel == "text"
         assert r_fallback.is_offpeak_active is False
-        assert r_fallback.model_name == "zai-org/GLM-5.3-Flash"
+        assert r_fallback.model_name == "deepseek-ai/DeepSeek-V4.1-Flash"
+        assert r_fallback.price_in_per_1k == Decimal("0.0020")
+        assert r_fallback.price_out_per_1k == Decimal("0.0080")
 
 
 def test_privacy_sanitizer_masks_pii_and_preserves_multimodal_image() -> None:
@@ -226,8 +233,8 @@ def test_usage_ledger_uses_decimal_quantization() -> None:
     assert summary["calls"] == 8
     assert summary["prompt_tokens"] == 4000
     assert summary["completion_tokens"] == 2000
-    # 单次: (500/1000)*0.0008 + (250/1000)*0.0028 = 0.0004 + 0.0007 = 0.0011；8次 = 0.0088
-    assert Decimal(summary["cost_rmb"]) == Decimal("0.0088")
+    # 单次: (500/1000)*0.0020 + (250/1000)*0.0080 = 0.0010 + 0.0020 = 0.0030；8次 = 0.0240
+    assert Decimal(summary["cost_rmb"]) == Decimal("0.0240")
     assert summary["by_channel"]["text"]["calls"] == 8
 
 
@@ -355,7 +362,6 @@ def test_models_yaml_only_uses_verified_platform_models_and_offpeak_prices() -> 
         "GLM-5.3-Flash",
         "DeepSeek-V4.1-Flash-1017",
         "DeepSeek-V4.1-Flash",
-        "DeepSeek-V4-Flash",
     }
     for ch_cfg in prod_channels.values():
         for m_cfg in ch_cfg["models"].values():

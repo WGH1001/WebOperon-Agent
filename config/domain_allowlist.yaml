@@ -1,0 +1,69 @@
+# WebOperon-Agent 双轨靶场与域名白名单门禁配置
+# 注意：DomainAllowlistGuard 物理硬门禁对所有浏览器导航/认证重定向/API 调用生效，大模型零裁决权。
+
+profiles:
+  builtin_range:
+    name: "内置高仿真自动化测试靶场"
+    track: "automated_range"
+    enabled: true
+    authorization_id: "AUTH-RANGE-OFFLINE-001"
+    valid_until: "2099-12-31T23:59:59+08:00"
+    allowed_hosts:
+      - pattern: "127.0.0.1"
+        allow_any_port: true
+        schemes: ["http"]
+      - pattern: "localhost"
+        allow_any_port: true
+        schemes: ["http"]
+    auth_redirect_hosts:
+      - pattern: "127.0.0.1"
+        allow_any_port: true
+        schemes: ["http"]
+      - pattern: "localhost"
+        allow_any_port: true
+        schemes: ["http"]
+    path_prefixes:
+      - "/"
+
+  bidguard_demo:
+    name: "自家标书合规智能体实弹演示后台"
+    track: "live_demo"
+    enabled: true
+    authorization_id: "AUTH-DEMO-BIDGUARD-001"
+    valid_until: "2099-12-31T23:59:59+08:00"
+    allowed_hosts:
+      - pattern: "127.0.0.1"
+        ports: [5173, 8000]
+        schemes: ["http"]
+      - pattern: "localhost"
+        ports: [5173, 8000]
+        schemes: ["http"]
+    auth_redirect_hosts:
+      - pattern: "127.0.0.1"
+        ports: [5173, 8000]
+        schemes: ["http"]
+      - pattern: "localhost"
+        ports: [5173, 8000]
+        schemes: ["http"]
+    path_prefixes:
+      - "/"
+
+  customer_enterprise_template:
+    name: "客户生产系统接入模板（默认禁用，按授权书启用）"
+    track: "customer_prod"
+    enabled: false
+    authorization_id: "AUTH-TPL-ENTERPRISE-001"
+    valid_until: "2099-12-31T23:59:59+08:00"
+    allowed_hosts:
+      - pattern: "portal.demo-corp.internal"
+        ports: [443]
+        schemes: ["https"]
+      - pattern: "*.erp.demo-corp.internal"
+        ports: [443]
+        schemes: ["https"]
+    auth_redirect_hosts:
+      - pattern: "sso.demo-corp.internal"
+        ports: [443]
+        schemes: ["https"]
+    path_prefixes:
+      - "/"

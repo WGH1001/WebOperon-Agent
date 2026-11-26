@@ -16,7 +16,7 @@
      3. **与 6 个已有产品的零重叠边界声明**：显式声明与团队既有/在研 6 款产品（`合同风险审查智能体`、`财务分析智能体`、`采购辅助智能体`、`标书合规智能体`、`企业政策资质预审助手`、`AI 录音设备 Agent`）的 0% 功能重叠红线；
    - **第二～五章**完整沿用全站验收与协作纪律：一卡一验全绿入库、验收靠实测不靠汇报、产出物入盘机检、状态断言必实数、每笔 commit 必须经用户最终确认、不定工期不砍功能、并发与硬件资源配置参数化（1～2 并发 4C8G 起步不写死）。
 3. **落地双通道 LLM 网关与成本路由底座（`config/models.yaml` + `core/privacy_sanitizer.py` + `core/llm_gateway.py`）**：
-   - **真实模型清单与防编造红线**：采用硅基流动（`https://api.siliconflow.cn/v1`：`zai-org/GLM-5.3-Flash`、`deepseek-ai/DeepSeek-V4.1-Flash`）与企业内网网关（`http://10.0.2.81:3000/v1`：`GLM-5.3-Flash`、`DeepSeek-V4.1-Flash-1017`、`DeepSeek-V4-Flash`）实测模型名；后续所有卡严禁使用未在网关/平台实测清单中出现的模型名，`W04` 视觉选型一律从 `LLMGateway.list_vision_candidates()` 取真实候选；
+   - **真实模型清单与防编造红线**：采用硅基流动（`https://api.siliconflow.cn/v1`：`zai-org/GLM-5.3-Flash`、`deepseek-ai/DeepSeek-V4.1-Flash`）与企业内网网关（`http://10.0.2.81:3000/v1`：`GLM-5.3-Flash`、`DeepSeek-V4.1-Flash-1017`）实测模型名；后续所有卡严禁使用未在网关/平台实测清单中出现的模型名，`W04` 视觉选型一律从 `LLMGateway.list_vision_candidates()` 取真实候选；
    - **三通道可配置路由（`ModelRouter` / `LLMGateway`）**：
      - `text_channel`（日常 AXTree 文本感知与规划）：默认绑定 **`GLM-5.3-Flash`**（`demo` 为 `zai-org/GLM-5.3-Flash`，OpenAI 兼容 `/v1` 协议，支持内网私有网关与硅基流动通道平滑切换）；
      - `vision_channel`（ROI 局部裁剪 + SoM 视觉定位）：支持多候选多模态模型配置槽位（为 `W04` 的 20～30 张真实 UI 截图实测选型提供统一调用与 `list_vision_candidates()` 横向对比接口，选定后一键设默认）；

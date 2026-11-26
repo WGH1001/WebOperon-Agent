@@ -14,13 +14,13 @@
   - `docs/cards/`：`00-全量串行任务卡总览与里程碑依赖.md` 与 `W01~W14` 任务卡
   - `tests/`：纯离线自动化回归测试套件
 
-## 2. 当前基线（截至 W01 验收）
+## 2. 当前基线（截至 W02 验收）
 
-- **开发阶段**：已完成首卡 `W01` 代码实现、实测模型清单修正（硅基流动 `https://api.siliconflow.cn/v1` + 企业内网网关 `http://10.0.2.81:3000/v1`）、依赖版本精确钉死及离线机检验收，进入入库完成状态。
+- **开发阶段**：已完成 `W01`（commit `d6cdb56`）与 `W02` 代码实现及离线机检验收（`W02` 待用户确认 commit 入库）。
 - **已实现模块**：
-  - 工程骨架、新项目 `AGENTS.md`（LLM-First + 安全闸门唯一例外条款 + 6 产品零重叠声明 + 严禁使用未在网关/平台实测清单中出现的模型名红线）、`INTERFACE.md`、`HANDOVER.md`、`README.md`；
-  - `config/models.yaml` + `core/settings.py`（低谷窗默认 `02:00-08:00`）+ `core/privacy_sanitizer.py` + `core/llm_gateway.py`。
-- **最新验收基线**：`tests/test_w01_settings_and_gateway.py` 实跑 **11 passed, 0 skipped, 0 failed**，全套 19 个 W01 文件通过 UTF-8 无 BOM + LF 与 `AGENTS.md` 红线机检。
+  - `W01`：工程骨架、新项目 `AGENTS.md`（LLM-First + 安全闸门唯一例外条款 + 6 产品零重叠声明 + 严禁使用未在网关/平台实测清单中出现的模型名红线）、`INTERFACE.md`、`HANDOVER.md`、`README.md`、`config/models.yaml`、`core/settings.py`（低谷窗默认 `02:00-08:00`）、`core/privacy_sanitizer.py`、`core/llm_gateway.py`；
+  - `W02`：默认模型统一切换至 `DeepSeek-V4.1-Flash`（保留 `GLM-5.3-Flash` 为可切换候选）、双轨域名白名单硬门禁（`config/domain_allowlist.yaml` + `core/domain_allowlist.py`）、全离线高仿真测试靶场与本地可编程服务（`range/mock_portal.py` + `range/server.py`）。
+- **最新验收基线**：`tests/test_w01_settings_and_gateway.py`（11 项）+ `tests/test_w02_range_and_allowlist.py`（17 项，含 7 组恶意 URL 参数化防绕过用例）全量实跑 **28 passed, 0 skipped, 0 failed（耗时 2.25s）**，全套 13 个 W02 新增与修改文件通过 UTF-8 无 BOM + LF 与 `AGENTS.md` 红线机检。
 
 ## 3. 里程碑依赖路线（不定工期、不砍功能）
 

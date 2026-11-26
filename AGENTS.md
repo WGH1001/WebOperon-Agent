@@ -35,8 +35,8 @@
    - `AI 录音设备 Agent`：仅做现场会议录音转写与纪要摘要，本项目不涉硬件录音转写。
 
 4. **LLM 网关双通道路由、脱敏与资源可配置纪律**：
-   - 全局出网调用唯一收敛至 `core/llm_gateway.py` 三通道出口（日常 AXTree 文本通道默认 `GLM-5.3-Flash`、视觉通道按实测选型多候选可配、夜间低谷批量通道支持 `DeepSeek` 半价档），统一经 `core/privacy_sanitizer.py` 脱敏与秘钥防泄拦截；
-   - `demo` 通道统一走硅基流动（`https://api.siliconflow.cn/v1`：`zai-org/GLM-5.3-Flash`、`deepseek-ai/DeepSeek-V4.1-Flash`，其中夜间低谷 `02:00-08:00` 享半价档）；`prod` 通道走企业内网网关（`http://10.0.2.81:3000/v1`：`GLM-5.3-Flash`、`DeepSeek-V4.1-Flash-1017`、`DeepSeek-V4-Flash`）；
+   - 全局出网调用唯一收敛至 `core/llm_gateway.py` 三通道出口（日常 AXTree 文本通道与视觉通道当前默认均绑定 `DeepSeek-V4.1-Flash`，保留 `GLM-5.3-Flash` 为可切换候选，夜间低谷批量通道支持 `DeepSeek` 半价档），统一经 `core/privacy_sanitizer.py` 脱敏与秘钥防泄拦截；
+   - `demo` 通道统一走硅基流动（`https://api.siliconflow.cn/v1`：默认 `deepseek-ai/DeepSeek-V4.1-Flash`，次选 `zai-org/GLM-5.3-Flash`，其中夜间低谷 `02:00-08:00` 享半价档）；`prod` 通道走企业内网网关（`http://10.0.2.81:3000/v1`：默认 `DeepSeek-V4.1-Flash-1017`，次选 `GLM-5.3-Flash`）；
    - **后续所有卡严禁使用未在网关/平台实测清单中出现的模型名，`W04` 视觉选型评测一律从 `LLMGateway.list_vision_candidates()` 读取真实候选模型。**
    - 服务器资源、Chromium 浏览器农场并发席位（4C8G 起步建议 `BROWSER_POOL_MAX_SESSIONS=1~2`，按硬件可配不写死）、审计截图帧压缩格式（WebP/JPEG）、保留期 TTL 与磁盘配额上限均通过 `core/settings.py` + 环境变量动态配置。
 

@@ -54,3 +54,38 @@
   - `chat_vision(self, messages: list[dict[str, Any]], *, image_bytes_list: Sequence[bytes], image_mime: str = "image/png", detail: Literal["low", "high", "auto"] = "auto", model_override: str | None = None, temperature: float | None = None, timeout: float | None = None, forbidden_secrets: Sequence[str] = ()) -> LLMResponse`
   - `chat_structured_with_repair(self, messages: list[dict[str, Any]], schema_model: type[TModel], *, channel: ChannelKind = "text", model_override: str | None = None, max_repair_rounds: int = 2, validator_fn: Callable[[TModel], None] | None = None, forbidden_secrets: Sequence[str] = ()) -> tuple[TModel, list[LLMResponse]]`
   - `usage_summary(self) -> dict[str, Any]`
+
+## 4. `core/domain_allowlist.py`（W02）
+
+- `TrackKind = Literal["automated_range", "live_demo", "customer_prod"]`
+- `CheckContext = Literal["navigation", "auth_redirect", "api_call"]`
+- `MatchedScope = Literal["primary", "auth_redirect", "none"]`
+- `@dataclass(frozen=True) class HostRule`: `pattern: str`, `ports: tuple[int, ...] = ()`, `allow_any_port: bool = False`, `schemes: tuple[str, ...] = ("http", "https")`
+- `@dataclass(frozen=True) class AllowlistProfile`: `profile_id: str`, `name: str`, `track: TrackKind`, `enabled: bool`, `authorization_id: str`, `valid_until: datetime`, `allowed_hosts: tuple[HostRule, ...]`, `auth_redirect_hosts: tuple[HostRule, ...] = ()`, `path_prefixes: tuple[str, ...] = ("/",)`
+- `@dataclass(frozen=True) class AllowlistDecision`: `allowed: bool`, `url: str`, `normalized_host: str`, `port: int | None`, `profile_id: str`, `track: str`, `authorization_id: str`, `matched_scope: MatchedScope`, `reason: str`
+- `@dataclass(frozen=True) class DomainViolationAlert`: `timestamp_iso: str`, `profile_id: str`, `authorization_id: str`, `url: str`, `context: CheckContext`, `reason: str`
+- `class DomainNotAllowedError(PermissionError)`：携带 `decision: AllowlistDecision` 与 `alert: DomainViolationAlert`。
+- `class DomainAllowlistGuard`:
+  - `__init__(self, config_path: Path | str | None = None, profiles: Sequence[AllowlistProfile] | None = None)`
+  - `list_profiles(self, track: TrackKind | None = None) -> list[AllowlistProfile]`
+  - `get_profile(self, profile_id: str) -> AllowlistProfile`
+  - `assert_allowed(self, url: str, *, profile_id: str, context: CheckContext = "navigation", allow_auth_redirect: bool = True, now: datetime | None = None) -> AllowlistDecision`
+  - `check_redirect_chain(self, urls: Sequence[str], *, profile_id: str, now: datetime | None = None) -> list[AllowlistDecision]`
+  - `get_alerts(self) -> list[DomainViolationAlert]`
+  - `clear_alerts(self) -> None`
+
+## 5. `range/mock_portal.py`（W02）
+
+- 公开常量：`RANGE_DEFAULT_USERNAME`, `RANGE_DEFAULT_PASSWORD`, `ALLOWED_BIZ_TYPES`, `ALLOWED_TAX_PROFILES`, `EXTERNAL_TRAP_URL`
+- `class RangeStateStore`: `reset() -> None`
+- `def create_range_app(state: RangeStateStore | None = None, *, require_captcha: bool = True) -> FastAPI`
+  - 路由：`/health`, `/api/range/reset`, `/login`, `/api/captcha/slider/verify`, `/api/login`, `/api/logout`, `/portal/declaration`, `/api/upload`, `/api/drafts`, `/api/drafts/{draft_id}`, `/api/declarations/submit`, `/api/receipts/{receipt_no}`, `/portal/receipt/{receipt_no}`
+
+## 6. `range/server.py`（W02）
+
+- `class RangeServer`:
+  - `__init__(self, host: str = "127.0.0.1", port: int = 0, *, require_captcha: bool = True, state: RangeStateStore | None = None)`
+  - `@property def base_url(self) -> str`
+  - `start(self, startup_timeout_sec: float = 5.0) -> "RangeServer"`
+  - `stop(self) -> None`
+  - 上下文管理器 `__enter__` / `__exit__` 与 CLI `python -m range.server --host 127.0.0.1 --port 18900`

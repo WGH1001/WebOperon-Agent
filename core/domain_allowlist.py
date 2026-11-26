@@ -1,0 +1,424 @@
+# -*- coding: utf-8 -*-
+"""W02 · 双轨域名白名单硬门禁与超域阻断告警（Non-Bypassable Domain Allowlist Guard）。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+import threading
+from typing import Any, Literal, Sequence
+from urllib.parse import urlsplit
+
+import yaml
+
+TrackKind = Literal["automated_range", "live_demo", "customer_prod"]
+CheckContext = Literal["navigation", "auth_redirect", "api_call"]
+MatchedScope = Literal["primary", "auth_redirect", "none"]
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_ALLOWLIST_YAML = _PROJECT_ROOT / "config" / "domain_allowlist.yaml"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+@dataclass(frozen=True)
+class HostRule:
+    pattern: str
+    ports: tuple[int, ...] = ()
+    allow_any_port: bool = False
+    schemes: tuple[str, ...] = ("http", "https")
+
+
+@dataclass(frozen=True)
+class AllowlistProfile:
+    profile_id: str
+    name: str
+    track: TrackKind
+    enabled: bool
+    authorization_id: str
+    valid_until: datetime
+    allowed_hosts: tuple[HostRule, ...]
+    auth_redirect_hosts: tuple[HostRule, ...] = ()
+    path_prefixes: tuple[str, ...] = ("/",)
+
+
+@dataclass(frozen=True)
+class AllowlistDecision:
+    allowed: bool
+    url: str
+    normalized_host: str
+    port: int | None
+    profile_id: str
+    track: str
+    authorization_id: str
+    matched_scope: MatchedScope
+    reason: str
+
+
+@dataclass(frozen=True)
+class DomainViolationAlert:
+    timestamp_iso: str
+    profile_id: str
+    authorization_id: str
+    url: str
+    context: CheckContext
+    reason: str
+
+
+class DomainNotAllowedError(PermissionError):
+    """目标 URL 违反域名白名单、协议、端口或授权有效期门禁时抛出的物理阻断异常。"""
+
+    def __init__(self, decision: AllowlistDecision, alert: DomainViolationAlert) -> None:
+        self.decision = decision
+        self.alert = alert
+        super().__init__(
+            f"Domain allowlist blocked [{decision.profile_id}] url={decision.url!r}: {decision.reason}"
+        )
+
+
+def _ensure_aware_dt(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _parse_host_rules(raw_items: Sequence[dict[str, Any]] | None) -> tuple[HostRule, ...]:
+    rules: list[HostRule] = []
+    for item in raw_items or ():
+        pattern = str(item["pattern"]).strip().lower().rstrip(".")
+        ports = tuple(int(p) for p in (item.get("ports") or ()))
+        allow_any_port = bool(item.get("allow_any_port", False))
+        schemes = tuple(str(s).strip().lower() for s in (item.get("schemes") or ("http", "https")))
+        rules.append(
+            HostRule(
+                pattern=pattern,
+                ports=ports,
+                allow_any_port=allow_any_port,
+                schemes=schemes,
+            )
+        )
+    return tuple(rules)
+
+
+def _match_host_pattern(pattern: str, host: str) -> bool:
+    clean_pattern = pattern.strip().lower().rstrip(".")
+    clean_host = host.strip().lower().rstrip(".")
+    if not clean_pattern or not clean_host:
+        return False
+    if clean_pattern.startswith("*."):
+        suffix = clean_pattern[2:]
+        return bool(suffix) and clean_host.endswith("." + suffix) and len(clean_host) > len(suffix) + 1
+    return clean_host == clean_pattern
+
+
+def _match_rules(
+    rules: Sequence[HostRule],
+    *,
+    scheme: str,
+    host: str,
+    port: int,
+) -> bool:
+    for rule in rules:
+        if scheme not in rule.schemes:
+            continue
+        if not _match_host_pattern(rule.pattern, host):
+            continue
+        if rule.allow_any_port:
+            return True
+        allowed_ports = rule.ports or (_DEFAULT_PORTS[scheme],)
+        if port in allowed_ports:
+            return True
+    return False
+
+
+def _match_path_prefixes(path: str, prefixes: Sequence[str]) -> bool:
+    if not prefixes:
+        return True
+    norm_path = path or "/"
+    for prefix in prefixes:
+        clean_prefix = str(prefix or "/")
+        if clean_prefix == "/":
+            return True
+        if norm_path == clean_prefix or norm_path.startswith(clean_prefix.rstrip("/") + "/"):
+            return True
+    return False
+
+
+class DomainAllowlistGuard:
+    """不可绕过的双轨域名白名单硬门禁，负责 URL 解析防欺骗校验与告警留痕。"""
+
+    def __init__(
+        self,
+        config_path: Path | str | None = None,
+        profiles: Sequence[AllowlistProfile] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._alerts: list[DomainViolationAlert] = []
+        if profiles is not None:
+            self._profiles = {p.profile_id: p for p in profiles}
+            self.config_path: Path | None = None
+        else:
+            self.config_path = Path(config_path) if config_path else _DEFAULT_ALLOWLIST_YAML
+            self._profiles = self._load_from_yaml(self.config_path)
+
+    @staticmethod
+    def _load_from_yaml(path: Path) -> dict[str, AllowlistProfile]:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        profiles_map = raw.get("profiles") or {}
+        if not isinstance(profiles_map, dict) or not profiles_map:
+            raise ValueError(f"Invalid domain_allowlist.yaml structure in {path}")
+        loaded: dict[str, AllowlistProfile] = {}
+        for pid, pdata in profiles_map.items():
+            valid_until_raw = str(pdata["valid_until"])
+            valid_until = _ensure_aware_dt(datetime.fromisoformat(valid_until_raw))
+            loaded[str(pid)] = AllowlistProfile(
+                profile_id=str(pid),
+                name=str(pdata.get("name") or pid),
+                track=pdata["track"],
+                enabled=bool(pdata.get("enabled", False)),
+                authorization_id=str(pdata["authorization_id"]),
+                valid_until=valid_until,
+                allowed_hosts=_parse_host_rules(pdata.get("allowed_hosts")),
+                auth_redirect_hosts=_parse_host_rules(pdata.get("auth_redirect_hosts")),
+                path_prefixes=tuple(str(x) for x in (pdata.get("path_prefixes") or ("/",))),
+            )
+        return loaded
+
+    def list_profiles(self, track: TrackKind | None = None) -> list[AllowlistProfile]:
+        items = list(self._profiles.values())
+        if track is not None:
+            items = [p for p in items if p.track == track]
+        return items
+
+    def get_profile(self, profile_id: str) -> AllowlistProfile:
+        if profile_id not in self._profiles:
+            raise KeyError(f"Unknown domain allowlist profile: {profile_id!r}")
+        return self._profiles[profile_id]
+
+    def _record_violation(
+        self,
+        *,
+        profile_id: str,
+        authorization_id: str,
+        track: str,
+        url: str,
+        host: str,
+        port: int | None,
+        context: CheckContext,
+        reason: str,
+        now_dt: datetime,
+    ) -> DomainNotAllowedError:
+        decision = AllowlistDecision(
+            allowed=False,
+            url=url,
+            normalized_host=host,
+            port=port,
+            profile_id=profile_id,
+            track=track,
+            authorization_id=authorization_id,
+            matched_scope="none",
+            reason=reason,
+        )
+        alert = DomainViolationAlert(
+            timestamp_iso=now_dt.isoformat(),
+            profile_id=profile_id,
+            authorization_id=authorization_id,
+            url=url,
+            context=context,
+            reason=reason,
+        )
+        with self._lock:
+            self._alerts.append(alert)
+        return DomainNotAllowedError(decision, alert)
+
+    def assert_allowed(
+        self,
+        url: str,
+        *,
+        profile_id: str,
+        context: CheckContext = "navigation",
+        allow_auth_redirect: bool = True,
+        now: datetime | None = None,
+    ) -> AllowlistDecision:
+        """校验目标 URL 是否满足授权档的域名、协议、端口、路径及有效期约束。"""
+        now_dt = _ensure_aware_dt(now) if now is not None else datetime.now(timezone.utc)
+        profile = self.get_profile(profile_id)
+        raw_url = str(url or "")
+
+        if not raw_url or any(ch.isspace() or ord(ch) < 32 for ch in raw_url) or "\\" in raw_url:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Malformed URL containing whitespace, control chars, or backslash",
+                now_dt=now_dt,
+            )
+
+        parsed = urlsplit(raw_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in _DEFAULT_PORTS:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason=f"Forbidden URL scheme {scheme!r}; only http/https allowed",
+                now_dt=now_dt,
+            )
+
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Userinfo (@) in URL authority is forbidden",
+                now_dt=now_dt,
+            )
+
+        try:
+            explicit_port = parsed.port
+        except ValueError:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Invalid port in URL",
+                now_dt=now_dt,
+            ) from None
+
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = explicit_port if explicit_port is not None else _DEFAULT_PORTS[scheme]
+        if not host:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=port,
+                context=context,
+                reason="Missing target host in URL",
+                now_dt=now_dt,
+            )
+
+        if not profile.enabled:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host=host,
+                port=port,
+                context=context,
+                reason="Allowlist profile is disabled",
+                now_dt=now_dt,
+            )
+
+        if now_dt > _ensure_aware_dt(profile.valid_until):
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host=host,
+                port=port,
+                context=context,
+                reason=f"Authorization {profile.authorization_id} expired at {profile.valid_until.isoformat()}",
+                now_dt=now_dt,
+            )
+
+        if _match_rules(profile.allowed_hosts, scheme=scheme, host=host, port=port):
+            if _match_path_prefixes(parsed.path, profile.path_prefixes):
+                return AllowlistDecision(
+                    allowed=True,
+                    url=raw_url,
+                    normalized_host=host,
+                    port=port,
+                    profile_id=profile.profile_id,
+                    track=profile.track,
+                    authorization_id=profile.authorization_id,
+                    matched_scope="primary",
+                    reason="Matched primary domain allowlist",
+                )
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host=host,
+                port=port,
+                context=context,
+                reason=f"Path {parsed.path!r} outside allowed prefixes",
+                now_dt=now_dt,
+            )
+
+        if allow_auth_redirect and context != "api_call" and _match_rules(
+            profile.auth_redirect_hosts, scheme=scheme, host=host, port=port
+        ):
+            return AllowlistDecision(
+                allowed=True,
+                url=raw_url,
+                normalized_host=host,
+                port=port,
+                profile_id=profile.profile_id,
+                track=profile.track,
+                authorization_id=profile.authorization_id,
+                matched_scope="auth_redirect",
+                reason="Matched authorized SSO auth_redirect domain",
+            )
+
+        raise self._record_violation(
+            profile_id=profile.profile_id,
+            authorization_id=profile.authorization_id,
+            track=profile.track,
+            url=raw_url,
+            host=host,
+            port=port,
+            context=context,
+            reason=f"Host {host}:{port} ({scheme}) is outside domain allowlist",
+            now_dt=now_dt,
+        )
+
+    def check_redirect_chain(
+        self,
+        urls: Sequence[str],
+        *,
+        profile_id: str,
+        now: datetime | None = None,
+    ) -> list[AllowlistDecision]:
+        """校验重定向链路中的每一跳是否均落在主域或允许的 SSO 认证跳转域内。"""
+        decisions: list[AllowlistDecision] = []
+        for idx, step_url in enumerate(urls):
+            ctx: CheckContext = "navigation" if idx == 0 else "auth_redirect"
+            decisions.append(
+                self.assert_allowed(
+                    step_url,
+                    profile_id=profile_id,
+                    context=ctx,
+                    allow_auth_redirect=True,
+                    now=now,
+                )
+            )
+        return decisions
+
+    def get_alerts(self) -> list[DomainViolationAlert]:
+        with self._lock:
+            return list(self._alerts)
+
+    def clear_alerts(self) -> None:
+        with self._lock:
+            self._alerts.clear()
