@@ -29,6 +29,7 @@ from backend.models import (
     CreateCredentialRequest,
     CreateTaskResponse,
     CreateUserRequest,
+    CredentialOptionResponse,
     CredentialSummaryResponse,
     LoginRequest,
     RotateCredentialRequest,
@@ -731,6 +732,47 @@ def create_backend_app(
         )
 
     # ---------- 任务全生命周期 ----------
+
+    @app.get("/api/v1/tasks/credential-options", response_model=list[CredentialOptionResponse])
+    def list_task_credential_options(
+        request: Request,
+        profile_id: str | None = Query(default=None),
+        user=Depends(authenticate_bearer_request),
+    ) -> list[CredentialOptionResponse]:
+        assert_permission(user, PERM_TASK_CREATE)
+        cur_ctx = _get_ctx(request)
+        auth_map = {
+            a.authorization_id: a
+            for a in cur_ctx.state_store.list_authorizations_for_tenant(user.tenant_id)
+        }
+        now_dt = datetime.now(UTC)
+        all_creds = cur_ctx.vault.list_credentials(profile_id=profile_id)
+        options: list[CredentialOptionResponse] = []
+        for cred in all_creds:
+            if cur_ctx.state_store.get_resource_tenant("credential", cred.credential_id) != user.tenant_id:
+                continue
+            if user.role not in cred.allowed_roles:
+                continue
+            auth = auth_map.get(cred.authorization_id)
+            if auth is None or bool(auth.revoked):
+                continue
+            valid_from = datetime.fromisoformat(auth.valid_from_iso)
+            valid_until = datetime.fromisoformat(auth.valid_until_iso)
+            if valid_from.tzinfo is None:
+                valid_from = valid_from.replace(tzinfo=UTC)
+            if valid_until.tzinfo is None:
+                valid_until = valid_until.replace(tzinfo=UTC)
+            if not (valid_from <= now_dt <= valid_until):
+                continue
+            options.append(
+                CredentialOptionResponse(
+                    credential_id=cred.credential_id,
+                    display_name=cred.display_name,
+                    allowlist_profile_id=cred.allowlist_profile_id,
+                    status="active",
+                )
+            )
+        return options
 
     @app.post("/api/v1/tasks", response_model=CreateTaskResponse, status_code=201)
     async def create_task(

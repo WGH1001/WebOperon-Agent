@@ -1,0 +1,420 @@
+import { computed, ref } from 'vue';
+import { defineStore } from 'pinia';
+import { ApiError } from '../api/client';
+import { TaskSSEClient } from '../api/sse';
+import { TaskLiveWSClient } from '../api/ws';
+import type {
+  AllowlistProfile,
+  ApprovalDetail,
+  ApprovalSummary,
+  CredentialOption,
+  DragSamplePoint,
+  LiveFramePayload,
+  LiveViewMode,
+  SSEEventItem,
+  TaskSummary,
+  TierMode,
+} from '../types/api';
+import { canSendTakeoverControl } from '../utils/takeoverInput';
+import { useAuthStore } from './auth';
+
+export interface RerunDraft {
+  sourceTaskId: string;
+  instruction: string;
+  profile_id: string;
+  credential_id: string;
+  tier: TierMode;
+  requiresAttachmentReconfirm: boolean;
+}
+
+const TERMINAL_TASK_STATUSES = new Set([
+  'COMPLETED',
+  'CIRCUIT_BROKEN',
+  'FAILED',
+  'CANCELLED',
+  'NEEDS_RERUN',
+  'ESCALATED_TO_HUMAN',
+]);
+
+export const useCockpitStore = defineStore('cockpit', () => {
+  const auth = useAuthStore();
+
+  const allowlistProfiles = ref<AllowlistProfile[]>([]);
+  const credentialOptions = ref<CredentialOption[]>([]);
+  const tasks = ref<TaskSummary[]>([]);
+  const activeTaskId = ref<string | null>(null);
+  const activeTask = ref<TaskSummary | null>(null);
+
+  const pendingApprovals = ref<ApprovalSummary[]>([]);
+  const activeApprovalId = ref<string | null>(null);
+  const activeApprovalDetail = ref<ApprovalDetail | null>(null);
+  const approvalNotice = ref<string>('');
+  const approvalError = ref<string>('');
+  const approvalLockedStale = ref<boolean>(false);
+  const approvalSubmitting = ref<boolean>(false);
+
+  // 实时直播帧与 axtree_compact 严格只驻内存，绝不写入 localStorage / sessionStorage
+  const viewMode = ref<LiveViewMode>('clean');
+  const latestFrame = ref<LiveFramePayload | null>(null);
+  const latestAxTreeCompact = ref<string>('');
+  const sseState = ref<'idle' | 'connecting' | 'open' | 'reissuing' | 'closed'>('idle');
+  const wsState = ref<'idle' | 'connecting' | 'open' | 'closed'>('idle');
+  const sseEvents = ref<SSEEventItem[]>([]);
+  const streamNotice = ref<string>('');
+  const controlAlert = ref<string>('');
+  const rerunDraft = ref<RerunDraft | null>(null);
+
+  let sseClient: TaskSSEClient | null = null;
+  let wsClient: TaskLiveWSClient | null = null;
+
+  const isTakeoverUnlocked = computed(() =>
+    canSendTakeoverControl(auth.role, activeTask.value?.status),
+  );
+
+  function cleanupStreams(): void {
+    if (sseClient) {
+      sseClient.disconnect();
+      sseClient = null;
+    }
+    if (wsClient) {
+      wsClient.disconnect();
+      wsClient = null;
+    }
+    sseState.value = 'idle';
+    wsState.value = 'idle';
+  }
+
+  function resetMemoryTelemetry(): void {
+    latestFrame.value = null;
+    latestAxTreeCompact.value = '';
+    sseEvents.value = [];
+    controlAlert.value = '';
+    streamNotice.value = '';
+  }
+
+  async function loadInitialWorkspace(): Promise<void> {
+    const calls: Promise<unknown>[] = [
+      auth.client.listAllowlistProfiles().then((res) => {
+        allowlistProfiles.value = res;
+      }),
+      refreshTasks(),
+      refreshPendingApprovals(),
+    ];
+    if (auth.canCreateTask) {
+      calls.push(
+        auth.client.listCredentialOptions().then((res) => {
+          credentialOptions.value = res;
+        }),
+      );
+    } else {
+      credentialOptions.value = [];
+    }
+    await Promise.all(calls);
+
+    if (!activeTaskId.value && tasks.value.length > 0) {
+      await selectTask(tasks.value[0].task_id);
+    }
+    if (auth.role === 'APPROVER' && !activeApprovalId.value && pendingApprovals.value.length > 0) {
+      await selectApproval(pendingApprovals.value[0].approval_id);
+    }
+  }
+
+  async function refreshTasks(): Promise<void> {
+    const list = await auth.client.listTasks();
+    tasks.value = list;
+    if (activeTaskId.value) {
+      const matched = list.find((t) => t.task_id === activeTaskId.value);
+      if (matched) {
+        activeTask.value = matched;
+      }
+    }
+  }
+
+  async function refreshActiveTask(): Promise<void> {
+    if (!activeTaskId.value) return;
+    const summary = await auth.client.getTask(activeTaskId.value);
+    activeTask.value = summary;
+    const idx = tasks.value.findIndex((t) => t.task_id === summary.task_id);
+    if (idx >= 0) {
+      tasks.value.splice(idx, 1, summary);
+    } else {
+      tasks.value.unshift(summary);
+    }
+  }
+
+  async function refreshPendingApprovals(): Promise<void> {
+    const list = await auth.client.listPendingApprovals();
+    pendingApprovals.value = list;
+    if (activeApprovalId.value) {
+      const stillPresent = list.some((a) => a.approval_id === activeApprovalId.value);
+      if (!stillPresent && list.length > 0) {
+        await selectApproval(list[0].approval_id);
+      } else if (!stillPresent && list.length === 0) {
+        activeApprovalId.value = null;
+        activeApprovalDetail.value = null;
+      }
+    } else if (list.length > 0) {
+      await selectApproval(list[0].approval_id);
+    }
+  }
+
+  async function selectApproval(approvalId: string): Promise<void> {
+    activeApprovalId.value = approvalId;
+    approvalError.value = '';
+    approvalLockedStale.value = false;
+    activeApprovalDetail.value = await auth.client.getApprovalDetail(approvalId);
+  }
+
+  async function selectTask(taskId: string): Promise<void> {
+    cleanupStreams();
+    resetMemoryTelemetry();
+    activeTaskId.value = taskId;
+    activeTask.value = await auth.client.getTask(taskId);
+
+    const sse = new TaskSSEClient({
+      taskId,
+      issueTicket: (id) => auth.client.issueStreamTicket(id, 'sse'),
+      onStateChange: (st) => {
+        sseState.value = st;
+      },
+      onError: (msg) => {
+        streamNotice.value = msg;
+      },
+      onReconnectSync: async () => {
+        await refreshActiveTask();
+        await refreshPendingApprovals();
+      },
+      onEvent: (item) => {
+        if (sseEvents.value.length >= 200) {
+          sseEvents.value.shift();
+        }
+        sseEvents.value.push(item);
+
+        if (item.event === 'task_status' && typeof item.payload.status === 'string' && activeTask.value) {
+          activeTask.value = {
+            ...activeTask.value,
+            status: item.payload.status as TaskSummary['status'],
+          };
+        }
+        if (
+          item.event === 'l3_approval_required' ||
+          item.event === 'l3_approval_progressed' ||
+          item.event === 'l3_approval_resolved' ||
+          item.event === 'clarification_required' ||
+          item.event === 'takeover_required' ||
+          item.event === 'takeover_resumed' ||
+          item.event === 'task_completed' ||
+          item.event === 'task_failed' ||
+          item.event === 'circuit_broken'
+        ) {
+          void refreshActiveTask();
+          void refreshPendingApprovals();
+        }
+      },
+    });
+    sseClient = sse;
+    await sse.connect();
+
+    if (!TERMINAL_TASK_STATUSES.has(activeTask.value.status)) {
+      const ws = new TaskLiveWSClient({
+        taskId,
+        issueTicket: (id) => auth.client.issueStreamTicket(id, 'ws'),
+        onStateChange: (st) => {
+          wsState.value = st;
+        },
+        onError: (msg) => {
+          streamNotice.value = msg;
+        },
+        onMessage: (msg) => {
+          if (msg.type === 'live_frame') {
+            latestFrame.value = msg;
+            if (typeof msg.axtree_compact === 'string') {
+              latestAxTreeCompact.value = msg.axtree_compact;
+            }
+          } else if (msg.type === 'control_rejected') {
+            controlAlert.value = `接管指令被后端拦截（${msg.reason}）：${msg.detail}`;
+          } else if (msg.type === 'session_released') {
+            controlAlert.value = `浏览器会话已强制释放（${msg.reason}），当前任务需重新发起执行`;
+            void refreshActiveTask();
+            cleanupStreams();
+          } else if (msg.type === 'view_mode_changed') {
+            viewMode.value = msg.view_mode;
+          }
+        },
+      });
+      wsClient = ws;
+      await ws.connect();
+    }
+  }
+
+  function changeViewMode(mode: LiveViewMode): void {
+    viewMode.value = mode;
+    wsClient?.setViewMode(mode);
+  }
+
+  function sendTakeoverClick(x: number, y: number): boolean {
+    if (!isTakeoverUnlocked.value || !wsClient) return false;
+    return wsClient.sendClick(x, y);
+  }
+
+  function sendTakeoverDrag(points: DragSamplePoint[]): boolean {
+    if (!isTakeoverUnlocked.value || !wsClient) return false;
+    return wsClient.sendDragPoints(points);
+  }
+
+  function sendTakeoverWheel(dx: number, dy: number): boolean {
+    if (!isTakeoverUnlocked.value || !wsClient) return false;
+    return wsClient.sendWheel(dx, dy);
+  }
+
+  function sendTakeoverKey(kind: 'key_down' | 'key_up', key: string): boolean {
+    if (!isTakeoverUnlocked.value || !wsClient) return false;
+    return wsClient.sendKey(kind, key);
+  }
+
+  function sendTakeoverText(text: string): boolean {
+    if (!isTakeoverUnlocked.value || !wsClient) return false;
+    return wsClient.sendTypeText(text);
+  }
+
+  async function createTaskAndFocus(payload: {
+    instruction: string;
+    profile_id: string;
+    start_url: string;
+    credential_id: string;
+    tier: TierMode;
+    files: File[];
+  }): Promise<TaskSummary> {
+    const task = await auth.client.createTask(payload);
+    rerunDraft.value = null;
+    await refreshTasks();
+    await selectTask(task.task_id);
+    return task;
+  }
+
+  async function submitClarification(taskId: string, answers: Record<string, string> | string): Promise<void> {
+    const updated = await auth.client.clarifyTask(taskId, answers);
+    activeTask.value = updated;
+    await refreshTasks();
+  }
+
+  async function submitTakeoverComplete(taskId: string): Promise<void> {
+    const updated = await auth.client.completeTakeover(taskId);
+    activeTask.value = updated;
+    controlAlert.value = '';
+    await refreshTasks();
+  }
+
+  async function cancelActiveTask(taskId: string): Promise<void> {
+    const updated = await auth.client.cancelTask(taskId);
+    activeTask.value = updated;
+    await refreshTasks();
+  }
+
+  function prepareRerunFromTask(task: TaskSummary): void {
+    rerunDraft.value = {
+      sourceTaskId: task.task_id,
+      instruction: task.instruction,
+      profile_id: task.profile_id,
+      credential_id: task.credential_id ?? '',
+      tier: task.tier,
+      requiresAttachmentReconfirm: true,
+    };
+  }
+
+  async function submitApprovalDecision(
+    approvalId: string,
+    decision: 'APPROVE' | 'REJECT',
+    comment: string,
+  ): Promise<void> {
+    approvalSubmitting.value = true;
+    approvalError.value = '';
+    approvalNotice.value = '';
+    try {
+      const res = await auth.client.decideApproval(approvalId, decision, comment);
+      activeTask.value = res.task;
+      if (res.approval.status === 'PENDING' && res.approval.approval_stage === 'AWAITING_SECOND_APPROVER') {
+        approvalNotice.value = '一审签章已记录，等待第二位不同审批官完成双人复核会签。';
+      } else {
+        approvalNotice.value =
+          decision === 'APPROVE' ? 'L3 人工放行签章已完成并触发终局执行。' : '已驳回本次动作并回灌大模型重新规划。';
+      }
+      await refreshPendingApprovals();
+      if (activeApprovalId.value) {
+        activeApprovalDetail.value = await auth.client.getApprovalDetail(activeApprovalId.value);
+      }
+      await refreshTasks();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        if (
+          (err.errorCode === 'L3_CHALLENGE_EXPIRED' || err.errorCode === 'L3_DOM_DRIFT_REISSUED') &&
+          err.newApprovalId
+        ) {
+          approvalNotice.value =
+            '页面状态已变化或挑战单超时，系统已自动重新拍照签发新核验单，请审视最新 ROI 截图与 Decimal 对账表后再次签章。';
+          await refreshPendingApprovals();
+          await selectApproval(err.newApprovalId);
+          return;
+        }
+        if (
+          err.errorCode === 'L3_REISSUE_FAILED_REQUIRES_REPLAN' ||
+          err.errorCode === 'SESSION_EXPIRED_REQUIRES_RERUN'
+        ) {
+          approvalLockedStale.value = true;
+          approvalError.value = err.message;
+          await refreshPendingApprovals();
+          await refreshActiveTask();
+          return;
+        }
+      }
+      approvalError.value = err instanceof Error ? err.message : '审批签章提交失败';
+    } finally {
+      approvalSubmitting.value = false;
+    }
+  }
+
+  return {
+    allowlistProfiles,
+    credentialOptions,
+    tasks,
+    activeTaskId,
+    activeTask,
+    pendingApprovals,
+    activeApprovalId,
+    activeApprovalDetail,
+    approvalNotice,
+    approvalError,
+    approvalLockedStale,
+    approvalSubmitting,
+    viewMode,
+    latestFrame,
+    latestAxTreeCompact,
+    sseState,
+    wsState,
+    sseEvents,
+    streamNotice,
+    controlAlert,
+    rerunDraft,
+    isTakeoverUnlocked,
+    loadInitialWorkspace,
+    refreshTasks,
+    refreshActiveTask,
+    refreshPendingApprovals,
+    selectTask,
+    selectApproval,
+    changeViewMode,
+    sendTakeoverClick,
+    sendTakeoverDrag,
+    sendTakeoverWheel,
+    sendTakeoverKey,
+    sendTakeoverText,
+    createTaskAndFocus,
+    submitClarification,
+    submitTakeoverComplete,
+    cancelActiveTask,
+    prepareRerunFromTask,
+    submitApprovalDecision,
+    cleanupStreams,
+    resetMemoryTelemetry,
+  };
+});

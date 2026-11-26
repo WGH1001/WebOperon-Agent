@@ -230,6 +230,15 @@ class CredentialSummaryResponse(BaseModel):
     updated_at: str
 
 
+class CredentialOptionResponse(BaseModel):
+    """面向有建单权限操作员暴露的最小凭证选项视图，严禁含密文与占位符细节。"""
+
+    credential_id: str
+    display_name: str
+    allowlist_profile_id: str
+    status: Literal["active"] = "active"
+
+
 class ClarifyTaskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

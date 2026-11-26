@@ -314,3 +314,11 @@
 - `class BackendTaskManager`（任务级 `asyncio.Lock` 串行互斥、双人复核会签、先链后投影与写链失败挂起 `ESCALATED_TO_HUMAN`、全异常路径浏览器池零泄漏、L3 过期/DOM 漂移纯只读语义重定位重签 `phase=executor.get_session_phase(session_id)` 与挂起超时槽位释放；提供 `get_task_lock(...)`, `get_forbidden_secrets_for_task(...)`）
 - `class BackendContext`
 - `def create_backend_app(...) -> FastAPI`（全量 REST + `GET /api/v1/tasks/{task_id}/events` SSE + `WS /api/v1/ws/tasks/{task_id}/live` WebSocket；启动时自动执行 `reconcile_all_task_projections()`；附件流式分块限额上传防 OOM）
+
+## 29. `backend/models.py` 与 `backend/app.py` 增量契约（W09）
+
+- `class CredentialOptionResponse(BaseModel)`：`credential_id`、`display_name`、`allowlist_profile_id`、`status: Literal["active"] = "active"`
+- `GET /api/v1/tasks/credential-options`（注册于 `/api/v1/tasks/{task_id}` 之前）：
+  - 权限：`PERM_TASK_CREATE`；
+  - 过滤：当前用户 `tenant_id` 归属、`user.role in allowed_roles`、关联电子授权存在且未吊销（`not revoked`）并处于 `[valid_from, valid_until]` 有效时间窗内，支持可选 `?profile_id=...`；
+  - 零泄密保证：严禁回显密码密文、`placeholders`、`field_names` 或 Vault 访问审计详情。

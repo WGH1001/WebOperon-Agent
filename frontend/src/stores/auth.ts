@@ -1,0 +1,124 @@
+import { computed, ref } from 'vue';
+import { defineStore } from 'pinia';
+import { ApiClient } from '../api/client';
+import type { RoleKind, UserProfile } from '../types/api';
+
+const SESSION_KEY = 'weboperon.auth.session';
+
+interface PersistedSession {
+  token: string;
+  user: UserProfile;
+}
+
+function readSession(): PersistedSession | null {
+  if (typeof window === 'undefined' || !window.sessionStorage) {
+    return null;
+  }
+  const raw = window.sessionStorage.getItem(SESSION_KEY);
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as PersistedSession;
+    if (parsed && typeof parsed.token === 'string' && parsed.user?.user_id) {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function writeSession(session: PersistedSession | null): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) {
+    return;
+  }
+  if (!session) {
+    window.sessionStorage.removeItem(SESSION_KEY);
+    return;
+  }
+  window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+}
+
+export const useAuthStore = defineStore('auth', () => {
+  const restored = readSession();
+  const token = ref<string | null>(restored?.token ?? null);
+  const user = ref<UserProfile | null>(restored?.user ?? null);
+  const authError = ref<string>('');
+  const loading = ref<boolean>(false);
+
+  const isAuthenticated = computed(() => Boolean(token.value && user.value));
+  const role = computed<RoleKind | null>(() => user.value?.role ?? null);
+  const canCreateTask = computed(() => role.value === 'OPERATOR');
+  const canTakeover = computed(() => role.value === 'OPERATOR');
+  const canCancelTask = computed(() => role.value === 'OPERATOR');
+  const canDecideApproval = computed(() => role.value === 'APPROVER');
+  const isReadOnlyRole = computed(
+    () => role.value === 'SCRIPT_ADMIN' || role.value === 'AUDITOR',
+  );
+
+  function clearSession(): void {
+    token.value = null;
+    user.value = null;
+    writeSession(null);
+  }
+
+  const client = new ApiClient(
+    () => token.value,
+    () => {
+      clearSession();
+    },
+  );
+
+  async function login(tenantId: string, username: string, password: string): Promise<void> {
+    loading.value = true;
+    authError.value = '';
+    try {
+      const res = await client.login(tenantId.trim(), username.trim(), password);
+      token.value = res.access_token;
+      user.value = res.user;
+      writeSession({ token: res.access_token, user: res.user });
+    } catch (err) {
+      authError.value = err instanceof Error ? err.message : '登录失败';
+      throw err;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  async function refreshProfile(): Promise<void> {
+    if (!token.value) {
+      return;
+    }
+    try {
+      const me = await client.getMe();
+      user.value = me;
+      writeSession({ token: token.value, user: me });
+    } catch {
+      clearSession();
+    }
+  }
+
+  function logout(): void {
+    clearSession();
+  }
+
+  return {
+    token,
+    user,
+    authError,
+    loading,
+    isAuthenticated,
+    role,
+    canCreateTask,
+    canTakeover,
+    canCancelTask,
+    canDecideApproval,
+    isReadOnlyRole,
+    client,
+    login,
+    refreshProfile,
+    logout,
+    clearSession,
+  };
+});
