@@ -67,8 +67,9 @@ class AppSettings(BaseModel):
     audit_image_format: AuditImageFormat = Field(default="webp")
     audit_image_quality: int = Field(default=75, ge=1, le=100)
 
-    # 默认降级策略档位
+    # 默认降级策略档位与预算配置
     default_tier: TierMode = Field(default="balanced")
+    tier_budgets_path: str = Field(default="config/tier_budgets.yaml")
 
     @field_validator("offpeak_start_hhmm", "offpeak_end_hhmm")
     @classmethod
@@ -114,6 +115,9 @@ class AppSettings(BaseModel):
             audit_image_format=((src.get("AUDIT_IMAGE_FORMAT") or "webp").strip().lower()),  # type: ignore[arg-type]
             audit_image_quality=int((src.get("AUDIT_IMAGE_QUALITY") or "75").strip()),
             default_tier=((src.get("DEFAULT_TIER") or "balanced").strip().lower()),  # type: ignore[arg-type]
+            tier_budgets_path=(
+                (src.get("TIER_BUDGETS_PATH") or "config/tier_budgets.yaml").strip() or "config/tier_budgets.yaml"
+            ),
         )
 
     @staticmethod

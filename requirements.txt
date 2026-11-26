@@ -11,3 +11,4 @@ playwright==1.65.2
 cryptography==50.0.2
 SQLAlchemy==2.1.9
 Pillow==13.0.0
+pypdf==7.1.1

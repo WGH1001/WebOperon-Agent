@@ -1,0 +1,39 @@
+# 行者 · WebOperon 三档降级策略与单任务硬熔断阈值配置（W06）
+# 所有步数、视觉次数、连续自愈与 Token/RMB 预算阈值均在此参数化，严禁代码硬编码。
+
+tiers:
+  fast:
+    description: "极速经济档：常规步全走 AXTree 0 视觉 Token，仅异常停滞/Canvas 允许单次 ROI 视觉求助"
+    max_steps: 25
+    max_vision_calls: 2
+    max_consecutive_heals: 2
+    max_total_tokens: 30000
+    max_cost_rmb: "0.2000"
+    step_timeout_sec: 15
+    stagnation_threshold: 2
+    allow_proactive_vision: false
+    vision_mode: "roi_only"
+
+  balanced:
+    description: "均衡双模护航档（默认）：AXTree 主驱动 + 命中 4 类条件按需触发 ROI SoM"
+    max_steps: 40
+    max_vision_calls: 6
+    max_consecutive_heals: 3
+    max_total_tokens: 60000
+    max_cost_rmb: "0.5000"
+    step_timeout_sec: 15
+    stagnation_threshold: 2
+    allow_proactive_vision: false
+    vision_mode: "roi_first"
+
+  precision:
+    description: "高精度全视觉攻坚档：开放高频全屏+ROI 联合 SoM 视觉校准与严格预算熔断"
+    max_steps: 50
+    max_vision_calls: 15
+    max_consecutive_heals: 4
+    max_total_tokens: 60000
+    max_cost_rmb: "1.0000"
+    step_timeout_sec: 20
+    stagnation_threshold: 1
+    allow_proactive_vision: true
+    vision_mode: "full_and_roi"

@@ -31,6 +31,7 @@
   - `audit_image_format: AuditImageFormat = "webp"`
   - `audit_image_quality: int = 75`（`1..100`）
   - `default_tier: TierMode = "balanced"`
+  - `tier_budgets_path: str = "config/tier_budgets.yaml"`
   - `@classmethod def from_env(cls, env: Mapping[str, str] | None = None) -> "AppSettings"`
   - `def is_offpeak_time(self, now_local: datetime | None = None) -> bool`
 
@@ -197,3 +198,32 @@
   - `async def execute_action(self, session: BrowserSession, action: BrowserAction, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", task_id: str | None = None, snapshot_before: AXSnapshot | None = None, authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> ExecutionResult`
   - `async def resume_l3_approved(self, session: BrowserSession, packet: L3ApprovalPacket, signature: ApprovalSignature, *, authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> ExecutionResult`
   - `async def resume_after_human_takeover(self, session: BrowserSession, packet: HumanTakeoverPacket) -> AXSnapshot`
+
+## 18. `core/planner_models.py`（W06）
+
+- `RunStatus = Literal["COMPLETED", "NEEDS_CLARIFICATION", "PENDING_HUMAN_APPROVAL", "WAITING_HUMAN_TAKEOVER", "ESCALATED_TO_HUMAN", "CIRCUIT_BROKEN", "TERMINATED_SECURITY", "FAILED"]`
+- `CircuitBreakReason = Literal["STEP_LIMIT", "VISION_LIMIT", "HEAL_LIMIT", "TOKEN_BUDGET", "COST_BUDGET", "NONE"]`
+- `HealErrorSource = Literal["SCHEMA_REPAIR", "ACTION_FAILED", "PAGE_ALERT", "STAGNATION", "DECIMAL_MISMATCH", "APPROVAL_REJECTED"]`
+- Pydantic v2 Schema：`PlannedFieldExpectationSchema`, `TaskPlanStepSchema`, `TaskPlanSchema`, `NextActionDecisionSchema`（`extra="forbid"`）
+- `@dataclass(frozen=True)`: `AttachmentSummary`, `HealFeedback`, `StepTraceRecord`, `AgentRunState`
+
+## 19. `core/attachment_parser.py`（W06）
+
+- **XLSX 安全与对账口径**：对齐 `range/mock_portal.py:_parse_xlsx_rows`，仅接受 `t in {"", "n", "s", "inlineStr"}`；公式无 `<v>` 缓存、错误 `t="e"`、布尔 `t="b"` 及显式点名金额/数量列中的 `styles.xml` 日期序列号一律抛 `AttachmentParseError`（绝不靠正则猜列名、绝不当 0 静默跳过）。
+- 异常：`AttachmentParseError(ValueError)`
+- `class AttachmentParser`: `parse_file(self, file_path: Path | str, *, amount_columns: Sequence[str | int] = (), quantity_columns: Sequence[str | int] = ()) -> AttachmentSummary`
+
+## 20. `core/tier_controller.py`（W06）
+
+- `@dataclass(frozen=True)`: `TierBudgetSpec`, `CircuitBreakDecision`
+- `class TierPolicyStore`: 加载 `config/tier_budgets.yaml`，`get_spec(tier: TierMode) -> TierBudgetSpec`
+- `class TierCircuitBreaker`: 单任务独立记账与先检后调硬熔断（`check_before_step()`, `check_vision_allowed(trigger)`, `record_llm_responses(...)`, `record_heal_or_progress(...)`, `snapshot_metrics()`）
+
+## 21. `core/task_planner.py`（W06）
+
+- `class TaskPlanner`: `create_plan(instruction, *, attachments=(), credential_summary=None, clarification_answers=(), forbidden_secrets=(), max_repair_rounds=2) -> tuple[TaskPlanSchema, list[LLMResponse]]`
+- `class AgentOrchestrator`:
+  - `async def run_task(self, session: BrowserSession, *, instruction: str, attachments: Sequence[Path | str] = (), amount_columns: Sequence[str] = (), quantity_columns: Sequence[str] = (), extra_expected_fields: Sequence[FieldExpectation] = (), tier: TierMode | None = None, credential_id: str | None = None, authorization: AuthorizationSpec | None = None, actor_role: str = "OPERATOR", actor_id: str = "op-default", task_id: str | None = None, now: datetime | None = None) -> AgentRunState`
+  - `async def resume_after_clarification(self, session: BrowserSession, state: AgentRunState, answers: str | Mapping[str, str], *, extra_expected_fields: Sequence[FieldExpectation] = (), actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
+  - `async def resume_after_takeover(self, session: BrowserSession, state: AgentRunState, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
+  - `async def resume_after_l3_decision(self, session: BrowserSession, state: AgentRunState, signature: ApprovalSignature, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> AgentRunState`
