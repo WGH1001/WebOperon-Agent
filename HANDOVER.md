@@ -1,10 +1,10 @@
-# HANDOVER · 行者 WebOperon-Agent 项目交接主文档
+# HANDOVER · 行者（WebOperon）项目交接主文档
 
 > 定位：跨会话接续与工程状态权威账本；每次完成一张任务卡后立即同步。
 
 ## 1. 项目定位与架构总览
 
-- **项目名称**：行者（WebOperon-Agent）—— 跨系统视觉自主执行数字员工平台
+- **项目名称**：行者 · WebOperon —— Web 自主执行 Agent
 - **目录结构**：
   - `core/`：配置中心、脱敏护栏、双通道 LLM 网关与后续感知/执行/自愈/蒸馏内核
   - `backend/`：FastAPI 多租户服务、SSE 进度、WebSocket 操作直播与人工接管（W08 起建设）

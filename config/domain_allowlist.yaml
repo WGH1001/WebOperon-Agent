@@ -1,4 +1,4 @@
-# WebOperon-Agent 双轨靶场与域名白名单门禁配置
+# 行者 · WebOperon 双轨靶场与域名白名单门禁配置
 # 注意：DomainAllowlistGuard 物理硬门禁对所有浏览器导航/认证重定向/API 调用生效，大模型零裁决权。
 
 profiles:

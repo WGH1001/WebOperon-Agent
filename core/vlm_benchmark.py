@@ -109,7 +109,7 @@ class BenchmarkReport:
 
     def to_markdown(self) -> str:
         lines = [
-            f"# WebOperon-Agent VLM 24 图选型评测报告 ({self.report_id})",
+            f"# 行者 · WebOperon VLM 24 图选型评测报告 ({self.report_id})",
             "",
             f"- **评测环境 (`MODEL_ENV`)**: `{self.env_name}`",
             f"- **跑分时间**: `{self.evaluated_at_iso}`",
@@ -840,7 +840,7 @@ class VLMSelectionBenchmark:
 
     def _build_case_messages(self, case: BenchmarkCase) -> list[dict[str, Any]]:
         sys_prompt = (
-            "你是 WebOperon-Agent 页面视觉定位决策器。请严格结合附带图片上的 SoM 数字角标 [id] "
+            "你是 WebOperon 页面视觉定位决策器。请严格结合附带图片上的 SoM 数字角标 [id] "
             "与紧凑无障碍节点清单回答，只输出严格 JSON 对象："
             '{"action": "click|fill|upload|abstain|human_takeover", "target_id": <整数或null>, "reason": "<简短理由>"}。'
             "规则：\n"

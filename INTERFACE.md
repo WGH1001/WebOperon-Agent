@@ -1,4 +1,4 @@
-# INTERFACE · WebOperon-Agent 核心模块接口契约
+# INTERFACE · 行者（WebOperon）核心模块接口契约
 
 > 原则：任何被下游卡或 `backend/` 引用的公开函数、类、dataclass 与异常签名在此锁定；改动签名时须在同卡内同步本文件。
 

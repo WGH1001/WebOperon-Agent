@@ -1,6 +1,6 @@
-# AGENTS · WebOperon-Agent 工程红线与协作纪律
+# AGENTS · 行者（WebOperon）工程红线与协作纪律
 
-> 任何 AI（架构侧 / 实现侧 / 新会话接续）参与 **行者 WebOperon-Agent（跨系统视觉自主执行数字员工平台）** 前**必读**。
+> 任何 AI（架构侧 / 实现侧 / 新会话接续）参与 **行者 · WebOperon（Web 自主执行 Agent）** 前**必读**。
 > 全量规划与卡清单见 `docs/cards/00-全量串行任务卡总览与里程碑依赖.md`；完整项目状态见 `HANDOVER.md`。
 
 ## 冷启动口令
