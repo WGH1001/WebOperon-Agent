@@ -1,0 +1,117 @@
+# -*- coding: utf-8 -*-
+"""W01 · 运行时配置与并发/审计存储参数化加载器（严禁写死硬件并发与路径）。"""
+from __future__ import annotations
+
+import os
+import re
+from datetime import datetime, time, timedelta, timezone, tzinfo
+from decimal import Decimal
+from typing import Literal, Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, Field, field_validator
+
+TierMode = Literal["fast", "balanced", "precision"]
+AuditImageFormat = Literal["webp", "jpeg"]
+
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or raw.strip() == "":
+        return default
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean configuration value: {raw!r}")
+
+
+def _parse_hhmm(raw: str) -> time:
+    hh, mm = raw.split(":", 1)
+    return time(hour=int(hh), minute=int(mm))
+
+
+class AppSettings(BaseModel):
+    """全局运行参数配置（并发席位、低谷调度窗与审计存储预算全参数化）。"""
+
+    model_env: str = Field(default="demo")
+    strict_inner_model_only: bool = Field(default=False)
+    inner_model_extra_hosts: tuple[str, ...] = Field(default=())
+
+    # 服务器并发与 Chromium 实例池（4C8G 起步建议 1~2 并发，按服务器配置动态扩缩）
+    browser_pool_max_sessions: int = Field(default=2, ge=1)
+    browser_headless: bool = Field(default=True)
+
+    # 夜间低谷批量路由时段（北京时间 HH:MM）
+    offpeak_enabled: bool = Field(default=True)
+    offpeak_start_hhmm: str = Field(default="02:00")
+    offpeak_end_hhmm: str = Field(default="08:00")
+    timezone_name: str = Field(default="Asia/Shanghai")
+
+    # 审计录像与截图帧存储治理
+    audit_frame_retention_days: int = Field(default=30, ge=1)
+    audit_max_disk_gb: Decimal = Field(default=Decimal("10.00"), gt=Decimal("0"))
+    audit_image_format: AuditImageFormat = Field(default="webp")
+    audit_image_quality: int = Field(default=75, ge=1, le=100)
+
+    # 默认降级策略档位
+    default_tier: TierMode = Field(default="balanced")
+
+    @field_validator("offpeak_start_hhmm", "offpeak_end_hhmm")
+    @classmethod
+    def _validate_hhmm(cls, value: str) -> str:
+        clean = value.strip()
+        if not _HHMM_RE.match(clean):
+            raise ValueError(f"Expected HH:MM 24-hour clock format, got {value!r}")
+        return clean
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "AppSettings":
+        """从环境变量（或测试注入映射）加载配置。"""
+        src = os.environ if env is None else env
+        raw_hosts = (src.get("INNER_MODEL_EXTRA_HOSTS") or "").strip()
+        extra_hosts = tuple(h.strip().lower() for h in raw_hosts.split(",") if h.strip())
+
+        raw_disk = (src.get("AUDIT_MAX_DISK_GB") or "10.00").strip()
+        return cls(
+            model_env=(src.get("MODEL_ENV") or "demo").strip() or "demo",
+            strict_inner_model_only=_parse_bool(src.get("STRICT_INNER_MODEL_ONLY"), False),
+            inner_model_extra_hosts=extra_hosts,
+            browser_pool_max_sessions=int((src.get("BROWSER_POOL_MAX_SESSIONS") or "2").strip()),
+            browser_headless=_parse_bool(src.get("BROWSER_HEADLESS"), True),
+            offpeak_enabled=_parse_bool(src.get("OFFPEAK_ENABLED"), True),
+            offpeak_start_hhmm=(src.get("OFFPEAK_START_HHMM") or "02:00").strip(),
+            offpeak_end_hhmm=(src.get("OFFPEAK_END_HHMM") or "08:00").strip(),
+            timezone_name=(src.get("TZ") or "Asia/Shanghai").strip() or "Asia/Shanghai",
+            audit_frame_retention_days=int((src.get("AUDIT_FRAME_RETENTION_DAYS") or "30").strip()),
+            audit_max_disk_gb=Decimal(raw_disk),
+            audit_image_format=((src.get("AUDIT_IMAGE_FORMAT") or "webp").strip().lower()),  # type: ignore[arg-type]
+            audit_image_quality=int((src.get("AUDIT_IMAGE_QUALITY") or "75").strip()),
+            default_tier=((src.get("DEFAULT_TIER") or "balanced").strip().lower()),  # type: ignore[arg-type]
+        )
+
+    @staticmethod
+    def _resolve_tz(tz_name: str) -> tzinfo:
+        try:
+            return ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            if tz_name in {"Asia/Shanghai", "Asia/Chongqing", "PRC"}:
+                return timezone(timedelta(hours=8))
+            raise
+
+    def is_offpeak_time(self, now_local: datetime | None = None) -> bool:
+        """判断给定（或当前北京）本地时间是否处于夜间低谷批量路由窗内。"""
+        if not self.offpeak_enabled:
+            return False
+        tz = self._resolve_tz(self.timezone_name)
+        current_dt = datetime.now(tz) if now_local is None else (
+            now_local.replace(tzinfo=tz) if now_local.tzinfo is None else now_local.astimezone(tz)
+        )
+        cur_t = current_dt.timetz().replace(tzinfo=None)
+        start_t = _parse_hhmm(self.offpeak_start_hhmm)
+        end_t = _parse_hhmm(self.offpeak_end_hhmm)
+        if start_t <= end_t:
+            return start_t <= cur_t < end_t
+        return cur_t >= start_t or cur_t < end_t
