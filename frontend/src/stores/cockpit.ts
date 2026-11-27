@@ -8,6 +8,7 @@ import type {
   ApprovalDetail,
   ApprovalSummary,
   CredentialOption,
+  DistilledScriptSummary,
   DragSamplePoint,
   LiveFramePayload,
   LiveViewMode,
@@ -41,6 +42,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
 
   const allowlistProfiles = ref<AllowlistProfile[]>([]);
   const credentialOptions = ref<CredentialOption[]>([]);
+  const scripts = ref<DistilledScriptSummary[]>([]);
   const tasks = ref<TaskSummary[]>([]);
   const activeTaskId = ref<string | null>(null);
   const activeTask = ref<TaskSummary | null>(null);
@@ -100,6 +102,13 @@ export const useCockpitStore = defineStore('cockpit', () => {
       refreshTasks(),
       refreshPendingApprovals(),
     ];
+    if (typeof auth.client.listScripts === 'function') {
+      calls.push(
+        auth.client.listScripts().then((res) => {
+          scripts.value = res;
+        }),
+      );
+    }
     if (auth.canCreateTask) {
       calls.push(
         auth.client.listCredentialOptions().then((res) => {
@@ -284,6 +293,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
     credential_id: string;
     tier: TierMode;
     files: File[];
+    script_id?: string;
+    script_params?: Record<string, string>;
   }): Promise<TaskSummary> {
     const task = await auth.client.createTask(payload);
     rerunDraft.value = null;
@@ -376,6 +387,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   return {
     allowlistProfiles,
     credentialOptions,
+    scripts,
     tasks,
     activeTaskId,
     activeTask,

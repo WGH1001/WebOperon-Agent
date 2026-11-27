@@ -4,6 +4,7 @@ import type {
   ApprovalDetail,
   ApprovalSummary,
   CredentialOption,
+  DistilledScriptSummary,
   StreamTicketResponse,
   TaskSummary,
   TierMode,
@@ -41,6 +42,8 @@ export interface CreateTaskFormPayload {
   credential_id: string;
   tier: TierMode;
   files: File[];
+  script_id?: string;
+  script_params?: Record<string, string>;
 }
 
 export class ApiClient {
@@ -132,6 +135,11 @@ export class ApiClient {
     return this.requestJson<TaskSummary[]>(`/api/v1/tasks${query}`);
   }
 
+  listScripts(profileId?: string): Promise<DistilledScriptSummary[]> {
+    const query = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+    return this.requestJson<DistilledScriptSummary[]>(`/api/v1/scripts${query}`);
+  }
+
   getTask(taskId: string): Promise<TaskSummary> {
     return this.requestJson<TaskSummary>(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
   }
@@ -144,6 +152,12 @@ export class ApiClient {
     fd.append('credential_id', payload.credential_id);
     fd.append('tier', payload.tier);
     fd.append('wait_for_initial_pause', 'true');
+    if (payload.script_id) {
+      fd.append('script_id', payload.script_id);
+    }
+    if (payload.script_params && Object.keys(payload.script_params).length > 0) {
+      fd.append('script_params', JSON.stringify(payload.script_params));
+    }
     for (const file of payload.files) {
       fd.append('files', file, file.name);
     }

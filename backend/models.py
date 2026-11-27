@@ -389,3 +389,60 @@ class WSIncomingMessage(BaseModel):
             if self.input_kind == "type_text" and not self.text:
                 raise ValueError("type_text 需要提供非空 text")
         return self
+
+
+class DistillScriptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1, max_length=128)
+    script_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_\-]+$")
+    name: str = Field(default="", max_length=128)
+    allow_business_vault_fields: bool = False
+
+
+class ScriptDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    comment: str = Field(default="", max_length=512)
+
+
+class ScriptRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    to_version: int = Field(ge=1)
+    reason: str = Field(default="", max_length=512)
+
+
+class ScriptSummaryResponse(BaseModel):
+    script_id: str
+    tenant_id: str
+    name: str
+    profile_id: str
+    latest_version: int
+    published_version: int | None = None
+    pending_proposal_version: int | None = None
+    created_at_iso: str
+    updated_at_iso: str
+
+
+class ScriptVersionResponse(BaseModel):
+    script_id: str
+    tenant_id: str
+    version: int
+    status: Literal["DRAFT", "PUBLISHED", "PROPOSAL_PENDING", "REJECTED", "SUPERSEDED", "ROLLED_BACK"]
+    name: str
+    profile_id: str
+    source_task_id: str
+    last_seen_task_id: str = ""
+    parent_version: int | None = None
+    occurrence_count: int = 1
+    amount_columns: list[str] = Field(default_factory=list)
+    quantity_columns: list[str] = Field(default_factory=list)
+    allow_business_vault_fields: bool = False
+    content_sha256: str
+    required_params: list[dict[str, Any]]
+    steps: list[dict[str, Any]]
+    diff_summary: dict[str, Any] | None = None
+    created_at_iso: str
+    updated_at_iso: str
+

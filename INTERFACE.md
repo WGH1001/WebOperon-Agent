@@ -322,3 +322,25 @@
   - 权限：`PERM_TASK_CREATE`；
   - 过滤：当前用户 `tenant_id` 归属、`user.role in allowed_roles`、关联电子授权存在且未吊销（`not revoked`）并处于 `[valid_from, valid_until]` 有效时间窗内，支持可选 `?profile_id=...`；
   - 零泄密保证：严禁回显密码密文、`placeholders`、`field_names` 或 Vault 访问审计详情。
+
+## 30. `core/settings.py`、`core/planner_models.py` 与 `core/task_planner.py` 增量契约（W10）
+
+- `AppSettings` 新增配置字段与环境变量：`distilled_scripts_dir`（`DISTILLED_SCRIPTS_DIR`，默认 `"data/distilled_scripts"`）与 `task_source_trace_ttl_days`（`TASK_SOURCE_TRACE_TTL_DAYS`，默认 `30`）。
+- `NextActionDecisionSchema` 仅尾部可选追加 `target_field_key: str = ""`；`StepTraceRecord` 仅尾部可选追加 11 个语义/模板字段与 `execution_mode: Literal["LLM", "REPLAY_0TOKEN"] = "LLM"`。
+- `AgentOrchestrator.continue_from_state(session, state, *, actor_role, actor_id, authorization, now, initial_heal=None, on_event=None, on_audit=None) -> AgentRunState`：面向 `HybridReplayRunner` 回落自愈的公开续跑入口；强制校验 `if state.credential_id and authorization is None: raise SafetyGateBlockedError(...)`。
+
+## 31. `core/script_models.py`、`core/trajectory_distiller.py`、`core/script_store.py` 与 `core/hybrid_replay.py`（W10）
+
+- `core/script_models.py`：`REPLAYABLE_ACTIONS` 子集、三槽位（`{{vault_field.<field>}}` / `{{attachment.<index>}}` / `{{param.<key>}}`）、`ReplayBlockReason`（含 `SCRIPT_NOT_PUBLISHED`）、`SemanticLocator`、`StepAssertion`、`DistilledStep`、`DistilledScriptVersion`（规范 JSON SHA-256 `compute_script_content_sha256` 含 `expected_field_templates`）、`TaskSourceTraceRecord`、`HybridReplayState`、`HybridReplayResult`。
+- `core/trajectory_distiller.py`：`TrajectoryDistiller` 严禁 XPath/索引选择器、严禁二次蒸馏回放源任务（`REPLAY_TASK_CANNOT_REDISTILL`）、严禁单轨迹多凭证（`MULTI_CREDENTIAL_TRAJECTORY_UNSUPPORTED`）与 `privacy_sanitizer` 明文泄密检测。
+- `core/script_store.py`：`DistilledScriptStore`（独立 `scripts.db` WAL + 不可变 `v{n}.json` 双哈希校验 + `task_source_traces` 持久化与 `prune_expired_source_traces`、`save_or_deduplicate_proposal`、原子 `apply_publish_transition` / `apply_reject_transition` / `apply_rollback_transition` 与 `reconcile_script_states_from_audit` 启动对账）。
+- `core/hybrid_replay.py`：`HybridReplayRunner`（`start_replay` / `resume_after_takeover` / `resume_after_l3_decision` / `resume_after_clarification` 全强制传参鉴权、强制 `PUBLISHED` 态与磁盘-内存版本一致性、三源 `profile_id` 一致性、`CREDENTIAL_BINDING_MISMATCH`、`PLACEHOLDER_UNRESOLVED` 出口全步预扫与单步拦截、0-Token 执行直通 `ActionExecutor` 与 `SafetyGate` L3、确定性步前定位/步后断言失配回落 `continue_from_state` 与 `PROPOSAL_PENDING` 去重累计）。
+
+## 32. `backend/` 脚本治理路由与前端 W09 回放契约（W10）
+
+- `backend/rbac.py`：新增 `PERM_SCRIPT_READ`（四角色全含）与 `PERM_SCRIPT_MANAGE`（仅 `SCRIPT_ADMIN`）。
+- `backend/app.py`：
+  - `POST /api/v1/tasks` 新增可选表单字段 `script_id` 与 `script_params`（JSON 字符串），经 `BackendTaskManager` 路由至 `HybridReplayRunner` 并于任务终局释放前经 `privacy_sanitizer` 全量脱敏后 best-effort 持久化 `task_source_traces`；
+  - 新增 7 个版本治理与审计先行的脚本端点：`GET /api/v1/scripts`、`POST /api/v1/scripts/distill`、`GET /api/v1/scripts/{script_id}`、`GET /api/v1/scripts/{script_id}/versions/{version}`、`POST /api/v1/scripts/{script_id}/versions/{version}/approve`、`POST /api/v1/scripts/{script_id}/versions/{version}/reject`、`POST /api/v1/scripts/{script_id}/rollback`。
+- 前端契约（`frontend/src/`）：`DistilledScriptSummary`、`CreateTaskFormPayload`（`script_id?` / `script_params?`）、`TaskSubmitPanel.vue` 按所选 `profile_id` 过滤已发布剧本并可选填 `script_params`。
+

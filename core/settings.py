@@ -87,6 +87,10 @@ class AppSettings(BaseModel):
     )
     max_upload_file_mb: int = Field(default=20, ge=1)
 
+    # 轨迹蒸馏与 0-Token 混合回放独立存储配置（W10）
+    distilled_scripts_dir: str = Field(default="data/distilled_scripts")
+    task_source_trace_ttl_days: int = Field(default=30, ge=1)
+
     @field_validator("offpeak_start_hhmm", "offpeak_end_hhmm")
     @classmethod
     def _validate_hhmm(cls, value: str) -> str:
@@ -148,6 +152,10 @@ class AppSettings(BaseModel):
             suspended_reap_interval_sec=int((src.get("SUSPENDED_REAP_INTERVAL_SEC") or "10").strip()),
             cors_allowed_origins=cors_origins,
             max_upload_file_mb=int((src.get("MAX_UPLOAD_FILE_MB") or "20").strip()),
+            distilled_scripts_dir=(
+                (src.get("DISTILLED_SCRIPTS_DIR") or "data/distilled_scripts").strip() or "data/distilled_scripts"
+            ),
+            task_source_trace_ttl_days=int((src.get("TASK_SOURCE_TRACE_TTL_DAYS") or "30").strip()),
         )
 
     @staticmethod

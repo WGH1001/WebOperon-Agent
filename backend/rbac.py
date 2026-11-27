@@ -24,6 +24,8 @@ PERM_ALLOWLIST_CHECK = "allowlist:check"
 PERM_AUDIT_READ = "audit:read"
 PERM_STORAGE_RECLAIM = "audit:reclaim"
 PERM_STREAM_TICKET = "stream:ticket"
+PERM_SCRIPT_READ = "script:read"
+PERM_SCRIPT_MANAGE = "script:manage"
 
 ROLE_PERMISSIONS: dict[RoleKind, frozenset[str]] = {
     "OPERATOR": frozenset(
@@ -36,6 +38,7 @@ ROLE_PERMISSIONS: dict[RoleKind, frozenset[str]] = {
             PERM_LIVE_VIEW,
             PERM_ALLOWLIST_READ,
             PERM_STREAM_TICKET,
+            PERM_SCRIPT_READ,
         }
     ),
     "APPROVER": frozenset(
@@ -46,6 +49,7 @@ ROLE_PERMISSIONS: dict[RoleKind, frozenset[str]] = {
             PERM_LIVE_VIEW,
             PERM_ALLOWLIST_READ,
             PERM_STREAM_TICKET,
+            PERM_SCRIPT_READ,
         }
     ),
     "SCRIPT_ADMIN": frozenset(
@@ -57,6 +61,8 @@ ROLE_PERMISSIONS: dict[RoleKind, frozenset[str]] = {
             PERM_STORAGE_RECLAIM,
             PERM_TASK_READ,
             PERM_STREAM_TICKET,
+            PERM_SCRIPT_READ,
+            PERM_SCRIPT_MANAGE,
         }
     ),
     "AUDITOR": frozenset(
@@ -65,6 +71,7 @@ ROLE_PERMISSIONS: dict[RoleKind, frozenset[str]] = {
             PERM_TASK_READ,
             PERM_ALLOWLIST_READ,
             PERM_STREAM_TICKET,
+            PERM_SCRIPT_READ,
         }
     ),
 }

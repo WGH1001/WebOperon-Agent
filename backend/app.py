@@ -13,7 +13,7 @@ import secrets
 import shutil
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
@@ -31,8 +31,12 @@ from backend.models import (
     CreateUserRequest,
     CredentialOptionResponse,
     CredentialSummaryResponse,
+    DistillScriptRequest,
     LoginRequest,
     RotateCredentialRequest,
+    ScriptDecisionRequest,
+    ScriptRollbackRequest,
+    ScriptVersionResponse,
     StorageReclaimRequest,
     StreamTicketRequest,
     StreamTicketResponse,
@@ -49,6 +53,8 @@ from backend.rbac import (
     PERM_APPROVAL_READ,
     PERM_AUDIT_READ,
     PERM_LIVE_VIEW,
+    PERM_SCRIPT_MANAGE,
+    PERM_SCRIPT_READ,
     PERM_STORAGE_RECLAIM,
     PERM_STREAM_TICKET,
     PERM_TASK_CANCEL,
@@ -87,8 +93,15 @@ from core.domain_allowlist import DomainAllowlistGuard, DomainNotAllowedError
 from core.executor_models import FieldExpectation
 from core.llm_gateway import LLMGateway
 from core.safety_gate import ApprovalAuthority, SafetyGate, SafetyPolicyStore
+from core.script_store import (
+    DistilledScriptStore,
+    ScriptIntegrityTamperedError,
+    ScriptTenantViolationError,
+    ScriptVersionConflictError,
+)
 from core.settings import AppSettings, TierMode
 from core.task_planner import AgentOrchestrator
+from core.trajectory_distiller import DistillationError
 
 _ALLOWED_UPLOAD_EXTENSIONS = frozenset({".xlsx", ".csv", ".pdf", ".docx", ".txt", ".json"})
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._\u4e00-\u9fff-]+")
@@ -113,6 +126,7 @@ class BackendContext:
         orchestrator: AgentOrchestrator,
         frame_store: AuditFrameStore,
         chain_store: AuditChainStore,
+        script_store: DistilledScriptStore,
         task_manager: BackendTaskManager,
     ) -> None:
         self.settings = settings
@@ -127,6 +141,7 @@ class BackendContext:
         self.orchestrator = orchestrator
         self.frame_store = frame_store
         self.chain_store = chain_store
+        self.script_store = script_store
         self.task_manager = task_manager
 
 
@@ -209,6 +224,22 @@ def _parse_expected_fields(raw: str) -> tuple[FieldExpectation, ...]:
         ) from None
 
 
+def _parse_json_str_dict(raw: str) -> dict[str, str]:
+    clean = (raw or "").strip()
+    if not clean:
+        return {}
+    try:
+        obj = json.loads(clean)
+        if not isinstance(obj, dict):
+            raise ValueError("script_params 必须为 JSON 对象")
+        return {str(k).strip(): str(v) for k, v in obj.items() if str(k).strip()}
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"script_params 参数格式非法: {exc}",
+        ) from None
+
+
 def create_backend_app(
     *,
     settings: AppSettings | None = None,
@@ -223,6 +254,7 @@ def create_backend_app(
     orchestrator: AgentOrchestrator | None = None,
     frame_store: AuditFrameStore | None = None,
     chain_store: AuditChainStore | None = None,
+    script_store: DistilledScriptStore | None = None,
     start_background_reaper: bool = True,
 ) -> FastAPI:
     """构建 W08 多租户 FastAPI 后端应用；JWT/Vault/HMAC 任一主密钥缺失或过短将 fail-closed 拒启。"""
@@ -231,6 +263,7 @@ def create_backend_app(
     state_store = BackendStateStore(engine=auth_store.engine)
     eff_chain_store = chain_store or AuditChainStore(settings=cfg)
     eff_frame_store = frame_store or AuditFrameStore(settings=cfg)
+    eff_script_store = script_store or DistilledScriptStore(settings=cfg)
     audit_gateway = TenantAuditGateway(eff_chain_store, state_store)
 
     eff_guard = allowlist_guard or DomainAllowlistGuard()
@@ -283,6 +316,7 @@ def create_backend_app(
         executor=eff_executor,
         orchestrator=eff_orchestrator,
         frame_store=eff_frame_store,
+        script_store=eff_script_store,
     )
     task_lock_holder.append(task_manager)
     ctx = BackendContext(
@@ -298,6 +332,7 @@ def create_backend_app(
         orchestrator=eff_orchestrator,
         frame_store=eff_frame_store,
         chain_store=eff_chain_store,
+        script_store=eff_script_store,
         task_manager=task_manager,
     )
 
@@ -307,6 +342,11 @@ def create_backend_app(
             audit_gateway.reconcile_all_task_projections()
         except Exception as exc:
             _LOGGER.warning("Startup chain projection reconciliation skipped: %s", exc)
+        try:
+            eff_script_store.reconcile_script_states_from_audit(eff_chain_store)
+            eff_script_store.prune_expired_source_traces(cfg.task_source_trace_ttl_days)
+        except Exception as exc:
+            _LOGGER.warning("Startup script store reconciliation/prune skipped: %s", exc)
         if start_background_reaper:
             await task_manager.start_reaper()
         try:
@@ -314,6 +354,7 @@ def create_backend_app(
         finally:
             await task_manager.stop()
             await eff_pool.close()
+            eff_script_store.close()
             eff_vault.close()
             eff_chain_store.close()
             auth_store.close()
@@ -785,6 +826,8 @@ def create_backend_app(
         amount_columns: str = Form(default=""),
         quantity_columns: str = Form(default=""),
         extra_expected_fields: str = Form(default=""),
+        script_id: str = Form(default=""),
+        script_params: str = Form(default=""),
         wait_for_initial_pause: bool = Form(default=True),
         files: list[UploadFile] = File(default=[]),
         user=Depends(authenticate_bearer_request),
@@ -827,12 +870,14 @@ def create_backend_app(
             parsed_amt_cols = _parse_json_str_list(amount_columns)
             parsed_qty_cols = _parse_json_str_list(quantity_columns)
             parsed_expected = _parse_expected_fields(extra_expected_fields)
+            parsed_script_params = _parse_json_str_dict(script_params)
         except Exception:
             shutil.rmtree(upload_root, ignore_errors=True)
             raise
 
         eff_tier: TierMode | None = tier.strip().lower() if tier.strip() else None  # type: ignore[assignment]
         eff_cred = credential_id.strip() or None
+        eff_script_id = script_id.strip() or None
         try:
             task_summary = await cur_ctx.task_manager.start_task(
                 user=user,
@@ -845,11 +890,50 @@ def create_backend_app(
                 amount_columns=parsed_amt_cols,
                 quantity_columns=parsed_qty_cols,
                 extra_expected_fields=parsed_expected,
+                script_id=eff_script_id,
+                script_params=parsed_script_params,
                 wait_for_initial_pause=wait_for_initial_pause,
             )
         except TenantIsolationViolationError as exc:
             shutil.rmtree(upload_root, ignore_errors=True)
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        except ScriptTenantViolationError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            raise _handle_tenant_violation(
+                cur_ctx,
+                user.tenant_id,
+                user.user_id,
+                user.role,
+                TenantIsolationViolationError(str(exc)),
+                task_id=f"script:{eff_script_id or ''}",
+            )
+        except ScriptIntegrityTamperedError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            with suppress(Exception):
+                cur_ctx.audit_gateway.append_tenant_event(
+                    tenant_id=user.tenant_id,
+                    task_id=f"script:{eff_script_id or ''}",
+                    actor_role=user.role,
+                    actor_id=user.user_id,
+                    event_kind=AuditEventKind.SECURITY_ALERT,
+                    payload={"reason": "SCRIPT_INTEGRITY_TAMPERED", "detail": str(exc)},
+                )
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"error_code": "SCRIPT_INTEGRITY_TAMPERED", "detail": str(exc)},
+            )
+        except ScriptVersionConflictError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"error_code": "SCRIPT_VERSION_CONFLICT", "detail": str(exc)},
+            )
+        except TaskConflictError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail, **exc.extra},
+            )
         except DomainNotAllowedError as exc:
             shutil.rmtree(upload_root, ignore_errors=True)
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
@@ -1296,5 +1380,165 @@ def create_backend_app(
             "unchained_reclaims": rep.unchained_reclaims,
             "reclaimed_frame_ids": list(rep.reclaimed_frame_ids),
         }
+
+    def _map_script_error(
+        cur_ctx: BackendContext,
+        user: Any,
+        exc: Exception,
+        *,
+        task_id: str = "script-gov",
+    ) -> Response:
+        if isinstance(exc, KeyError):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        if isinstance(exc, (TenantIsolationViolationError, ScriptTenantViolationError)):
+            iso_exc = exc if isinstance(exc, TenantIsolationViolationError) else TenantIsolationViolationError(str(exc))
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, iso_exc, task_id=task_id)
+        if isinstance(exc, DistillationError):
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"error_code": exc.error_code, "detail": str(exc)},
+            )
+        if isinstance(exc, ScriptIntegrityTamperedError):
+            with suppress(Exception):
+                cur_ctx.audit_gateway.append_tenant_event(
+                    tenant_id=user.tenant_id,
+                    task_id=task_id,
+                    actor_role=user.role,
+                    actor_id=user.user_id,
+                    event_kind=AuditEventKind.SECURITY_ALERT,
+                    payload={"reason": "SCRIPT_INTEGRITY_TAMPERED", "detail": str(exc)},
+                )
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"error_code": "SCRIPT_INTEGRITY_TAMPERED", "detail": str(exc)},
+            )
+        if isinstance(exc, ScriptVersionConflictError):
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"error_code": "SCRIPT_VERSION_CONFLICT", "detail": str(exc)},
+            )
+        if isinstance(exc, AuditPersistenceError):
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+            )
+        raise exc
+
+    @app.get("/api/v1/scripts")
+    def list_scripts(
+        request: Request,
+        profile_id: str | None = Query(default=None),
+        user=Depends(authenticate_bearer_request),
+    ) -> list[dict[str, Any]]:
+        assert_permission(user, PERM_SCRIPT_READ)
+        cur_ctx = _get_ctx(request)
+        return cur_ctx.script_store.list_scripts(user.tenant_id, profile_id=profile_id)
+
+    @app.post("/api/v1/scripts/distill", response_model=ScriptVersionResponse, status_code=201)
+    def distill_script(
+        req: DistillScriptRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_SCRIPT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        try:
+            return cur_ctx.task_manager.distill_script_from_task(
+                user=user,
+                task_id=req.task_id,
+                script_id=req.script_id,
+                name=req.name,
+                allow_business_vault_fields=req.allow_business_vault_fields,
+            )
+        except Exception as exc:
+            return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{req.script_id}")
+
+    @app.get("/api/v1/scripts/{script_id}")
+    def get_script_versions(
+        script_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_SCRIPT_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            vers = cur_ctx.script_store.list_script_versions(user.tenant_id, script_id)
+            return [cur_ctx.task_manager._to_script_version_response(v).model_dump() for v in vers]
+        except Exception as exc:
+            return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
+
+    @app.get("/api/v1/scripts/{script_id}/versions/{version}", response_model=ScriptVersionResponse)
+    def get_script_version_detail(
+        script_id: str,
+        version: int,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_SCRIPT_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            ver = cur_ctx.script_store.load_version_verified(user.tenant_id, script_id, version)
+            return cur_ctx.task_manager._to_script_version_response(ver)
+        except Exception as exc:
+            return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
+
+    @app.post("/api/v1/scripts/{script_id}/versions/{version}/approve", response_model=ScriptVersionResponse)
+    def approve_script_version(
+        script_id: str,
+        version: int,
+        request: Request,
+        req: ScriptDecisionRequest = Body(default_factory=ScriptDecisionRequest),
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_SCRIPT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        try:
+            return cur_ctx.task_manager.approve_script_version(
+                user=user,
+                script_id=script_id,
+                version=version,
+                comment=req.comment,
+            )
+        except Exception as exc:
+            return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
+
+    @app.post("/api/v1/scripts/{script_id}/versions/{version}/reject", response_model=ScriptVersionResponse)
+    def reject_script_version(
+        script_id: str,
+        version: int,
+        request: Request,
+        req: ScriptDecisionRequest = Body(default_factory=ScriptDecisionRequest),
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_SCRIPT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        try:
+            return cur_ctx.task_manager.reject_script_version(
+                user=user,
+                script_id=script_id,
+                version=version,
+                comment=req.comment,
+            )
+        except Exception as exc:
+            return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
+
+    @app.post("/api/v1/scripts/{script_id}/rollback", response_model=ScriptVersionResponse)
+    def rollback_script_version(
+        script_id: str,
+        req: ScriptRollbackRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_SCRIPT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        try:
+            return cur_ctx.task_manager.rollback_script_version(
+                user=user,
+                script_id=script_id,
+                to_version=req.to_version,
+                reason=req.reason,
+            )
+        except Exception as exc:
+            return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
 
     return app

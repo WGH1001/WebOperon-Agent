@@ -149,4 +149,277 @@ describe('Screen 1 · Task submit, TierMode validation, clarification & NEEDS_RE
     await wrapper.find('[data-testid="clarify-submit-btn"]').trigger('click');
     expect(clarifySpy).toHaveBeenCalledWith('task_rerun', { 请输入申报月份: '2026-11' });
   });
+
+  it('lists only published distilled scripts matching selected profile_id and updates on profile change', async () => {
+    const cockpit = useCockpitStore();
+    cockpit.allowlistProfiles = [
+      {
+        profile_id: 'builtin_range',
+        name: '内置靶场',
+        track: 'automated_range',
+        enabled: true,
+        authorization_id: 'AUTH-1',
+        valid_until: '2099-01-01T00:00:00Z',
+        path_prefixes: ['/'],
+      },
+      {
+        profile_id: 'bidguard_demo',
+        name: '标书后台',
+        track: 'live_demo',
+        enabled: true,
+        authorization_id: 'AUTH-2',
+        valid_until: '2099-01-01T00:00:00Z',
+        path_prefixes: ['/'],
+      },
+    ];
+    cockpit.scripts = [
+      {
+        script_id: 'expense_flow',
+        tenant_id: 'tenant_a',
+        name: '专项费用申报回放',
+        profile_id: 'builtin_range',
+        published_version: 2,
+        latest_version: 2,
+        pending_proposal_version: null,
+        required_params: [
+          {
+            field_key: 'applicant_name',
+            label: '申请人',
+            sample_value: '张三',
+            required: true,
+            action: 'fill',
+          },
+        ],
+        updated_at_iso: '2026-11-26T00:00:00Z',
+      },
+      {
+        script_id: 'draft_same_profile',
+        tenant_id: 'tenant_a',
+        name: '同域未发布草稿',
+        profile_id: 'builtin_range',
+        published_version: null,
+        latest_version: 1,
+        pending_proposal_version: null,
+        required_params: [],
+        updated_at_iso: '2026-11-26T00:00:00Z',
+      },
+      {
+        script_id: 'bidguard_published',
+        tenant_id: 'tenant_a',
+        name: '异域已发布剧本',
+        profile_id: 'bidguard_demo',
+        published_version: 1,
+        latest_version: 1,
+        pending_proposal_version: null,
+        required_params: [],
+        updated_at_iso: '2026-11-26T00:00:00Z',
+      },
+    ];
+
+    const wrapper = mount(TaskSubmitPanel);
+    const optionsRange = wrapper.findAll('[data-testid="script-select"] option').map((o) => o.element.value);
+    expect(optionsRange).toEqual(['', 'expense_flow']);
+
+    await wrapper.find('[data-testid="script-select"]').setValue('expense_flow');
+    expect((wrapper.find('[data-testid="script-select"]').element as HTMLSelectElement).value).toBe('expense_flow');
+
+    await wrapper.find('[data-testid="profile-select"]').setValue('bidguard_demo');
+    const optionsBid = wrapper.findAll('[data-testid="script-select"] option').map((o) => o.element.value);
+    expect(optionsBid).toEqual(['', 'bidguard_published']);
+    expect((wrapper.find('[data-testid="script-select"]').element as HTMLSelectElement).value).toBe('');
+  });
+
+  it('submits script_id with script_params when selected and rejects malformed script_params JSON', async () => {
+    const cockpit = useCockpitStore();
+    cockpit.allowlistProfiles = [
+      {
+        profile_id: 'builtin_range',
+        name: '内置靶场',
+        track: 'automated_range',
+        enabled: true,
+        authorization_id: 'AUTH-1',
+        valid_until: '2099-01-01T00:00:00Z',
+        path_prefixes: ['/'],
+      },
+    ];
+    cockpit.scripts = [
+      {
+        script_id: 'expense_flow',
+        tenant_id: 'tenant_a',
+        name: '专项费用申报回放',
+        profile_id: 'builtin_range',
+        published_version: 2,
+        latest_version: 2,
+        pending_proposal_version: null,
+        required_params: [
+          {
+            field_key: 'applicant_name',
+            label: '申请人',
+            sample_value: '张三',
+            required: true,
+            action: 'fill',
+          },
+        ],
+        updated_at_iso: '2026-11-26T00:00:00Z',
+      },
+    ];
+
+    const createSpy = vi.spyOn(cockpit, 'createTaskAndFocus').mockResolvedValue({
+      task_id: 'task_replay',
+      tenant_id: 'tenant_a',
+      initiator_id: 'op_1',
+      initiator_role: 'OPERATOR',
+      profile_id: 'builtin_range',
+      credential_id: null,
+      tier: 'balanced',
+      instruction: '回放申报',
+      status: 'RUNNING',
+      circuit_break_reason: '',
+      steps_used: 0,
+      vision_calls_used: 0,
+      total_cost_rmb: '0.0000',
+      receipt_summary: {},
+      error_message: '',
+      security_reason: '',
+      pending_approval_id: null,
+      clarification_questions: [],
+      created_at_iso: '2026-11-26T00:00:00Z',
+      updated_at_iso: '2026-11-26T00:00:00Z',
+    });
+
+    const wrapper = mount(TaskSubmitPanel);
+    await wrapper.find('[data-testid="script-select"]').setValue('expense_flow');
+    expect(wrapper.find('[data-testid="script-params-input"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="script-required-params-hint"]').text()).toContain('applicant_name');
+
+    await wrapper.find('[data-testid="script-params-input"]').setValue('{broken-json');
+    await wrapper.find('[data-testid="instruction-input"]').setValue('按剧本提交 11 月费用');
+    await wrapper.find('form').trigger('submit');
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="submit-form-error"]').text()).toContain('JSON');
+
+    await wrapper.find('[data-testid="script-params-input"]').setValue('{"applicant_name":"李四"}');
+    await wrapper.find('form').trigger('submit');
+
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy.mock.calls[0][0].script_id).toBe('expense_flow');
+    expect(createSpy.mock.calls[0][0].script_params).toEqual({ applicant_name: '李四' });
+  });
+
+  it('omits script_id when no script selected and sends FormData cleanly across ApiClient', async () => {
+    const auth = useAuthStore();
+    const cockpit = useCockpitStore();
+    cockpit.allowlistProfiles = [
+      {
+        profile_id: 'builtin_range',
+        name: '内置靶场',
+        track: 'automated_range',
+        enabled: true,
+        authorization_id: 'AUTH-1',
+        valid_until: '2099-01-01T00:00:00Z',
+        path_prefixes: ['/'],
+      },
+    ];
+    cockpit.scripts = [
+      {
+        script_id: 's_demo',
+        tenant_id: 'tenant_a',
+        name: '演示剧本',
+        profile_id: 'builtin_range',
+        published_version: 1,
+        latest_version: 1,
+        pending_proposal_version: null,
+        required_params: [],
+        updated_at_iso: '2026-11-26T00:00:00Z',
+      },
+    ];
+
+    const createSpy = vi.spyOn(cockpit, 'createTaskAndFocus').mockResolvedValue({
+      task_id: 'task_llm',
+      tenant_id: 'tenant_a',
+      initiator_id: 'op_1',
+      initiator_role: 'OPERATOR',
+      profile_id: 'builtin_range',
+      credential_id: null,
+      tier: 'balanced',
+      instruction: '自由规划',
+      status: 'RUNNING',
+      circuit_break_reason: '',
+      steps_used: 0,
+      vision_calls_used: 0,
+      total_cost_rmb: '0.0000',
+      receipt_summary: {},
+      error_message: '',
+      security_reason: '',
+      pending_approval_id: null,
+      clarification_questions: [],
+      created_at_iso: '2026-11-26T00:00:00Z',
+      updated_at_iso: '2026-11-26T00:00:00Z',
+    });
+
+    const wrapper = mount(TaskSubmitPanel);
+    await wrapper.find('[data-testid="instruction-input"]').setValue('自由规划执行');
+    await wrapper.find('form').trigger('submit');
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect('script_id' in createSpy.mock.calls[0][0]).toBe(false);
+    createSpy.mockRestore();
+
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/v1/scripts') {
+        return new Response(JSON.stringify(cockpit.scripts), { status: 200 });
+      }
+      if (url === '/api/v1/tasks' && init?.method === 'POST') {
+        const fd = init.body as FormData;
+        expect(fd.get('script_id')).toBe('s_demo');
+        expect(fd.get('script_params')).toBe(JSON.stringify({ period: '2026-12' }));
+        return new Response(
+          JSON.stringify({
+            task: {
+              task_id: 'task_fd',
+              tenant_id: 'tenant_a',
+              initiator_id: 'op_1',
+              initiator_role: 'OPERATOR',
+              profile_id: 'builtin_range',
+              credential_id: null,
+              tier: 'balanced',
+              instruction: 'run',
+              status: 'RUNNING',
+              circuit_break_reason: '',
+              steps_used: 0,
+              vision_calls_used: 0,
+              total_cost_rmb: '0.0000',
+              receipt_summary: {},
+              error_message: '',
+              security_reason: '',
+              pending_approval_id: null,
+              clarification_questions: [],
+              created_at_iso: '2026-11-26T00:00:00Z',
+              updated_at_iso: '2026-11-26T00:00:00Z',
+            },
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await cockpit.loadInitialWorkspace();
+      expect(cockpit.scripts).toHaveLength(1);
+      const created = await auth.client.createTask({
+        instruction: 'run',
+        profile_id: 'builtin_range',
+        start_url: '',
+        credential_id: '',
+        tier: 'balanced',
+        files: [],
+        script_id: 's_demo',
+        script_params: { period: '2026-12' },
+      });
+      expect(created.task_id).toBe('task_fd');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

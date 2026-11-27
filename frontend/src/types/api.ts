@@ -182,3 +182,27 @@ export type WSIncomingEvent =
   | { type: 'session_released'; reason: string; detail?: string }
   | { type: 'view_mode_changed'; view_mode: LiveViewMode }
   | { type: 'pong' };
+
+export interface DistilledScriptRequiredParam {
+  field_key: string;
+  label: string;
+  sample_value: string;
+  required: boolean;
+  action: string;
+}
+
+export interface DistilledScriptSummary {
+  script_id: string;
+  tenant_id: string;
+  name: string;
+  profile_id: string;
+  published_version: number | null;
+  latest_version: number;
+  pending_proposal_version: number | null;
+  pending_occurrence_count?: number;
+  required_params: DistilledScriptRequiredParam[];
+  amount_columns?: string[];
+  quantity_columns?: string[];
+  updated_at_iso: string;
+}
+

@@ -115,6 +115,7 @@ class NextActionDecisionSchema(BaseModel):
     scroll_dy: int = 400
     tab_index: int | None = Field(default=None, ge=0)
     reason: str = ""
+    target_field_key: str = ""
 
     @model_validator(mode="after")
     def _validate_act_payload(self) -> "NextActionDecisionSchema":
@@ -181,6 +182,17 @@ class StepTraceRecord:
     cost_rmb: Decimal
     heal_feedback: HealFeedback | None = None
     note: str = ""
+    target_role: str = ""
+    target_name: str = ""
+    target_testid: str = ""
+    action_value_template: str = ""
+    option_label_template: str = ""
+    file_path_template: str = ""
+    matched_field_key: str = ""
+    scroll_dx: int = 0
+    scroll_dy: int = 0
+    wait_timeout_ms: int = 5000
+    execution_mode: Literal["LLM", "REPLAY_0TOKEN"] = "LLM"
 
 
 @dataclass(frozen=True)

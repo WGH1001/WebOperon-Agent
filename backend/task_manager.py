@@ -23,6 +23,7 @@ from backend.models import (
     ApprovalSummaryResponse,
     AuthenticatedUser,
     BackendTaskStatus,
+    ScriptVersionResponse,
     TaskSummaryResponse,
 )
 from backend.sse_bus import TaskEventBus
@@ -47,11 +48,24 @@ from core.executor_models import (
     FieldExpectation,
     L3ApprovalPacket,
 )
+from core.hybrid_replay import HybridReplayRunner
 from core.perception_models import AXNode
 from core.planner_models import AgentRunState
-from core.safety_gate import HumanTakeoverRequiredError, InvalidApprovalSignatureError
+from core.privacy_sanitizer import SecretLeakBlockedError, sanitize_text
+from core.safety_gate import HumanTakeoverRequiredError, InvalidApprovalSignatureError, SafetyGateBlockedError
+from core.script_models import (
+    DistilledScriptVersion,
+    HybridReplayState,
+    TaskSourceTraceRecord,
+    build_attachment_meta,
+)
+from core.script_store import (
+    DistilledScriptStore,
+    ScriptVersionConflictError,
+)
 from core.settings import AppSettings, TierMode
 from core.task_planner import AgentOrchestrator
+from core.trajectory_distiller import DistillationError, TrajectoryDistiller
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -257,6 +271,9 @@ class BackendTaskManager:
         executor: ActionExecutor,
         orchestrator: AgentOrchestrator,
         frame_store: AuditFrameStore,
+        script_store: DistilledScriptStore | None = None,
+        replay_runner: HybridReplayRunner | None = None,
+        distiller: TrajectoryDistiller | None = None,
     ) -> None:
         self.settings = settings
         self.auth_store = auth_store
@@ -269,10 +286,21 @@ class BackendTaskManager:
         self.executor = executor
         self.orchestrator = orchestrator
         self.frame_store = frame_store
+        self.script_store = script_store or DistilledScriptStore(settings=settings)
+        self.distiller = distiller or TrajectoryDistiller()
+        self.replay_runner = replay_runner or HybridReplayRunner(
+            action_executor=executor,
+            orchestrator=orchestrator,
+            script_store=self.script_store,
+            attachment_parser=getattr(orchestrator, "attachment_parser", None),
+            vault=vault,
+        )
 
         self._lock = threading.Lock()
         self._sessions_by_task: dict[str, BrowserSession] = {}
         self._run_states_by_task: dict[str, AgentRunState] = {}
+        self._replay_states_by_task: dict[str, HybridReplayState] = {}
+        self._origin_script_by_task: dict[str, tuple[str, int]] = {}
         self._authorizations_by_task: dict[str, AuthorizationSpec | None] = {}
         self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
         self._task_async_locks: dict[str, asyncio.Lock] = {}
@@ -448,6 +476,8 @@ class BackendTaskManager:
             sess = self._sessions_by_task.pop(task_id, None)
             if cleanup_state:
                 self._run_states_by_task.pop(task_id, None)
+                self._replay_states_by_task.pop(task_id, None)
+                self._origin_script_by_task.pop(task_id, None)
                 self._authorizations_by_task.pop(task_id, None)
                 self._bg_tasks.pop(task_id, None)
         if sess is not None:
@@ -457,6 +487,131 @@ class BackendTaskManager:
                 _LOGGER.warning("BrowserPool release failed on task %s session %s: %s", task_id, sess.session_id, exc)
         with suppress(KeyError):
             self.state_store.update_task(task_id, active_session_id=None)
+
+    def _to_script_version_response(self, ver: DistilledScriptVersion) -> ScriptVersionResponse:
+        return ScriptVersionResponse(
+            script_id=ver.script_id,
+            tenant_id=ver.tenant_id,
+            version=ver.version,
+            status=ver.status,
+            name=ver.name,
+            profile_id=ver.profile_id,
+            source_task_id=ver.source_task_id,
+            last_seen_task_id=ver.last_seen_task_id,
+            parent_version=ver.parent_version,
+            occurrence_count=ver.occurrence_count,
+            amount_columns=list(ver.amount_columns),
+            quantity_columns=list(ver.quantity_columns),
+            allow_business_vault_fields=ver.allow_business_vault_fields,
+            content_sha256=ver.content_sha256,
+            required_params=[p.to_dict() for p in ver.required_params],
+            steps=[s.to_dict() for s in ver.steps],
+            diff_summary=ver.diff_summary.to_dict() if ver.diff_summary is not None else None,
+            created_at_iso=ver.created_at_iso,
+            updated_at_iso=ver.updated_at_iso,
+        )
+
+    def _sanitize_source_trace_text(
+        self,
+        raw: str,
+        forbidden_secrets: Sequence[str],
+        *,
+        field_name: str,
+        task_id: str,
+    ) -> str:
+        if not raw:
+            return ""
+        try:
+            masked, _ = sanitize_text(raw, forbidden_secrets=forbidden_secrets)
+            return masked
+        except SecretLeakBlockedError:
+            _LOGGER.warning(
+                "Source trace sanitization redacted forbidden secret on task %s field %s",
+                task_id,
+                field_name,
+            )
+            return "[REDACTED]"
+
+    def _persist_source_trace_best_effort(
+        self,
+        *,
+        tenant_id: str,
+        state: AgentRunState,
+        now: datetime,
+    ) -> None:
+        """终局清理前全量脱敏并 best-effort 持久化任务运行轨迹，绝不落盘秘钥明文或阻断任务收尾。"""
+        try:
+            task_row = self.state_store.get_task(state.task_id)
+            profile_id = task_row.profile_id if task_row is not None else ""
+            with self._lock:
+                origin_pair = self._origin_script_by_task.get(state.task_id)
+            has_replay_steps = any(r.execution_mode == "REPLAY_0TOKEN" for r in state.trace)
+            origin_sid = origin_pair[0] if origin_pair is not None else ("__REPLAY__" if has_replay_steps else None)
+            origin_ver = origin_pair[1] if origin_pair is not None else None
+            forbidden = self._forbidden_secrets_for(state.credential_id)
+
+            sanitized_trace = tuple(
+                replace(
+                    r,
+                    note=self._sanitize_source_trace_text(r.note, forbidden, field_name="trace.note", task_id=state.task_id),
+                    target_role=self._sanitize_source_trace_text(r.target_role, forbidden, field_name="trace.target_role", task_id=state.task_id),
+                    target_name=self._sanitize_source_trace_text(r.target_name, forbidden, field_name="trace.target_name", task_id=state.task_id),
+                    target_testid=self._sanitize_source_trace_text(r.target_testid, forbidden, field_name="trace.target_testid", task_id=state.task_id),
+                    url_before=self._sanitize_source_trace_text(r.url_before, forbidden, field_name="trace.url_before", task_id=state.task_id),
+                    url_after=self._sanitize_source_trace_text(r.url_after, forbidden, field_name="trace.url_after", task_id=state.task_id),
+                    action_value_template=self._sanitize_source_trace_text(r.action_value_template, forbidden, field_name="trace.action_value_template", task_id=state.task_id),
+                    option_label_template=self._sanitize_source_trace_text(r.option_label_template, forbidden, field_name="trace.option_label_template", task_id=state.task_id),
+                    file_path_template=self._sanitize_source_trace_text(r.file_path_template, forbidden, field_name="trace.file_path_template", task_id=state.task_id),
+                )
+                for r in state.trace
+            )
+            sanitized_security_reason = self._sanitize_source_trace_text(
+                state.security_reason,
+                forbidden,
+                field_name="security_reason",
+                task_id=state.task_id,
+            )
+            sanitized_expected = tuple(
+                replace(
+                    exp,
+                    label=self._sanitize_source_trace_text(exp.label, forbidden, field_name="expected_fields.label", task_id=state.task_id),
+                    expected_value=self._sanitize_source_trace_text(exp.expected_value, forbidden, field_name="expected_fields.expected_value", task_id=state.task_id),
+                    selector=self._sanitize_source_trace_text(exp.selector, forbidden, field_name="expected_fields.selector", task_id=state.task_id),
+                )
+                for exp in state.expected_fields
+            )
+            sanitized_atts = []
+            for idx, att in enumerate(state.attachments):
+                meta = dict(build_attachment_meta(att, idx))
+                if meta.get("filename"):
+                    meta["filename"] = self._sanitize_source_trace_text(
+                        str(meta["filename"]),
+                        forbidden,
+                        field_name="attachments_meta.filename",
+                        task_id=state.task_id,
+                    )
+                sanitized_atts.append(meta)
+
+            rec = TaskSourceTraceRecord(
+                task_id=state.task_id,
+                tenant_id=tenant_id,
+                profile_id=profile_id,
+                credential_id=state.credential_id,
+                origin_script_id=origin_sid,
+                origin_script_version=origin_ver,
+                has_replay_steps=has_replay_steps,
+                status=state.status,
+                security_reason=sanitized_security_reason,
+                amount_columns=state.amount_columns,
+                quantity_columns=state.quantity_columns,
+                expected_fields=sanitized_expected,
+                attachments_meta=tuple(sanitized_atts),
+                trace=sanitized_trace,
+                created_at_iso=now.astimezone(UTC).isoformat(),
+            )
+            self.script_store.save_task_source_trace(rec)
+        except Exception as exc:
+            _LOGGER.warning("Persist task source trace failed (non-fatal) for %s: %s", state.task_id, exc)
 
     def _append_audit_strict(
         self,
@@ -610,6 +765,17 @@ class BackendTaskManager:
         async def _audit_cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "")
             if etype == "step_trace":
+                step_payload: dict[str, Any] = {
+                    "action": evt.get("action"),
+                    "action_level": evt.get("action_level"),
+                    "execution_status": evt.get("execution_status"),
+                    "used_vision": bool(evt.get("used_vision", False)),
+                    "cost_rmb": str(evt.get("cost_rmb") or "0.0000"),
+                    "execution_mode": str(evt.get("execution_mode") or "LLM"),
+                }
+                if evt.get("script_id"):
+                    step_payload["script_id"] = str(evt["script_id"])
+                    step_payload["script_version"] = evt.get("script_version")
                 self._append_audit_strict(
                     tenant_id=tenant_id,
                     task_id=task_id,
@@ -618,13 +784,7 @@ class BackendTaskManager:
                     actor_id=actor_id,
                     event_kind=AuditEventKind.ACTION_EXECUTED,
                     target_url=str(evt.get("url_after") or evt.get("url_before") or ""),
-                    payload={
-                        "action": evt.get("action"),
-                        "action_level": evt.get("action_level"),
-                        "execution_status": evt.get("execution_status"),
-                        "used_vision": bool(evt.get("used_vision", False)),
-                        "cost_rmb": str(evt.get("cost_rmb") or "0.0000"),
-                    },
+                    payload=step_payload,
                     forbidden_secrets=forbidden,
                 )
             elif etype == "plan_ready":
@@ -665,6 +825,81 @@ class BackendTaskManager:
                         "connection_id": "",
                         "client_ip": "",
                         "input_kind": "takeover_complete",
+                    },
+                    forbidden_secrets=forbidden,
+                )
+            elif etype == "replay_mismatch_fallback":
+                self._append_audit_strict(
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    step_index=int(evt.get("step_index") or 0),
+                    actor_role=actor_role,
+                    actor_id=actor_id,
+                    event_kind=AuditEventKind.ACTION_PLANNED,
+                    payload={
+                        "script_event": "REPLAY_MISMATCH_FALLBACK",
+                        "script_id": str(evt.get("script_id") or ""),
+                        "script_version": evt.get("script_version"),
+                        "step_index": int(evt.get("step_index") or 0),
+                        "mismatch_reason": str(evt.get("mismatch_reason") or ""),
+                        "detail": str(evt.get("detail") or ""),
+                    },
+                    forbidden_secrets=forbidden,
+                )
+            elif etype == "script_proposal_created":
+                sid = str(evt.get("script_id") or "")
+                gov_tid = f"script-gov:{sid}" if sid else task_id
+                self._append_audit_strict(
+                    tenant_id=tenant_id,
+                    task_id=gov_tid,
+                    step_index=int(evt.get("step_index") or 0),
+                    actor_role=actor_role,
+                    actor_id=actor_id,
+                    event_kind=AuditEventKind.ACTION_PLANNED,
+                    payload={
+                        "script_event": "SCRIPT_PROPOSAL_CREATED",
+                        "script_id": sid,
+                        "script_version": evt.get("script_version"),
+                        "parent_version": evt.get("parent_version"),
+                        "occurrence_count": int(evt.get("occurrence_count") or 1),
+                        "source_task_id": str(evt.get("source_task_id") or task_id),
+                        "diff_count": int(evt.get("diff_count") or 0),
+                        "content_sha256": str(evt.get("content_sha256") or ""),
+                    },
+                    forbidden_secrets=forbidden,
+                )
+            elif etype == "script_proposal_rejected":
+                sid = str(evt.get("script_id") or "")
+                gov_tid = f"script-gov:{sid}" if sid else task_id
+                self._append_audit_strict(
+                    tenant_id=tenant_id,
+                    task_id=gov_tid,
+                    step_index=int(evt.get("step_index") or 0),
+                    actor_role="SYSTEM",
+                    actor_id="script-store",
+                    event_kind=AuditEventKind.ACTION_EXECUTED,
+                    payload={
+                        "script_event": "SCRIPT_PROPOSAL_REJECTED",
+                        "script_id": sid,
+                        "script_version": evt.get("script_version"),
+                        "reason": str(evt.get("reason") or ""),
+                        "superseded_by_version": evt.get("superseded_by_version"),
+                    },
+                    forbidden_secrets=forbidden,
+                )
+            elif etype == "replay_security_block":
+                self._append_audit_strict(
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    step_index=int(evt.get("step_index") or 0),
+                    actor_role=actor_role,
+                    actor_id=actor_id,
+                    event_kind=AuditEventKind.SECURITY_ALERT,
+                    payload={
+                        "reason": str(evt.get("reason") or "REPLAY_SECURITY_BLOCK"),
+                        "script_id": str(evt.get("script_id") or ""),
+                        "script_version": evt.get("script_version"),
+                        "detail": str(evt.get("detail") or ""),
                     },
                     forbidden_secrets=forbidden,
                 )
@@ -891,6 +1126,7 @@ class BackendTaskManager:
                 forbidden_secrets=forbidden,
             )
 
+        self._persist_source_trace_best_effort(tenant_id=tenant_id, state=state, now=now_dt)
         await self._release_task_session(state.task_id, cleanup_state=True)
         updated = self.state_store.update_task(
             state.task_id,
@@ -953,6 +1189,8 @@ class BackendTaskManager:
         amount_columns: Sequence[str] = (),
         quantity_columns: Sequence[str] = (),
         extra_expected_fields: Sequence[FieldExpectation] = (),
+        script_id: str | None = None,
+        script_params: Mapping[str, str] | None = None,
         now: datetime | None = None,
         wait_for_initial_pause: bool = True,
     ) -> TaskSummaryResponse:
@@ -962,6 +1200,15 @@ class BackendTaskManager:
             owner = self.state_store.get_resource_tenant("credential", credential_id)
             if owner != user.tenant_id:
                 raise TenantIsolationViolationError(f"无权使用非本租户凭证 {credential_id!r}")
+
+        published_script: DistilledScriptVersion | None = None
+        if script_id:
+            published_script = self.script_store.get_published_version_verified(user.tenant_id, script_id)
+            if published_script is None:
+                self.script_store.list_script_versions(user.tenant_id, script_id)
+                raise ScriptVersionConflictError(
+                    f"剧本 {script_id!r} 尚无 PUBLISHED 生效版本，无法启动 0-Token 回放"
+                )
 
         self.browser_pool.allowlist_guard.get_profile(profile_id)
         if start_url:
@@ -985,6 +1232,14 @@ class BackendTaskManager:
             )
 
         forbidden = self._forbidden_secrets_for(credential_id)
+        start_payload: dict[str, Any] = {
+            "profile_id": profile_id,
+            "tier": eff_tier,
+            "credential_id": credential_id,
+        }
+        if published_script is not None:
+            start_payload["script_id"] = published_script.script_id
+            start_payload["script_version"] = published_script.version
         # 事实源口径 audit.db > backend.db：先写入 TASK_STARTED，再创建任务投影
         self._append_audit_strict(
             tenant_id=user.tenant_id,
@@ -994,11 +1249,7 @@ class BackendTaskManager:
             actor_id=user.user_id,
             event_kind=AuditEventKind.TASK_STARTED,
             target_url=start_url,
-            payload={
-                "profile_id": profile_id,
-                "tier": eff_tier,
-                "credential_id": credential_id,
-            },
+            payload=start_payload,
             forbidden_secrets=forbidden,
             created_at=now_dt,
         )
@@ -1028,6 +1279,16 @@ class BackendTaskManager:
         with self._lock:
             self._sessions_by_task[task_id] = session
             self._authorizations_by_task[task_id] = authorization
+            if published_script is not None:
+                self._origin_script_by_task[task_id] = (published_script.script_id, published_script.version)
+        should_navigate = bool(start_url)
+        if published_script is not None:
+            if published_script.profile_id != profile_id:
+                should_navigate = False
+            elif credential_id:
+                cred_sum = self.vault.get_credential_summary(credential_id)
+                if cred_sum.allowlist_profile_id != published_script.profile_id:
+                    should_navigate = False
         try:
             self.state_store.update_task(
                 task_id,
@@ -1035,7 +1296,7 @@ class BackendTaskManager:
                 active_session_id=session.session_id,
                 now=now_dt,
             )
-            if start_url:
+            if should_navigate:
                 await session.goto(start_url)
         except asyncio.CancelledError:
             await self._release_task_session(task_id, cleanup_state=True)
@@ -1120,23 +1381,48 @@ class BackendTaskManager:
 
         async def _runner() -> TaskSummaryResponse:
             try:
-                run_state = await self.orchestrator.run_task(
-                    session,
-                    instruction=instruction,
-                    attachments=attachments,
-                    amount_columns=amount_columns,
-                    quantity_columns=quantity_columns,
-                    extra_expected_fields=extra_expected_fields,
-                    tier=eff_tier,
-                    credential_id=credential_id,
-                    authorization=authorization,
-                    actor_role=user.role,
-                    actor_id=user.user_id,
-                    task_id=task_id,
-                    now=now_dt,
-                    on_event=on_event,
-                    on_audit=on_audit,
-                )
+                if published_script is not None:
+                    replay_state = await self.replay_runner.start_replay(
+                        session,
+                        published_script,
+                        task_id=task_id,
+                        tenant_id=user.tenant_id,
+                        profile_id=profile_id,
+                        start_url=start_url,
+                        instruction=instruction,
+                        credential_id=credential_id,
+                        tier=eff_tier,
+                        attachment_paths=attachments,
+                        script_params=dict(script_params or {}),
+                        extra_expected_fields=extra_expected_fields,
+                        actor_role=user.role,
+                        actor_id=user.user_id,
+                        authorization=authorization,
+                        now=now_dt,
+                        on_event=on_event,
+                        on_audit=on_audit,
+                    )
+                    with self._lock:
+                        self._replay_states_by_task[task_id] = replay_state
+                    run_state = replay_state.run_state
+                else:
+                    run_state = await self.orchestrator.run_task(
+                        session,
+                        instruction=instruction,
+                        attachments=attachments,
+                        amount_columns=amount_columns,
+                        quantity_columns=quantity_columns,
+                        extra_expected_fields=extra_expected_fields,
+                        tier=eff_tier,
+                        credential_id=credential_id,
+                        authorization=authorization,
+                        actor_role=user.role,
+                        actor_id=user.user_id,
+                        task_id=task_id,
+                        now=now_dt,
+                        on_event=on_event,
+                        on_audit=on_audit,
+                    )
                 return await self._finalize_orchestrator_state(
                     tenant_id=user.tenant_id,
                     user_id=user.user_id,
@@ -1239,17 +1525,35 @@ class BackendTaskManager:
             )
             self.state_store.update_task(task_id, status="RUNNING", now=now)
             try:
-                next_state = await self.orchestrator.resume_after_clarification(
-                    session,
-                    run_state,
-                    answers,
-                    actor_role=user.role,
-                    actor_id=user.user_id,
-                    authorization=auth,
-                    now=now,
-                    on_event=on_event,
-                    on_audit=on_audit,
-                )
+                with self._lock:
+                    replay_state = self._replay_states_by_task.get(task_id)
+                if replay_state is not None:
+                    next_replay = await self.replay_runner.resume_after_clarification(
+                        session,
+                        replay_state,
+                        answers,
+                        actor_role=user.role,
+                        actor_id=user.user_id,
+                        authorization=auth,
+                        now=now,
+                        on_event=on_event,
+                        on_audit=on_audit,
+                    )
+                    with self._lock:
+                        self._replay_states_by_task[task_id] = next_replay
+                    next_state = next_replay.run_state
+                else:
+                    next_state = await self.orchestrator.resume_after_clarification(
+                        session,
+                        run_state,
+                        answers,
+                        actor_role=user.role,
+                        actor_id=user.user_id,
+                        authorization=auth,
+                        now=now,
+                        on_event=on_event,
+                        on_audit=on_audit,
+                    )
                 return await self._finalize_orchestrator_state(
                     tenant_id=user.tenant_id,
                     user_id=user.user_id,
@@ -1330,16 +1634,33 @@ class BackendTaskManager:
             )
             forbidden = self._forbidden_secrets_for(task.credential_id)
             try:
-                next_state = await self.orchestrator.resume_after_takeover(
-                    session,
-                    run_state,
-                    actor_role=user.role,
-                    actor_id=user.user_id,
-                    authorization=auth,
-                    now=now,
-                    on_event=on_event,
-                    on_audit=on_audit,
-                )
+                with self._lock:
+                    replay_state = self._replay_states_by_task.get(task_id)
+                if replay_state is not None:
+                    next_replay = await self.replay_runner.resume_after_takeover(
+                        session,
+                        replay_state,
+                        actor_role=user.role,
+                        actor_id=user.user_id,
+                        authorization=auth,
+                        now=now,
+                        on_event=on_event,
+                        on_audit=on_audit,
+                    )
+                    with self._lock:
+                        self._replay_states_by_task[task_id] = next_replay
+                    next_state = next_replay.run_state
+                else:
+                    next_state = await self.orchestrator.resume_after_takeover(
+                        session,
+                        run_state,
+                        actor_role=user.role,
+                        actor_id=user.user_id,
+                        authorization=auth,
+                        now=now,
+                        on_event=on_event,
+                        on_audit=on_audit,
+                    )
                 return await self._finalize_orchestrator_state(
                     tenant_id=user.tenant_id,
                     user_id=user.user_id,
@@ -1843,17 +2164,35 @@ class BackendTaskManager:
                     credential_id=task.credential_id,
                 )
                 try:
-                    next_state = await self.orchestrator.resume_after_l3_decision(
-                        session,
-                        run_state,
-                        sig,
-                        actor_role=task.initiator_role,
-                        actor_id=task.initiator_id,
-                        authorization=auth,
-                        now=now_dt,
-                        on_event=on_event,
-                        on_audit=on_audit,
-                    )
+                    with self._lock:
+                        replay_state = self._replay_states_by_task.get(task.task_id)
+                    if replay_state is not None:
+                        next_replay = await self.replay_runner.resume_after_l3_decision(
+                            session,
+                            replay_state,
+                            signature=sig,
+                            actor_role=task.initiator_role,
+                            actor_id=task.initiator_id,
+                            authorization=auth,
+                            now=now_dt,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                        )
+                        with self._lock:
+                            self._replay_states_by_task[task.task_id] = next_replay
+                        next_state = next_replay.run_state
+                    else:
+                        next_state = await self.orchestrator.resume_after_l3_decision(
+                            session,
+                            run_state,
+                            sig,
+                            actor_role=task.initiator_role,
+                            actor_id=task.initiator_id,
+                            authorization=auth,
+                            now=now_dt,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                        )
                     task_summary = await self._finalize_orchestrator_state(
                         tenant_id=user.tenant_id,
                         user_id=task.initiator_id,
@@ -1978,17 +2317,35 @@ class BackendTaskManager:
                 credential_id=task.credential_id,
             )
             try:
-                next_state = await self.orchestrator.resume_after_l3_decision(
-                    session,
-                    run_state,
-                    sig,
-                    actor_role=task.initiator_role,
-                    actor_id=task.initiator_id,
-                    authorization=auth,
-                    now=now_dt,
-                    on_event=on_event,
-                    on_audit=on_audit,
-                )
+                with self._lock:
+                    replay_state = self._replay_states_by_task.get(task.task_id)
+                if replay_state is not None:
+                    next_replay = await self.replay_runner.resume_after_l3_decision(
+                        session,
+                        replay_state,
+                        signature=sig,
+                        actor_role=task.initiator_role,
+                        actor_id=task.initiator_id,
+                        authorization=auth,
+                        now=now_dt,
+                        on_event=on_event,
+                        on_audit=on_audit,
+                    )
+                    with self._lock:
+                        self._replay_states_by_task[task.task_id] = next_replay
+                    next_state = next_replay.run_state
+                else:
+                    next_state = await self.orchestrator.resume_after_l3_decision(
+                        session,
+                        run_state,
+                        sig,
+                        actor_role=task.initiator_role,
+                        actor_id=task.initiator_id,
+                        authorization=auth,
+                        now=now_dt,
+                        on_event=on_event,
+                        on_audit=on_audit,
+                    )
             except InvalidApprovalSignatureError as exc:
                 drift = "CHALLENGE_EXPIRED" if "expired" in str(exc).lower() else "DOM_DRIFT"
                 raise await self._relocalize_and_reissue_l3(
@@ -2039,6 +2396,24 @@ class BackendTaskManager:
                     error_code="EXECUTION_FAILED",
                     detail=str(exc),
                 ) from None
+
+            if next_state.status == "TERMINATED_SECURITY":
+                with suppress(ValueError):
+                    updated_apr = self.state_store.mark_approval_resolved(
+                        approval_id,
+                        status="EXPIRED_OR_STALE",
+                        expected_statuses=None,
+                        now=now_dt,
+                    )
+                task_summary = await self._finalize_orchestrator_state(
+                    tenant_id=user.tenant_id,
+                    user_id=task.initiator_id,
+                    user_role=task.initiator_role,
+                    state=next_state,
+                    session=session,
+                    now=now_dt,
+                )
+                return ApprovalDecisionResponse(approval=to_approval_summary(updated_apr), task=task_summary)
 
             stage_label = "SECOND" if is_second else "SINGLE"
             self._append_audit_strict(
@@ -2199,3 +2574,234 @@ class BackendTaskManager:
                 continue
 
         return reaped_ids
+
+    def distill_script_from_task(
+        self,
+        *,
+        user: AuthenticatedUser,
+        task_id: str,
+        script_id: str,
+        name: str = "",
+        allow_business_vault_fields: bool = False,
+        now: datetime | None = None,
+    ) -> ScriptVersionResponse:
+        """从已完成的非回放任务轨迹确定性蒸馏 DRAFT 剧本（audit-first）。"""
+        now_dt = _ensure_utc(now)
+        task_row = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        if task_row.status != "COMPLETED":
+            raise DistillationError(
+                f"仅允许蒸馏 COMPLETED 终态任务，当前状态为 {task_row.status!r}",
+                error_code="TASK_NOT_COMPLETED",
+            )
+        source_trace = self.script_store.get_task_source_trace(task_id, tenant_id=user.tenant_id)
+        if source_trace is None:
+            raise DistillationError(
+                f"任务 {task_id!r} 缺少持久化的运行轨迹记录，无法蒸馏",
+                error_code="SOURCE_TRACE_NOT_FOUND",
+            )
+        try:
+            existing_vers = self.script_store.list_script_versions(user.tenant_id, script_id)
+            next_ver = max(v.version for v in existing_vers) + 1
+        except KeyError:
+            next_ver = 1
+
+        draft = self.distiller.distill_from_source_trace(
+            source_trace,
+            script_id=script_id,
+            name=name,
+            allow_business_vault_fields=allow_business_vault_fields,
+            forbidden_secrets=self._forbidden_secrets_for(source_trace.credential_id),
+            now=now_dt,
+        )
+        self._append_audit_strict(
+            tenant_id=user.tenant_id,
+            task_id=f"script-gov:{script_id}",
+            step_index=next_ver,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=AuditEventKind.ACTION_PLANNED,
+            payload={
+                "script_event": "SCRIPT_DISTILLED",
+                "script_id": draft.script_id,
+                "script_version": next_ver,
+                "source_task_id": task_id,
+                "profile_id": draft.profile_id,
+                "content_sha256": draft.content_sha256,
+                "step_count": len(draft.steps),
+            },
+            created_at=now_dt,
+        )
+        saved = self.script_store.save_draft(draft)
+        with suppress(Exception):
+            self.script_store.prune_expired_source_traces(self.settings.task_source_trace_ttl_days, now=now_dt)
+        return self._to_script_version_response(saved)
+
+    def approve_script_version(
+        self,
+        *,
+        user: AuthenticatedUser,
+        script_id: str,
+        version: int,
+        comment: str = "",
+        now: datetime | None = None,
+    ) -> ScriptVersionResponse:
+        """审批准许发布剧本版本：先校验 SHA-256 与写 audit.db，再原子切换 PUBLISHED。"""
+        now_dt = _ensure_utc(now)
+        loaded = self.script_store.load_version_verified(user.tenant_id, script_id, version)
+        if loaded.status not in ("DRAFT", "PROPOSAL_PENDING", "SUPERSEDED", "ROLLED_BACK"):
+            raise ScriptVersionConflictError(
+                f"剧本 {script_id!r} v{version} 当前状态为 {loaded.status!r}，不允许审批发布"
+            )
+        prev_meta = self.script_store.get_active_published_meta(user.tenant_id, script_id)
+        prev_ver = prev_meta[0] if prev_meta is not None else None
+        pending_vers = [
+            v for v in self.script_store.list_pending_proposal_versions(user.tenant_id, script_id) if v != version
+        ]
+        self._append_audit_strict(
+            tenant_id=user.tenant_id,
+            task_id=f"script-gov:{script_id}",
+            step_index=version,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=AuditEventKind.ACTION_EXECUTED,
+            payload={
+                "script_event": "SCRIPT_PUBLISHED",
+                "script_id": script_id,
+                "script_version": version,
+                "previous_published_version": prev_ver,
+                "swept_proposal_versions": pending_vers,
+                "comment": comment,
+                "content_sha256": loaded.content_sha256,
+            },
+            created_at=now_dt,
+        )
+        for swept_v in pending_vers:
+            self._append_audit_strict(
+                tenant_id=user.tenant_id,
+                task_id=f"script-gov:{script_id}",
+                step_index=swept_v,
+                actor_role="SYSTEM",
+                actor_id="script-store",
+                event_kind=AuditEventKind.ACTION_EXECUTED,
+                payload={
+                    "script_event": "SCRIPT_PROPOSAL_REJECTED",
+                    "script_id": script_id,
+                    "script_version": swept_v,
+                    "reason": "SUPERSEDED_BY_PUBLISHED",
+                    "superseded_by_version": version,
+                },
+                created_at=now_dt,
+            )
+        published_obj, _, _ = self.script_store.apply_publish_transition(
+            user.tenant_id,
+            script_id,
+            version,
+            now=now_dt,
+        )
+        return self._to_script_version_response(published_obj)
+
+    def reject_script_version(
+        self,
+        *,
+        user: AuthenticatedUser,
+        script_id: str,
+        version: int,
+        comment: str = "",
+        now: datetime | None = None,
+    ) -> ScriptVersionResponse:
+        """驳回自愈修订提案：先写 audit.db，再落盘 REJECTED。"""
+        now_dt = _ensure_utc(now)
+        loaded = self.script_store.load_version_verified(user.tenant_id, script_id, version)
+        if loaded.status != "PROPOSAL_PENDING":
+            raise ScriptVersionConflictError(
+                f"仅允许驳回 PROPOSAL_PENDING 提案，当前状态为 {loaded.status!r}"
+            )
+        self._append_audit_strict(
+            tenant_id=user.tenant_id,
+            task_id=f"script-gov:{script_id}",
+            step_index=version,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=AuditEventKind.ACTION_EXECUTED,
+            payload={
+                "script_event": "SCRIPT_PROPOSAL_REJECTED",
+                "script_id": script_id,
+                "script_version": version,
+                "reason": "ADMIN_REJECTED",
+                "comment": comment,
+                "content_sha256": loaded.content_sha256,
+            },
+            created_at=now_dt,
+        )
+        rejected = self.script_store.apply_reject_transition(
+            user.tenant_id,
+            script_id,
+            version,
+            now=now_dt,
+        )
+        return self._to_script_version_response(rejected)
+
+    def rollback_script_version(
+        self,
+        *,
+        user: AuthenticatedUser,
+        script_id: str,
+        to_version: int,
+        reason: str = "",
+        now: datetime | None = None,
+    ) -> ScriptVersionResponse:
+        """回滚激活目标历史版本：先校验 SHA-256 与写 audit.db，再原子切换状态。"""
+        now_dt = _ensure_utc(now)
+        target = self.script_store.load_version_verified(user.tenant_id, script_id, to_version)
+        if target.status == "PUBLISHED":
+            raise ScriptVersionConflictError(f"版本 v{to_version} 当前已是 PUBLISHED，无需回滚")
+        if target.status not in ("SUPERSEDED", "ROLLED_BACK", "DRAFT"):
+            raise ScriptVersionConflictError(f"状态为 {target.status!r} 的版本不可作为回滚目标")
+
+        prev_meta = self.script_store.get_active_published_meta(user.tenant_id, script_id)
+        prev_ver = prev_meta[0] if prev_meta is not None else None
+        pending_vers = [
+            v for v in self.script_store.list_pending_proposal_versions(user.tenant_id, script_id) if v != to_version
+        ]
+        self._append_audit_strict(
+            tenant_id=user.tenant_id,
+            task_id=f"script-gov:{script_id}",
+            step_index=to_version,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=AuditEventKind.ACTION_EXECUTED,
+            payload={
+                "script_event": "SCRIPT_ROLLED_BACK",
+                "script_id": script_id,
+                "from_version": prev_ver,
+                "to_version": to_version,
+                "swept_proposal_versions": pending_vers,
+                "reason": reason,
+                "content_sha256": target.content_sha256,
+            },
+            created_at=now_dt,
+        )
+        for swept_v in pending_vers:
+            self._append_audit_strict(
+                tenant_id=user.tenant_id,
+                task_id=f"script-gov:{script_id}",
+                step_index=swept_v,
+                actor_role="SYSTEM",
+                actor_id="script-store",
+                event_kind=AuditEventKind.ACTION_EXECUTED,
+                payload={
+                    "script_event": "SCRIPT_PROPOSAL_REJECTED",
+                    "script_id": script_id,
+                    "script_version": swept_v,
+                    "reason": "SUPERSEDED_BY_PUBLISHED",
+                    "superseded_by_version": to_version,
+                },
+                created_at=now_dt,
+            )
+        activated_obj, _, _ = self.script_store.apply_rollback_transition(
+            user.tenant_id,
+            script_id,
+            to_version,
+            now=now_dt,
+        )
+        return self._to_script_version_response(activated_obj)

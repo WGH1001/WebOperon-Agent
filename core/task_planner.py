@@ -42,6 +42,8 @@ from core.planner_models import (
     StepTraceRecord,
     TaskPlanSchema,
 )
+from core.privacy_sanitizer import sanitize_text
+from core.safety_gate import SafetyGateBlockedError
 from core.settings import TierMode
 from core.som_vision import SoMVisionRenderer
 from core.tier_controller import TierBudgetSpec, TierCircuitBreaker, TierPolicyStore
@@ -279,6 +281,58 @@ class AgentOrchestrator:
             reason=decision.reason or decision.thought,
         )
 
+    @staticmethod
+    def _resolve_trace_metadata(
+        state: AgentRunState,
+        snapshot: AXSnapshot,
+        decision: NextActionDecisionSchema,
+        browser_action: BrowserAction,
+        forbidden_secrets: Sequence[str],
+    ) -> dict[str, Any]:
+        node = snapshot.get_node(browser_action.target_id) if browser_action.target_id is not None else None
+        target_role = node.role if node is not None else ""
+        target_name = (node.name or node.placeholder or "") if node is not None else ""
+        target_testid = (node.testid or "") if node is not None else ""
+
+        matched_field_key = (decision.target_field_key or "").strip()
+        if not matched_field_key and browser_action.action in ("fill", "select_option") and node is not None:
+            for exp in state.expected_fields:
+                if (exp.label and target_name == exp.label) or (exp.field_key and target_testid == exp.field_key):
+                    matched_field_key = exp.field_key
+                    break
+
+        val_tpl = ""
+        if browser_action.action == "fill":
+            if BlindCredentialInjector.parse_placeholder(browser_action.value) is not None:
+                val_tpl = browser_action.value
+            else:
+                val_tpl, _ = sanitize_text(browser_action.value, forbidden_secrets=forbidden_secrets)
+
+        opt_tpl = ""
+        if browser_action.action == "select_option":
+            opt_tpl, _ = sanitize_text(browser_action.option_label, forbidden_secrets=forbidden_secrets)
+
+        file_tpl = ""
+        if browser_action.action == "upload_file" and browser_action.file_path:
+            res_p = str(Path(browser_action.file_path).resolve())
+            for idx, orig_p in enumerate(state.attachment_paths):
+                if str(Path(orig_p).resolve()) == res_p:
+                    file_tpl = f"{{{{attachment.{idx}}}}}"
+                    break
+
+        return {
+            "target_role": target_role,
+            "target_name": target_name,
+            "target_testid": target_testid,
+            "action_value_template": val_tpl,
+            "option_label_template": opt_tpl,
+            "file_path_template": file_tpl,
+            "matched_field_key": matched_field_key,
+            "scroll_dx": browser_action.scroll_dx,
+            "scroll_dy": browser_action.scroll_dy,
+            "wait_timeout_ms": browser_action.wait_timeout_ms,
+        }
+
     def _anchor_expected_fields(
         self,
         plan: TaskPlanSchema | None,
@@ -375,11 +429,12 @@ class AgentOrchestrator:
             '{"decision": "ACT|COMPLETE|ASK_HUMAN|ABSTAIN", "thought": "...", '
             '"action": "click|fill|select_option|upload_file|scroll|wait_network_idle|switch_tab|extract_table|pause_for_human|null", '
             '"target_id": <整数或null>, "value": "...", "option_label": "...", "file_path": "...", '
-            '"scroll_dx": 0, "scroll_dy": 400, "tab_index": null, "reason": "..."}\n'
+            '"scroll_dx": 0, "scroll_dy": 400, "tab_index": null, "target_field_key": "", "reason": "..."}\n'
             "规则：1) target_id 必须选自当前可见且 disabled=false 的节点编号；"
-            "2) 凭证填充只能填占位符，严禁输出口令明文；"
-            "3) 上传附件必须使用本次授权附件路径；"
-            "4) 严禁附加任何未定义字段。"
+            "2) fill/select_option 若对应 expected_fields 中字段，请填写匹配的 target_field_key，不确定则留空串；"
+            "3) 凭证填充只能填占位符，严禁输出口令明文；"
+            "4) 上传附件必须使用本次授权附件路径；"
+            "5) 严禁附加任何未定义字段。"
         )
         context_obj = {
             "task_id": state.task_id,
@@ -533,6 +588,7 @@ class AgentOrchestrator:
                 "dom_hash_after": rec.dom_hash_after,
                 "used_vision": rec.used_vision,
                 "cost_rmb": str(rec.cost_rmb),
+                "execution_mode": rec.execution_mode,
                 "note": rec.note,
             }
             await _emit_audit(on_audit, "step_trace", **trace_payload)
@@ -809,6 +865,13 @@ class AgentOrchestrator:
                 authorization=authorization,
                 now=now,
             )
+            trace_meta = self._resolve_trace_metadata(
+                state,
+                snap,
+                dec,
+                browser_action,
+                forbidden_secrets,
+            )
 
             # 1) 不可自愈安全违规：严禁回灌 LLM 重试绕行，立即硬终止
             if exec_res.status in ("BLOCKED_ALLOWLIST", "HIGH_RISK_VIOLATION"):
@@ -830,6 +893,7 @@ class AgentOrchestrator:
                     completion_tokens=c_tok,
                     cost_rmb=cost,
                     note=exec_res.error_message,
+                    **trace_meta,
                 )
                 state = replace(state, trace=(*state.trace, sec_rec))
                 await _emit_step_trace(sec_rec)
@@ -870,6 +934,7 @@ class AgentOrchestrator:
                     completion_tokens=c_tok,
                     cost_rmb=cost,
                     note=exec_res.error_message,
+                    **trace_meta,
                 )
                 state = replace(state, trace=(*state.trace, tk_rec))
                 await _emit_step_trace(tk_rec)
@@ -950,6 +1015,7 @@ class AgentOrchestrator:
                         cost_rmb=cost,
                         heal_feedback=hf,
                         note=mismatch_details,
+                        **trace_meta,
                     )
                     state = replace(
                         state,
@@ -985,6 +1051,7 @@ class AgentOrchestrator:
                     completion_tokens=c_tok,
                     cost_rmb=cost,
                     note=l3_res.error_message,
+                    **trace_meta,
                 )
                 state = replace(state, trace=(*state.trace, l3_rec))
                 await _emit_step_trace(l3_rec)
@@ -1045,6 +1112,7 @@ class AgentOrchestrator:
                     cost_rmb=cost,
                     heal_feedback=hf,
                     note=exec_res.error_message,
+                    **trace_meta,
                 )
                 state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, fail_rec))
                 await _emit_step_trace(fail_rec)
@@ -1089,6 +1157,7 @@ class AgentOrchestrator:
                     cost_rmb=cost,
                     heal_feedback=hf,
                     note=" | ".join(exec_res.page_alerts),
+                    **trace_meta,
                 )
                 state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, alert_rec))
                 await _emit_step_trace(alert_rec)
@@ -1124,6 +1193,7 @@ class AgentOrchestrator:
                 completion_tokens=c_tok,
                 cost_rmb=cost,
                 note=dec.thought,
+                **trace_meta,
             )
             state = replace(state, trace=(*state.trace, ok_rec))
             await _emit_step_trace(ok_rec)
@@ -1568,6 +1638,11 @@ class AgentOrchestrator:
                 on_audit=on_audit,
             )
 
+        prev_l3 = (
+            state.trace[-1]
+            if state.trace and state.trace[-1].execution_status == "PENDING_HUMAN_APPROVAL"
+            else None
+        )
         approved_trace = StepTraceRecord(
             step_index=breaker.steps_used + 1,
             phase=res.phase_after,
@@ -1586,6 +1661,9 @@ class AgentOrchestrator:
             completion_tokens=0,
             cost_rmb=Decimal("0.0000"),
             note=f"approver={signature.approver_id} receipt={res.receipt_summary.get('receipt_no', '')}",
+            target_role=prev_l3.target_role if prev_l3 and prev_l3.target_role else "button",
+            target_name=(prev_l3.target_name if prev_l3 else "") or packet.gate_decision.target_label,
+            target_testid=prev_l3.target_testid if prev_l3 else "",
         )
         next_state = replace(
             state,
@@ -1615,6 +1693,7 @@ class AgentOrchestrator:
             "dom_hash_after": approved_trace.dom_hash_after,
             "used_vision": False,
             "cost_rmb": str(approved_trace.cost_rmb),
+            "execution_mode": approved_trace.execution_mode,
             "note": approved_trace.note,
         }
         await _emit_audit(on_audit, "step_trace", **approved_payload)
@@ -1627,3 +1706,33 @@ class AgentOrchestrator:
             total_cost_rmb=str(out_state.total_cost_rmb),
         )
         return out_state
+
+    async def continue_from_state(
+        self,
+        session: BrowserSession,
+        state: AgentRunState,
+        *,
+        actor_role: str,
+        actor_id: str,
+        authorization: AuthorizationSpec | None,
+        now: datetime | None,
+        initial_heal: HealFeedback | None = None,
+        on_event: TaskEventCallback | None = None,
+        on_audit: TaskAuditCallback | None = None,
+    ) -> AgentRunState:
+        """从既有运行状态原地接力进入自愈执行循环（供 W10 混合回放失配回落复用，强制授权守卫）。"""
+        if state.credential_id and authorization is None:
+            raise SafetyGateBlockedError(
+                "Binding credential_id requires non-null AuthorizationSpec in continue_from_state"
+            )
+        return await self._run_execution_loop(
+            session,
+            state,
+            actor_role=actor_role,
+            actor_id=actor_id,
+            authorization=authorization,
+            now=now,
+            initial_heal=initial_heal,
+            on_event=on_event,
+            on_audit=on_audit,
+        )

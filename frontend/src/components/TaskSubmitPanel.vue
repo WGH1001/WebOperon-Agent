@@ -12,6 +12,8 @@ const cockpit = useCockpitStore();
 const instruction = ref('');
 const selectedCredentialId = ref('');
 const selectedProfileId = ref('builtin_range');
+const selectedScriptId = ref('');
+const scriptParamsText = ref('{}');
 const startUrl = ref('');
 const tier = ref<TierMode>('balanced');
 const selectedFiles = ref<File[]>([]);
@@ -73,6 +75,33 @@ const matchedProfile = computed(() =>
   cockpit.allowlistProfiles.find((p) => p.profile_id === selectedProfileId.value),
 );
 
+const publishedScripts = computed(() =>
+  (cockpit.scripts || []).filter(
+    (s) =>
+      s.published_version !== null &&
+      (!selectedProfileId.value || s.profile_id === selectedProfileId.value),
+  ),
+);
+
+const selectedScriptMeta = computed(() =>
+  publishedScripts.value.find((s) => s.script_id === selectedScriptId.value) ?? null,
+);
+
+watch(selectedScriptId, (sid) => {
+  const matched = publishedScripts.value.find((s) => s.script_id === sid);
+  if (matched) {
+    selectedProfileId.value = matched.profile_id;
+  }
+});
+
+watch(selectedProfileId, (profId) => {
+  if (!selectedScriptId.value) return;
+  const current = (cockpit.scripts || []).find((s) => s.script_id === selectedScriptId.value);
+  if (!current || (profId && current.profile_id !== profId)) {
+    selectedScriptId.value = '';
+  }
+});
+
 const canSubmitForm = computed(() => {
   if (!auth.canCreateTask || submitting.value) return false;
   if (!instruction.value.trim() || !selectedProfileId.value.trim()) return false;
@@ -110,6 +139,25 @@ function onFileChange(evt: Event): void {
 async function handleCreateTask(): Promise<void> {
   if (!canSubmitForm.value) return;
   formError.value = '';
+  let parsedScriptParams: Record<string, string> = {};
+  if (selectedScriptId.value) {
+    const rawParams = scriptParamsText.value.trim() || '{}';
+    try {
+      const obj = JSON.parse(rawParams) as unknown;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        formError.value = '剧本参数必须为合法 JSON 对象（键值对）';
+        return;
+      }
+      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+        if (k.trim()) {
+          parsedScriptParams[k.trim()] = v === null || v === undefined ? '' : String(v);
+        }
+      }
+    } catch {
+      formError.value = '剧本参数 JSON 解析失败，请检查引号与括号格式';
+      return;
+    }
+  }
   submitting.value = true;
   try {
     await cockpit.createTaskAndFocus({
@@ -119,6 +167,12 @@ async function handleCreateTask(): Promise<void> {
       credential_id: selectedCredentialId.value,
       tier: tier.value,
       files: selectedFiles.value,
+      ...(selectedScriptId.value
+        ? {
+            script_id: selectedScriptId.value,
+            script_params: parsedScriptParams,
+          }
+        : {}),
     });
     selectedFiles.value = [];
     attachmentConfirmed.value = true;
@@ -221,6 +275,46 @@ const isCancellable = computed(() => {
         </select>
         <div v-if="matchedProfile" class="profile-meta mono">
           轨道: {{ matchedProfile.track }} | 授权: {{ matchedProfile.authorization_id }}
+        </div>
+      </div>
+
+      <div>
+        <label class="field-label" for="script-select">已发布确定性剧本（可选，0-Token 混合回放）</label>
+        <select
+          id="script-select"
+          v-model="selectedScriptId"
+          class="select-control"
+          data-testid="script-select"
+        >
+          <option value="">（自由规划执行 · LLM-First）</option>
+          <option
+            v-for="sc in publishedScripts"
+            :key="sc.script_id"
+            :value="sc.script_id"
+          >
+            {{ sc.name || sc.script_id }} (v{{ sc.published_version }} · {{ sc.profile_id }})
+          </option>
+        </select>
+      </div>
+
+      <div v-if="selectedScriptId">
+        <label class="field-label" for="script-params-input">
+          剧本运行参数 JSON（script_params）
+        </label>
+        <textarea
+          id="script-params-input"
+          v-model="scriptParamsText"
+          rows="2"
+          class="textarea-control mono"
+          placeholder='{"applicant_name": "张三"}'
+          data-testid="script-params-input"
+        />
+        <div
+          v-if="selectedScriptMeta && selectedScriptMeta.required_params.length > 0"
+          class="profile-meta mono"
+          data-testid="script-required-params-hint"
+        >
+          声明参数：{{ selectedScriptMeta.required_params.map((p) => p.field_key).join(', ') }}
         </div>
       </div>
 
