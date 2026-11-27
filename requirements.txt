@@ -13,3 +13,4 @@ SQLAlchemy==2.1.9
 Pillow==13.0.0
 pypdf==7.1.1
 websockets==17.4
+psycopg[binary]==3.3.9

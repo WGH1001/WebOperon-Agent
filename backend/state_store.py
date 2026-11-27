@@ -10,7 +10,7 @@ from pathlib import Path
 import threading
 from typing import Any, Mapping, Sequence
 
-from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, create_engine, event, select
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -25,6 +25,13 @@ from core.audit_models import (
     TaskAuditBundle,
 )
 from core.credential_vault import AuthorizationSpec, VaultAuditEntry
+from core.db_engine import (
+    PgNumericDecimalStr,
+    PgTimestamptzIsoStr,
+    create_db_engine,
+    ensure_schema_exists,
+)
+from core.settings import AppSettings
 
 
 class AuditTenantMissingError(ValueError):
@@ -44,9 +51,10 @@ class _StateBase(DeclarativeBase):
 
 
 class BackendTaskModel(_StateBase):
-    """任务运行态投影表（以 audit.db 为唯一权威账本的可重建投影，预留 PG16 口径）。"""
+    """任务运行态投影表（以 audit.db 为唯一权威账本的可重建投影，支持 PG16 与 SQLite）。"""
 
     __tablename__ = "backend_tasks"
+    __table_args__ = {"schema": "backend"}
 
     task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
@@ -60,7 +68,7 @@ class BackendTaskModel(_StateBase):
     circuit_break_reason: Mapped[str] = mapped_column(String(32), nullable=False, default="NONE")
     steps_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     vision_calls_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    total_cost_rmb: Mapped[str] = mapped_column(String(32), nullable=False, default="0.0000")
+    total_cost_rmb: Mapped[str] = mapped_column(PgNumericDecimalStr(scale=4), nullable=False, default="0.0000")
     amount_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     quantity_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     attachment_paths_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
@@ -69,17 +77,18 @@ class BackendTaskModel(_StateBase):
     receipt_summary_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     pending_approval_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     active_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    suspended_since_iso: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    suspended_since_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
     error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     security_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
-    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 class BackendApprovalModel(_StateBase):
     """L3 高危拦截审批单投影表（支持单审与租户双人复核会签 + 语义指纹重定位）。"""
 
     __tablename__ = "backend_approvals"
+    __table_args__ = {"schema": "backend"}
 
     approval_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     task_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
@@ -93,11 +102,11 @@ class BackendApprovalModel(_StateBase):
     first_approver_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     first_approver_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
     first_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    first_signed_at_iso: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    first_signed_at_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
     second_approver_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     second_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
     second_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    second_signed_at_iso: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    second_signed_at_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
     target_label: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     page_url: Mapped[str] = mapped_column(Text, nullable=False, default="")
     target_semantic_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
@@ -106,40 +115,45 @@ class BackendApprovalModel(_StateBase):
     roi_image_base64: Mapped[str] = mapped_column(Text, nullable=False, default="")
     pending_action_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     reissued_from: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
-    expires_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
-    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    expires_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 class TenantVaultBindingModel(_StateBase):
     """凭证/电子授权与租户归属映射表（供 /api/v1/audit/vault 执行 default-deny 过滤）。"""
 
     __tablename__ = "tenant_vault_bindings"
-    __table_args__ = (UniqueConstraint("resource_type", "resource_id", name="uq_vault_res_binding"),)
+    __table_args__ = (
+        UniqueConstraint("resource_type", "resource_id", name="uq_vault_res_binding"),
+        {"schema": "backend"},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     resource_type: Mapped[str] = mapped_column(String(32), nullable=False)
     resource_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 class FrameTaskBindingModel(_StateBase):
     """审计帧 frame_id -> (task_id, tenant_id) 反查索引，服务 FRAME_RECLAIMED 唯一豁免归属核验。"""
 
     __tablename__ = "frame_task_bindings"
+    __table_args__ = {"schema": "backend"}
 
     frame_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     task_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     frame_rel_path: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 class BackendAuthorizationModel(_StateBase):
     """租户电子授权书投影表（避免越过 W03 接口直接读 vault 私有表，并绑定 tenant_id）。"""
 
     __tablename__ = "backend_authorizations"
+    __table_args__ = {"schema": "backend"}
 
     authorization_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
@@ -147,11 +161,11 @@ class BackendAuthorizationModel(_StateBase):
     grantee_role: Mapped[str] = mapped_column(String(32), nullable=False)
     allowlist_profile_id: Mapped[str] = mapped_column(String(64), nullable=False)
     allowed_actions_json: Mapped[str] = mapped_column(Text, nullable=False)
-    max_single_amount_yuan: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    valid_from_iso: Mapped[str] = mapped_column(String(64), nullable=False)
-    valid_until_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    max_single_amount_yuan: Mapped[str | None] = mapped_column(PgNumericDecimalStr(scale=2), nullable=True)
+    valid_from_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    valid_until_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -165,31 +179,29 @@ def _ensure_utc(dt: datetime | None) -> datetime:
 class BackendStateStore:
     """多租户任务、审批、Vault 归属与帧索引持久化存储。"""
 
-    def __init__(self, *, db_path: Path | str | None = None, engine: Engine | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        db_path: Path | str | None = None,
+        engine: Engine | None = None,
+        database_url: str | None = None,
+        settings: AppSettings | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._audit_gateway: Any | None = None
         if engine is not None:
             self._engine = engine
             self._owns_engine = False
         else:
-            path = Path(db_path or "data/backend/backend.db")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self._engine = create_engine(
-                f"sqlite:///{path.as_posix()}",
-                future=True,
-                connect_args={"check_same_thread": False},
+            self._engine = create_db_engine(
+                database_url=database_url,
+                sqlite_path=db_path or "data/backend/backend.db",
+                settings=settings,
+                enable_sqlite_wal=True,
             )
-
-            @event.listens_for(self._engine, "connect")
-            def _configure_pragmas(dbapi_conn: Any, _record: Any) -> None:
-                cur = dbapi_conn.cursor()
-                cur.execute("PRAGMA journal_mode=WAL;")
-                cur.execute("PRAGMA synchronous=NORMAL;")
-                cur.execute("PRAGMA busy_timeout=5000;")
-                cur.close()
-
             self._owns_engine = True
 
+        ensure_schema_exists(self._engine, "backend")
         _StateBase.metadata.create_all(self._engine)
         self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False, future=True)
 

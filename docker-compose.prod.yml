@@ -1,0 +1,115 @@
+services:
+  postgres:
+    image: postgres:16.8-alpine
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-weboperon}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-weboperon}
+    volumes:
+      - weboperon_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-weboperon} -d ${POSTGRES_DB:-weboperon}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+
+  redis:
+    image: redis:7.4.3-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    # W11 容器保留但未接入业务（预留后续队列/多副本任务卡）
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  browser-farm:
+    image: weboperon-browser-farm:1.0.0
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.browser-farm
+    restart: unless-stopped
+    mem_limit: 2g
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 3000), 2); s.close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 40s
+
+  app:
+    image: weboperon-app:1.0.0
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.app
+    restart: unless-stopped
+    mem_limit: 1g
+    command: ["uvicorn", "backend.app:create_backend_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+    environment:
+      MODEL_ENV: ${MODEL_ENV:-prod}
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      PRIVATE_API_KEY: ${PRIVATE_API_KEY:-}
+      STRICT_INNER_MODEL_ONLY: ${STRICT_INNER_MODEL_ONLY:-0}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-weboperon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-weboperon}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      REDIS_URL: ${REDIS_URL:-}
+      BROWSER_WS_ENDPOINT: ws://browser-farm:3000/
+      BROWSER_POOL_MAX_SESSIONS: ${BROWSER_POOL_MAX_SESSIONS:-2}
+      BROWSER_SESSION_IDLE_TTL_SEC: ${BROWSER_SESSION_IDLE_TTL_SEC:-300}
+      BROWSER_SESSION_MAX_AGE_SEC: ${BROWSER_SESSION_MAX_AGE_SEC:-1800}
+      BROWSER_REAP_INTERVAL_SEC: ${BROWSER_REAP_INTERVAL_SEC:-30}
+      VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:?VAULT_MASTER_KEY must be set}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set}
+      APPROVAL_HMAC_SECRET: ${APPROVAL_HMAC_SECRET:?APPROVAL_HMAC_SECRET must be set}
+      AUDIT_FRAME_RETENTION_DAYS: ${AUDIT_FRAME_RETENTION_DAYS:-30}
+      AUDIT_MAX_DISK_GB: ${AUDIT_MAX_DISK_GB:-10.00}
+      AUDIT_IMAGE_FORMAT: ${AUDIT_IMAGE_FORMAT:-webp}
+      AUDIT_IMAGE_QUALITY: ${AUDIT_IMAGE_QUALITY:-75}
+      MAX_UPLOAD_FILE_MB: ${MAX_UPLOAD_FILE_MB:-20}
+      TASK_SOURCE_TRACE_TTL_DAYS: ${TASK_SOURCE_TRACE_TTL_DAYS:-30}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://127.0.0.1,http://localhost}
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      browser-farm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 4s
+      retries: 10
+      start_period: 20s
+
+  nginx:
+    image: weboperon-nginx:1.0.0
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.nginx
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:80"
+    environment:
+      - NGINX_ENVSUBST_FILTER=NGINX_CLIENT_MAX_BODY_MB
+      - NGINX_CLIENT_MAX_BODY_MB=${NGINX_CLIENT_MAX_BODY_MB:-25}
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  weboperon_pgdata:

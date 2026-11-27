@@ -344,3 +344,17 @@
   - 新增 7 个版本治理与审计先行的脚本端点：`GET /api/v1/scripts`、`POST /api/v1/scripts/distill`、`GET /api/v1/scripts/{script_id}`、`GET /api/v1/scripts/{script_id}/versions/{version}`、`POST /api/v1/scripts/{script_id}/versions/{version}/approve`、`POST /api/v1/scripts/{script_id}/versions/{version}/reject`、`POST /api/v1/scripts/{script_id}/rollback`。
 - 前端契约（`frontend/src/`）：`DistilledScriptSummary`、`CreateTaskFormPayload`（`script_id?` / `script_params?`）、`TaskSubmitPanel.vue` 按所选 `profile_id` 过滤已发布剧本并可选填 `script_params`。
 
+## 33. `core/db_engine.py`、`AppSettings`、`Store` 双驱动与迁移入口（W11）
+
+- `core/settings.py`：`AppSettings` 新增 `database_url: str = ""`（`DATABASE_URL`）、`redis_url: str = ""`（`REDIS_URL`，W11 容器保留但未接入业务）、`db_pool_size: int = 5`（`DB_POOL_SIZE`）与 `db_max_overflow: int = 10`（`DB_MAX_OVERFLOW`）。
+- `core/db_engine.py`：
+  - 常量：`PG_SCHEMAS = ("backend", "audit", "vault", "scripts")`、`SQLITE_SCHEMA_TRANSLATE_MAP`；
+  - 函数：`is_postgres_url(url)`、`normalize_database_url(url)`（拒绝 `psycopg2`）、`mask_database_url(url)`、`is_postgres_engine(engine)`、`ensure_schema_exists(engine, schema_name)`、`qualified_table_name(engine, schema, table)`、`resolve_database_url(...)`、`create_db_engine(*, database_url=None, sqlite_path=None, settings=None, enable_sqlite_wal=True) -> Engine`；
+  - 方言类型：`PgNumericDecimalStr(scale=2|4)`（PG `NUMERIC(18,4)` / SQLite `String(32)`）、`PgTimestamptzIsoStr()`（PG `TIMESTAMPTZ` / SQLite `String(64)`）。
+- 双驱动持久化适配：
+  - `backend/auth_store.py`（`schema="backend"`）、`backend/state_store.py`（`schema="backend"`，复用 `auth_store.engine`）、`core/credential_vault.py`（`schema="vault"`，`LargeBinary`→`BYTEA`）：均支持可选 `database_url` / `settings` 并在空串时回退 SQLite；
+  - `core/audit_chain_store.py`（`schema="audit"`）：保留 `created_at: String(64)` 与 `payload_json: Text`，新增 `created_at_ts: DateTime(timezone=True)`；PG 分支采用 `pg_advisory_xact_lock` + 应用侧 `MAX(seq)+1` + `plpgsql` `append-only` 触发器；
+  - `core/script_store.py`：抽象 `ScriptStoreBackend`，拆分 `SQLiteScriptBackend`（保留 `_conn`/`_lock`）与 `PostgresScriptBackend`（`scripts` schema + `IDENTITY` + `ON CONFLICT` + 双部分唯一索引）。
+- `backend/app.py`：`CredentialVault(..., settings=cfg)` 双驱动装配；`GET /health` 执行 `SELECT 1` 探针并返回 `{"status": "ok", "database": "ok", "db_dialect": ...}`（异常返 `503`）。
+- `scripts/migrate_sqlite_to_pg.py`：`migrate_sqlite_to_pg(*, sqlite_dir, database_url, dry_run=False, vault_master_key=None, scripts_base_dir=None, truncate_existing=False) -> MigrationReport` 及 CLI 入口。
+

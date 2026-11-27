@@ -14,10 +14,16 @@ import secrets
 import threading
 from typing import Any
 
-from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, create_engine, delete, event, select
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, delete, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from backend.models import AuthenticatedUser, RoleKind, StreamChannelKind
+from core.db_engine import (
+    PgNumericDecimalStr,
+    PgTimestamptzIsoStr,
+    create_db_engine,
+    ensure_schema_exists,
+)
 from core.settings import AppSettings
 
 _CENT = Decimal("0.01")
@@ -37,18 +43,24 @@ class _AuthBase(DeclarativeBase):
 
 class TenantModel(_AuthBase):
     __tablename__ = "tenants"
+    __table_args__ = {"schema": "backend"}
 
     tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     dual_review_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    dual_review_amount_threshold_yuan: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
-    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    dual_review_amount_threshold_yuan: Mapped[str | None] = mapped_column(
+        PgNumericDecimalStr(scale=2), nullable=True
+    )
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 class UserModel(_AuthBase):
     __tablename__ = "users"
-    __table_args__ = (UniqueConstraint("tenant_id", "username", name="uq_tenant_username"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "username", name="uq_tenant_username"),
+        {"schema": "backend"},
+    )
 
     user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
@@ -57,21 +69,22 @@ class UserModel(_AuthBase):
     role: Mapped[str] = mapped_column(String(32), nullable=False)
     display_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 class StreamTicketModel(_AuthBase):
     __tablename__ = "stream_tickets"
+    __table_args__ = {"schema": "backend"}
 
     ticket_sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
     task_id: Mapped[str] = mapped_column(String(64), nullable=False)
     channel: Mapped[str] = mapped_column(String(16), nullable=False)
-    expires_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
-    first_used_at_iso: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    first_used_at_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
     use_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -170,28 +183,21 @@ class AuthStore:
         db_path: Path | str | None = None,
         jwt_secret: str | bytes | None = None,
         settings: AppSettings | None = None,
+        database_url: str | None = None,
     ) -> None:
         cfg = settings or AppSettings.from_env()
         self._jwt_key = decode_jwt_secret(jwt_secret, cfg.jwt_secret_key_env)
         self._jwt_expire_minutes = cfg.jwt_expire_minutes
         self._stream_ticket_ttl_sec = cfg.stream_ticket_ttl_sec
         self.db_path = Path(db_path) if db_path is not None else Path(cfg.backend_db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._engine = create_engine(
-            f"sqlite:///{self.db_path.as_posix()}",
-            future=True,
-            connect_args={"check_same_thread": False},
+        self._engine = create_db_engine(
+            database_url=database_url,
+            sqlite_path=self.db_path,
+            settings=settings,
+            enable_sqlite_wal=True,
         )
-
-        @event.listens_for(self._engine, "connect")
-        def _configure_pragmas(dbapi_conn: Any, _record: Any) -> None:
-            cur = dbapi_conn.cursor()
-            cur.execute("PRAGMA journal_mode=WAL;")
-            cur.execute("PRAGMA synchronous=NORMAL;")
-            cur.execute("PRAGMA busy_timeout=5000;")
-            cur.close()
-
+        ensure_schema_exists(self._engine, "backend")
         _AuthBase.metadata.create_all(self._engine)
         self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False, future=True)
 

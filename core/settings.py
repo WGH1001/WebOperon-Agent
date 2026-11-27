@@ -91,6 +91,12 @@ class AppSettings(BaseModel):
     distilled_scripts_dir: str = Field(default="data/distilled_scripts")
     task_source_trace_ttl_days: int = Field(default=30, ge=1)
 
+    # PostgreSQL 16 生产持久化与连接池配置（W11；为空时回退本地/测试 SQLite；REDIS_URL 预留未接入）
+    database_url: str = Field(default="")
+    redis_url: str = Field(default="")
+    db_pool_size: int = Field(default=5, ge=1)
+    db_max_overflow: int = Field(default=10, ge=0)
+
     @field_validator("offpeak_start_hhmm", "offpeak_end_hhmm")
     @classmethod
     def _validate_hhmm(cls, value: str) -> str:
@@ -156,6 +162,10 @@ class AppSettings(BaseModel):
                 (src.get("DISTILLED_SCRIPTS_DIR") or "data/distilled_scripts").strip() or "data/distilled_scripts"
             ),
             task_source_trace_ttl_days=int((src.get("TASK_SOURCE_TRACE_TTL_DAYS") or "30").strip()),
+            database_url=(src.get("DATABASE_URL") or "").strip(),
+            redis_url=(src.get("REDIS_URL") or "").strip(),
+            db_pool_size=int((src.get("DB_POOL_SIZE") or "5").strip()),
+            db_max_overflow=int((src.get("DB_MAX_OVERFLOW") or "10").strip()),
         )
 
     @staticmethod

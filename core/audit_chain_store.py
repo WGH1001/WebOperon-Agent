@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
-from sqlalchemy import Integer, String, Text, create_engine, event, text
+from sqlalchemy import DateTime, Integer, String, Text, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -27,10 +27,17 @@ from core.audit_models import (
     ReclaimReason,
     TaskAuditBundle,
 )
+from core.db_engine import (
+    create_db_engine,
+    ensure_schema_exists,
+    is_postgres_engine,
+    qualified_table_name,
+)
 from core.privacy_sanitizer import sanitize_text
 from core.settings import AppSettings
 
 GENESIS_HASH: str = "0" * 64
+_PG_AUDIT_LOCK_KEY: int = 728190341001
 _MAX_LOCK_RETRIES: int = 6
 _BASE_BACKOFF_SECONDS: float = 0.02
 
@@ -46,11 +53,12 @@ class Base(DeclarativeBase):
 
 
 class AuditChainEntryModel(Base):
-    """审计哈希链持久化行表。"""
+    """审计哈希链持久化行表（created_at 保持 String(64)、payload_json 保持 Text）。"""
 
     __tablename__ = "audit_chain_entries"
+    __table_args__ = {"schema": "audit"}
 
-    seq: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     event_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     task_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
     step_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -65,10 +73,47 @@ class AuditChainEntryModel(Base):
     prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     entry_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
 
 def ensure_append_only_triggers(engine: Engine) -> None:
-    """无条件补齐 SQLite BEFORE UPDATE / BEFORE DELETE 触发器，重建表后必须再次调用。"""
+    """无条件补齐 BEFORE UPDATE / BEFORE DELETE 触发器（PG plpgsql / SQLite），重建表后必须再次调用。"""
+    if is_postgres_engine(engine):
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE OR REPLACE FUNCTION audit.fn_audit_chain_append_only()
+                    RETURNS trigger AS $$
+                    BEGIN
+                        RAISE EXCEPTION 'audit_chain_entries is append-only: % forbidden', TG_OP;
+                    END;
+                    $$ LANGUAGE plpgsql;
+                    """
+                )
+            )
+            conn.execute(text("DROP TRIGGER IF EXISTS trg_audit_chain_no_update ON audit.audit_chain_entries;"))
+            conn.execute(
+                text(
+                    """
+                    CREATE TRIGGER trg_audit_chain_no_update
+                    BEFORE UPDATE ON audit.audit_chain_entries
+                    FOR EACH ROW EXECUTE FUNCTION audit.fn_audit_chain_append_only();
+                    """
+                )
+            )
+            conn.execute(text("DROP TRIGGER IF EXISTS trg_audit_chain_no_delete ON audit.audit_chain_entries;"))
+            conn.execute(
+                text(
+                    """
+                    CREATE TRIGGER trg_audit_chain_no_delete
+                    BEFORE DELETE ON audit.audit_chain_entries
+                    FOR EACH ROW EXECUTE FUNCTION audit.fn_audit_chain_append_only();
+                    """
+                )
+            )
+        return
+
     with engine.begin() as conn:
         conn.execute(
             text(
@@ -162,33 +207,36 @@ def _is_sqlite_lock_error(exc: OperationalError) -> bool:
 
 
 class AuditChainStore:
-    """只追加 SQLite 审计哈希链存储。"""
+    """只追加审计哈希链存储（支持 PG16 advisory lock 与 SQLite WAL 双驱动）。"""
 
     def __init__(
         self,
         *,
         settings: AppSettings | None = None,
         db_path: Path | str | None = None,
+        database_url: str | None = None,
     ) -> None:
         cfg = settings or AppSettings.from_env()
         self.db_path = Path(db_path) if db_path is not None else Path(cfg.audit_db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._engine = create_engine(
-            f"sqlite:///{self.db_path.as_posix()}",
-            future=True,
+        self._engine = create_db_engine(
+            database_url=database_url,
+            sqlite_path=self.db_path,
+            settings=settings,
+            enable_sqlite_wal=True,
         )
-
-        @event.listens_for(self._engine, "connect")
-        def _configure_sqlite_pragmas(dbapi_conn: Any, _connection_record: Any) -> None:
-            cursor = dbapi_conn.cursor()
-            cursor.execute("PRAGMA journal_mode=WAL;")
-            cursor.execute("PRAGMA synchronous=NORMAL;")
-            cursor.execute("PRAGMA busy_timeout=5000;")
-            cursor.close()
-
+        ensure_schema_exists(self._engine, "audit")
         Base.metadata.create_all(self._engine)
+        self._ensure_sqlite_created_at_ts_column()
         ensure_append_only_triggers(self._engine)
+
+    def _ensure_sqlite_created_at_ts_column(self) -> None:
+        if is_postgres_engine(self._engine):
+            return
+        with self._engine.begin() as conn:
+            cols = {str(r[1]) for r in conn.execute(text("PRAGMA table_info(audit_chain_entries)")).fetchall()}
+            if "created_at_ts" not in cols:
+                conn.execute(text("ALTER TABLE audit_chain_entries ADD COLUMN created_at_ts DATETIME"))
 
     @property
     def engine(self) -> Engine:
@@ -196,7 +244,8 @@ class AuditChainStore:
         return self._engine
 
     def recreate_schema(self) -> None:
-        """显式建表并重挂载不可修改触发器。"""
+        """显式建 schema/表并重挂载不可修改触发器。"""
+        ensure_schema_exists(self._engine, "audit")
         Base.metadata.create_all(self._engine)
         ensure_append_only_triggers(self._engine)
 
@@ -216,7 +265,7 @@ class AuditChainStore:
         forbidden_secrets: Sequence[str] = (),
         created_at: datetime | None = None,
     ) -> AuditChainEntry:
-        """在互斥锁与 SQLite BEGIN IMMEDIATE 串行事务下追加一条脱敏哈希链记录。"""
+        """在互斥锁与方言串行事务（PG advisory lock / SQLite BEGIN IMMEDIATE）下追加一条脱敏哈希链记录。"""
         safe_url = _sanitize_str(target_url, forbidden_secrets=forbidden_secrets)
         safe_payload = _sanitize_payload(dict(payload or {}), forbidden_secrets=forbidden_secrets)
         payload_json = json.dumps(safe_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -224,10 +273,29 @@ class AuditChainStore:
         eff_time = created_at or datetime.now(UTC)
         if eff_time.tzinfo is None:
             eff_time = eff_time.replace(tzinfo=UTC)
+        else:
+            eff_time = eff_time.astimezone(UTC)
         created_iso = eff_time.isoformat()
         kind_str = event_kind.value if isinstance(event_kind, AuditEventKind) else str(event_kind)
 
         with self._lock:
+            if is_postgres_engine(self._engine):
+                return self._insert_in_pg_advisory_tx(
+                    event_id=eff_event_id,
+                    task_id=task_id,
+                    step_index=step_index,
+                    actor_role=actor_role,
+                    actor_id=actor_id,
+                    event_kind=kind_str,
+                    target_url=safe_url,
+                    payload_json=payload_json,
+                    frame_id=frame_id,
+                    frame_rel_path=frame_rel_path,
+                    frame_sha256=frame_sha256,
+                    created_at=created_iso,
+                    created_at_ts=eff_time,
+                )
+
             for attempt in range(_MAX_LOCK_RETRIES):
                 try:
                     return self._insert_in_immediate_tx(
@@ -243,6 +311,7 @@ class AuditChainStore:
                         frame_rel_path=frame_rel_path,
                         frame_sha256=frame_sha256,
                         created_at=created_iso,
+                        created_at_ts=eff_time,
                     )
                 except OperationalError as exc:
                     if not _is_sqlite_lock_error(exc) or attempt == _MAX_LOCK_RETRIES - 1:
@@ -250,6 +319,100 @@ class AuditChainStore:
                     time.sleep(_BASE_BACKOFF_SECONDS * (2**attempt))
 
         raise RuntimeError("审计链写入重试耗尽")
+
+    def _insert_in_pg_advisory_tx(
+        self,
+        *,
+        event_id: str,
+        task_id: str,
+        step_index: int,
+        actor_role: str,
+        actor_id: str,
+        event_kind: str,
+        target_url: str,
+        payload_json: str,
+        frame_id: str | None,
+        frame_rel_path: str | None,
+        frame_sha256: str | None,
+        created_at: str,
+        created_at_ts: datetime,
+    ) -> AuditChainEntry:
+        with self._engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": _PG_AUDIT_LOCK_KEY})
+            tail = conn.execute(
+                text("SELECT seq, entry_hash FROM audit.audit_chain_entries ORDER BY seq DESC LIMIT 1")
+            ).fetchone()
+            next_seq = (int(tail[0]) + 1) if tail is not None else 1
+            prev_hash = str(tail[1]) if tail is not None else GENESIS_HASH
+            entry_hash = compute_entry_hash(
+                seq=next_seq,
+                event_id=event_id,
+                task_id=task_id,
+                step_index=step_index,
+                actor_role=actor_role,
+                actor_id=actor_id,
+                event_kind=event_kind,
+                target_url=target_url,
+                payload_json=payload_json,
+                frame_id=frame_id,
+                frame_rel_path=frame_rel_path,
+                frame_sha256=frame_sha256,
+                prev_hash=prev_hash,
+                created_at=created_at,
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO audit.audit_chain_entries (
+                        seq, event_id, task_id, step_index, actor_role, actor_id,
+                        event_kind, target_url, payload_json,
+                        frame_id, frame_rel_path, frame_sha256,
+                        prev_hash, entry_hash, created_at, created_at_ts
+                    ) VALUES (
+                        :seq, :event_id, :task_id, :step_index, :actor_role, :actor_id,
+                        :event_kind, :target_url, :payload_json,
+                        :frame_id, :frame_rel_path, :frame_sha256,
+                        :prev_hash, :entry_hash, :created_at, :created_at_ts
+                    )
+                    """
+                ),
+                {
+                    "seq": next_seq,
+                    "event_id": event_id,
+                    "task_id": task_id,
+                    "step_index": step_index,
+                    "actor_role": actor_role,
+                    "actor_id": actor_id,
+                    "event_kind": event_kind,
+                    "target_url": target_url,
+                    "payload_json": payload_json,
+                    "frame_id": frame_id,
+                    "frame_rel_path": frame_rel_path,
+                    "frame_sha256": frame_sha256,
+                    "prev_hash": prev_hash,
+                    "entry_hash": entry_hash,
+                    "created_at": created_at,
+                    "created_at_ts": created_at_ts,
+                },
+            )
+
+        return AuditChainEntry(
+            seq=next_seq,
+            event_id=event_id,
+            task_id=task_id,
+            step_index=step_index,
+            actor_role=actor_role,
+            actor_id=actor_id,
+            event_kind=AuditEventKind(event_kind),
+            target_url=target_url,
+            payload_json=payload_json,
+            frame_id=frame_id,
+            frame_rel_path=frame_rel_path,
+            frame_sha256=frame_sha256,
+            prev_hash=prev_hash,
+            entry_hash=entry_hash,
+            created_at=created_at,
+        )
 
     def _insert_in_immediate_tx(
         self,
@@ -266,6 +429,7 @@ class AuditChainStore:
         frame_rel_path: str | None,
         frame_sha256: str | None,
         created_at: str,
+        created_at_ts: datetime | None = None,
     ) -> AuditChainEntry:
         with self._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.execute(text("BEGIN IMMEDIATE"))
@@ -298,12 +462,12 @@ class AuditChainStore:
                             seq, event_id, task_id, step_index, actor_role, actor_id,
                             event_kind, target_url, payload_json,
                             frame_id, frame_rel_path, frame_sha256,
-                            prev_hash, entry_hash, created_at
+                            prev_hash, entry_hash, created_at, created_at_ts
                         ) VALUES (
                             :seq, :event_id, :task_id, :step_index, :actor_role, :actor_id,
                             :event_kind, :target_url, :payload_json,
                             :frame_id, :frame_rel_path, :frame_sha256,
-                            :prev_hash, :entry_hash, :created_at
+                            :prev_hash, :entry_hash, :created_at, :created_at_ts
                         )
                         """
                     ),
@@ -323,6 +487,7 @@ class AuditChainStore:
                         "prev_hash": prev_hash,
                         "entry_hash": entry_hash,
                         "created_at": created_at,
+                        "created_at_ts": created_at_ts.isoformat() if created_at_ts is not None else None,
                     },
                 )
                 conn.execute(text("COMMIT"))
@@ -372,14 +537,15 @@ class AuditChainStore:
 
     def list_entries(self, *, task_id: str | None = None) -> tuple[AuditChainEntry, ...]:
         """按 seq 顺序读取全量或指定任务的审计记录。"""
+        tbl = qualified_table_name(self._engine, "audit", "audit_chain_entries")
         with self._engine.connect() as conn:
             if task_id is None:
                 rows = conn.execute(
-                    text("SELECT * FROM audit_chain_entries ORDER BY seq ASC")
+                    text(f"SELECT * FROM {tbl} ORDER BY seq ASC")
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    text("SELECT * FROM audit_chain_entries WHERE task_id = :task_id ORDER BY seq ASC"),
+                    text(f"SELECT * FROM {tbl} WHERE task_id = :task_id ORDER BY seq ASC"),
                     {"task_id": task_id},
                 ).fetchall()
         return tuple(self._row_to_entry(row) for row in rows)

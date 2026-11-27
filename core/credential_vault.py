@@ -10,16 +10,24 @@ import json
 import os
 from pathlib import Path
 import secrets
+import string
 import threading
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import Boolean, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, create_engine, select
+from sqlalchemy import Boolean, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
+from core.db_engine import (
+    PgNumericDecimalStr,
+    PgTimestamptzIsoStr,
+    create_db_engine,
+    ensure_schema_exists,
+)
 from core.domain_allowlist import DomainAllowlistGuard, DomainNotAllowedError
+from core.settings import AppSettings
 
 _CENT = Decimal("0.01")
 
@@ -84,32 +92,34 @@ class _Base(DeclarativeBase):
 
 class AuthorizationRecordModel(_Base):
     __tablename__ = "authorization_records"
+    __table_args__ = {"schema": "vault"}
 
     authorization_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     grantor_name: Mapped[str] = mapped_column(String(128), nullable=False)
     grantee_role: Mapped[str] = mapped_column(String(64), nullable=False)
     allowlist_profile_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     allowed_actions_json: Mapped[str] = mapped_column(Text, nullable=False)
-    max_single_amount_yuan: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    valid_from_iso: Mapped[str] = mapped_column(String(64), nullable=False)
-    valid_until_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    max_single_amount_yuan: Mapped[str | None] = mapped_column(PgNumericDecimalStr(scale=2), nullable=True)
+    valid_from_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    valid_until_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
 class VaultCredentialModel(_Base):
     __tablename__ = "vault_credentials"
+    __table_args__ = {"schema": "vault"}
 
     credential_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     display_name: Mapped[str] = mapped_column(String(128), nullable=False)
     allowlist_profile_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     authorization_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("authorization_records.authorization_id"), nullable=False, index=True
+        String(64), ForeignKey("vault.authorization_records.authorization_id"), nullable=False, index=True
     )
     login_url_pattern: Mapped[str] = mapped_column(String(256), nullable=False)
     allowed_roles_json: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
-    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
     secret_fields: Mapped[list["VaultSecretFieldModel"]] = relationship(
         back_populates="credential", cascade="all, delete-orphan", lazy="selectin"
@@ -118,26 +128,30 @@ class VaultCredentialModel(_Base):
 
 class VaultSecretFieldModel(_Base):
     __tablename__ = "vault_secret_fields"
-    __table_args__ = (UniqueConstraint("credential_id", "field_name", name="uq_cred_field"),)
+    __table_args__ = (
+        UniqueConstraint("credential_id", "field_name", name="uq_cred_field"),
+        {"schema": "vault"},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     credential_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("vault_credentials.credential_id", ondelete="CASCADE"), nullable=False, index=True
+        String(64), ForeignKey("vault.vault_credentials.credential_id", ondelete="CASCADE"), nullable=False, index=True
     )
     field_name: Mapped[str] = mapped_column(String(64), nullable=False)
     ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     nonce: Mapped[bytes] = mapped_column(LargeBinary(12), nullable=False)
     key_id: Mapped[str] = mapped_column(String(32), nullable=False)
-    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
     credential: Mapped[VaultCredentialModel] = relationship(back_populates="secret_fields")
 
 
 class VaultAccessAuditModel(_Base):
     __tablename__ = "vault_access_audit"
+    __table_args__ = {"schema": "vault"}
 
     audit_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    timestamp_iso: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    timestamp_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False, index=True)
     task_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     actor_role: Mapped[str] = mapped_column(String(64), nullable=False)
     credential_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -167,14 +181,19 @@ def _decode_master_key(raw: str | bytes | None, env_name: str) -> bytes:
         text = raw.strip()
         if not text:
             raise VaultConfigurationError(f"Vault master key is empty for env {env_name!r}")
-        padded = text + ("=" * ((4 - len(text) % 4) % 4))
-        try:
-            key_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
-        except Exception:
+        if len(text) == 64 and all(ch in string.hexdigits for ch in text):
+            key_bytes = bytes.fromhex(text)
+        else:
+            padded = text + ("=" * ((4 - len(text) % 4) % 4))
             try:
-                key_bytes = bytes.fromhex(text)
-            except ValueError:
-                raise VaultConfigurationError("Vault master key must be 32-byte urlsafe base64 or 64-char hex") from None
+                key_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+            except Exception:
+                try:
+                    key_bytes = bytes.fromhex(text)
+                except ValueError:
+                    raise VaultConfigurationError(
+                        "Vault master key must be 32-byte urlsafe base64 or 64-char hex"
+                    ) from None
 
     if len(key_bytes) != 32:
         raise VaultConfigurationError(f"Vault master key must decode to exact 32 bytes (AES-256), got {len(key_bytes)}")
@@ -212,23 +231,29 @@ class CredentialVault:
 
     def __init__(
         self,
-        db_path: Path | str,
+        db_path: Path | str | None = None,
         *,
         master_key: str | bytes | None = None,
         key_id: str = "k1",
         master_key_env: str = "VAULT_MASTER_KEY",
+        database_url: str | None = None,
+        settings: AppSettings | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        eff_db_path = Path(db_path) if db_path is not None else Path(
+            (settings or AppSettings.from_env()).vault_db_path
+        )
+        self.db_path = eff_db_path
         key_bytes = _decode_master_key(master_key, master_key_env)
         self._aead = AESGCM(key_bytes)
         self._key_id = key_id.strip() or "k1"
-        self._engine = create_engine(
-            f"sqlite:///{self.db_path.as_posix()}",
-            future=True,
-            connect_args={"check_same_thread": False},
+        self._engine = create_db_engine(
+            database_url=database_url,
+            sqlite_path=eff_db_path,
+            settings=settings,
+            enable_sqlite_wal=False,
         )
+        ensure_schema_exists(self._engine, "vault")
         _Base.metadata.create_all(self._engine)
         self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False, future=True)
 
@@ -268,7 +293,7 @@ class CredentialVault:
         cipher = aead or self._aead
         aad = _build_aad(credential_id, allowlist_profile_id, field_name)
         try:
-            raw = cipher.decrypt(nonce, ciphertext, aad)
+            raw = cipher.decrypt(bytes(nonce), bytes(ciphertext), aad)
             return raw.decode("utf-8")
         except (InvalidTag, ValueError, UnicodeDecodeError) as exc:
             raise VaultIntegrityError(

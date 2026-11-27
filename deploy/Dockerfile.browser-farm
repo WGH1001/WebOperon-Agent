@@ -1,0 +1,23 @@
+FROM python:3.12.0-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-noto-cjk libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir playwright==1.65.2 \
+    && playwright install --with-deps chromium \
+    && chmod -R o+rx /ms-playwright
+
+RUN groupadd --gid 10001 weboperon \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash weboperon
+
+USER 10001
+
+EXPOSE 3000
+
+CMD ["python", "-c", "import os; from playwright._impl._driver import compute_driver_executable; node, cli = compute_driver_executable(); os.execv(node, [node, cli, 'run-server', '--host', '0.0.0.0', '--port', '3000'])"]

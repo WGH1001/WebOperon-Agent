@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from sqlalchemy import text
 
 from backend.auth_store import AuthenticationError, AuthStore
 from backend.live_stream import LiveStreamHub
@@ -271,6 +272,7 @@ def create_backend_app(
         cfg.vault_db_path,
         master_key=vault_master_key,
         master_key_env=cfg.vault_master_key_env,
+        settings=cfg,
     )
     if executor is not None:
         eff_executor = executor
@@ -372,8 +374,22 @@ def create_backend_app(
     # ---------- 系统与健康 ----------
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    def health(request: Request) -> Any:
+        cur_ctx = _get_ctx(request)
+        try:
+            with cur_ctx.auth_store.engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            return {
+                "status": "ok",
+                "database": "ok",
+                "db_dialect": cur_ctx.auth_store.engine.dialect.name,
+            }
+        except Exception as exc:
+            _LOGGER.warning("Health probe database check failed: %s", exc)
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "unhealthy", "database": "error"},
+            )
 
     @app.get("/api/v1/system/status")
     def system_status(
