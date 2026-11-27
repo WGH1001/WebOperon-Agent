@@ -358,3 +358,18 @@
 - `backend/app.py`：`CredentialVault(..., settings=cfg)` 双驱动装配；`GET /health` 执行 `SELECT 1` 探针并返回 `{"status": "ok", "database": "ok", "db_dialect": ...}`（异常返 `503`）。
 - `scripts/migrate_sqlite_to_pg.py`：`migrate_sqlite_to_pg(*, sqlite_dir, database_url, dry_run=False, vault_master_key=None, scripts_base_dir=None, truncate_existing=False) -> MigrationReport` 及 CLI 入口。
 
+## 34. W12 只读聚合、时间轴分页、Vault 摘要契约与前端四视图（W12）
+
+- `core/audit_models.py`：`AuditChainEntry` 末尾追加可选字段 `created_at_ts: datetime | None = None`（默认 `None`、不参与 `compute_entry_hash`）。
+- `core/audit_chain_store.py`：`AuditChainStore._row_to_entry()` 只读解析暴露 `created_at_ts`（SQLite `DATETIME` / PG `TIMESTAMPTZ` 统一转为 UTC aware `datetime`）；新增倒序分页只读方法 `list_entries_desc(*, before_seq=None, from_ts=None, to_ts=None, task_id=None, event_kind=None, limit=None) -> tuple[AuditChainEntry, ...]`（时间过滤仅使用 `created_at_ts`）。
+- `core/script_store.py`：`ScriptStoreBackend`、`SQLiteScriptBackend`、`PostgresScriptBackend` 与 `DistilledScriptStore` 对称新增只读方法 `count_replay_source_traces(tenant_id: str, *, from_dt: datetime, to_dt: datetime) -> int`（过滤 `[from_dt, to_dt)` 且 `origin_script_id IS NOT NULL`）。
+- `backend/state_store.py`：
+  - `BackendStateStore` 抽共用三分支核验 `_resolve_frame_binding(frame_id, task_id, *, expected_tenant_id=None)`：`resolve_frame_tenant()` 错配时写 `SECURITY_ALERT`，`resolve_frame_tenant_readonly()` 丢弃告警载荷并只写无标识 warning；新增只读方法 `list_vault_resource_ids_for_tenant(tenant_id)` 与 `list_tenant_authorizations_map_readonly(tenant_id, authorization_ids=None)`；
+  - `TenantAuditGateway.list_tenant_audit_entries(*, tenant_id, limit=50, before_seq=None, from_dt=None, to_dt=None, task_id=None, event_kind=None) -> tuple[tuple[AuditChainEntry, ...], int | None, bool]`：严格租户过滤（`payload.tenant_id` 与 `FRAME_RECLAIMED` 三分支豁免），时间过滤仅用 `created_at_ts`（未传时间参数时保留历史 `created_at_ts IS NULL` 记录）。
+- `backend/models.py` & `backend/analytics.py` & `backend/app.py`（仅新增 5 个 `GET` 只读端点，全部要求 `PERM_AUDIT_READ`）：
+  - `GET /api/v1/analytics/summary`（`AnalyticsSummaryResponse`：含 `from`/`to`/`timezone="UTC"`、Python `Decimal(0.0001)` 字符串 `total_cost_rmb`、`ax_tree_steps = sum(max(0, steps_used - vision_calls_used))`、`replay_task_count` 及当前存量 `script_count`/`proposal_count`）；
+  - `GET /api/v1/analytics/cost-series`（`CostSeriesResponse`：按 UTC 日期分桶 `granularity=day`，`Decimal` 4 位小数字符串）；
+  - `GET /api/v1/analytics/tier-policy`（`TierPolicyResponse`：遍历 `TierMode` 调用 `TierPolicyStore.get_spec(tier)` 下发三档阈值）；
+  - `GET /api/v1/audit/timeline`（`AuditTimelineResponse`：`chain_verification` 仅回传 `{"valid": bool}`）；
+  - `GET /api/v1/vault/summary`（`VaultSummaryResponse`：default-deny 仅返回当前租户已绑定凭证 7 字段摘要与 `authorization_status` 枚举 `ACTIVE`/`REVOKED`/`EXPIRED`/`NOT_YET_VALID`，零密文/明文回传）。
+- `frontend/`：视觉全站切换为标书式浅色企业风（`tokens.css`，仅 `LiveCanvasPanel.vue` 直播画布保留中性暗框）；新增 `frontend/src/api/analytics.ts`、`DistillView.vue`（`/distill`）、`CostView.vue`（`/cost`）、`ComplianceView.vue`（`/compliance`）、`VaultSummaryPanel.vue`、`AuditTimelinePanel.vue`，更新 `TopNavShell.vue` 四页签与 `router/index.ts` RBAC 守卫。

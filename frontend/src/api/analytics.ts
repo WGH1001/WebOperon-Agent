@@ -1,0 +1,263 @@
+import { useAuthStore } from '../stores/auth';
+import { ApiError } from './client';
+import type {
+  AllowlistProfile,
+  AnalyticsSummary,
+  AuditTimelineResponse,
+  CostSeriesResponse,
+  DistilledScriptSummary,
+  DistilledScriptVersionDetail,
+  TierPolicyResponse,
+  VaultSummaryResponse,
+} from '../types/api';
+
+export interface AnalyticsRangeParams {
+  from?: string;
+  to?: string;
+}
+
+export interface AuditTimelineQueryParams {
+  limit?: number;
+  before_seq?: number | null;
+  from?: string;
+  to?: string;
+  task_id?: string;
+  event_kind?: string;
+}
+
+/**
+ * 金额字符串格式化：严禁通过 Number/parseFloat 转成二进制浮点再格式化。
+ */
+export function formatRmb(raw: string | null | undefined): string {
+  const clean = String(raw ?? '').trim();
+  if (!clean) {
+    return '¥0.0000';
+  }
+  return `¥${clean}`;
+}
+
+/**
+ * 纯整数字符串解析 4 位小数人民币为万分之一元 BigInt 单位，仅供柱状图高度比例计算。
+ */
+export function decimalCostToTenThousandths(raw: string | null | undefined): bigint {
+  const clean = String(raw ?? '').trim();
+  if (!clean || !/^-?\d+(?:\.\d+)?$/.test(clean)) {
+    return 0n;
+  }
+  const neg = clean.startsWith('-');
+  const unsigned = neg ? clean.slice(1) : clean;
+  const [intPartRaw, fracPartRaw = ''] = unsigned.split('.', 2);
+  const fracPadded = `${fracPartRaw}0000`.slice(0, 4);
+  const units = BigInt(intPartRaw || '0') * 10000n + BigInt(fracPadded);
+  return neg ? -units : units;
+}
+
+/**
+ * 仅使用整数计数计算百分比字符串（不触碰金额浮点）。
+ */
+export function formatIntegerPercent(part: number, total: number): string {
+  if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(part) || part <= 0) {
+    return '0.0%';
+  }
+  const tenths = Math.round((part * 1000) / total);
+  const whole = Math.floor(tenths / 10);
+  const rem = tenths % 10;
+  return `${whole}.${rem}%`;
+}
+
+async function requestAnalyticsJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const auth = useAuthStore();
+  const headers = new Headers(init.headers);
+  if (auth.token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${auth.token}`);
+  }
+  if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const resp = await fetch(path, { ...init, headers });
+  if (resp.status === 401) {
+    auth.clearSession();
+  }
+
+  const rawText = await resp.text();
+  let parsed: Record<string, unknown> = {};
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      parsed = { detail: rawText };
+    }
+  }
+
+  if (!resp.ok) {
+    const errorCode = typeof parsed.error_code === 'string' ? parsed.error_code : '';
+    const detail = typeof parsed.detail === 'string' ? parsed.detail : `请求失败 (${resp.status})`;
+    throw new ApiError(resp.status, detail, errorCode, parsed);
+  }
+  return parsed as T;
+}
+
+function buildRangeQuery(params?: AnalyticsRangeParams, extra?: Record<string, string>): string {
+  const qs = new URLSearchParams();
+  if (params?.from) {
+    qs.set('from', params.from);
+  }
+  if (params?.to) {
+    qs.set('to', params.to);
+  }
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v) {
+        qs.set(k, v);
+      }
+    }
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : '';
+}
+
+export function fetchScripts(profileId?: string): Promise<DistilledScriptSummary[]> {
+  const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+  return requestAnalyticsJson<DistilledScriptSummary[]>(`/api/v1/scripts${qs}`);
+}
+
+export function fetchScriptVersions(scriptId: string): Promise<DistilledScriptVersionDetail[]> {
+  return requestAnalyticsJson<DistilledScriptVersionDetail[]>(
+    `/api/v1/scripts/${encodeURIComponent(scriptId)}`,
+  );
+}
+
+export function fetchScriptVersionDetail(
+  scriptId: string,
+  version: number,
+): Promise<DistilledScriptVersionDetail> {
+  return requestAnalyticsJson<DistilledScriptVersionDetail>(
+    `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(String(version))}`,
+  );
+}
+
+export function approveScriptVersion(
+  scriptId: string,
+  version: number,
+  comment = '',
+): Promise<DistilledScriptVersionDetail> {
+  return requestAnalyticsJson<DistilledScriptVersionDetail>(
+    `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(String(version))}/approve`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ comment }),
+    },
+  );
+}
+
+export function rejectScriptVersion(
+  scriptId: string,
+  version: number,
+  comment = '',
+): Promise<DistilledScriptVersionDetail> {
+  return requestAnalyticsJson<DistilledScriptVersionDetail>(
+    `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(String(version))}/reject`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ comment }),
+    },
+  );
+}
+
+export function rollbackScriptVersion(
+  scriptId: string,
+  toVersion: number,
+  reason = '',
+): Promise<DistilledScriptVersionDetail> {
+  return requestAnalyticsJson<DistilledScriptVersionDetail>(
+    `/api/v1/scripts/${encodeURIComponent(scriptId)}/rollback`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ to_version: toVersion, reason }),
+    },
+  );
+}
+
+export function fetchAnalyticsSummary(params?: AnalyticsRangeParams): Promise<AnalyticsSummary> {
+  return requestAnalyticsJson<AnalyticsSummary>(`/api/v1/analytics/summary${buildRangeQuery(params)}`);
+}
+
+export function fetchCostSeries(params?: AnalyticsRangeParams): Promise<CostSeriesResponse> {
+  return requestAnalyticsJson<CostSeriesResponse>(
+    `/api/v1/analytics/cost-series${buildRangeQuery(params, { granularity: 'day' })}`,
+  );
+}
+
+export function fetchTierPolicy(): Promise<TierPolicyResponse> {
+  return requestAnalyticsJson<TierPolicyResponse>('/api/v1/analytics/tier-policy');
+}
+
+export function fetchAuditTimeline(params?: AuditTimelineQueryParams): Promise<AuditTimelineResponse> {
+  const qs = new URLSearchParams();
+  if (params?.limit !== undefined) {
+    qs.set('limit', String(params.limit));
+  }
+  if (params?.before_seq !== undefined && params.before_seq !== null) {
+    qs.set('before_seq', String(params.before_seq));
+  }
+  if (params?.from) {
+    qs.set('from', params.from);
+  }
+  if (params?.to) {
+    qs.set('to', params.to);
+  }
+  if (params?.task_id) {
+    qs.set('task_id', params.task_id);
+  }
+  if (params?.event_kind) {
+    qs.set('event_kind', params.event_kind);
+  }
+  const encoded = qs.toString();
+  return requestAnalyticsJson<AuditTimelineResponse>(
+    `/api/v1/audit/timeline${encoded ? `?${encoded}` : ''}`,
+  );
+}
+
+export function fetchVaultSummary(profileId?: string): Promise<VaultSummaryResponse> {
+  const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+  return requestAnalyticsJson<VaultSummaryResponse>(`/api/v1/vault/summary${qs}`);
+}
+
+export function fetchAllowlistProfiles(): Promise<AllowlistProfile[]> {
+  return requestAnalyticsJson<AllowlistProfile[]>('/api/v1/allowlist/profiles');
+}
+
+export async function fetchAuditFrameBlobUrl(taskId: string, frameId: string): Promise<string> {
+  const auth = useAuthStore();
+  const headers = new Headers();
+  if (auth.token) {
+    headers.set('Authorization', `Bearer ${auth.token}`);
+  }
+  const resp = await fetch(
+    `/api/v1/audit/tasks/${encodeURIComponent(taskId)}/frames/${encodeURIComponent(frameId)}`,
+    { headers },
+  );
+  if (resp.status === 401) {
+    auth.clearSession();
+  }
+  if (!resp.ok) {
+    let detail = `加载脱敏帧失败 (${resp.status})`;
+    let errorCode = '';
+    try {
+      const parsed = (await resp.json()) as Record<string, unknown>;
+      const nested = parsed.detail as Record<string, unknown> | string | undefined;
+      if (typeof nested === 'string') {
+        detail = nested;
+      } else if (nested && typeof nested === 'object') {
+        detail = typeof nested.detail === 'string' ? nested.detail : detail;
+        errorCode = typeof nested.error_code === 'string' ? nested.error_code : '';
+      }
+    } catch {
+      // ignore non-json body
+    }
+    throw new ApiError(resp.status, detail, errorCode);
+  }
+  const blob = await resp.blob();
+  return URL.createObjectURL(blob);
+}

@@ -206,6 +206,23 @@ def _is_sqlite_lock_error(exc: OperationalError) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+def _parse_optional_utc_dt(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        dt = raw
+    else:
+        clean = str(raw).strip()
+        if not clean:
+            return None
+        if clean.endswith("Z"):
+            clean = clean[:-1] + "+00:00"
+        dt = datetime.fromisoformat(clean)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 class AuditChainStore:
     """只追加审计哈希链存储（支持 PG16 advisory lock 与 SQLite WAL 双驱动）。"""
 
@@ -412,6 +429,7 @@ class AuditChainStore:
             prev_hash=prev_hash,
             entry_hash=entry_hash,
             created_at=created_at,
+            created_at_ts=_parse_optional_utc_dt(created_at_ts),
         )
 
     def _insert_in_immediate_tx(
@@ -514,6 +532,7 @@ class AuditChainStore:
             prev_hash=prev_hash,
             entry_hash=entry_hash,
             created_at=created_at,
+            created_at_ts=_parse_optional_utc_dt(created_at_ts),
         )
 
     def _row_to_entry(self, row: Any) -> AuditChainEntry:
@@ -533,6 +552,7 @@ class AuditChainStore:
             prev_hash=str(row.prev_hash),
             entry_hash=str(row.entry_hash),
             created_at=str(row.created_at),
+            created_at_ts=_parse_optional_utc_dt(getattr(row, "created_at_ts", None)),
         )
 
     def list_entries(self, *, task_id: str | None = None) -> tuple[AuditChainEntry, ...]:
@@ -549,6 +569,113 @@ class AuditChainStore:
                     {"task_id": task_id},
                 ).fetchall()
         return tuple(self._row_to_entry(row) for row in rows)
+
+    def list_entries_desc(
+        self,
+        *,
+        before_seq: int | None = None,
+        from_ts: datetime | None = None,
+        to_ts: datetime | None = None,
+        task_id: str | None = None,
+        event_kind: str | None = None,
+        limit: int | None = None,
+    ) -> tuple[AuditChainEntry, ...]:
+        """按 seq 倒序只读分页查询审计记录；时间过滤仅使用 created_at_ts（禁止使用 created_at 字符串）。"""
+        if limit is not None and limit <= 0:
+            return ()
+        from_utc = _parse_optional_utc_dt(from_ts)
+        to_utc = _parse_optional_utc_dt(to_ts)
+        has_time_filter = (from_utc is not None) or (to_utc is not None)
+        tbl = qualified_table_name(self._engine, "audit", "audit_chain_entries")
+
+        base_clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if task_id is not None:
+            base_clauses.append("task_id = :task_id")
+            params["task_id"] = task_id
+        if event_kind is not None:
+            base_clauses.append("event_kind = :event_kind")
+            params["event_kind"] = event_kind
+
+        if is_postgres_engine(self._engine):
+            pg_clauses = list(base_clauses)
+            pg_params = dict(params)
+            if before_seq is not None:
+                pg_clauses.append("seq < :before_seq")
+                pg_params["before_seq"] = int(before_seq)
+            if has_time_filter:
+                pg_clauses.append("created_at_ts IS NOT NULL")
+                if from_utc is not None:
+                    pg_clauses.append("created_at_ts >= :from_ts")
+                    pg_params["from_ts"] = from_utc
+                if to_utc is not None:
+                    pg_clauses.append("created_at_ts < :to_ts")
+                    pg_params["to_ts"] = to_utc
+            where_sql = f" WHERE {' AND '.join(pg_clauses)}" if pg_clauses else ""
+            limit_sql = " LIMIT :limit" if limit is not None else ""
+            if limit is not None:
+                pg_params["limit"] = int(limit)
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    text(f"SELECT * FROM {tbl}{where_sql} ORDER BY seq DESC{limit_sql}"),
+                    pg_params,
+                ).fetchall()
+            return tuple(self._row_to_entry(row) for row in rows)
+
+        if not has_time_filter:
+            sq_clauses = list(base_clauses)
+            sq_params = dict(params)
+            if before_seq is not None:
+                sq_clauses.append("seq < :before_seq")
+                sq_params["before_seq"] = int(before_seq)
+            where_sql = f" WHERE {' AND '.join(sq_clauses)}" if sq_clauses else ""
+            limit_sql = " LIMIT :limit" if limit is not None else ""
+            if limit is not None:
+                sq_params["limit"] = int(limit)
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    text(f"SELECT * FROM {tbl}{where_sql} ORDER BY seq DESC{limit_sql}"),
+                    sq_params,
+                ).fetchall()
+            return tuple(self._row_to_entry(row) for row in rows)
+
+        base_clauses.append("created_at_ts IS NOT NULL")
+        cursor_seq = int(before_seq) if before_seq is not None else None
+        chunk_size = max(int(limit) * 2, 200) if limit is not None else None
+        matched: list[AuditChainEntry] = []
+        with self._engine.connect() as conn:
+            while True:
+                sq_clauses = list(base_clauses)
+                sq_params = dict(params)
+                if cursor_seq is not None:
+                    sq_clauses.append("seq < :cursor_seq")
+                    sq_params["cursor_seq"] = cursor_seq
+                where_sql = f" WHERE {' AND '.join(sq_clauses)}"
+                limit_sql = " LIMIT :chunk_size" if chunk_size is not None else ""
+                if chunk_size is not None:
+                    sq_params["chunk_size"] = chunk_size
+                rows = conn.execute(
+                    text(f"SELECT * FROM {tbl}{where_sql} ORDER BY seq DESC{limit_sql}"),
+                    sq_params,
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    entry = self._row_to_entry(row)
+                    ts = entry.created_at_ts
+                    if ts is None:
+                        continue
+                    if from_utc is not None and ts < from_utc:
+                        continue
+                    if to_utc is not None and ts >= to_utc:
+                        continue
+                    matched.append(entry)
+                    if limit is not None and len(matched) >= limit:
+                        return tuple(matched[:limit])
+                if chunk_size is None or len(rows) < chunk_size:
+                    break
+                cursor_seq = int(rows[-1].seq)
+        return tuple(matched)
 
     def verify_chain(self) -> ChainVerificationReport:
         """全量重算哈希链、序号连续性与 prev_hash 衔接关系。"""

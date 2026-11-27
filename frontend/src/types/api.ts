@@ -206,3 +206,144 @@ export interface DistilledScriptSummary {
   updated_at_iso: string;
 }
 
+export type ScriptVersionStatus =
+  | 'DRAFT'
+  | 'PUBLISHED'
+  | 'PROPOSAL_PENDING'
+  | 'REJECTED'
+  | 'SUPERSEDED'
+  | 'ROLLED_BACK';
+
+export interface ScriptDiffItem {
+  change_kind: 'ADDED' | 'REMOVED' | 'MODIFIED';
+  step_index: number;
+  detail: string;
+  before_summary: string;
+  after_summary: string;
+}
+
+export interface ScriptDiffSummary {
+  parent_version: number | null;
+  items: ScriptDiffItem[];
+}
+
+export interface DistilledScriptVersionDetail {
+  script_id: string;
+  tenant_id: string;
+  version: number;
+  status: ScriptVersionStatus;
+  name: string;
+  profile_id: string;
+  source_task_id: string;
+  last_seen_task_id: string;
+  parent_version: number | null;
+  occurrence_count: number;
+  amount_columns: string[];
+  quantity_columns: string[];
+  allow_business_vault_fields: boolean;
+  content_sha256: string;
+  required_params: DistilledScriptRequiredParam[];
+  steps: Record<string, unknown>[];
+  diff_summary: ScriptDiffSummary | Record<string, unknown> | null;
+  created_at_iso: string;
+  updated_at_iso: string;
+}
+
+export interface AnalyticsSummary {
+  from: string;
+  to: string;
+  timezone: 'UTC';
+  total_tasks: number;
+  status_counts: Record<string, number>;
+  tier_counts: Record<string, number>;
+  total_cost_rmb: string;
+  steps_total: number;
+  ax_tree_steps: number;
+  vision_calls: number;
+  replay_task_count: number;
+  script_count: number;
+  proposal_count: number;
+}
+
+export interface CostSeriesPoint {
+  bucket_start: string;
+  task_count: number;
+  cost_rmb: string;
+}
+
+export interface CostSeriesResponse {
+  from: string;
+  to: string;
+  granularity: 'day';
+  timezone: 'UTC';
+  points: CostSeriesPoint[];
+}
+
+export type VisionMode = 'roi_only' | 'roi_first' | 'full_and_roi';
+
+export interface TierPolicyItem {
+  tier: TierMode;
+  description: string;
+  max_steps: number;
+  max_vision_calls: number;
+  max_consecutive_heals: number;
+  max_total_tokens: number;
+  max_cost_rmb: string;
+  step_timeout_sec: number;
+  stagnation_threshold: number;
+  allow_proactive_vision: boolean;
+  vision_mode: VisionMode;
+}
+
+export interface TierPolicyResponse {
+  default_tier: TierMode;
+  tiers: TierPolicyItem[];
+}
+
+export interface AuditTimelineEntry {
+  seq: number;
+  event_id: string;
+  task_id: string;
+  step_index: number;
+  event_kind: string;
+  actor_role: string;
+  actor_id: string;
+  target_url: string;
+  created_at: string;
+  created_at_ts: string | null;
+  entry_hash: string;
+  prev_hash: string;
+  frame_id: string | null;
+}
+
+export interface AuditChainValidOnly {
+  valid: boolean;
+}
+
+export interface AuditTimelineResponse {
+  from: string | null;
+  to: string | null;
+  timezone: 'UTC';
+  entries: AuditTimelineEntry[];
+  next_before_seq: number | null;
+  chain_verification: AuditChainValidOnly;
+}
+
+export type VaultAuthorizationStatus = 'ACTIVE' | 'REVOKED' | 'EXPIRED' | 'NOT_YET_VALID';
+
+export interface VaultCredentialSummaryItem {
+  credential_id: string;
+  display_name: string;
+  allowlist_profile_id: string;
+  authorization_id: string;
+  login_url_pattern: string;
+  allowed_roles: string[];
+  authorization_status: VaultAuthorizationStatus;
+}
+
+export interface VaultSummaryResponse {
+  tenant_id: string;
+  total_count: number;
+  credentials: VaultCredentialSummaryItem[];
+}
+

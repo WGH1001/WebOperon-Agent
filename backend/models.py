@@ -9,6 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from core.executor_models import ApprovalDecisionKind
+from core.planner_models import VisionMode
 from core.settings import TierMode
 
 RoleKind = Literal["OPERATOR", "APPROVER", "SCRIPT_ADMIN", "AUDITOR"]
@@ -445,4 +446,111 @@ class ScriptVersionResponse(BaseModel):
     diff_summary: dict[str, Any] | None = None
     created_at_iso: str
     updated_at_iso: str
+
+
+VaultAuthorizationStatus = Literal["ACTIVE", "REVOKED", "EXPIRED", "NOT_YET_VALID"]
+
+
+class AnalyticsSummaryResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    from_iso: str = Field(alias="from")
+    to_iso: str = Field(alias="to")
+    timezone: Literal["UTC"] = "UTC"
+    total_tasks: int
+    status_counts: dict[str, int]
+    tier_counts: dict[str, int]
+    total_cost_rmb: str
+    steps_total: int
+    ax_tree_steps: int
+    vision_calls: int
+    replay_task_count: int
+    script_count: int
+    proposal_count: int
+
+
+class CostSeriesPointResponse(BaseModel):
+    bucket_start: str
+    task_count: int
+    cost_rmb: str
+
+
+class CostSeriesResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    from_iso: str = Field(alias="from")
+    to_iso: str = Field(alias="to")
+    granularity: Literal["day"] = "day"
+    timezone: Literal["UTC"] = "UTC"
+    points: list[CostSeriesPointResponse]
+
+
+class TierPolicyItemResponse(BaseModel):
+    tier: TierMode
+    description: str
+    max_steps: int
+    max_vision_calls: int
+    max_consecutive_heals: int
+    max_total_tokens: int
+    max_cost_rmb: str
+    step_timeout_sec: int
+    stagnation_threshold: int
+    allow_proactive_vision: bool
+    vision_mode: VisionMode
+
+
+class TierPolicyResponse(BaseModel):
+    default_tier: TierMode
+    tiers: list[TierPolicyItemResponse]
+
+
+class AuditTimelineEntryResponse(BaseModel):
+    seq: int
+    event_id: str
+    task_id: str
+    step_index: int
+    event_kind: str
+    actor_role: str
+    actor_id: str
+    target_url: str
+    created_at: str
+    created_at_ts: str | None = None
+    entry_hash: str
+    prev_hash: str
+    frame_id: str | None = None
+
+
+class AuditChainValidOnlyResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    valid: bool
+
+
+class AuditTimelineResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    from_iso: str | None = Field(default=None, alias="from")
+    to_iso: str | None = Field(default=None, alias="to")
+    timezone: Literal["UTC"] = "UTC"
+    entries: list[AuditTimelineEntryResponse]
+    next_before_seq: int | None = None
+    chain_verification: AuditChainValidOnlyResponse
+
+
+class VaultCredentialSummaryItemResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    credential_id: str
+    display_name: str
+    allowlist_profile_id: str
+    authorization_id: str
+    login_url_pattern: str
+    allowed_roles: list[str]
+    authorization_status: VaultAuthorizationStatus
+
+
+class VaultSummaryResponse(BaseModel):
+    tenant_id: str
+    total_count: int
+    credentials: list[VaultCredentialSummaryItemResponse]
 

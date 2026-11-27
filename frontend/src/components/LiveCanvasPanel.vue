@@ -274,9 +274,9 @@ function handleSendText(): void {
 }
 
 .takeover-active {
-  background: rgba(56, 189, 248, 0.14);
-  border: 1px solid var(--accent-sky);
-  color: #e0f2fe;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
 }
 
 .takeover-locked {
@@ -288,23 +288,23 @@ function handleSendText(): void {
 .alert-danger {
   padding: 8px 10px;
   border-radius: 7px;
-  background: rgba(239, 68, 68, 0.15);
-  border: 1px solid var(--danger-rose);
-  color: #fecaca;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
 }
 
 .alert-warn {
   padding: 8px 10px;
   border-radius: 7px;
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid var(--warn-amber);
-  color: #fde68a;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
 }
 
 .canvas-surface {
   position: relative;
   min-height: 320px;
-  background: #060a12;
+  background: var(--canvas-frame-bg);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   overflow: hidden;
@@ -316,7 +316,7 @@ function handleSendText(): void {
 
 .surface-interactive {
   border-color: var(--accent-sky);
-  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 0 2px var(--accent-border);
   cursor: crosshair;
 }
 
@@ -327,7 +327,7 @@ function handleSendText(): void {
 }
 
 .canvas-placeholder {
-  color: var(--text-muted);
+  color: var(--canvas-watermark-text);
   padding: 40px 16px;
   text-align: center;
 }
@@ -342,10 +342,10 @@ function handleSendText(): void {
   gap: 8px;
   padding: 4px 8px;
   border-radius: 5px;
-  background: rgba(10, 15, 26, 0.85);
+  background: var(--canvas-watermark-bg);
   border: 1px solid var(--border-subtle);
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--canvas-watermark-text);
 }
 
 .axtree-panel {
@@ -367,7 +367,7 @@ function handleSendText(): void {
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 11px;
-  color: #cbd5e1;
+  color: var(--text-secondary);
 }
 
 .takeover-keyboard {

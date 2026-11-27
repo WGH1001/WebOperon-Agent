@@ -1,7 +1,11 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
+import ComplianceView from '../views/ComplianceView.vue';
 import CockpitView from '../views/CockpitView.vue';
+import CostView from '../views/CostView.vue';
+import DistillView from '../views/DistillView.vue';
 import LoginView from '../views/LoginView.vue';
+import type { RoleKind } from '../types/api';
 
 const router = createRouter({
   history: createWebHistory(),
@@ -13,9 +17,28 @@ const router = createRouter({
     },
     {
       path: '/',
+      alias: '/cockpit',
       name: 'cockpit',
       component: CockpitView,
       meta: { requiresAuth: true },
+    },
+    {
+      path: '/distill',
+      name: 'distill',
+      component: DistillView,
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/cost',
+      name: 'cost',
+      component: CostView,
+      meta: { requiresAuth: true, allowedRoles: ['AUDITOR'] as RoleKind[] },
+    },
+    {
+      path: '/compliance',
+      name: 'compliance',
+      component: ComplianceView,
+      meta: { requiresAuth: true, allowedRoles: ['AUDITOR'] as RoleKind[] },
     },
   ],
 });
@@ -26,6 +49,10 @@ router.beforeEach((to) => {
     return { name: 'login' };
   }
   if (to.name === 'login' && auth.isAuthenticated) {
+    return { name: 'cockpit' };
+  }
+  const allowedRoles = to.meta.allowedRoles as RoleKind[] | undefined;
+  if (allowedRoles && auth.user && !allowedRoles.includes(auth.user.role)) {
     return { name: 'cockpit' };
   }
   return true;

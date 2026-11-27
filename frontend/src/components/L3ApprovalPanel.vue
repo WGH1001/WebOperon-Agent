@@ -227,18 +227,18 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
 .notice-box {
   padding: 8px 10px;
   border-radius: 7px;
-  background: rgba(56, 189, 248, 0.14);
-  border: 1px solid var(--accent-sky);
-  color: #e0f2fe;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
   font-size: 12px;
 }
 
 .error-box {
   padding: 8px 10px;
   border-radius: 7px;
-  background: rgba(239, 68, 68, 0.14);
-  border: 1px solid var(--danger-rose);
-  color: #fecaca;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
   font-size: 12px;
 }
 
@@ -260,7 +260,7 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
 
 .approval-item-active {
   border-color: var(--danger-rose);
-  background: rgba(239, 68, 68, 0.1);
+  background: var(--danger-soft);
 }
 
 .approval-item-top {
@@ -341,8 +341,8 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
 }
 
 .row-mismatch {
-  background: rgba(239, 68, 68, 0.16);
-  color: #fecaca;
+  background: var(--danger-soft);
+  color: var(--danger-text);
 }
 
 .decision-actions {

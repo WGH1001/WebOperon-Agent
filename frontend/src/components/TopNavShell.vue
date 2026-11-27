@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 
@@ -9,6 +10,8 @@ const emit = defineEmits<{
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
+const route = useRoute();
+const router = useRouter();
 
 const roleLabelMap: Record<string, string> = {
   OPERATOR: 'OPERATOR · 任务操作员',
@@ -21,6 +24,15 @@ const roleBadgeText = computed(() => {
   const role = auth.user?.role ?? '';
   return roleLabelMap[role] ?? role;
 });
+
+const isAuditor = computed(() => auth.user?.role === 'AUDITOR');
+const currentRouteName = computed(() => String(route?.name ?? 'cockpit'));
+
+function navigateTab(path: string): void {
+  if (router && typeof router.push === 'function') {
+    void router.push(path);
+  }
+}
 </script>
 
 <template>
@@ -29,35 +41,46 @@ const roleBadgeText = computed(() => {
       <div class="brand">
         <span class="brand-dot" />
         <strong>行者 · WebOperon</strong>
-        <span class="brand-sub">自主执行主驾驶舱</span>
+        <span class="brand-sub">跨系统自主执行工作台</span>
       </div>
       <nav class="nav-tabs" aria-label="驾驶舱导航">
-        <button type="button" class="tab-btn tab-active" data-testid="tab-cockpit">
-          核心三画面驾驶舱
+        <button
+          type="button"
+          class="tab-btn"
+          :class="{ 'tab-active': currentRouteName === 'cockpit' }"
+          data-testid="tab-cockpit"
+          @click="navigateTab('/cockpit')"
+        >
+          ① 三画面驾驶舱
         </button>
         <button
           type="button"
-          class="tab-btn tab-disabled"
-          disabled
-          title="策略与电子授权 Vault 管理台将于 W12 接入"
+          class="tab-btn"
+          :class="{ 'tab-active': currentRouteName === 'distill' }"
+          data-testid="tab-distill"
+          @click="navigateTab('/distill')"
         >
-          策略与 Vault (W12)
+          ② 轨迹蒸馏台
         </button>
         <button
+          v-if="isAuditor"
           type="button"
-          class="tab-btn tab-disabled"
-          disabled
-          title="审计取证包与哈希链核验台将于 W12 接入"
+          class="tab-btn"
+          :class="{ 'tab-active': currentRouteName === 'cost' }"
+          data-testid="tab-cost"
+          @click="navigateTab('/cost')"
         >
-          审计取证 (W12)
+          ③ 成本看板
         </button>
         <button
+          v-if="isAuditor"
           type="button"
-          class="tab-btn tab-disabled"
-          disabled
-          title="夜间批量调度与异常中心将于 W12 接入"
+          class="tab-btn"
+          :class="{ 'tab-active': currentRouteName === 'compliance' }"
+          data-testid="tab-compliance"
+          @click="navigateTab('/compliance')"
         >
-          夜间调度 (W12)
+          ④ 合规审计台
         </button>
       </nav>
     </div>
@@ -86,9 +109,10 @@ const roleBadgeText = computed(() => {
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  padding: 10px 16px;
+  padding: 10px 18px;
   background: var(--bg-card);
   border-bottom: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
 }
 
 .topnav-left,
@@ -104,6 +128,7 @@ const roleBadgeText = computed(() => {
   align-items: center;
   gap: 8px;
   font-size: 14px;
+  color: var(--text-primary);
 }
 
 .brand-dot {
@@ -111,7 +136,7 @@ const roleBadgeText = computed(() => {
   height: 9px;
   border-radius: 50%;
   background: var(--accent-sky);
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .brand-sub {
@@ -123,27 +148,30 @@ const roleBadgeText = computed(() => {
   display: flex;
   gap: 6px;
   margin-left: 8px;
+  flex-wrap: wrap;
 }
 
 .tab-btn {
   border: 1px solid var(--border-subtle);
   background: var(--bg-panel);
-  color: var(--text-muted);
-  padding: 5px 10px;
-  border-radius: 6px;
+  color: var(--text-secondary);
+  padding: 6px 12px;
+  border-radius: 7px;
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.tab-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--accent-text);
 }
 
 .tab-active {
-  color: var(--accent-sky);
+  color: var(--accent-text);
   border-color: var(--accent-sky);
-  background: rgba(56, 189, 248, 0.14);
+  background: var(--accent-soft);
   font-weight: 600;
-}
-
-.tab-disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
 }
 </style>

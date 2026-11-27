@@ -530,7 +530,7 @@ const isCancellable = computed(() => {
 
 .tier-selected {
   border-color: var(--accent-sky);
-  background: rgba(56, 189, 248, 0.1);
+  background: var(--accent-soft);
 }
 
 .tier-name {
@@ -544,8 +544,9 @@ const isCancellable = computed(() => {
 }
 
 .rerun-alert {
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
   border-radius: 8px;
   padding: 9px 10px;
   font-size: 12px;
@@ -582,9 +583,9 @@ const isCancellable = computed(() => {
 .error-box {
   padding: 8px 10px;
   border-radius: 7px;
-  background: rgba(239, 68, 68, 0.14);
-  border: 1px solid rgba(239, 68, 68, 0.45);
-  color: #fecaca;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
   font-size: 12px;
 }
 
@@ -622,7 +623,7 @@ const isCancellable = computed(() => {
 
 .task-row-active {
   border-color: var(--accent-sky);
-  background: rgba(56, 189, 248, 0.08);
+  background: var(--accent-soft);
 }
 
 .task-row-top {

@@ -114,6 +114,7 @@ class ScriptStoreBackend(Protocol):
         ordered_items: list[tuple[tuple[str, str, int], ScriptVersionStatus]],
         latest_ts: dict[tuple[str, str, int], str],
     ) -> int: ...
+    def count_replay_source_traces(self, tenant_id: str, from_dt: datetime, to_dt: datetime) -> int: ...
 
 
 class SQLiteScriptBackend:
@@ -560,6 +561,29 @@ class SQLiteScriptBackend:
             if fixed > 0:
                 self.conn.commit()
         return fixed
+
+    def count_replay_source_traces(self, tenant_id: str, from_dt: datetime, to_dt: datetime) -> int:
+        from_utc = _parse_utc_dt(from_dt)
+        to_utc = _parse_utc_dt(to_dt)
+        with self.lock:
+            rows = self.conn.execute(
+                """
+                SELECT created_at_iso FROM task_source_traces
+                WHERE tenant_id = ?
+                  AND origin_script_id IS NOT NULL
+                  AND TRIM(origin_script_id) != ''
+                """,
+                (tenant_id,),
+            ).fetchall()
+        count = 0
+        for row in rows:
+            try:
+                dt = _parse_utc_dt(row["created_at_iso"])
+            except Exception:
+                continue
+            if from_utc <= dt < to_utc:
+                count += 1
+        return count
 
 
 class PostgresScriptBackend:
@@ -1103,6 +1127,25 @@ class PostgresScriptBackend:
                 fixed += 1
         return fixed
 
+    def count_replay_source_traces(self, tenant_id: str, from_dt: datetime, to_dt: datetime) -> int:
+        from_utc = _parse_utc_dt(from_dt)
+        to_utc = _parse_utc_dt(to_dt)
+        with self.lock, self.engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT COUNT(*) AS cnt FROM scripts.task_source_traces
+                    WHERE tenant_id = :tid
+                      AND origin_script_id IS NOT NULL
+                      AND BTRIM(origin_script_id) != ''
+                      AND created_at_iso >= :from_dt
+                      AND created_at_iso < :to_dt
+                    """
+                ),
+                {"tid": tenant_id, "from_dt": from_utc, "to_dt": to_utc},
+            ).mappings().fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
 
 class DistilledScriptStore:
     """独立剧本索引库（PG16 / SQLite 双后端）+ 不可变 JSON 版本持久化（不参与跨库分布式事务）。"""
@@ -1503,3 +1546,13 @@ class DistilledScriptStore:
         }
         ordered_items = sorted(desired.items(), key=lambda kv: _status_order.get(kv[1], 99))
         return self._backend.reconcile_script_states(ordered_items, latest_ts)
+
+    def count_replay_source_traces(
+        self,
+        tenant_id: str,
+        *,
+        from_dt: datetime,
+        to_dt: datetime,
+    ) -> int:
+        """只读统计指定租户在 [from_dt, to_dt) UTC 窗口内 origin_script_id 非空的回放任务源轨迹数。"""
+        return self._backend.count_replay_source_traces(tenant_id, from_dt, to_dt)

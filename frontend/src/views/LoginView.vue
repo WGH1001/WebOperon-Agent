@@ -122,9 +122,9 @@ async function handleLogin(): Promise<void> {
 .login-error {
   padding: 8px 10px;
   border-radius: 7px;
-  background: rgba(239, 68, 68, 0.14);
-  border: 1px solid var(--danger-rose);
-  color: #fecaca;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
   font-size: 12px;
 }
 

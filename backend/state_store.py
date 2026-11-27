@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 import json
+import logging
 from pathlib import Path
 import threading
 from typing import Any, Mapping, Sequence
@@ -44,6 +45,9 @@ class TenantIsolationViolationError(PermissionError):
 
 class AuditPersistenceError(RuntimeError):
     """审计链写入失败或防篡改入链受阻时抛出（fail-closed 中止任务）。"""
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class _StateBase(DeclarativeBase):
@@ -176,6 +180,14 @@ def _ensure_utc(dt: datetime | None) -> datetime:
     return dt.astimezone(UTC)
 
 
+def _to_optional_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 class BackendStateStore:
     """多租户任务、审批、Vault 归属与帧索引持久化存储。"""
 
@@ -257,6 +269,48 @@ class BackendStateStore:
                 )
             )
             return row.tenant_id if row is not None else None
+
+    def list_vault_resource_ids_for_tenant(self, tenant_id: str) -> tuple[set[str], set[str]]:
+        """只读查询租户名下已绑定的凭证与授权 ID 集合（default-deny）。"""
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            return set(), set()
+        with self._lock, self._session_factory() as db:
+            rows = list(
+                db.scalars(
+                    select(TenantVaultBindingModel).where(TenantVaultBindingModel.tenant_id == clean_tid)
+                ).all()
+            )
+        owned_creds = {r.resource_id for r in rows if r.resource_type == "credential"}
+        owned_auths = {r.resource_id for r in rows if r.resource_type == "authorization"}
+        return owned_creds, owned_auths
+
+    def list_tenant_authorizations_map_readonly(
+        self,
+        tenant_id: str,
+        authorization_ids: Sequence[str] | None = None,
+    ) -> dict[str, BackendAuthorizationModel]:
+        """只读查询当前租户已绑定授权记录（default-deny，供 Vault 摘要复用）。"""
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            return {}
+        _, owned_auths = self.list_vault_resource_ids_for_tenant(clean_tid)
+        if not owned_auths:
+            return {}
+        if authorization_ids is not None:
+            requested = {str(aid).strip() for aid in authorization_ids if str(aid).strip()}
+            target_ids = owned_auths & requested
+        else:
+            target_ids = owned_auths
+        if not target_ids:
+            return {}
+        with self._lock, self._session_factory() as db:
+            stmt = select(BackendAuthorizationModel).where(
+                BackendAuthorizationModel.tenant_id == clean_tid,
+                BackendAuthorizationModel.authorization_id.in_(sorted(target_ids)),
+            )
+            rows = list(db.scalars(stmt).all())
+        return {row.authorization_id: row for row in rows}
 
     def save_authorization_projection(self, tenant_id: str, spec: AuthorizationSpec) -> None:
         with self._lock, self._session_factory() as db:
@@ -388,6 +442,48 @@ class BackendStateStore:
                 )
                 db.commit()
 
+    def _resolve_frame_binding(
+        self,
+        frame_id: str | None,
+        task_id: str,
+        *,
+        expected_tenant_id: str | None = None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """严格三分支核验录像帧归属，返回 (tenant_id, alert_payload_or_none)。"""
+        clean_fid = str(frame_id or "").strip()
+        if not clean_fid:
+            return None, None
+        with self._lock, self._session_factory() as db:
+            fb = db.get(FrameTaskBindingModel, clean_fid)
+            task = db.get(BackendTaskModel, task_id)
+
+        if fb is None:
+            return None, None
+
+        task_tid = task.tenant_id if task is not None else ""
+        if (
+            fb.task_id == task_id
+            and task is not None
+            and fb.tenant_id == task.tenant_id
+            and (expected_tenant_id is None or fb.tenant_id == expected_tenant_id)
+        ):
+            return fb.tenant_id, None
+
+        alert_tid = (expected_tenant_id or task_tid or fb.tenant_id).strip()
+        if not alert_tid:
+            return None, None
+        return None, {
+            "alert_tenant_id": alert_tid,
+            "payload": {
+                "reason": "TENANT_ISOLATION_VIOLATION",
+                "frame_id": clean_fid,
+                "task_id": task_id,
+                "bound_task_id": fb.task_id,
+                "bound_tenant_id": fb.tenant_id,
+                "expected_tenant_id": expected_tenant_id or task_tid,
+            },
+        }
+
     def resolve_frame_tenant(
         self,
         frame_id: str | None,
@@ -397,44 +493,41 @@ class BackendStateStore:
         audit_gateway: Any | None = None,
     ) -> str | None:
         """严格三分支反查录像帧真实归属租户（严禁使用 task.tenant_id 兜底）。"""
-        clean_fid = str(frame_id or "").strip()
-        if not clean_fid:
-            return None
-        with self._lock, self._session_factory() as db:
-            fb = db.get(FrameTaskBindingModel, clean_fid)
-            task = db.get(BackendTaskModel, task_id)
+        owner_tid, alert_info = self._resolve_frame_binding(
+            frame_id,
+            task_id,
+            expected_tenant_id=expected_tenant_id,
+        )
+        if alert_info is not None:
+            gw = audit_gateway or self._audit_gateway
+            alert_tid = str(alert_info.get("alert_tenant_id") or "").strip()
+            if gw is not None and alert_tid:
+                gw.append_tenant_event(
+                    tenant_id=alert_tid,
+                    task_id=task_id,
+                    actor_role="SYSTEM",
+                    actor_id="audit-guard",
+                    event_kind=AuditEventKind.SECURITY_ALERT,
+                    payload=alert_info["payload"],
+                )
+        return owner_tid
 
-        if fb is None:
-            return None
-
-        task_tid = task.tenant_id if task is not None else ""
-        if (
-            fb.task_id == task_id
-            and task is not None
-            and fb.tenant_id == task.tenant_id
-            and (expected_tenant_id is None or fb.tenant_id == expected_tenant_id)
-        ):
-            return fb.tenant_id
-
-        gw = audit_gateway or self._audit_gateway
-        alert_tid = (expected_tenant_id or task_tid or fb.tenant_id).strip()
-        if gw is not None and alert_tid:
-            gw.append_tenant_event(
-                tenant_id=alert_tid,
-                task_id=task_id,
-                actor_role="SYSTEM",
-                actor_id="audit-guard",
-                event_kind=AuditEventKind.SECURITY_ALERT,
-                payload={
-                    "reason": "TENANT_ISOLATION_VIOLATION",
-                    "frame_id": clean_fid,
-                    "task_id": task_id,
-                    "bound_task_id": fb.task_id,
-                    "bound_tenant_id": fb.tenant_id,
-                    "expected_tenant_id": expected_tenant_id or task_tid,
-                },
-            )
-        return None
+    def resolve_frame_tenant_readonly(
+        self,
+        frame_id: str | None,
+        task_id: str,
+        *,
+        expected_tenant_id: str | None = None,
+    ) -> str | None:
+        """只读三分支反查录像帧真实归属租户（不写 SECURITY_ALERT，仅记无标识 warning）。"""
+        owner_tid, alert_info = self._resolve_frame_binding(
+            frame_id,
+            task_id,
+            expected_tenant_id=expected_tenant_id,
+        )
+        if alert_info is not None:
+            _LOGGER.warning("timeline cross-tenant frame suppressed")
+        return owner_tid
 
     def create_task(
         self,
@@ -923,3 +1016,83 @@ class TenantAuditGateway:
             if cur_status is not None and cur_status != prev_status:
                 fixed += 1
         return fixed
+
+    def list_tenant_audit_entries(
+        self,
+        *,
+        tenant_id: str,
+        limit: int = 50,
+        before_seq: int | None = None,
+        from_dt: datetime | None = None,
+        to_dt: datetime | None = None,
+        task_id: str | None = None,
+        event_kind: str | None = None,
+    ) -> tuple[tuple[AuditChainEntry, ...], int | None, bool]:
+        """按租户与 created_at_ts 窗口只读分页查询审计时间轴（default-deny + 全局链布尔校验）。"""
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_tid:
+            raise AuditTenantMissingError("审计读链强制要求非空 tenant_id（fail-closed）")
+
+        eff_limit = max(1, min(int(limit), 100))
+        from_utc = _to_optional_utc(from_dt)
+        to_utc = _to_optional_utc(to_dt)
+        has_time_filter = (from_utc is not None) or (to_utc is not None)
+        eff_task_id = task_id.strip() if task_id and task_id.strip() else None
+        eff_event_kind = event_kind.strip() if event_kind and event_kind.strip() else None
+
+        chunk_size = max(eff_limit * 2, 100)
+        cursor_seq = int(before_seq) if before_seq is not None else None
+        matched: list[AuditChainEntry] = []
+
+        while True:
+            chunk = self.chain_store.list_entries_desc(
+                before_seq=cursor_seq,
+                from_ts=from_utc,
+                to_ts=to_utc,
+                task_id=eff_task_id,
+                event_kind=eff_event_kind,
+                limit=chunk_size,
+            )
+            if not chunk:
+                break
+
+            for entry in chunk:
+                if has_time_filter:
+                    if entry.created_at_ts is None:
+                        continue
+                    if from_utc is not None and entry.created_at_ts < from_utc:
+                        continue
+                    if to_utc is not None and entry.created_at_ts >= to_utc:
+                        continue
+
+                if entry.event_kind == AuditEventKind.FRAME_RECLAIMED:
+                    owner_tid = self.state_store.resolve_frame_tenant_readonly(
+                        entry.frame_id,
+                        entry.task_id,
+                        expected_tenant_id=clean_tid,
+                    )
+                    if owner_tid != clean_tid:
+                        continue
+                else:
+                    try:
+                        payload_obj = json.loads(entry.payload_json) if entry.payload_json else {}
+                    except Exception:
+                        payload_obj = {}
+                    if not isinstance(payload_obj, Mapping):
+                        continue
+                    if str(payload_obj.get("tenant_id") or "").strip() != clean_tid:
+                        continue
+
+                matched.append(entry)
+                if len(matched) > eff_limit:
+                    break
+
+            if len(matched) > eff_limit or len(chunk) < chunk_size:
+                break
+            cursor_seq = chunk[-1].seq
+
+        has_more = len(matched) > eff_limit
+        page = tuple(matched[:eff_limit])
+        next_before_seq = page[-1].seq if (has_more and page) else None
+        chain_valid = bool(self.chain_store.verify_chain().valid)
+        return page, next_before_seq, chain_valid

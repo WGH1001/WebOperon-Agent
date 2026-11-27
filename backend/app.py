@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import text
 
+from backend.analytics import register_analytics_routes
 from backend.auth_store import AuthenticationError, AuthStore
 from backend.live_stream import LiveStreamHub
 from backend.models import (
@@ -1556,5 +1557,7 @@ def create_backend_app(
             )
         except Exception as exc:
             return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
+
+    register_analytics_routes(app)
 
     return app

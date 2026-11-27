@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
 from core.settings import AuditImageFormat
@@ -114,6 +115,7 @@ class AuditChainEntry:
     prev_hash: str
     entry_hash: str
     created_at: str
+    created_at_ts: datetime | None = None
 
 
 @dataclass(frozen=True)
