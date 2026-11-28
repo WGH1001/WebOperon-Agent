@@ -130,7 +130,31 @@ def test_01_pg_four_schemas_create_all_idempotent_and_column_types(pg_test_url: 
                     )
                 ).fetchall()
             }
-            assert len(tables) == 15
+            expected_w11_tables = {
+                ("backend", "tenants"),
+                ("backend", "users"),
+                ("backend", "stream_tickets"),
+                ("backend", "backend_tasks"),
+                ("backend", "backend_approvals"),
+                ("backend", "tenant_vault_bindings"),
+                ("backend", "frame_task_bindings"),
+                ("backend", "backend_authorizations"),
+                ("audit", "audit_chain_entries"),
+                ("vault", "authorization_records"),
+                ("vault", "vault_credentials"),
+                ("vault", "vault_secret_fields"),
+                ("vault", "vault_access_audit"),
+                ("scripts", "task_source_traces"),
+                ("scripts", "script_versions"),
+            }
+            expected_w12_5_tables = {
+                ("backend", "tenant_model_configs"),
+                ("backend", "task_cost_ledgers"),
+            }
+            assert len(expected_w11_tables) == 15
+            assert expected_w11_tables.issubset(tables)
+            assert expected_w12_5_tables.issubset(tables)
+            assert len(tables) == 17
 
             col_types = {
                 (r[0], r[1], r[2]): r[3]

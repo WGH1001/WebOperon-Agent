@@ -249,6 +249,9 @@ export interface DistilledScriptVersionDetail {
   updated_at_iso: string;
 }
 
+export type TenantCostStatus = 'MEASURED' | 'UNMETERED' | 'UNKNOWN';
+export type TenantCostSource = 'SELF_REPORTED';
+
 export interface AnalyticsSummary {
   from: string;
   to: string;
@@ -257,6 +260,12 @@ export interface AnalyticsSummary {
   status_counts: Record<string, number>;
   tier_counts: Record<string, number>;
   total_cost_rmb: string;
+  platform_cost_rmb?: string;
+  tenant_cost_rmb?: string | null;
+  tenant_cost_status?: TenantCostStatus;
+  tenant_cost_unmetered_count?: number;
+  tenant_cost_unknown_count?: number;
+  tenant_cost_source?: TenantCostSource | null;
   steps_total: number;
   ax_tree_steps: number;
   vision_calls: number;
@@ -269,6 +278,12 @@ export interface CostSeriesPoint {
   bucket_start: string;
   task_count: number;
   cost_rmb: string;
+  platform_cost_rmb?: string;
+  tenant_cost_rmb?: string | null;
+  tenant_cost_status?: TenantCostStatus;
+  tenant_cost_unmetered_count?: number;
+  tenant_cost_unknown_count?: number;
+  tenant_cost_source?: TenantCostSource | null;
 }
 
 export interface CostSeriesResponse {

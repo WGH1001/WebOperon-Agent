@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 
@@ -15,6 +15,8 @@ from backend.models import (
     AuditTimelineResponse,
     CostSeriesPointResponse,
     CostSeriesResponse,
+    TenantCostSourceKind,
+    TenantCostStatusKind,
     TierPolicyItemResponse,
     TierPolicyResponse,
     VaultAuthorizationStatus,
@@ -116,6 +118,43 @@ def _format_cost(dec: Decimal) -> str:
     return f"{dec.quantize(_COST_QUANT, rounding=ROUND_HALF_UP):.4f}"
 
 
+def _aggregate_cost_metrics(
+    rows: Sequence[Any],
+    ledgers_by_task_id: Mapping[str, Any],
+) -> tuple[str, str | None, TenantCostStatusKind, int, int, TenantCostSourceKind | None]:
+    """按三态口径聚合平台成本与租户估算成本（UNKNOWN > UNMETERED > MEASURED）。"""
+    platform_total = Decimal("0.0000")
+    tenant_total = Decimal("0.0000")
+    measured_byok_count = 0
+    unmetered_count = 0
+    unknown_count = 0
+
+    for row in rows:
+        platform_total += _parse_cost_decimal(row.total_cost_rmb)
+        ledger = ledgers_by_task_id.get(row.task_id)
+        if ledger is None:
+            unknown_count += 1
+            continue
+        if bool(ledger.has_byok_usage):
+            status_str = str(ledger.tenant_cost_status or "UNKNOWN")
+            if status_str == "MEASURED" and ledger.tenant_cost_rmb not in (None, ""):
+                measured_byok_count += 1
+                tenant_total += _parse_cost_decimal(ledger.tenant_cost_rmb)
+            elif status_str == "UNMETERED":
+                unmetered_count += 1
+            else:
+                unknown_count += 1
+
+    platform_str = _format_cost(platform_total)
+    if unknown_count > 0:
+        return platform_str, None, "UNKNOWN", unmetered_count, unknown_count, None
+    if unmetered_count > 0:
+        return platform_str, None, "UNMETERED", unmetered_count, unknown_count, None
+    if measured_byok_count > 0:
+        return platform_str, _format_cost(tenant_total), "MEASURED", 0, 0, "SELF_REPORTED"
+    return platform_str, None, "UNKNOWN", 0, 0, None
+
+
 def _filter_tenant_tasks_in_window(
     ctx: BackendContext,
     tenant_id: str,
@@ -164,25 +203,37 @@ def register_analytics_routes(app: FastAPI) -> None:
         ctx = _get_ctx(request)
         from_dt, to_dt = _resolve_required_window(from_iso, to_iso)
         matched = _filter_tenant_tasks_in_window(ctx, user.tenant_id, from_dt=from_dt, to_dt=to_dt)
+        matched_rows = [row for row, _ in matched]
+        ledgers_by_task_id = ctx.state_store.list_task_cost_ledgers_map(
+            user.tenant_id,
+            [row.task_id for row in matched_rows],
+        )
 
         status_counts: dict[str, int] = {}
         tier_counts: dict[str, int] = {}
-        total_cost = Decimal("0.0000")
         steps_total = 0
         vision_calls = 0
         ax_tree_steps = 0
 
-        for row, _ in matched:
+        for row in matched_rows:
             st = str(row.status)
             status_counts[st] = status_counts.get(st, 0) + 1
             tier = str(row.tier)
             tier_counts[tier] = tier_counts.get(tier, 0) + 1
-            total_cost += _parse_cost_decimal(row.total_cost_rmb)
             s_used = max(0, int(row.steps_used or 0))
             v_used = max(0, int(row.vision_calls_used or 0))
             steps_total += s_used
             vision_calls += v_used
             ax_tree_steps += max(0, s_used - v_used)
+
+        (
+            platform_cost_rmb,
+            tenant_cost_rmb,
+            tenant_cost_status,
+            tenant_cost_unmetered_count,
+            tenant_cost_unknown_count,
+            tenant_cost_source,
+        ) = _aggregate_cost_metrics(matched_rows, ledgers_by_task_id)
 
         replay_task_count = ctx.script_store.count_replay_source_traces(
             user.tenant_id,
@@ -200,7 +251,13 @@ def register_analytics_routes(app: FastAPI) -> None:
             total_tasks=len(matched),
             status_counts=status_counts,
             tier_counts=tier_counts,
-            total_cost_rmb=_format_cost(total_cost),
+            total_cost_rmb=platform_cost_rmb,
+            platform_cost_rmb=platform_cost_rmb,
+            tenant_cost_rmb=tenant_cost_rmb,
+            tenant_cost_status=tenant_cost_status,
+            tenant_cost_unmetered_count=tenant_cost_unmetered_count,
+            tenant_cost_unknown_count=tenant_cost_unknown_count,
+            tenant_cost_source=tenant_cost_source,
             steps_total=steps_total,
             ax_tree_steps=ax_tree_steps,
             vision_calls=vision_calls,
@@ -226,21 +283,39 @@ def register_analytics_routes(app: FastAPI) -> None:
         ctx = _get_ctx(request)
         from_dt, to_dt = _resolve_required_window(from_iso, to_iso)
         matched = _filter_tenant_tasks_in_window(ctx, user.tenant_id, from_dt=from_dt, to_dt=to_dt)
+        ledgers_by_task_id = ctx.state_store.list_task_cost_ledgers_map(
+            user.tenant_id,
+            [row.task_id for row, _ in matched],
+        )
 
-        buckets: dict[str, tuple[int, Decimal]] = {}
+        buckets: dict[str, list[Any]] = {}
         for row, created_utc in matched:
             day_start = created_utc.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-            prev_cnt, prev_cost = buckets.get(day_start, (0, Decimal("0.0000")))
-            buckets[day_start] = (prev_cnt + 1, prev_cost + _parse_cost_decimal(row.total_cost_rmb))
+            buckets.setdefault(day_start, []).append(row)
 
-        points = [
-            CostSeriesPointResponse(
-                bucket_start=day_key,
-                task_count=cnt,
-                cost_rmb=_format_cost(cost),
+        points: list[CostSeriesPointResponse] = []
+        for day_key, bucket_rows in sorted(buckets.items(), key=lambda kv: kv[0]):
+            (
+                platform_cost_rmb,
+                tenant_cost_rmb,
+                tenant_cost_status,
+                tenant_cost_unmetered_count,
+                tenant_cost_unknown_count,
+                tenant_cost_source,
+            ) = _aggregate_cost_metrics(bucket_rows, ledgers_by_task_id)
+            points.append(
+                CostSeriesPointResponse(
+                    bucket_start=day_key,
+                    task_count=len(bucket_rows),
+                    cost_rmb=platform_cost_rmb,
+                    platform_cost_rmb=platform_cost_rmb,
+                    tenant_cost_rmb=tenant_cost_rmb,
+                    tenant_cost_status=tenant_cost_status,
+                    tenant_cost_unmetered_count=tenant_cost_unmetered_count,
+                    tenant_cost_unknown_count=tenant_cost_unknown_count,
+                    tenant_cost_source=tenant_cost_source,
+                )
             )
-            for day_key, (cnt, cost) in sorted(buckets.items(), key=lambda kv: kv[0])
-        ]
         return CostSeriesResponse(
             from_iso=from_dt.isoformat(),
             to_iso=to_dt.isoformat(),

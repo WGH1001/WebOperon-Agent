@@ -11,7 +11,9 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-from typing import Any
+import threading
+import time
+from typing import Any, Callable, Sequence
 
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,6 +28,7 @@ from backend.models import (
     ApprovalDecisionRequest,
     AuthorizationResponse,
     CancelTaskRequest,
+    CatalogModelItemResponse,
     ClarifyTaskRequest,
     CreateAuthorizationRequest,
     CreateCredentialRequest,
@@ -43,8 +46,17 @@ from backend.models import (
     StreamTicketRequest,
     StreamTicketResponse,
     TakeoverCompleteRequest,
+    TenantCustomModelItemResponse,
+    TenantModelCatalogResponse,
+    TenantModelConfigEffectiveResponse,
+    TenantModelConfigResponse,
+    TenantModelConfigStoredResponse,
+    TenantModelConfigUpdateRequest,
+    TenantModelProbeRequest,
+    TenantModelProbeResponse,
     TenantPolicyResponse,
     TenantPolicyUpdateRequest,
+    TierPolicyItemResponse,
     TokenResponse,
     UserProfileResponse,
 )
@@ -90,10 +102,17 @@ from core.audit_chain_store import AuditChainStore
 from core.audit_frame_store import AuditFrameStore
 from core.audit_models import AuditEventKind, FrameStatusKind
 from core.browser_pool import AsyncBrowserPool
-from core.credential_vault import CredentialVault
+from core.credential_vault import CredentialVault, mask_api_key
 from core.domain_allowlist import DomainAllowlistGuard, DomainNotAllowedError
 from core.executor_models import FieldExpectation
-from core.llm_gateway import LLMGateway
+from core.llm_gateway import (
+    CustomBaseUrlValidationError,
+    LLMGateway,
+    TenantLLMContext,
+    extract_endpoint_host,
+    validate_custom_base_url,
+)
+from core.privacy_sanitizer import SecretLeakBlockedError, sanitize_text
 from core.safety_gate import ApprovalAuthority, SafetyGate, SafetyPolicyStore
 from core.script_store import (
     DistilledScriptStore,
@@ -103,11 +122,156 @@ from core.script_store import (
 )
 from core.settings import AppSettings, TierMode
 from core.task_planner import AgentOrchestrator
+from core.tier_controller import TierPolicyStore
 from core.trajectory_distiller import DistillationError
 
 _ALLOWED_UPLOAD_EXTENSIONS = frozenset({".xlsx", ".csv", ".pdf", ".docx", ".txt", ".json"})
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._\u4e00-\u9fff-]+")
 _LOGGER = logging.getLogger(__name__)
+
+
+class _ProbeRateLimiter:
+    """按租户隔离的 /probe 60s 滑动窗口限流器（防止变为内部 SSRF 扫描器）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, list[float]] = {}
+
+    def allow(self, tenant_id: str, limit_per_min: int, *, now_mono: float | None = None) -> bool:
+        now = time.monotonic() if now_mono is None else now_mono
+        cutoff = now - 60.0
+        with self._lock:
+            bucket = [ts for ts in self._hits.get(tenant_id, []) if ts > cutoff]
+            if len(bucket) >= limit_per_min:
+                self._hits[tenant_id] = bucket
+                return False
+            bucket.append(now)
+            self._hits[tenant_id] = bucket
+            return True
+
+
+def _scrub_probe_text(raw: str, forbidden_secrets: Sequence[str]) -> str:
+    clean = str(raw or "").strip()
+    for sec in sorted((str(s) for s in forbidden_secrets if s), key=len, reverse=True):
+        clean = clean.replace(sec, "***")
+    if len(clean) > 300:
+        clean = clean[:300] + "..."
+    try:
+        masked, _ = sanitize_text(clean, forbidden_secrets=forbidden_secrets)
+        return masked
+    except SecretLeakBlockedError:
+        return "[REDACTED]"
+
+
+def _default_model_probe(
+    *,
+    base_url: str,
+    model_name: str,
+    api_key: str,
+    timeout_sec: float,
+    max_models: int,
+    forbidden_secrets: Sequence[str],
+) -> dict[str, Any]:
+    """默认探活执行器：强制禁用重定向、先 GET /models、不可用退最小 chat/completions，全程不回显 Key。"""
+    import httpx
+
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    t0 = time.perf_counter()
+    try:
+        with httpx.Client(follow_redirects=False, timeout=timeout_sec) as client:
+            resp = client.get(f"{base_url}/models", headers=headers)
+            if 300 <= resp.status_code < 400:
+                return {
+                    "ok": False,
+                    "model_present": None,
+                    "models": [],
+                    "latency_ms": int((time.perf_counter() - t0) * 1000),
+                    "message": "探活被拒绝：上游返回重定向响应（已物理禁用 follow_redirects）",
+                }
+            if resp.status_code == 200:
+                models_out: list[str] = []
+                try:
+                    payload = resp.json()
+                except Exception:
+                    payload = None
+                raw_data = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(raw_data, list):
+                    seen_ids: set[str] = set()
+                    for item in raw_data:
+                        if isinstance(item, dict) and item.get("id"):
+                            mid = _scrub_probe_text(str(item["id"]), forbidden_secrets)
+                            if mid and mid not in seen_ids:
+                                seen_ids.add(mid)
+                                models_out.append(mid)
+                                if len(models_out) >= max_models:
+                                    break
+                    present = model_name in models_out
+                    return {
+                        "ok": present,
+                        "model_present": present,
+                        "models": models_out,
+                        "latency_ms": int((time.perf_counter() - t0) * 1000),
+                        "message": (
+                            f"模型 {model_name!r} 在 provider /models 列表命中"
+                            if present
+                            else f"模型 {model_name!r} 不在 provider /models 列表中"
+                        ),
+                    }
+
+            if resp.status_code in (404, 405, 501) or resp.status_code == 200:
+                resp2 = client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "max_tokens": 1,
+                    },
+                )
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                if 300 <= resp2.status_code < 400:
+                    return {
+                        "ok": False,
+                        "model_present": None,
+                        "models": [],
+                        "latency_ms": elapsed_ms,
+                        "message": "探活被拒绝：chat/completions 返回重定向响应（已物理禁用 follow_redirects）",
+                    }
+                if 200 <= resp2.status_code < 300:
+                    return {
+                        "ok": True,
+                        "model_present": None,
+                        "models": [],
+                        "latency_ms": elapsed_ms,
+                        "message": "/models 不可用，已通过最小 chat/completions 连通性验证（model_present=null）",
+                    }
+                detail_txt = _scrub_probe_text(resp2.text, forbidden_secrets)
+                return {
+                    "ok": False,
+                    "model_present": None,
+                    "models": [],
+                    "latency_ms": elapsed_ms,
+                    "message": f"chat/completions 探活失败 HTTP {resp2.status_code}: {detail_txt}",
+                }
+
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            detail_txt = _scrub_probe_text(resp.text, forbidden_secrets)
+            return {
+                "ok": False,
+                "model_present": None,
+                "models": [],
+                "latency_ms": elapsed_ms,
+                "message": f"/models 探活失败 HTTP {resp.status_code}: {detail_txt}",
+            }
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": False,
+            "model_present": None,
+            "models": [],
+            "latency_ms": elapsed_ms,
+            "message": f"端点连接异常: {_scrub_probe_text(str(exc), forbidden_secrets)}",
+        }
 
 
 class BackendContext:
@@ -130,6 +294,8 @@ class BackendContext:
         chain_store: AuditChainStore,
         script_store: DistilledScriptStore,
         task_manager: BackendTaskManager,
+        llm_gateway: LLMGateway | None = None,
+        model_probe_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings
         self.auth_store = auth_store
@@ -145,6 +311,9 @@ class BackendContext:
         self.chain_store = chain_store
         self.script_store = script_store
         self.task_manager = task_manager
+        self.llm_gateway = llm_gateway or orchestrator.llm_gateway
+        self.probe_rate_limiter = _ProbeRateLimiter()
+        self.model_probe_fn = model_probe_fn or _default_model_probe
 
 
 def _get_ctx(request: Request) -> BackendContext:
@@ -258,10 +427,17 @@ def create_backend_app(
     chain_store: AuditChainStore | None = None,
     script_store: DistilledScriptStore | None = None,
     start_background_reaper: bool = True,
+    model_probe_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> FastAPI:
     """构建 W08 多租户 FastAPI 后端应用；JWT/Vault/HMAC 任一主密钥缺失或过短将 fail-closed 拒启。"""
     cfg = settings or AppSettings.from_env()
-    auth_store = AuthStore(db_path=cfg.backend_db_path, jwt_secret=jwt_secret, settings=cfg)
+    auth_store = AuthStore(
+        db_path=cfg.backend_db_path,
+        jwt_secret=jwt_secret,
+        settings=cfg,
+        vault_master_key=vault_master_key,
+        vault_master_key_env=cfg.vault_master_key_env,
+    )
     state_store = BackendStateStore(engine=auth_store.engine)
     eff_chain_store = chain_store or AuditChainStore(settings=cfg)
     eff_frame_store = frame_store or AuditFrameStore(settings=cfg)
@@ -337,6 +513,8 @@ def create_backend_app(
         chain_store=eff_chain_store,
         script_store=eff_script_store,
         task_manager=task_manager,
+        llm_gateway=eff_gateway,
+        model_probe_fn=model_probe_fn,
     )
 
     @asynccontextmanager
@@ -1557,6 +1735,530 @@ def create_backend_app(
             )
         except Exception as exc:
             return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
+
+    def _build_tenant_model_config_response(
+        cur_ctx: BackendContext,
+        tenant_id: str,
+    ) -> TenantModelConfigResponse:
+        row = cur_ctx.auth_store.get_tenant_model_config(tenant_id)
+        policy_store = TierPolicyStore(cur_ctx.settings.tier_budgets_path)
+        if row is None:
+            stored = TenantModelConfigStoredResponse(
+                tenant_id=tenant_id,
+                configured=False,
+                enabled=True,
+                preferred_channel_env=None,
+                text_model=None,
+                vision_model=None,
+                model_source=None,
+                require_byok_vision=False,
+                custom_base_url=None,
+                has_custom_api_key=False,
+                api_key_masked=None,
+                default_tier=None,
+                default_max_steps=None,
+                default_max_vision_calls=None,
+                default_max_cost_rmb=None,
+                tenant_price_in_per_1k=None,
+                tenant_price_out_per_1k=None,
+                updated_by="",
+                updated_at_iso=None,
+            )
+            eff_dict = cur_ctx.llm_gateway.describe_effective_tenant_config(
+                None,
+                tier_policy_store=policy_store,
+            )
+        else:
+            api_key_plain = cur_ctx.auth_store.decrypt_tenant_model_api_key(tenant_id)
+            p_in = Decimal(row.tenant_price_in_per_1k) if row.tenant_price_in_per_1k else None
+            p_out = Decimal(row.tenant_price_out_per_1k) if row.tenant_price_out_per_1k else None
+            ctx_obj = TenantLLMContext(
+                tenant_id=tenant_id,
+                enabled=bool(row.enabled),
+                preferred_channel_env=row.preferred_channel_env,
+                text_model=row.text_model,
+                vision_model=row.vision_model,
+                model_source=row.model_source,  # type: ignore[arg-type]
+                require_byok_vision=bool(row.require_byok_vision),
+                custom_base_url=row.custom_base_url,
+                api_key=api_key_plain,
+                tenant_price_in_per_1k=p_in,
+                tenant_price_out_per_1k=p_out,
+            )
+            budget_ov: dict[str, Any] = {}
+            if row.enabled:
+                if row.default_max_steps is not None:
+                    budget_ov["default_max_steps"] = row.default_max_steps
+                if row.default_max_vision_calls is not None:
+                    budget_ov["default_max_vision_calls"] = row.default_max_vision_calls
+                if row.default_max_cost_rmb is not None:
+                    budget_ov["default_max_cost_rmb"] = row.default_max_cost_rmb
+            eff_dict = cur_ctx.llm_gateway.describe_effective_tenant_config(
+                ctx_obj,
+                tier_policy_store=policy_store,
+                default_tier_override=row.default_tier,  # type: ignore[arg-type]
+                budget_overrides=budget_ov,
+            )
+            stored = TenantModelConfigStoredResponse(
+                tenant_id=tenant_id,
+                configured=True,
+                enabled=bool(row.enabled),
+                preferred_channel_env=row.preferred_channel_env,  # type: ignore[arg-type]
+                text_model=row.text_model,
+                vision_model=row.vision_model,
+                model_source=row.model_source,  # type: ignore[arg-type]
+                require_byok_vision=bool(row.require_byok_vision),
+                custom_base_url=row.custom_base_url,
+                has_custom_api_key=bool(row.api_key_ciphertext),
+                api_key_masked=row.api_key_masked,
+                default_tier=row.default_tier,  # type: ignore[arg-type]
+                default_max_steps=row.default_max_steps,
+                default_max_vision_calls=row.default_max_vision_calls,
+                default_max_cost_rmb=row.default_max_cost_rmb,
+                tenant_price_in_per_1k=row.tenant_price_in_per_1k,
+                tenant_price_out_per_1k=row.tenant_price_out_per_1k,
+                updated_by=row.updated_by,
+                updated_at_iso=row.updated_at_iso,
+            )
+        return TenantModelConfigResponse(
+            stored=stored,
+            effective=TenantModelConfigEffectiveResponse(**eff_dict),
+        )
+
+    @app.get("/api/v1/tenant/model-catalog", response_model=TenantModelCatalogResponse)
+    def get_tenant_model_catalog(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantModelCatalogResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        platform_items = [
+            CatalogModelItemResponse(**item)
+            for item in cur_ctx.llm_gateway.list_catalog_models()
+        ]
+        custom_items: list[TenantCustomModelItemResponse] = []
+        row = cur_ctx.auth_store.get_tenant_model_config(user.tenant_id)
+        if row is not None and row.model_source == "BYOK" and row.custom_base_url:
+            host = extract_endpoint_host(row.custom_base_url)
+            if row.text_model:
+                custom_items.append(
+                    TenantCustomModelItemResponse(
+                        model_name=row.text_model,
+                        channel_kind="text",
+                        base_url_host=host,
+                    )
+                )
+            if row.vision_model:
+                custom_items.append(
+                    TenantCustomModelItemResponse(
+                        model_name=row.vision_model,
+                        channel_kind="vision",
+                        base_url_host=host,
+                    )
+                )
+        policy_store = TierPolicyStore(cur_ctx.settings.tier_budgets_path)
+        tier_items: list[TierPolicyItemResponse] = []
+        for t in ("fast", "balanced", "precision"):
+            sp = policy_store.get_spec(t)  # type: ignore[arg-type]
+            tier_items.append(
+                TierPolicyItemResponse(
+                    tier=sp.tier,
+                    description=sp.description,
+                    max_steps=sp.max_steps,
+                    max_vision_calls=sp.max_vision_calls,
+                    max_consecutive_heals=sp.max_consecutive_heals,
+                    max_total_tokens=sp.max_total_tokens,
+                    max_cost_rmb=f"{sp.max_cost_rmb:.4f}",
+                    step_timeout_sec=sp.step_timeout_sec,
+                    stagnation_threshold=sp.stagnation_threshold,
+                    allow_proactive_vision=sp.allow_proactive_vision,
+                    vision_mode=sp.vision_mode,
+                )
+            )
+        return TenantModelCatalogResponse(
+            strict_inner_model_only=bool(cur_ctx.settings.strict_inner_model_only),
+            platform_models=platform_items,
+            tenant_custom_models=custom_items,
+            default_tier=cur_ctx.settings.default_tier,
+            tier_defaults=tier_items,
+        )
+
+    @app.get("/api/v1/tenant/model-config", response_model=TenantModelConfigResponse)
+    def get_tenant_model_config(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantModelConfigResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        return _build_tenant_model_config_response(cur_ctx, user.tenant_id)
+
+    @app.put("/api/v1/tenant/model-config", response_model=TenantModelConfigResponse)
+    def put_tenant_model_config(
+        req: TenantModelConfigUpdateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        existing = cur_ctx.auth_store.get_tenant_model_config(user.tenant_id)
+        old_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id) if existing else None
+
+        if req.api_key is None:
+            api_key_action = "keep"
+            eff_new_key = old_key
+        elif req.api_key.strip() == "":
+            api_key_action = "clear"
+            eff_new_key = None
+        else:
+            api_key_action = "set"
+            eff_new_key = req.api_key.strip()
+
+        if cur_ctx.settings.strict_inner_model_only and req.preferred_channel_env == "demo":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="STRICT_INNER_MODEL_ONLY 已开启，禁止切换至外网 demo 通道",
+            )
+
+        norm_custom_url: str | None = None
+        if req.custom_base_url:
+            if req.model_source == "CATALOG":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="配置自定义 custom_base_url 时 model_source 不能为 CATALOG",
+                )
+            try:
+                norm_custom_url = validate_custom_base_url(
+                    req.custom_base_url,
+                    settings=cur_ctx.settings,
+                    allowed_inner_hosts=cur_ctx.llm_gateway.get_allowed_inner_hosts(),
+                )
+            except CustomBaseUrlValidationError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+            if not eff_new_key:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="配置自定义 custom_base_url 时必须同时提供租户自备 api_key，平台密钥禁止发往自定义端点",
+                )
+            eff_model_source = "BYOK"
+        else:
+            if req.model_source == "BYOK":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="model_source='BYOK' 必须提供 custom_base_url 与租户自备 api_key",
+                )
+            eff_model_source = "CATALOG" if (req.text_model or req.vision_model or req.model_source == "CATALOG") else None
+            eff_env = (
+                "prod"
+                if cur_ctx.settings.strict_inner_model_only
+                else (req.preferred_channel_env or cur_ctx.llm_gateway._resolve_env_name())
+            )
+            if req.text_model and cur_ctx.llm_gateway.catalog_lookup_model(
+                req.text_model, env=eff_env, channel="text"
+            ) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"平台内置通道 ({eff_env}/text) 未登记模型 {req.text_model!r}",
+                )
+            if req.vision_model and cur_ctx.llm_gateway.catalog_lookup_model(
+                req.vision_model, env=eff_env, channel="vision"
+            ) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"平台内置通道 ({eff_env}/vision) 未登记模型 {req.vision_model!r}",
+                )
+
+        policy_store = TierPolicyStore(cur_ctx.settings.tier_budgets_path)
+        eff_tier_for_ceiling: TierMode = req.default_tier or cur_ctx.settings.default_tier
+        tier_spec = policy_store.get_spec(eff_tier_for_ceiling)
+        if req.default_max_steps is not None and req.default_max_steps > tier_spec.max_steps:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"default_max_steps={req.default_max_steps} 超出 {eff_tier_for_ceiling} 档上限 {tier_spec.max_steps}",
+            )
+        if req.default_max_vision_calls is not None and req.default_max_vision_calls > tier_spec.max_vision_calls:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"default_max_vision_calls={req.default_max_vision_calls} "
+                    f"超出 {eff_tier_for_ceiling} 档上限 {tier_spec.max_vision_calls}"
+                ),
+            )
+        if req.default_max_cost_rmb is not None and req.default_max_cost_rmb > tier_spec.max_cost_rmb:  # type: ignore[operator]
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"default_max_cost_rmb 超出 {eff_tier_for_ceiling} 档预算上限 {tier_spec.max_cost_rmb:.4f}",
+            )
+
+        if req.require_byok_vision:
+            missing_parts: list[str] = []
+            if not req.enabled:
+                missing_parts.append("enabled=true")
+            if eff_model_source != "BYOK":
+                missing_parts.append("model_source=BYOK")
+            if not req.vision_model:
+                missing_parts.append("vision_model")
+            if not norm_custom_url:
+                missing_parts.append("custom_base_url")
+            if not eff_new_key:
+                missing_parts.append("api_key")
+            if missing_parts:
+                return JSONResponse(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    content={
+                        "error_code": "VISION_BYOK_REQUIRED",
+                        "detail": f"开启 require_byok_vision 必须具备完整 BYOK 视觉路由，缺少: {', '.join(missing_parts)}",
+                    },
+                )
+
+        saved = cur_ctx.auth_store.upsert_tenant_model_config(
+            tenant_id=user.tenant_id,
+            enabled=req.enabled,
+            preferred_channel_env=req.preferred_channel_env,
+            text_model=req.text_model,
+            vision_model=req.vision_model,
+            model_source=eff_model_source,
+            require_byok_vision=req.require_byok_vision,
+            custom_base_url=norm_custom_url,
+            api_key=req.api_key,
+            api_key_action=api_key_action,  # type: ignore[arg-type]
+            default_tier=req.default_tier,
+            default_max_steps=req.default_max_steps,
+            default_max_vision_calls=req.default_max_vision_calls,
+            default_max_cost_rmb=req.default_max_cost_rmb,  # type: ignore[arg-type]
+            tenant_price_in_per_1k=req.tenant_price_in_per_1k,  # type: ignore[arg-type]
+            tenant_price_out_per_1k=req.tenant_price_out_per_1k,  # type: ignore[arg-type]
+            updated_by=user.user_id,
+        )
+
+        old_url = existing.custom_base_url if existing else None
+        old_env = existing.preferred_channel_env if existing else None
+        old_req_byok = bool(existing.require_byok_vision) if existing else False
+        old_masked = existing.api_key_masked if existing else None
+
+        is_security_change = False
+        sub_event = "MODEL_SWITCHED"
+        if api_key_action == "clear" and old_key:
+            is_security_change = True
+            sub_event = "KEY_CLEARED"
+        elif api_key_action == "set":
+            is_security_change = True
+            sub_event = "KEY_ROTATED" if old_key else "KEY_SET"
+        elif (old_url or None) != norm_custom_url:
+            is_security_change = True
+            sub_event = "ENDPOINT_CHANGED"
+        elif (old_env or None) != req.preferred_channel_env:
+            is_security_change = True
+            sub_event = "CHANNEL_CHANGED"
+        elif old_req_byok != bool(req.require_byok_vision):
+            is_security_change = True
+            sub_event = "VISION_BYOK_REQUIRED_SET"
+        elif (
+            (existing.tenant_price_in_per_1k if existing else None) != saved.tenant_price_in_per_1k
+            or (existing.tenant_price_out_per_1k if existing else None) != saved.tenant_price_out_per_1k
+        ):
+            sub_event = "TENANT_PRICE_UPDATED"
+        elif (
+            (existing.default_tier if existing else None) != saved.default_tier
+            or (existing.default_max_steps if existing else None) != saved.default_max_steps
+            or (existing.default_max_vision_calls if existing else None) != saved.default_max_vision_calls
+            or (existing.default_max_cost_rmb if existing else None) != saved.default_max_cost_rmb
+        ):
+            sub_event = "TIER_QUOTA_UPDATED"
+
+        forbidden = [s for s in (old_key, eff_new_key) if s]
+        audit_payload = {
+            "model_config_event": sub_event,
+            "model_source": saved.model_source or "CATALOG",
+            "preferred_channel_env": saved.preferred_channel_env,
+            "text_model": saved.text_model,
+            "vision_model": saved.vision_model,
+            "require_byok_vision": bool(saved.require_byok_vision),
+            "key_tail_masked": saved.api_key_masked or old_masked or "",
+            "has_custom_api_key": bool(saved.api_key_ciphertext),
+            "default_tier": saved.default_tier,
+            "tenant_price_in_per_1k": saved.tenant_price_in_per_1k,
+            "tenant_price_out_per_1k": saved.tenant_price_out_per_1k,
+        }
+        cur_ctx.audit_gateway.append_tenant_event(
+            tenant_id=user.tenant_id,
+            task_id=f"model_config:{user.tenant_id}",
+            step_index=0,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=(
+                AuditEventKind.SECURITY_ALERT
+                if is_security_change
+                else AuditEventKind.ACTION_PLANNED
+            ),
+            target_url=extract_endpoint_host(norm_custom_url or ""),
+            payload=audit_payload,
+            forbidden_secrets=forbidden,
+        )
+        return _build_tenant_model_config_response(cur_ctx, user.tenant_id)
+
+    @app.delete("/api/v1/tenant/model-config", response_model=TenantModelConfigResponse)
+    def delete_tenant_model_config(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantModelConfigResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        existing = cur_ctx.auth_store.get_tenant_model_config(user.tenant_id)
+        old_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id) if existing else None
+        old_masked = existing.api_key_masked if existing else ""
+        existed = cur_ctx.auth_store.delete_tenant_model_config(user.tenant_id)
+        cur_ctx.audit_gateway.append_tenant_event(
+            tenant_id=user.tenant_id,
+            task_id=f"model_config:{user.tenant_id}",
+            step_index=0,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=AuditEventKind.SECURITY_ALERT,
+            target_url="",
+            payload={
+                "model_config_event": "CONFIG_RESET",
+                "existed": bool(existed),
+                "key_tail_masked": old_masked or "",
+            },
+            forbidden_secrets=[old_key] if old_key else (),
+        )
+        return _build_tenant_model_config_response(cur_ctx, user.tenant_id)
+
+    @app.post("/api/v1/tenant/model-config/probe", response_model=TenantModelProbeResponse)
+    def probe_tenant_model_config(
+        req: TenantModelProbeRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantModelProbeResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+
+        if not cur_ctx.probe_rate_limiter.allow(
+            user.tenant_id, cur_ctx.settings.model_probe_rate_limit_per_min
+        ):
+            cur_ctx.audit_gateway.append_tenant_event(
+                tenant_id=user.tenant_id,
+                task_id=f"model_config:{user.tenant_id}",
+                step_index=0,
+                actor_role=user.role,
+                actor_id=user.user_id,
+                event_kind=AuditEventKind.SECURITY_ALERT,
+                payload={"model_config_event": "PROBE_RATE_LIMITED"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="模型端点探活请求过于频繁，请稍后再试",
+            )
+
+        existing = cur_ctx.auth_store.get_tenant_model_config(user.tenant_id)
+        saved_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id) if existing else None
+
+        cand_base_url = (
+            req.custom_base_url
+            if req.custom_base_url is not None
+            else (existing.custom_base_url if (existing and req.model_source != "CATALOG") else None)
+        )
+        cand_key = (
+            req.api_key.strip()
+            if (req.api_key is not None and req.api_key.strip())
+            else saved_key
+        )
+        cand_env = (
+            req.preferred_channel_env
+            if req.preferred_channel_env is not None
+            else (existing.preferred_channel_env if existing else None)
+        )
+        if cur_ctx.settings.strict_inner_model_only and cand_env == "demo":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="STRICT_INNER_MODEL_ONLY 已开启，禁止探测外网 demo 通道",
+            )
+
+        if cand_base_url:
+            try:
+                norm_url = validate_custom_base_url(
+                    cand_base_url,
+                    settings=cur_ctx.settings,
+                    allowed_inner_hosts=cur_ctx.llm_gateway.get_allowed_inner_hosts(),
+                )
+            except CustomBaseUrlValidationError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+            if not cand_key:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="自定义 custom_base_url 探活必须配置租户自备 BYOK api_key，拒绝使用平台密钥",
+                )
+            target_model = (
+                (req.vision_model or (existing.vision_model if existing else None) or "")
+                if req.channel_kind == "vision"
+                else (req.text_model or (existing.text_model if existing else None) or "")
+            ).strip()
+            if not target_model:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"探活目标 {req.channel_kind} 模型名不能为空",
+                )
+            probe_url = norm_url
+            eff_channel = f"BYOK/{req.channel_kind}"
+            active_key = cand_key
+        else:
+            eff_env = (
+                "prod"
+                if cur_ctx.settings.strict_inner_model_only
+                else (cand_env or cur_ctx.llm_gateway._resolve_env_name())
+            )
+            requested_model = (
+                (req.vision_model or (existing.vision_model if existing else None))
+                if req.channel_kind == "vision"
+                else (req.text_model or (existing.text_model if existing else None))
+            )
+            if requested_model and cur_ctx.llm_gateway.catalog_lookup_model(
+                requested_model, env=eff_env, channel=req.channel_kind
+            ) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"平台内置通道 ({eff_env}/{req.channel_kind}) 未登记模型 {requested_model!r}",
+                )
+            route = cur_ctx.llm_gateway.resolve_route(
+                req.channel_kind,
+                model_override=requested_model,
+                tenant_llm_context=TenantLLMContext(
+                    tenant_id=user.tenant_id,
+                    enabled=True,
+                    preferred_channel_env=eff_env,
+                ),
+            )
+            probe_url = route.base_url.rstrip("/")
+            target_model = route.model_name
+            eff_channel = f"{route.env_name}/{req.channel_kind}"
+            import os as _os
+
+            active_key = _os.environ.get(route.api_key_env, "").strip()
+
+        forbidden = [s for s in (active_key, cand_key, saved_key) if s]
+        raw_res = cur_ctx.model_probe_fn(
+            base_url=probe_url,
+            model_name=target_model,
+            api_key=active_key,
+            timeout_sec=cur_ctx.settings.model_probe_timeout_sec,
+            max_models=cur_ctx.settings.model_probe_max_models,
+            forbidden_secrets=forbidden,
+        )
+        clean_models = [
+            _scrub_probe_text(str(m), forbidden)
+            for m in (raw_res.get("models") or ())[: cur_ctx.settings.model_probe_max_models]
+        ]
+        clean_msg = _scrub_probe_text(str(raw_res.get("message") or ""), forbidden)
+        return TenantModelProbeResponse(
+            ok=bool(raw_res.get("ok", False)),
+            model_present=raw_res.get("model_present"),
+            models=clean_models,
+            latency_ms=int(raw_res.get("latency_ms", 0)),
+            effective_channel=eff_channel,
+            effective_model=target_model,
+            target_endpoint=extract_endpoint_host(probe_url),
+            message=clean_msg,
+        )
 
     register_analytics_routes(app)
 

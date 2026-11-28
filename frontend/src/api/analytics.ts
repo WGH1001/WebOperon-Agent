@@ -7,6 +7,7 @@ import type {
   CostSeriesResponse,
   DistilledScriptSummary,
   DistilledScriptVersionDetail,
+  TenantCostStatus,
   TierPolicyResponse,
   VaultSummaryResponse,
 } from '../types/api';
@@ -34,6 +35,23 @@ export function formatRmb(raw: string | null | undefined): string {
     return '¥0.0000';
   }
   return `¥${clean}`;
+}
+
+/**
+ * 租户估算成本三态单元格格式化：MEASURED 给 ¥金额，UNMETERED 给“未计量”，UNKNOWN 给“—”，绝不用 0 代替未知。
+ */
+export function formatTenantCostCell(
+  cost: string | null | undefined,
+  status: TenantCostStatus | undefined,
+): string {
+  const clean = String(cost ?? '').trim();
+  if (status === 'MEASURED' && clean) {
+    return formatRmb(clean);
+  }
+  if (status === 'UNMETERED') {
+    return '未计量';
+  }
+  return '—';
 }
 
 /**

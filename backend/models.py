@@ -42,6 +42,7 @@ StreamChannelKind = Literal["sse", "ws"]
 LiveViewMode = Literal["clean", "som", "axtree"]
 
 _CENT = Decimal("0.01")
+_COST_QUANT = Decimal("0.0001")
 _FORBIDDEN_AUTO_CAPTCHA_KEYS = frozenset(
     {
         "target_offset",
@@ -61,7 +62,7 @@ def parse_optional_decimal_yuan(value: Any) -> Decimal | None:
     """严格将外部输入金额解析为 Decimal(0.01)，严禁 float 混入。"""
     if value is None or value == "":
         return None
-    if isinstance(value, float):
+    if isinstance(value, (float, bool)):
         raise ValueError("金额严禁使用 float 类型，请传字符串或整数")
     try:
         dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
@@ -70,6 +71,21 @@ def parse_optional_decimal_yuan(value: Any) -> Decimal | None:
     if not dec.is_finite() or dec < Decimal("0"):
         raise ValueError("金额必须为有限非负数")
     return dec.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def parse_optional_decimal_cost(value: Any) -> Decimal | None:
+    """严格将单价/成本预算解析为非负 Decimal(0.0001)，严禁 float 或布尔混入。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (float, bool)):
+        raise ValueError("成本或单价严禁使用 float 类型，请传 Decimal 字符串或整数")
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except InvalidOperation:
+        raise ValueError(f"非法单价或预算格式: {value!r}") from None
+    if not dec.is_finite() or dec < Decimal("0"):
+        raise ValueError("单价或预算必须为有限非负数")
+    return dec.quantize(_COST_QUANT, rounding=ROUND_HALF_UP)
 
 
 @dataclass(frozen=True)
@@ -449,6 +465,8 @@ class ScriptVersionResponse(BaseModel):
 
 
 VaultAuthorizationStatus = Literal["ACTIVE", "REVOKED", "EXPIRED", "NOT_YET_VALID"]
+TenantCostStatusKind = Literal["MEASURED", "UNMETERED", "UNKNOWN"]
+TenantCostSourceKind = Literal["SELF_REPORTED"]
 
 
 class AnalyticsSummaryResponse(BaseModel):
@@ -461,6 +479,12 @@ class AnalyticsSummaryResponse(BaseModel):
     status_counts: dict[str, int]
     tier_counts: dict[str, int]
     total_cost_rmb: str
+    platform_cost_rmb: str = "0.0000"
+    tenant_cost_rmb: str | None = None
+    tenant_cost_status: TenantCostStatusKind = "UNKNOWN"
+    tenant_cost_unmetered_count: int = 0
+    tenant_cost_unknown_count: int = 0
+    tenant_cost_source: TenantCostSourceKind | None = None
     steps_total: int
     ax_tree_steps: int
     vision_calls: int
@@ -468,11 +492,33 @@ class AnalyticsSummaryResponse(BaseModel):
     script_count: int
     proposal_count: int
 
+    @model_validator(mode="after")
+    def _sync_platform_cost_alias(self) -> "AnalyticsSummaryResponse":
+        if "platform_cost_rmb" not in self.model_fields_set:
+            self.platform_cost_rmb = self.total_cost_rmb
+        elif self.total_cost_rmb != self.platform_cost_rmb:
+            raise ValueError("total_cost_rmb 必须与 platform_cost_rmb 恒等")
+        return self
+
 
 class CostSeriesPointResponse(BaseModel):
     bucket_start: str
     task_count: int
     cost_rmb: str
+    platform_cost_rmb: str = "0.0000"
+    tenant_cost_rmb: str | None = None
+    tenant_cost_status: TenantCostStatusKind = "UNKNOWN"
+    tenant_cost_unmetered_count: int = 0
+    tenant_cost_unknown_count: int = 0
+    tenant_cost_source: TenantCostSourceKind | None = None
+
+    @model_validator(mode="after")
+    def _sync_platform_cost_alias(self) -> "CostSeriesPointResponse":
+        if "platform_cost_rmb" not in self.model_fields_set:
+            self.platform_cost_rmb = self.cost_rmb
+        elif self.cost_rmb != self.platform_cost_rmb:
+            raise ValueError("cost_rmb 必须与 platform_cost_rmb 恒等")
+        return self
 
 
 class CostSeriesResponse(BaseModel):
@@ -553,4 +599,157 @@ class VaultSummaryResponse(BaseModel):
     tenant_id: str
     total_count: int
     credentials: list[VaultCredentialSummaryItemResponse]
+
+
+class CatalogModelItemResponse(BaseModel):
+    channel_env: str
+    channel_kind: str
+    model_key: str
+    model_name: str
+    default_base_url: str
+    is_default: bool
+    supports_vision: bool
+    timeout_sec: float
+    temperature: float
+    price_in_per_1k: str
+    price_out_per_1k: str
+
+
+class TenantCustomModelItemResponse(BaseModel):
+    model_name: str
+    channel_kind: Literal["text", "vision"]
+    model_source: Literal["BYOK"] = "BYOK"
+    base_url_host: str
+
+
+class TenantModelCatalogResponse(BaseModel):
+    strict_inner_model_only: bool
+    platform_models: list[CatalogModelItemResponse]
+    tenant_custom_models: list[TenantCustomModelItemResponse]
+    default_tier: TierMode
+    tier_defaults: list[TierPolicyItemResponse]
+
+
+class TenantModelConfigStoredResponse(BaseModel):
+    tenant_id: str
+    configured: bool
+    enabled: bool
+    preferred_channel_env: Literal["prod", "demo"] | None = None
+    text_model: str | None = None
+    vision_model: str | None = None
+    model_source: Literal["CATALOG", "BYOK"] | None = None
+    require_byok_vision: bool = False
+    custom_base_url: str | None = None
+    has_custom_api_key: bool = False
+    api_key_masked: str | None = None
+    default_tier: TierMode | None = None
+    default_max_steps: int | None = None
+    default_max_vision_calls: int | None = None
+    default_max_cost_rmb: str | None = None
+    tenant_price_in_per_1k: str | None = None
+    tenant_price_out_per_1k: str | None = None
+    updated_by: str = ""
+    updated_at_iso: str | None = None
+
+
+class TenantModelConfigEffectiveResponse(BaseModel):
+    channel_env: str
+    text_model: str
+    vision_model: str
+    model_source: Literal["CATALOG", "BYOK"]
+    custom_base_url: str | None = None
+    require_byok_vision: bool = False
+    vision_route_source: Literal["CATALOG", "BYOK", "NONE"]
+    vision_fallback_channel: str
+    vision_fallback_endpoint_host: str
+    byok_vision_ready: bool
+    default_tier: TierMode
+    default_max_steps: int
+    default_max_vision_calls: int
+    default_max_cost_rmb: str
+    strict_inner_model_only: bool
+    field_sources: dict[str, str]
+
+
+class TenantModelConfigResponse(BaseModel):
+    stored: TenantModelConfigStoredResponse
+    effective: TenantModelConfigEffectiveResponse
+
+
+def _clean_optional_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError("必须为字符串")
+    stripped = val.strip()
+    return stripped or None
+
+
+class TenantModelConfigUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    preferred_channel_env: Literal["prod", "demo"] | None = None
+    text_model: str | None = Field(default=None, max_length=128)
+    vision_model: str | None = Field(default=None, max_length=128)
+    model_source: Literal["CATALOG", "BYOK"] | None = None
+    require_byok_vision: bool = False
+    custom_base_url: str | None = Field(default=None, max_length=512)
+    api_key: str | None = Field(default=None, max_length=512)
+    default_tier: TierMode | None = None
+    default_max_steps: int | None = Field(default=None, ge=1, le=200)
+    default_max_vision_calls: int | None = Field(default=None, ge=0, le=100)
+    default_max_cost_rmb: str | int | Decimal | None = None
+    tenant_price_in_per_1k: str | int | Decimal | None = None
+    tenant_price_out_per_1k: str | int | Decimal | None = None
+
+    @field_validator("text_model", "vision_model", "custom_base_url", mode="before")
+    @classmethod
+    def _norm_opt_str(cls, val: Any) -> str | None:
+        return _clean_optional_str(val)
+
+    @field_validator("default_max_steps", "default_max_vision_calls", mode="before")
+    @classmethod
+    def _reject_bool_int(cls, val: Any) -> Any:
+        if isinstance(val, (bool, float)):
+            raise ValueError("步数或次数上限必须为整数")
+        return val
+
+    @field_validator(
+        "default_max_cost_rmb",
+        "tenant_price_in_per_1k",
+        "tenant_price_out_per_1k",
+        mode="before",
+    )
+    @classmethod
+    def _validate_decimal_cost_fields(cls, val: Any) -> Decimal | None:
+        return parse_optional_decimal_cost(val)
+
+
+class TenantModelProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preferred_channel_env: Literal["prod", "demo"] | None = None
+    text_model: str | None = Field(default=None, max_length=128)
+    vision_model: str | None = Field(default=None, max_length=128)
+    channel_kind: Literal["text", "vision"] = "text"
+    model_source: Literal["CATALOG", "BYOK"] | None = None
+    custom_base_url: str | None = Field(default=None, max_length=512)
+    api_key: str | None = Field(default=None, max_length=512)
+
+    @field_validator("text_model", "vision_model", "custom_base_url", mode="before")
+    @classmethod
+    def _norm_probe_str(cls, val: Any) -> str | None:
+        return _clean_optional_str(val)
+
+
+class TenantModelProbeResponse(BaseModel):
+    ok: bool
+    model_present: bool | None = None
+    models: list[str] = Field(default_factory=list)
+    latency_ms: int
+    effective_channel: str
+    effective_model: str
+    target_endpoint: str
+    message: str
 

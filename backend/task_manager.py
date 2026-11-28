@@ -49,6 +49,7 @@ from core.executor_models import (
     L3ApprovalPacket,
 )
 from core.hybrid_replay import HybridReplayRunner
+from core.llm_gateway import TenantLLMContext, VisionByokRequiredError
 from core.perception_models import AXNode
 from core.planner_models import AgentRunState
 from core.privacy_sanitizer import SecretLeakBlockedError, sanitize_text
@@ -302,6 +303,8 @@ class BackendTaskManager:
         self._replay_states_by_task: dict[str, HybridReplayState] = {}
         self._origin_script_by_task: dict[str, tuple[str, int]] = {}
         self._authorizations_by_task: dict[str, AuthorizationSpec | None] = {}
+        self._llm_contexts_by_task: dict[str, TenantLLMContext] = {}
+        self._budget_overrides_by_task: dict[str, dict[str, Any]] = {}
         self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
         self._task_async_locks: dict[str, asyncio.Lock] = {}
         self._reaper_task: asyncio.Task[None] | None = None
@@ -319,7 +322,7 @@ class BackendTaskManager:
         task = self.state_store.get_task(task_id)
         if task is None:
             return ()
-        return self._forbidden_secrets_for(task.credential_id)
+        return self._forbidden_secrets_for(task.credential_id, tenant_id=task.tenant_id)
 
     def get_session(self, task_id: str) -> BrowserSession | None:
         with self._lock:
@@ -440,12 +443,66 @@ class BackendTaskManager:
         )
         return summary
 
-    def _forbidden_secrets_for(self, credential_id: str | None) -> tuple[str, ...]:
-        if not credential_id:
-            return ()
-        with suppress(Exception):
-            return self.vault.get_forbidden_secrets(credential_id)
-        return ()
+    def _forbidden_secrets_for(
+        self,
+        credential_id: str | None,
+        *,
+        tenant_id: str | None = None,
+    ) -> tuple[str, ...]:
+        secrets_out: list[str] = []
+        if credential_id:
+            with suppress(Exception):
+                secrets_out.extend(self.vault.get_forbidden_secrets(credential_id))
+        if tenant_id:
+            with suppress(Exception):
+                byok_key = self.auth_store.decrypt_tenant_model_api_key(tenant_id)
+                if byok_key:
+                    secrets_out.append(byok_key)
+        return tuple(dict.fromkeys(str(s) for s in secrets_out if s))
+
+    def _build_tenant_llm_snapshot(
+        self,
+        tenant_id: str,
+        *,
+        explicit_tier: TierMode | None = None,
+    ) -> tuple[TierMode, TenantLLMContext, dict[str, Any]]:
+        cfg = self.auth_store.get_tenant_model_config(tenant_id)
+        if cfg is None:
+            eff_tier: TierMode = explicit_tier or self.settings.default_tier
+            return (
+                eff_tier,
+                TenantLLMContext(tenant_id=tenant_id, enabled=False, require_byok_vision=False),
+                {},
+            )
+        api_key = self.auth_store.decrypt_tenant_model_api_key(tenant_id)
+        p_in = Decimal(cfg.tenant_price_in_per_1k) if cfg.tenant_price_in_per_1k else None
+        p_out = Decimal(cfg.tenant_price_out_per_1k) if cfg.tenant_price_out_per_1k else None
+        enabled = bool(cfg.enabled)
+        llm_ctx = TenantLLMContext(
+            tenant_id=tenant_id,
+            enabled=enabled,
+            preferred_channel_env=cfg.preferred_channel_env,
+            text_model=cfg.text_model,
+            vision_model=cfg.vision_model,
+            model_source=cfg.model_source,  # type: ignore[arg-type]
+            require_byok_vision=bool(cfg.require_byok_vision),
+            custom_base_url=cfg.custom_base_url,
+            api_key=api_key,
+            tenant_price_in_per_1k=p_in,
+            tenant_price_out_per_1k=p_out,
+        )
+        eff_tier = explicit_tier or (
+            cfg.default_tier if (enabled and cfg.default_tier) else self.settings.default_tier
+        )  # type: ignore[assignment]
+        budget_ov: dict[str, Any] = {}
+        if enabled:
+            if cfg.default_max_steps is not None:
+                budget_ov["default_max_steps"] = cfg.default_max_steps
+            if cfg.default_max_vision_calls is not None:
+                budget_ov["default_max_vision_calls"] = cfg.default_max_vision_calls
+            if cfg.default_max_cost_rmb is not None:
+                budget_ov["default_max_cost_rmb"] = Decimal(cfg.default_max_cost_rmb)
+        return eff_tier, llm_ctx, budget_ov
 
     def _is_dual_review_required(self, tenant_id: str, state: AgentRunState) -> bool:
         pol = self.auth_store.get_tenant_policy(tenant_id)
@@ -479,6 +536,8 @@ class BackendTaskManager:
                 self._replay_states_by_task.pop(task_id, None)
                 self._origin_script_by_task.pop(task_id, None)
                 self._authorizations_by_task.pop(task_id, None)
+                self._llm_contexts_by_task.pop(task_id, None)
+                self._budget_overrides_by_task.pop(task_id, None)
                 self._bg_tasks.pop(task_id, None)
         if sess is not None:
             try:
@@ -548,7 +607,7 @@ class BackendTaskManager:
             has_replay_steps = any(r.execution_mode == "REPLAY_0TOKEN" for r in state.trace)
             origin_sid = origin_pair[0] if origin_pair is not None else ("__REPLAY__" if has_replay_steps else None)
             origin_ver = origin_pair[1] if origin_pair is not None else None
-            forbidden = self._forbidden_secrets_for(state.credential_id)
+            forbidden = self._forbidden_secrets_for(state.credential_id, tenant_id=tenant_id)
 
             sanitized_trace = tuple(
                 replace(
@@ -735,7 +794,7 @@ class BackendTaskManager:
         credential_id: str | None,
     ):
         """SSE 专用 best-effort 事件回调：严禁在此写审计链。"""
-        forbidden = self._forbidden_secrets_for(credential_id)
+        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=tenant_id)
 
         async def _cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "task_status")
@@ -760,7 +819,7 @@ class BackendTaskManager:
         credential_id: str | None,
     ):
         """审计链专用严格回调（fail-closed）：写链失败直接抛 AuditPersistenceError 中止任务。"""
-        forbidden = self._forbidden_secrets_for(credential_id)
+        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=tenant_id)
 
         async def _audit_cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "")
@@ -770,6 +829,7 @@ class BackendTaskManager:
                     "action_level": evt.get("action_level"),
                     "execution_status": evt.get("execution_status"),
                     "used_vision": bool(evt.get("used_vision", False)),
+                    "vision_route_source": str(evt.get("vision_route_source") or "NONE"),
                     "cost_rmb": str(evt.get("cost_rmb") or "0.0000"),
                     "execution_mode": str(evt.get("execution_mode") or "LLM"),
                 }
@@ -917,9 +977,20 @@ class BackendTaskManager:
         now: datetime | None = None,
     ) -> TaskSummaryResponse:
         now_dt = _ensure_utc(now)
-        forbidden = self._forbidden_secrets_for(state.credential_id)
+        forbidden = self._forbidden_secrets_for(state.credential_id, tenant_id=tenant_id)
         with self._lock:
             self._run_states_by_task[state.task_id] = state
+
+        self.state_store.upsert_task_cost_ledger(
+            task_id=state.task_id,
+            tenant_id=tenant_id,
+            model_source=state.model_source,
+            has_byok_usage=bool(state.has_byok_usage),
+            tenant_cost_rmb=state.tenant_cost_rmb,
+            tenant_cost_status=state.tenant_cost_status,
+            vision_route_sources=state.vision_route_sources,
+            now=now_dt,
+        )
 
         if state.status in ("WAITING_HUMAN_TAKEOVER", "PENDING_HUMAN_APPROVAL"):
             await self._capture_and_log_frame(
@@ -1221,8 +1292,21 @@ class BackendTaskManager:
 
         await self.reap_expired_suspended_tasks(now=now_dt)
 
+        eff_tier, llm_ctx, budget_ov = self._build_tenant_llm_snapshot(
+            user.tenant_id,
+            explicit_tier=tier,
+        )
+        if llm_ctx.require_byok_vision:
+            try:
+                self.orchestrator.llm_gateway.validate_vision_byok_ready(llm_ctx)
+            except VisionByokRequiredError as exc:
+                raise TaskConflictError(
+                    status_code=422,
+                    error_code="VISION_BYOK_REQUIRED",
+                    detail=str(exc),
+                ) from None
+
         task_id = f"task_{secrets.token_hex(8)}"
-        eff_tier: TierMode = tier or self.settings.default_tier
         authorization: AuthorizationSpec | None = None
         if credential_id:
             summary = self.vault.get_credential_summary(credential_id)
@@ -1231,7 +1315,7 @@ class BackendTaskManager:
                 tenant_id=user.tenant_id,
             )
 
-        forbidden = self._forbidden_secrets_for(credential_id)
+        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=user.tenant_id)
         start_payload: dict[str, Any] = {
             "profile_id": profile_id,
             "tier": eff_tier,
@@ -1279,6 +1363,8 @@ class BackendTaskManager:
         with self._lock:
             self._sessions_by_task[task_id] = session
             self._authorizations_by_task[task_id] = authorization
+            self._llm_contexts_by_task[task_id] = llm_ctx
+            self._budget_overrides_by_task[task_id] = budget_ov
             if published_script is not None:
                 self._origin_script_by_task[task_id] = (published_script.script_id, published_script.version)
         should_navigate = bool(start_url)
@@ -1381,56 +1467,66 @@ class BackendTaskManager:
 
         async def _runner() -> TaskSummaryResponse:
             try:
-                if published_script is not None:
-                    replay_state = await self.replay_runner.start_replay(
-                        session,
-                        published_script,
-                        task_id=task_id,
+                with self.orchestrator.bind_task_runtime(
+                    task_id,
+                    tenant_llm_context=llm_ctx,
+                    extra_forbidden_secrets=forbidden,
+                    budget_overrides=budget_ov,
+                ):
+                    if published_script is not None:
+                        replay_state = await self.replay_runner.start_replay(
+                            session,
+                            published_script,
+                            task_id=task_id,
+                            tenant_id=user.tenant_id,
+                            profile_id=profile_id,
+                            start_url=start_url,
+                            instruction=instruction,
+                            credential_id=credential_id,
+                            tier=eff_tier,
+                            attachment_paths=attachments,
+                            script_params=dict(script_params or {}),
+                            extra_expected_fields=extra_expected_fields,
+                            actor_role=user.role,
+                            actor_id=user.user_id,
+                            authorization=authorization,
+                            now=now_dt,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                        )
+                        with self._lock:
+                            self._replay_states_by_task[task_id] = replay_state
+                        run_state = replay_state.run_state
+                    else:
+                        run_state = await self.orchestrator.run_task(
+                            session,
+                            instruction=instruction,
+                            attachments=attachments,
+                            amount_columns=amount_columns,
+                            quantity_columns=quantity_columns,
+                            extra_expected_fields=extra_expected_fields,
+                            tier=eff_tier,
+                            credential_id=credential_id,
+                            authorization=authorization,
+                            actor_role=user.role,
+                            actor_id=user.user_id,
+                            task_id=task_id,
+                            now=now_dt,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                            tenant_id=user.tenant_id,
+                            tenant_llm_context=llm_ctx,
+                            extra_forbidden_secrets=forbidden,
+                            budget_overrides=budget_ov,
+                        )
+                    return await self._finalize_orchestrator_state(
                         tenant_id=user.tenant_id,
-                        profile_id=profile_id,
-                        start_url=start_url,
-                        instruction=instruction,
-                        credential_id=credential_id,
-                        tier=eff_tier,
-                        attachment_paths=attachments,
-                        script_params=dict(script_params or {}),
-                        extra_expected_fields=extra_expected_fields,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        authorization=authorization,
+                        user_id=user.user_id,
+                        user_role=user.role,
+                        state=run_state,
+                        session=session,
                         now=now_dt,
-                        on_event=on_event,
-                        on_audit=on_audit,
                     )
-                    with self._lock:
-                        self._replay_states_by_task[task_id] = replay_state
-                    run_state = replay_state.run_state
-                else:
-                    run_state = await self.orchestrator.run_task(
-                        session,
-                        instruction=instruction,
-                        attachments=attachments,
-                        amount_columns=amount_columns,
-                        quantity_columns=quantity_columns,
-                        extra_expected_fields=extra_expected_fields,
-                        tier=eff_tier,
-                        credential_id=credential_id,
-                        authorization=authorization,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        task_id=task_id,
-                        now=now_dt,
-                        on_event=on_event,
-                        on_audit=on_audit,
-                    )
-                return await self._finalize_orchestrator_state(
-                    tenant_id=user.tenant_id,
-                    user_id=user.user_id,
-                    user_role=user.role,
-                    state=run_state,
-                    session=session,
-                    now=now_dt,
-                )
             except asyncio.CancelledError:
                 await self._release_task_session(task_id, cleanup_state=True)
                 raise
@@ -1510,7 +1606,10 @@ class BackendTaskManager:
                     detail="浏览器会话已失效，任务需要重新执行",
                 )
             auth = self._authorizations_by_task.get(task_id)
-            forbidden = self._forbidden_secrets_for(task.credential_id)
+            with self._lock:
+                llm_ctx = self._llm_contexts_by_task.get(task_id)
+                budget_ov = self._budget_overrides_by_task.get(task_id)
+            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
@@ -1527,41 +1626,50 @@ class BackendTaskManager:
             try:
                 with self._lock:
                     replay_state = self._replay_states_by_task.get(task_id)
-                if replay_state is not None:
-                    next_replay = await self.replay_runner.resume_after_clarification(
-                        session,
-                        replay_state,
-                        answers,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        authorization=auth,
+                with self.orchestrator.bind_task_runtime(
+                    task_id,
+                    tenant_llm_context=llm_ctx,
+                    extra_forbidden_secrets=forbidden,
+                    budget_overrides=budget_ov,
+                ):
+                    if replay_state is not None:
+                        next_replay = await self.replay_runner.resume_after_clarification(
+                            session,
+                            replay_state,
+                            answers,
+                            actor_role=user.role,
+                            actor_id=user.user_id,
+                            authorization=auth,
+                            now=now,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                        )
+                        with self._lock:
+                            self._replay_states_by_task[task_id] = next_replay
+                        next_state = next_replay.run_state
+                    else:
+                        next_state = await self.orchestrator.resume_after_clarification(
+                            session,
+                            run_state,
+                            answers,
+                            actor_role=user.role,
+                            actor_id=user.user_id,
+                            authorization=auth,
+                            now=now,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                            tenant_llm_context=llm_ctx,
+                            extra_forbidden_secrets=forbidden,
+                            budget_overrides=budget_ov,
+                        )
+                    return await self._finalize_orchestrator_state(
+                        tenant_id=user.tenant_id,
+                        user_id=user.user_id,
+                        user_role=user.role,
+                        state=next_state,
+                        session=session,
                         now=now,
-                        on_event=on_event,
-                        on_audit=on_audit,
                     )
-                    with self._lock:
-                        self._replay_states_by_task[task_id] = next_replay
-                    next_state = next_replay.run_state
-                else:
-                    next_state = await self.orchestrator.resume_after_clarification(
-                        session,
-                        run_state,
-                        answers,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        authorization=auth,
-                        now=now,
-                        on_event=on_event,
-                        on_audit=on_audit,
-                    )
-                return await self._finalize_orchestrator_state(
-                    tenant_id=user.tenant_id,
-                    user_id=user.user_id,
-                    user_role=user.role,
-                    state=next_state,
-                    session=session,
-                    now=now,
-                )
             except AuditPersistenceError as exc:
                 await self._escalate_on_audit_failure(
                     task_id=task_id,
@@ -1620,6 +1728,9 @@ class BackendTaskManager:
                     detail="会话已失效，请重新发起任务",
                 )
             auth = self._authorizations_by_task.get(task_id)
+            with self._lock:
+                llm_ctx = self._llm_contexts_by_task.get(task_id)
+                budget_ov = self._budget_overrides_by_task.get(task_id)
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
@@ -1632,43 +1743,52 @@ class BackendTaskManager:
                 actor_id=user.user_id,
                 credential_id=task.credential_id,
             )
-            forbidden = self._forbidden_secrets_for(task.credential_id)
+            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
             try:
                 with self._lock:
                     replay_state = self._replay_states_by_task.get(task_id)
-                if replay_state is not None:
-                    next_replay = await self.replay_runner.resume_after_takeover(
-                        session,
-                        replay_state,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        authorization=auth,
+                with self.orchestrator.bind_task_runtime(
+                    task_id,
+                    tenant_llm_context=llm_ctx,
+                    extra_forbidden_secrets=forbidden,
+                    budget_overrides=budget_ov,
+                ):
+                    if replay_state is not None:
+                        next_replay = await self.replay_runner.resume_after_takeover(
+                            session,
+                            replay_state,
+                            actor_role=user.role,
+                            actor_id=user.user_id,
+                            authorization=auth,
+                            now=now,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                        )
+                        with self._lock:
+                            self._replay_states_by_task[task_id] = next_replay
+                        next_state = next_replay.run_state
+                    else:
+                        next_state = await self.orchestrator.resume_after_takeover(
+                            session,
+                            run_state,
+                            actor_role=user.role,
+                            actor_id=user.user_id,
+                            authorization=auth,
+                            now=now,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                            tenant_llm_context=llm_ctx,
+                            extra_forbidden_secrets=forbidden,
+                            budget_overrides=budget_ov,
+                        )
+                    return await self._finalize_orchestrator_state(
+                        tenant_id=user.tenant_id,
+                        user_id=user.user_id,
+                        user_role=user.role,
+                        state=next_state,
+                        session=session,
                         now=now,
-                        on_event=on_event,
-                        on_audit=on_audit,
                     )
-                    with self._lock:
-                        self._replay_states_by_task[task_id] = next_replay
-                    next_state = next_replay.run_state
-                else:
-                    next_state = await self.orchestrator.resume_after_takeover(
-                        session,
-                        run_state,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        authorization=auth,
-                        now=now,
-                        on_event=on_event,
-                        on_audit=on_audit,
-                    )
-                return await self._finalize_orchestrator_state(
-                    tenant_id=user.tenant_id,
-                    user_id=user.user_id,
-                    user_role=user.role,
-                    state=next_state,
-                    session=session,
-                    now=now,
-                )
             except HumanTakeoverRequiredError as exc:
                 raise TaskConflictError(
                     error_code="TAKEOVER_CHALLENGE_STILL_ACTIVE",
@@ -1746,7 +1866,7 @@ class BackendTaskManager:
                 return to_task_summary(task)
 
             await self._release_task_session(task_id, cleanup_state=True)
-            forbidden = self._forbidden_secrets_for(task.credential_id)
+            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
             self._append_audit_strict(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
@@ -1801,7 +1921,7 @@ class BackendTaskManager:
     ) -> TaskConflictError:
         """L3 过期或 DOM 漂移时：严禁重放旧 target_id，严格只读语义重定位并重新拍照签发。"""
         now_dt = _ensure_utc(now)
-        forbidden = self._forbidden_secrets_for(task.credential_id)
+        forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=task.tenant_id)
         self._append_audit_strict(
             tenant_id=task.tenant_id,
             task_id=task.task_id,
@@ -2102,7 +2222,7 @@ class BackendTaskManager:
                     now=now_dt,
                 )
 
-            forbidden = self._forbidden_secrets_for(task.credential_id)
+            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
 
             # 驳回直接生效（单审或双审任一阶段驳回均先写链再更新审批投影并回灌大模型重填）
             if decision == "REJECT":
@@ -2151,6 +2271,9 @@ class BackendTaskManager:
                     ) from None
 
                 auth = self._authorizations_by_task.get(task.task_id)
+                with self._lock:
+                    llm_ctx = self._llm_contexts_by_task.get(task.task_id)
+                    budget_ov = self._budget_overrides_by_task.get(task.task_id)
                 on_event = self._build_event_callback(
                     tenant_id=user.tenant_id,
                     task_id=task.task_id,
@@ -2166,33 +2289,42 @@ class BackendTaskManager:
                 try:
                     with self._lock:
                         replay_state = self._replay_states_by_task.get(task.task_id)
-                    if replay_state is not None:
-                        next_replay = await self.replay_runner.resume_after_l3_decision(
-                            session,
-                            replay_state,
-                            signature=sig,
-                            actor_role=task.initiator_role,
-                            actor_id=task.initiator_id,
-                            authorization=auth,
-                            now=now_dt,
-                            on_event=on_event,
-                            on_audit=on_audit,
-                        )
-                        with self._lock:
-                            self._replay_states_by_task[task.task_id] = next_replay
-                        next_state = next_replay.run_state
-                    else:
-                        next_state = await self.orchestrator.resume_after_l3_decision(
-                            session,
-                            run_state,
-                            sig,
-                            actor_role=task.initiator_role,
-                            actor_id=task.initiator_id,
-                            authorization=auth,
-                            now=now_dt,
-                            on_event=on_event,
-                            on_audit=on_audit,
-                        )
+                    with self.orchestrator.bind_task_runtime(
+                        task.task_id,
+                        tenant_llm_context=llm_ctx,
+                        extra_forbidden_secrets=forbidden,
+                        budget_overrides=budget_ov,
+                    ):
+                        if replay_state is not None:
+                            next_replay = await self.replay_runner.resume_after_l3_decision(
+                                session,
+                                replay_state,
+                                signature=sig,
+                                actor_role=task.initiator_role,
+                                actor_id=task.initiator_id,
+                                authorization=auth,
+                                now=now_dt,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                            )
+                            with self._lock:
+                                self._replay_states_by_task[task.task_id] = next_replay
+                            next_state = next_replay.run_state
+                        else:
+                            next_state = await self.orchestrator.resume_after_l3_decision(
+                                session,
+                                run_state,
+                                sig,
+                                actor_role=task.initiator_role,
+                                actor_id=task.initiator_id,
+                                authorization=auth,
+                                now=now_dt,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                                tenant_llm_context=llm_ctx,
+                                extra_forbidden_secrets=forbidden,
+                                budget_overrides=budget_ov,
+                            )
                     task_summary = await self._finalize_orchestrator_state(
                         tenant_id=user.tenant_id,
                         user_id=task.initiator_id,
@@ -2304,6 +2436,9 @@ class BackendTaskManager:
                 now=now_dt,
             )
             auth = self._authorizations_by_task.get(task.task_id)
+            with self._lock:
+                llm_ctx = self._llm_contexts_by_task.get(task.task_id)
+                budget_ov = self._budget_overrides_by_task.get(task.task_id)
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
                 task_id=task.task_id,
@@ -2319,33 +2454,42 @@ class BackendTaskManager:
             try:
                 with self._lock:
                     replay_state = self._replay_states_by_task.get(task.task_id)
-                if replay_state is not None:
-                    next_replay = await self.replay_runner.resume_after_l3_decision(
-                        session,
-                        replay_state,
-                        signature=sig,
-                        actor_role=task.initiator_role,
-                        actor_id=task.initiator_id,
-                        authorization=auth,
-                        now=now_dt,
-                        on_event=on_event,
-                        on_audit=on_audit,
-                    )
-                    with self._lock:
-                        self._replay_states_by_task[task.task_id] = next_replay
-                    next_state = next_replay.run_state
-                else:
-                    next_state = await self.orchestrator.resume_after_l3_decision(
-                        session,
-                        run_state,
-                        sig,
-                        actor_role=task.initiator_role,
-                        actor_id=task.initiator_id,
-                        authorization=auth,
-                        now=now_dt,
-                        on_event=on_event,
-                        on_audit=on_audit,
-                    )
+                with self.orchestrator.bind_task_runtime(
+                    task.task_id,
+                    tenant_llm_context=llm_ctx,
+                    extra_forbidden_secrets=forbidden,
+                    budget_overrides=budget_ov,
+                ):
+                    if replay_state is not None:
+                        next_replay = await self.replay_runner.resume_after_l3_decision(
+                            session,
+                            replay_state,
+                            signature=sig,
+                            actor_role=task.initiator_role,
+                            actor_id=task.initiator_id,
+                            authorization=auth,
+                            now=now_dt,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                        )
+                        with self._lock:
+                            self._replay_states_by_task[task.task_id] = next_replay
+                        next_state = next_replay.run_state
+                    else:
+                        next_state = await self.orchestrator.resume_after_l3_decision(
+                            session,
+                            run_state,
+                            sig,
+                            actor_role=task.initiator_role,
+                            actor_id=task.initiator_id,
+                            authorization=auth,
+                            now=now_dt,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                            tenant_llm_context=llm_ctx,
+                            extra_forbidden_secrets=forbidden,
+                            budget_overrides=budget_ov,
+                        )
             except InvalidApprovalSignatureError as exc:
                 drift = "CHALLENGE_EXPIRED" if "expired" in str(exc).lower() else "DOM_DRIFT"
                 raise await self._relocalize_and_reissue_l3(
@@ -2502,7 +2646,7 @@ class BackendTaskManager:
 
                     prev_status = task.status
                     released_sid = task.active_session_id or ""
-                    forbidden = self._forbidden_secrets_for(task.credential_id)
+                    forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=task.tenant_id)
                     await self._release_task_session(task.task_id, cleanup_state=True)
 
                     try:
@@ -2610,7 +2754,7 @@ class BackendTaskManager:
             script_id=script_id,
             name=name,
             allow_business_vault_fields=allow_business_vault_fields,
-            forbidden_secrets=self._forbidden_secrets_for(source_trace.credential_id),
+            forbidden_secrets=self._forbidden_secrets_for(source_trace.credential_id, tenant_id=user.tenant_id),
             now=now_dt,
         )
         self._append_audit_strict(

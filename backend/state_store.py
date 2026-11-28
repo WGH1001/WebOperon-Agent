@@ -172,6 +172,23 @@ class BackendAuthorizationModel(_StateBase):
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
+class TaskCostLedgerModel(_StateBase):
+    """任务级两列成本与视觉路由来源增量投影表（归属 _StateBase，与 W11 15 表独立并存）。"""
+
+    __tablename__ = "task_cost_ledgers"
+    __table_args__ = {"schema": "backend"}
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    model_source: Mapped[str] = mapped_column(String(16), nullable=False, default="CATALOG")
+    has_byok_usage: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    tenant_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_cost_status: Mapped[str] = mapped_column(String(16), nullable=False, default="UNKNOWN")
+    vision_route_sources_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+
+
 def _ensure_utc(dt: datetime | None) -> datetime:
     if dt is None:
         return datetime.now(UTC)
@@ -813,6 +830,77 @@ class BackendStateStore:
             db.commit()
             db.refresh(row)
             return row
+
+    def upsert_task_cost_ledger(
+        self,
+        *,
+        task_id: str,
+        tenant_id: str,
+        model_source: str,
+        has_byok_usage: bool,
+        tenant_cost_rmb: Decimal | str | None,
+        tenant_cost_status: str,
+        vision_route_sources: Sequence[str] = (),
+        now: datetime | None = None,
+    ) -> TaskCostLedgerModel:
+        now_iso = _ensure_utc(now).isoformat()
+        clean_tid = tenant_id.strip()
+        tc_str: str | None = None
+        if tenant_cost_rmb is not None:
+            dec = tenant_cost_rmb if isinstance(tenant_cost_rmb, Decimal) else Decimal(str(tenant_cost_rmb).strip())
+            tc_str = f"{dec:.4f}"
+        vis_json = json.dumps([str(v) for v in vision_route_sources], ensure_ascii=False)
+        with self._lock, self._session_factory() as db:
+            row = db.get(TaskCostLedgerModel, task_id)
+            if row is None:
+                row = TaskCostLedgerModel(
+                    task_id=task_id,
+                    tenant_id=clean_tid,
+                    model_source=str(model_source),
+                    has_byok_usage=bool(has_byok_usage),
+                    tenant_cost_rmb=tc_str,
+                    tenant_cost_status=str(tenant_cost_status),
+                    vision_route_sources_json=vis_json,
+                    created_at_iso=now_iso,
+                    updated_at_iso=now_iso,
+                )
+                db.add(row)
+            else:
+                if row.tenant_id != clean_tid:
+                    raise TenantIsolationViolationError(
+                        f"TaskCostLedger {task_id!r} 归属其他租户"
+                    )
+                row.model_source = str(model_source)
+                row.has_byok_usage = bool(has_byok_usage)
+                row.tenant_cost_rmb = tc_str
+                row.tenant_cost_status = str(tenant_cost_status)
+                row.vision_route_sources_json = vis_json
+                row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def get_task_cost_ledger(self, task_id: str) -> TaskCostLedgerModel | None:
+        with self._lock, self._session_factory() as db:
+            return db.get(TaskCostLedgerModel, task_id)
+
+    def list_task_cost_ledgers_map(
+        self,
+        tenant_id: str,
+        task_ids: Sequence[str] | None = None,
+    ) -> dict[str, TaskCostLedgerModel]:
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            return {}
+        with self._lock, self._session_factory() as db:
+            stmt = select(TaskCostLedgerModel).where(TaskCostLedgerModel.tenant_id == clean_tid)
+            if task_ids is not None:
+                clean_ids = [str(tid).strip() for tid in task_ids if str(tid).strip()]
+                if not clean_ids:
+                    return {}
+                stmt = stmt.where(TaskCostLedgerModel.task_id.in_(clean_ids))
+            rows = list(db.scalars(stmt).all())
+        return {row.task_id: row for row in rows}
 
 
 class TenantAuditGateway:

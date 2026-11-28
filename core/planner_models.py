@@ -49,6 +49,9 @@ HealErrorSource = Literal[
 
 AttachmentFormat = Literal["csv", "xlsx", "docx", "pdf", "txt", "json"]
 VisionMode = Literal["roi_only", "roi_first", "full_and_roi"]
+VisionRouteSourceKind = Literal["CATALOG", "BYOK", "NONE"]
+TaskModelSourceKind = Literal["CATALOG", "BYOK", "MIXED"]
+TenantCostStatusKind = Literal["MEASURED", "UNMETERED", "UNKNOWN"]
 
 
 class PlannedFieldExpectationSchema(BaseModel):
@@ -193,6 +196,10 @@ class StepTraceRecord:
     scroll_dy: int = 0
     wait_timeout_ms: int = 5000
     execution_mode: Literal["LLM", "REPLAY_0TOKEN"] = "LLM"
+    vision_route_source: VisionRouteSourceKind = "NONE"
+    model_source: Literal["CATALOG", "BYOK"] = "CATALOG"
+    platform_cost_rmb: Decimal = Decimal("0.0000")
+    tenant_cost_rmb: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -229,3 +236,17 @@ class AgentRunState:
     receipt_summary: dict[str, str] = field(default_factory=dict)
     security_reason: str = ""
     error_message: str = ""
+    tenant_id: str = ""
+    model_source: TaskModelSourceKind = "CATALOG"
+    has_byok_usage: bool = False
+    platform_cost_rmb: Decimal = Decimal("0.0000")
+    tenant_cost_rmb: Decimal | None = None
+    tenant_cost_status: TenantCostStatusKind = "UNKNOWN"
+    require_byok_vision: bool = False
+    effective_channel_env: str = ""
+    effective_text_model: str = ""
+    effective_vision_model: str = ""
+    vision_route_sources: tuple[VisionRouteSourceKind, ...] = ()
+    budget_override_max_steps: int | None = None
+    budget_override_max_vision_calls: int | None = None
+    budget_override_max_cost_rmb: Decimal | None = None

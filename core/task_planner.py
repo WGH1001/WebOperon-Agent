@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -14,7 +15,8 @@ import json
 import logging
 from pathlib import Path
 import secrets
-from typing import Any, Callable, Mapping, Sequence
+import threading
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 from PIL import Image
 
@@ -30,7 +32,13 @@ from core.executor_models import (
     ExecutionResult,
     FieldExpectation,
 )
-from core.llm_gateway import LLMGateway, LLMResponse, StructuredRepairError
+from core.llm_gateway import (
+    LLMGateway,
+    LLMResponse,
+    StructuredRepairError,
+    TenantLLMContext,
+    VisionByokRequiredError,
+)
 from core.perception_models import AXSnapshot, VisionFrame
 from core.planner_models import (
     AgentRunState,
@@ -40,7 +48,10 @@ from core.planner_models import (
     NextActionDecisionSchema,
     RunStatus,
     StepTraceRecord,
+    TaskModelSourceKind,
     TaskPlanSchema,
+    TenantCostStatusKind,
+    VisionRouteSourceKind,
 )
 from core.privacy_sanitizer import sanitize_text
 from core.safety_gate import SafetyGateBlockedError
@@ -53,6 +64,10 @@ _CENT = Decimal("0.01")
 _LOGGER = logging.getLogger(__name__)
 TaskEventCallback = Callable[[dict[str, Any]], Any]
 TaskAuditCallback = Callable[[dict[str, Any]], Any]
+_ACTIVE_TASK_ID_VAR: ContextVar[str | None] = ContextVar(
+    "weboperon_orchestrator_active_task_id",
+    default=None,
+)
 
 
 async def _emit_event(
@@ -119,6 +134,7 @@ class TaskPlanner:
         clarification_answers: Sequence[str] = (),
         forbidden_secrets: Sequence[str] = (),
         max_repair_rounds: int = 2,
+        tenant_llm_context: TenantLLMContext | None = None,
     ) -> tuple[TaskPlanSchema, list[LLMResponse]]:
         att_blocks: list[dict[str, Any]] = []
         for att in attachments:
@@ -172,6 +188,7 @@ class TaskPlanner:
             channel="text",
             max_repair_rounds=max_repair_rounds,
             forbidden_secrets=forbidden_secrets,
+            tenant_llm_context=tenant_llm_context,
         )
 
 
@@ -196,12 +213,235 @@ class AgentOrchestrator:
         self.task_planner = task_planner or TaskPlanner(llm_gateway)
         self.som_renderer = som_renderer or action_executor.som_renderer or SoMVisionRenderer()
         self.default_tier: TierMode = default_tier
+        self._runtime_lock = threading.Lock()
+        self._task_llm_contexts: dict[str, TenantLLMContext] = {}
+        self._task_extra_secrets: dict[str, tuple[str, ...]] = {}
+        self._task_budget_overrides: dict[str, dict[str, Any]] = {}
 
-    def _collect_forbidden_secrets(self, credential_id: str | None) -> tuple[str, ...]:
+    @contextmanager
+    def bind_task_runtime(
+        self,
+        task_id: str,
+        *,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
+    ) -> Iterator[None]:
+        """为当前任务异步上下文临时绑定只读租户 LLM 上下文、双源脱敏词表与预算覆盖。"""
+        clean_tid = str(task_id or "").strip()
+        clean_secrets = tuple(dict.fromkeys(str(s) for s in extra_forbidden_secrets if s))
+        with self._runtime_lock:
+            had_ctx = clean_tid in self._task_llm_contexts
+            prev_ctx = self._task_llm_contexts.get(clean_tid)
+            had_sec = clean_tid in self._task_extra_secrets
+            prev_sec = self._task_extra_secrets.get(clean_tid)
+            had_ov = clean_tid in self._task_budget_overrides
+            prev_ov = self._task_budget_overrides.get(clean_tid)
+            if tenant_llm_context is not None:
+                self._task_llm_contexts[clean_tid] = tenant_llm_context
+            if clean_secrets:
+                self._task_extra_secrets[clean_tid] = clean_secrets
+            if budget_overrides is not None:
+                self._task_budget_overrides[clean_tid] = dict(budget_overrides)
+        token = _ACTIVE_TASK_ID_VAR.set(clean_tid)
+        try:
+            yield
+        finally:
+            _ACTIVE_TASK_ID_VAR.reset(token)
+            with self._runtime_lock:
+                if had_ctx and prev_ctx is not None:
+                    self._task_llm_contexts[clean_tid] = prev_ctx
+                else:
+                    self._task_llm_contexts.pop(clean_tid, None)
+                if had_sec and prev_sec is not None:
+                    self._task_extra_secrets[clean_tid] = prev_sec
+                else:
+                    self._task_extra_secrets.pop(clean_tid, None)
+                if had_ov and prev_ov is not None:
+                    self._task_budget_overrides[clean_tid] = prev_ov
+                else:
+                    self._task_budget_overrides.pop(clean_tid, None)
+
+    def _get_runtime_context(
+        self,
+        task_id: str | None = None,
+        explicit: TenantLLMContext | None = None,
+    ) -> TenantLLMContext | None:
+        if explicit is not None:
+            return explicit
+        eff_tid = (task_id or _ACTIVE_TASK_ID_VAR.get() or "").strip()
+        if not eff_tid:
+            return None
+        with self._runtime_lock:
+            return self._task_llm_contexts.get(eff_tid)
+
+    def _get_runtime_budget_overrides(
+        self,
+        state: AgentRunState,
+        explicit: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        if state.budget_override_max_steps is not None:
+            merged["default_max_steps"] = state.budget_override_max_steps
+        if state.budget_override_max_vision_calls is not None:
+            merged["default_max_vision_calls"] = state.budget_override_max_vision_calls
+        if state.budget_override_max_cost_rmb is not None:
+            merged["default_max_cost_rmb"] = state.budget_override_max_cost_rmb
+        eff_tid = (state.task_id or _ACTIVE_TASK_ID_VAR.get() or "").strip()
+        if eff_tid:
+            with self._runtime_lock:
+                bound = self._task_budget_overrides.get(eff_tid)
+            if bound:
+                merged.update({k: v for k, v in bound.items() if v is not None})
+        if explicit:
+            merged.update({k: v for k, v in explicit.items() if v is not None})
+        return merged
+
+    def _resolve_effective_tier_spec(
+        self,
+        state: AgentRunState,
+        *,
+        budget_overrides: Mapping[str, Any] | None = None,
+    ) -> TierBudgetSpec:
+        base = self.tier_policy_store.get_spec(state.tier)
+        ov = self._get_runtime_budget_overrides(state, explicit=budget_overrides)
+        eff_steps = (
+            min(base.max_steps, int(ov["default_max_steps"]))
+            if ov.get("default_max_steps") is not None
+            else base.max_steps
+        )
+        eff_vis = (
+            min(base.max_vision_calls, int(ov["default_max_vision_calls"]))
+            if ov.get("default_max_vision_calls") is not None
+            else base.max_vision_calls
+        )
+        eff_cost = (
+            min(base.max_cost_rmb, _quant_cost(Decimal(str(ov["default_max_cost_rmb"]))))
+            if ov.get("default_max_cost_rmb") is not None
+            else base.max_cost_rmb
+        )
+        return replace(
+            base,
+            max_steps=eff_steps,
+            max_vision_calls=eff_vis,
+            max_cost_rmb=eff_cost,
+        )
+
+    def _collect_forbidden_secrets(
+        self,
+        credential_id: str | None,
+        *,
+        task_id: str | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        tenant_llm_context: TenantLLMContext | None = None,
+    ) -> tuple[str, ...]:
+        secrets_out: list[str] = []
         vault: CredentialVault | None = self.action_executor.vault
-        if vault is None or not credential_id:
-            return ()
-        return vault.get_forbidden_secrets(credential_id)
+        if vault is not None and credential_id:
+            with suppress(Exception):
+                secrets_out.extend(vault.get_forbidden_secrets(credential_id))
+        eff_tid = (task_id or _ACTIVE_TASK_ID_VAR.get() or "").strip()
+        if eff_tid:
+            with self._runtime_lock:
+                secrets_out.extend(self._task_extra_secrets.get(eff_tid, ()))
+                bound_ctx = self._task_llm_contexts.get(eff_tid)
+            if bound_ctx is not None and bound_ctx.api_key:
+                secrets_out.append(bound_ctx.api_key)
+        secrets_out.extend(extra_forbidden_secrets)
+        if tenant_llm_context is not None and tenant_llm_context.api_key:
+            secrets_out.append(tenant_llm_context.api_key)
+        return tuple(dict.fromkeys(str(s) for s in secrets_out if s))
+
+    @staticmethod
+    def _merge_llm_responses_into_state(
+        state: AgentRunState,
+        responses: Sequence[LLMResponse],
+        *,
+        used_vision: bool,
+        planning_call: bool = False,
+    ) -> tuple[
+        AgentRunState,
+        VisionRouteSourceKind,
+        Literal["CATALOG", "BYOK"],
+        Decimal,
+        Decimal | None,
+    ]:
+        step_platform_cost = _quant_cost(sum((r.cost_rmb for r in responses), Decimal("0.0000")))
+        byok_resps = [r for r in responses if r.model_source == "BYOK"]
+        catalog_resps = [r for r in responses if r.model_source != "BYOK"]
+
+        step_model_source: Literal["CATALOG", "BYOK"] = "BYOK" if byok_resps else "CATALOG"
+        step_tenant_cost: Decimal | None = None
+        if byok_resps and all(r.tenant_cost_rmb is not None for r in byok_resps):
+            step_tenant_cost = _quant_cost(
+                sum((r.tenant_cost_rmb for r in byok_resps if r.tenant_cost_rmb is not None), Decimal("0.0000"))
+            )
+
+        if used_vision:
+            vis_srcs = [r.vision_route_source for r in responses if r.vision_route_source != "NONE"]
+            step_vis_src: VisionRouteSourceKind = vis_srcs[-1] if vis_srcs else "NONE"
+            if step_vis_src == "NONE":
+                raise RuntimeError("used_vision=True 时必须记录有效的 vision_route_source (CATALOG 或 BYOK)")
+        else:
+            step_vis_src = "NONE"
+
+        if planning_call:
+            prior_llm_called = False
+        else:
+            prior_llm_called = (state.plan is not None) or any(
+                t.execution_mode == "LLM" for t in state.trace
+            )
+
+        prev_has_byok = state.has_byok_usage if prior_llm_called else False
+        prev_has_catalog = (state.model_source in ("CATALOG", "MIXED")) if prior_llm_called else False
+        cur_has_byok = bool(byok_resps)
+        cur_has_catalog = bool(catalog_resps)
+
+        new_has_byok = prev_has_byok or cur_has_byok
+        new_has_catalog = prev_has_catalog or cur_has_catalog
+        if new_has_byok and new_has_catalog:
+            new_model_source: TaskModelSourceKind = "MIXED"
+        elif new_has_byok:
+            new_model_source = "BYOK"
+        else:
+            new_model_source = "CATALOG"
+
+        new_tenant_cost: Decimal | None = state.tenant_cost_rmb
+        new_tenant_status: TenantCostStatusKind = state.tenant_cost_status
+        if not new_has_byok:
+            new_tenant_cost = None
+            new_tenant_status = "UNKNOWN"
+        elif cur_has_byok:
+            if prev_has_byok and state.tenant_cost_status == "UNMETERED":
+                new_tenant_cost = None
+                new_tenant_status = "UNMETERED"
+            elif step_tenant_cost is not None:
+                base_tc = (
+                    state.tenant_cost_rmb
+                    if (prev_has_byok and state.tenant_cost_rmb is not None)
+                    else Decimal("0.0000")
+                )
+                new_tenant_cost = _quant_cost(base_tc + step_tenant_cost)
+                new_tenant_status = "MEASURED"
+            else:
+                new_tenant_cost = None
+                new_tenant_status = "UNMETERED"
+
+        new_vis_sources = (
+            (*state.vision_route_sources, step_vis_src)
+            if used_vision
+            else state.vision_route_sources
+        )
+        updated_state = replace(
+            state,
+            model_source=new_model_source,
+            has_byok_usage=new_has_byok,
+            platform_cost_rmb=_quant_cost(state.platform_cost_rmb + step_platform_cost),
+            tenant_cost_rmb=new_tenant_cost,
+            tenant_cost_status=new_tenant_status,
+            vision_route_sources=new_vis_sources,
+        )
+        return updated_state, step_vis_src, step_model_source, step_platform_cost, step_tenant_cost
 
     def _get_credential_summary(self, credential_id: str | None) -> VaultCredentialSummary | None:
         vault: CredentialVault | None = self.action_executor.vault
@@ -541,6 +781,7 @@ class AgentOrchestrator:
             total_vision_tokens=breaker.total_vision_tokens,
             total_completion_tokens=breaker.total_completion_tokens,
             total_cost_rmb=breaker.total_cost_rmb,
+            platform_cost_rmb=breaker.total_cost_rmb,
             circuit_break_reason=reason,
             pending_l3_packet=pending_l3_packet,
             pending_takeover_packet=pending_takeover_packet,
@@ -561,10 +802,19 @@ class AgentOrchestrator:
         initial_heal: HealFeedback | None = None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
     ) -> AgentRunState:
-        tier_spec = self.tier_policy_store.get_spec(state.tier)
+        eff_llm_ctx = self._get_runtime_context(state.task_id, explicit=tenant_llm_context)
+        tier_spec = self._resolve_effective_tier_spec(state, budget_overrides=budget_overrides)
         breaker = TierCircuitBreaker(tier_spec, initial_state=state)
-        forbidden_secrets = self._collect_forbidden_secrets(state.credential_id)
+        forbidden_secrets = self._collect_forbidden_secrets(
+            state.credential_id,
+            task_id=state.task_id,
+            extra_forbidden_secrets=extra_forbidden_secrets,
+            tenant_llm_context=eff_llm_ctx,
+        )
         allowed_set, unique_names = self._build_allowed_attachment_lookup(state.attachment_paths)
 
         pending_heal: HealFeedback | None = initial_heal
@@ -587,7 +837,11 @@ class AgentOrchestrator:
                 "dom_hash_before": rec.dom_hash_before,
                 "dom_hash_after": rec.dom_hash_after,
                 "used_vision": rec.used_vision,
+                "vision_route_source": rec.vision_route_source,
+                "model_source": rec.model_source,
                 "cost_rmb": str(rec.cost_rmb),
+                "platform_cost_rmb": str(rec.platform_cost_rmb),
+                "tenant_cost_rmb": f"{rec.tenant_cost_rmb:.4f}" if rec.tenant_cost_rmb is not None else None,
                 "execution_mode": rec.execution_mode,
                 "note": rec.note,
             }
@@ -668,6 +922,27 @@ class AgentOrchestrator:
             if use_vision and "SEMANTIC_VACUUM" in trigger.reasons:
                 seen_vacuum_urls.add(snap.url)
 
+            if use_vision and (state.require_byok_vision or (eff_llm_ctx is not None and eff_llm_ctx.require_byok_vision)):
+                try:
+                    if eff_llm_ctx is None:
+                        raise VisionByokRequiredError("VISION_BYOK_REQUIRED: 缺少租户 BYOK 视觉上下文")
+                    self.llm_gateway.validate_vision_byok_ready(eff_llm_ctx)
+                except VisionByokRequiredError as exc:
+                    out_state = self._sync_breaker_to_state(
+                        state,
+                        breaker,
+                        status="FAILED",
+                        error_message=str(exc),
+                    )
+                    await _emit_event(
+                        on_event,
+                        "task_failed",
+                        task_id=state.task_id,
+                        reason="VISION_BYOK_REQUIRED",
+                        error_message=str(exc),
+                    )
+                    return out_state
+
             vision_frame: VisionFrame | None = None
             if use_vision:
                 focus_ids = trigger.focus_element_ids
@@ -700,9 +975,37 @@ class AgentOrchestrator:
                     max_repair_rounds=2,
                     validator_fn=validator,
                     forbidden_secrets=forbidden_secrets,
+                    tenant_llm_context=eff_llm_ctx,
                 )
+            except VisionByokRequiredError as exc:
+                out_state = self._sync_breaker_to_state(
+                    state,
+                    breaker,
+                    status="FAILED",
+                    error_message=str(exc),
+                )
+                await _emit_event(
+                    on_event,
+                    "task_failed",
+                    task_id=state.task_id,
+                    reason="VISION_BYOK_REQUIRED",
+                    error_message=str(exc),
+                )
+                return out_state
             except StructuredRepairError as exc:
                 p_tok, v_tok, c_tok, cost = (0, 0, 0, Decimal("0.0000"))
+                err_vis_src: VisionRouteSourceKind = "NONE"
+                err_model_src: Literal["CATALOG", "BYOK"] = "CATALOG"
+                if eff_llm_ctx is not None and eff_llm_ctx.enabled:
+                    with suppress(Exception):
+                        preview_r = self.llm_gateway.resolve_route(
+                            "vision" if use_vision else "text",
+                            tenant_llm_context=eff_llm_ctx,
+                        )
+                        err_vis_src = preview_r.vision_route_source
+                        err_model_src = preview_r.model_source
+                if use_vision and err_vis_src == "NONE":
+                    err_vis_src = "CATALOG"
                 hf = HealFeedback(
                     round_no=breaker.consecutive_heals + 1,
                     error_source="SCHEMA_REPAIR",
@@ -731,7 +1034,16 @@ class AgentOrchestrator:
                     cost_rmb=cost,
                     heal_feedback=hf,
                     note=str(exc),
+                    vision_route_source=err_vis_src,
+                    model_source=err_model_src,
+                    platform_cost_rmb=cost,
+                    tenant_cost_rmb=None,
                 )
+                if use_vision:
+                    state = replace(
+                        state,
+                        vision_route_sources=(*state.vision_route_sources, err_vis_src),
+                    )
                 state = replace(
                     state,
                     heal_history=(*state.heal_history, hf),
@@ -755,6 +1067,15 @@ class AgentOrchestrator:
 
             p_tok, v_tok, c_tok, cost = breaker.record_llm_responses(resps, used_vision=use_vision)
             breaker.increment_step()
+            state, step_vis_src, step_model_src, step_plat_cost, step_ten_cost = (
+                self._merge_llm_responses_into_state(state, resps, used_vision=use_vision)
+            )
+            step_cost_fields = {
+                "vision_route_source": step_vis_src,
+                "model_source": step_model_src,
+                "platform_cost_rmb": step_plat_cost,
+                "tenant_cost_rmb": step_ten_cost,
+            }
 
             if dec.decision == "COMPLETE":
                 done_rec = StepTraceRecord(
@@ -775,6 +1096,7 @@ class AgentOrchestrator:
                     completion_tokens=c_tok,
                     cost_rmb=cost,
                     note=dec.reason or dec.thought,
+                    **step_cost_fields,
                 )
                 state = replace(
                     state,
@@ -810,6 +1132,7 @@ class AgentOrchestrator:
                     completion_tokens=c_tok,
                     cost_rmb=cost,
                     note=dec.reason or dec.thought,
+                    **step_cost_fields,
                 )
                 state = replace(
                     state,
@@ -893,6 +1216,7 @@ class AgentOrchestrator:
                     completion_tokens=c_tok,
                     cost_rmb=cost,
                     note=exec_res.error_message,
+                    **step_cost_fields,
                     **trace_meta,
                 )
                 state = replace(state, trace=(*state.trace, sec_rec))
@@ -934,6 +1258,7 @@ class AgentOrchestrator:
                     completion_tokens=c_tok,
                     cost_rmb=cost,
                     note=exec_res.error_message,
+                    **step_cost_fields,
                     **trace_meta,
                 )
                 state = replace(state, trace=(*state.trace, tk_rec))
@@ -1015,6 +1340,7 @@ class AgentOrchestrator:
                         cost_rmb=cost,
                         heal_feedback=hf,
                         note=mismatch_details,
+                        **step_cost_fields,
                         **trace_meta,
                     )
                     state = replace(
@@ -1051,6 +1377,7 @@ class AgentOrchestrator:
                     completion_tokens=c_tok,
                     cost_rmb=cost,
                     note=l3_res.error_message,
+                    **step_cost_fields,
                     **trace_meta,
                 )
                 state = replace(state, trace=(*state.trace, l3_rec))
@@ -1112,6 +1439,7 @@ class AgentOrchestrator:
                     cost_rmb=cost,
                     heal_feedback=hf,
                     note=exec_res.error_message,
+                    **step_cost_fields,
                     **trace_meta,
                 )
                 state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, fail_rec))
@@ -1157,6 +1485,7 @@ class AgentOrchestrator:
                     cost_rmb=cost,
                     heal_feedback=hf,
                     note=" | ".join(exec_res.page_alerts),
+                    **step_cost_fields,
                     **trace_meta,
                 )
                 state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, alert_rec))
@@ -1193,6 +1522,7 @@ class AgentOrchestrator:
                 completion_tokens=c_tok,
                 cost_rmb=cost,
                 note=dec.thought,
+                **step_cost_fields,
                 **trace_meta,
             )
             state = replace(state, trace=(*state.trace, ok_rec))
@@ -1249,10 +1579,19 @@ class AgentOrchestrator:
         now: datetime | None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
     ) -> AgentRunState:
-        tier_spec = self.tier_policy_store.get_spec(state.tier)
+        eff_llm_ctx = self._get_runtime_context(state.task_id, explicit=tenant_llm_context)
+        tier_spec = self._resolve_effective_tier_spec(state, budget_overrides=budget_overrides)
         breaker = TierCircuitBreaker(tier_spec, initial_state=state)
-        forbidden_secrets = self._collect_forbidden_secrets(state.credential_id)
+        forbidden_secrets = self._collect_forbidden_secrets(
+            state.credential_id,
+            task_id=state.task_id,
+            extra_forbidden_secrets=extra_forbidden_secrets,
+            tenant_llm_context=eff_llm_ctx,
+        )
         cred_summary = self._get_credential_summary(state.credential_id)
 
         try:
@@ -1263,6 +1602,7 @@ class AgentOrchestrator:
                 credential_summary=cred_summary,
                 clarification_answers=state.clarification_answers,
                 forbidden_secrets=forbidden_secrets,
+                tenant_llm_context=eff_llm_ctx,
             )
         except StructuredRepairError as exc:
             out_state = self._sync_breaker_to_state(
@@ -1281,6 +1621,12 @@ class AgentOrchestrator:
             return out_state
 
         breaker.record_llm_responses(plan_resps, used_vision=False)
+        state, _, _, _, _ = self._merge_llm_responses_into_state(
+            state,
+            plan_resps,
+            used_vision=False,
+            planning_call=True,
+        )
         state = self._sync_breaker_to_state(state, breaker, status=state.status)
 
         if plan.status == "NEEDS_CLARIFICATION":
@@ -1363,6 +1709,9 @@ class AgentOrchestrator:
             now=now,
             on_event=on_event,
             on_audit=on_audit,
+            tenant_llm_context=eff_llm_ctx,
+            extra_forbidden_secrets=extra_forbidden_secrets,
+            budget_overrides=budget_overrides,
         )
 
     async def run_task(
@@ -1383,12 +1732,54 @@ class AgentOrchestrator:
         now: datetime | None = None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
+        tenant_id: str = "",
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
     ) -> AgentRunState:
         """启动完整自主执行闭环：附件解析 -> LLM-First 规划 -> 双模执行/自愈 -> 接管/审批挂起或完成。"""
         eff_task_id = task_id or session.task_id or f"task_{secrets.token_hex(6)}"
         eff_tier = tier or self.default_tier
+        eff_llm_ctx = self._get_runtime_context(eff_task_id, explicit=tenant_llm_context)
+        eff_tenant_id = tenant_id or (eff_llm_ctx.tenant_id if eff_llm_ctx else "")
         amt_cols = tuple(str(c).strip() for c in amount_columns if str(c).strip())
         qty_cols = tuple(str(c).strip() for c in quantity_columns if str(c).strip())
+        ov_dict = dict(budget_overrides or {})
+        ov_steps = int(ov_dict["default_max_steps"]) if ov_dict.get("default_max_steps") is not None else None
+        ov_vis = int(ov_dict["default_max_vision_calls"]) if ov_dict.get("default_max_vision_calls") is not None else None
+        ov_cost = _quant_cost(Decimal(str(ov_dict["default_max_cost_rmb"]))) if ov_dict.get("default_max_cost_rmb") is not None else None
+
+        if eff_llm_ctx is not None and eff_llm_ctx.require_byok_vision:
+            try:
+                self.llm_gateway.validate_vision_byok_ready(eff_llm_ctx)
+            except VisionByokRequiredError as exc:
+                out_state = AgentRunState(
+                    task_id=eff_task_id,
+                    status="FAILED",
+                    tier=eff_tier,
+                    instruction=instruction,
+                    credential_id=credential_id,
+                    attachment_paths=tuple(str(Path(a).resolve()) for a in attachments),
+                    attachments=(),
+                    plan=None,
+                    expected_fields=tuple(extra_expected_fields),
+                    amount_columns=amt_cols,
+                    quantity_columns=qty_cols,
+                    error_message=str(exc),
+                    tenant_id=eff_tenant_id,
+                    require_byok_vision=True,
+                    budget_override_max_steps=ov_steps,
+                    budget_override_max_vision_calls=ov_vis,
+                    budget_override_max_cost_rmb=ov_cost,
+                )
+                await _emit_event(
+                    on_event,
+                    "task_failed",
+                    task_id=eff_task_id,
+                    reason="VISION_BYOK_REQUIRED",
+                    error_message=str(exc),
+                )
+                return out_state
 
         try:
             norm_paths, summaries = self._prepare_attachments(
@@ -1410,6 +1801,7 @@ class AgentOrchestrator:
                 amount_columns=amt_cols,
                 quantity_columns=qty_cols,
                 error_message=str(exc),
+                tenant_id=eff_tenant_id,
             )
             await _emit_event(
                 on_event,
@@ -1419,6 +1811,20 @@ class AgentOrchestrator:
                 error_message=str(exc),
             )
             return out_state
+
+        snap_env = ""
+        snap_text_model = ""
+        snap_vis_model = ""
+        snap_model_source: TaskModelSourceKind = "CATALOG"
+        if eff_llm_ctx is not None:
+            with suppress(Exception):
+                r_txt = self.llm_gateway.resolve_route("text", tenant_llm_context=eff_llm_ctx)
+                snap_env = r_txt.env_name
+                snap_text_model = r_txt.model_name
+                snap_model_source = r_txt.model_source
+            with suppress(Exception):
+                r_vis = self.llm_gateway.resolve_route("vision", tenant_llm_context=eff_llm_ctx)
+                snap_vis_model = r_vis.model_name
 
         init_state = AgentRunState(
             task_id=eff_task_id,
@@ -1432,6 +1838,17 @@ class AgentOrchestrator:
             expected_fields=tuple(extra_expected_fields),
             amount_columns=amt_cols,
             quantity_columns=qty_cols,
+            tenant_id=eff_tenant_id,
+            model_source=snap_model_source,
+            has_byok_usage=(snap_model_source == "BYOK"),
+            tenant_cost_status="UNKNOWN",
+            require_byok_vision=bool(eff_llm_ctx.require_byok_vision) if eff_llm_ctx else False,
+            effective_channel_env=snap_env,
+            effective_text_model=snap_text_model,
+            effective_vision_model=snap_vis_model,
+            budget_override_max_steps=ov_steps,
+            budget_override_max_vision_calls=ov_vis,
+            budget_override_max_cost_rmb=ov_cost,
         )
         return await self._plan_and_start_or_clarify(
             session,
@@ -1443,6 +1860,9 @@ class AgentOrchestrator:
             now=now,
             on_event=on_event,
             on_audit=on_audit,
+            tenant_llm_context=eff_llm_ctx,
+            extra_forbidden_secrets=extra_forbidden_secrets,
+            budget_overrides=ov_dict,
         )
 
     async def resume_after_clarification(
@@ -1458,6 +1878,9 @@ class AgentOrchestrator:
         now: datetime | None = None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
     ) -> AgentRunState:
         """用户补充澄清回答后重规划并无缝续跑任务闭环。"""
         if state.status != "NEEDS_CLARIFICATION":
@@ -1482,6 +1905,9 @@ class AgentOrchestrator:
             now=now,
             on_event=on_event,
             on_audit=on_audit,
+            tenant_llm_context=tenant_llm_context,
+            extra_forbidden_secrets=extra_forbidden_secrets,
+            budget_overrides=budget_overrides,
         )
 
     async def resume_after_takeover(
@@ -1495,6 +1921,9 @@ class AgentOrchestrator:
         now: datetime | None = None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
     ) -> AgentRunState:
         """人工完成验证码/滑块接管后核验挑战已解除，并从断点继续执行。"""
         if state.status != "WAITING_HUMAN_TAKEOVER" or state.pending_takeover_packet is None:
@@ -1526,6 +1955,9 @@ class AgentOrchestrator:
             now=now,
             on_event=on_event,
             on_audit=on_audit,
+            tenant_llm_context=tenant_llm_context,
+            extra_forbidden_secrets=extra_forbidden_secrets,
+            budget_overrides=budget_overrides,
         )
 
     async def resume_after_l3_decision(
@@ -1540,13 +1972,16 @@ class AgentOrchestrator:
         now: datetime | None = None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
     ) -> AgentRunState:
         """接收审批官一次性放行/驳回签名：APPROVE 执行终局点击拿回执，REJECT 回灌大模型修改重填。"""
         if state.status != "PENDING_HUMAN_APPROVAL" or state.pending_l3_packet is None:
             raise ValueError(f"State is not pending L3 approval (status={state.status!r})")
 
         packet = state.pending_l3_packet
-        tier_spec = self.tier_policy_store.get_spec(state.tier)
+        tier_spec = self._resolve_effective_tier_spec(state, budget_overrides=budget_overrides)
         breaker = TierCircuitBreaker(tier_spec, initial_state=state)
         res = await self.action_executor.resume_l3_approved(
             session,
@@ -1615,6 +2050,7 @@ class AgentOrchestrator:
                 dom_hash_before=rej_rec.dom_hash_before,
                 dom_hash_after=rej_rec.dom_hash_after,
                 used_vision=False,
+                vision_route_source="NONE",
                 cost_rmb=str(rej_rec.cost_rmb),
                 note=rej_rec.note,
             )
@@ -1636,6 +2072,9 @@ class AgentOrchestrator:
                 initial_heal=hf,
                 on_event=on_event,
                 on_audit=on_audit,
+                tenant_llm_context=tenant_llm_context,
+                extra_forbidden_secrets=extra_forbidden_secrets,
+                budget_overrides=budget_overrides,
             )
 
         prev_l3 = (
@@ -1692,6 +2131,7 @@ class AgentOrchestrator:
             "dom_hash_before": approved_trace.dom_hash_before,
             "dom_hash_after": approved_trace.dom_hash_after,
             "used_vision": False,
+            "vision_route_source": "NONE",
             "cost_rmb": str(approved_trace.cost_rmb),
             "execution_mode": approved_trace.execution_mode,
             "note": approved_trace.note,
@@ -1719,6 +2159,9 @@ class AgentOrchestrator:
         initial_heal: HealFeedback | None = None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
     ) -> AgentRunState:
         """从既有运行状态原地接力进入自愈执行循环（供 W10 混合回放失配回落复用，强制授权守卫）。"""
         if state.credential_id and authorization is None:
@@ -1735,4 +2178,7 @@ class AgentOrchestrator:
             initial_heal=initial_heal,
             on_event=on_event,
             on_audit=on_audit,
+            tenant_llm_context=tenant_llm_context,
+            extra_forbidden_secrets=extra_forbidden_secrets,
+            budget_overrides=budget_overrides,
         )

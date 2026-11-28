@@ -97,6 +97,11 @@ class AppSettings(BaseModel):
     db_pool_size: int = Field(default=5, ge=1)
     db_max_overflow: int = Field(default=10, ge=0)
 
+    # 租户模型探活限流与超时参数（W12.5）
+    model_probe_rate_limit_per_min: int = Field(default=10, ge=1)
+    model_probe_timeout_sec: float = Field(default=5.0, ge=0.5, le=30.0)
+    model_probe_max_models: int = Field(default=100, ge=1, le=500)
+
     @field_validator("offpeak_start_hhmm", "offpeak_end_hhmm")
     @classmethod
     def _validate_hhmm(cls, value: str) -> str:
@@ -166,6 +171,9 @@ class AppSettings(BaseModel):
             redis_url=(src.get("REDIS_URL") or "").strip(),
             db_pool_size=int((src.get("DB_POOL_SIZE") or "5").strip()),
             db_max_overflow=int((src.get("DB_MAX_OVERFLOW") or "10").strip()),
+            model_probe_rate_limit_per_min=int((src.get("MODEL_PROBE_RATE_LIMIT_PER_MIN") or "10").strip()),
+            model_probe_timeout_sec=float((src.get("MODEL_PROBE_TIMEOUT_SEC") or "5.0").strip()),
+            model_probe_max_models=int((src.get("MODEL_PROBE_MAX_MODELS") or "100").strip()),
         )
 
     @staticmethod

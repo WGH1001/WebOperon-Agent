@@ -173,6 +173,40 @@ def _save_source_trace(
     ctx.script_store.save_task_source_trace(rec)
 
 
+def assert_cost_point_shape(
+    point: dict[str, object],
+    *,
+    bucket_start: str,
+    task_count: int,
+    cost_rmb: str,
+    platform_cost_rmb: str | None = None,
+    tenant_cost_rmb: str | None = None,
+    tenant_cost_status: str = "UNKNOWN",
+    tenant_cost_unmetered_count: int = 0,
+    tenant_cost_unknown_count: int | None = None,
+    tenant_cost_source: str | None = None,
+) -> None:
+    eff_platform = cost_rmb if platform_cost_rmb is None else platform_cost_rmb
+    assert cost_rmb == eff_platform, "cost_rmb 必须与 platform_cost_rmb 恒等"
+    eff_unknown = (
+        task_count
+        if (tenant_cost_unknown_count is None and tenant_cost_status == "UNKNOWN")
+        else (0 if tenant_cost_unknown_count is None else tenant_cost_unknown_count)
+    )
+    expected = {
+        "bucket_start": bucket_start,
+        "task_count": task_count,
+        "cost_rmb": cost_rmb,
+        "platform_cost_rmb": eff_platform,
+        "tenant_cost_rmb": tenant_cost_rmb,
+        "tenant_cost_status": tenant_cost_status,
+        "tenant_cost_unmetered_count": tenant_cost_unmetered_count,
+        "tenant_cost_unknown_count": eff_unknown,
+        "tenant_cost_source": tenant_cost_source,
+    }
+    assert point == expected
+
+
 def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, caplog) -> None:
     app, _ = _create_app(tmp_path)
     ctx: BackendContext = app.state.backend_ctx
@@ -646,10 +680,118 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         )
         assert series.status_code == 200
         pts = series.json()["points"]
-        assert pts == [
-            {"bucket_start": "2026-11-20T00:00:00+00:00", "task_count": 1, "cost_rmb": "0.0100"},
-            {"bucket_start": "2026-11-21T00:00:00+00:00", "task_count": 1, "cost_rmb": "0.0200"},
-        ]
+        assert len(pts) == 2
+        assert_cost_point_shape(
+            pts[0],
+            bucket_start="2026-11-20T00:00:00+00:00",
+            task_count=1,
+            cost_rmb="0.0100",
+            tenant_cost_status="UNKNOWN",
+            tenant_cost_unknown_count=1,
+        )
+        assert_cost_point_shape(
+            pts[1],
+            bucket_start="2026-11-21T00:00:00+00:00",
+            task_count=1,
+            cost_rmb="0.0200",
+            tenant_cost_status="UNKNOWN",
+            tenant_cost_unknown_count=1,
+        )
+
+        # 补充有 ledger 的 MEASURED 与 UNMETERED 桶，验证三态全键精确等值
+        day_measured = datetime(2026, 11, 22, 6, 0, 0, tzinfo=UTC)
+        day_unmetered = datetime(2026, 11, 23, 6, 0, 0, tzinfo=UTC)
+        ctx.state_store.create_task(
+            task_id="tz_t3_measured",
+            tenant_id="tenant_a",
+            initiator_id="u_a",
+            initiator_role="OPERATOR",
+            profile_id="range_local",
+            credential_id=None,
+            tier="balanced",
+            instruction="tz 3 measured",
+            now=day_measured,
+        )
+        ctx.state_store.update_task("tz_t3_measured", total_cost_rmb=Decimal("0.0000"), now=day_measured)
+        ctx.state_store.upsert_task_cost_ledger(
+            task_id="tz_t3_measured",
+            tenant_id="tenant_a",
+            model_source="BYOK",
+            has_byok_usage=True,
+            tenant_cost_rmb=Decimal("0.0880"),
+            tenant_cost_status="MEASURED",
+            vision_route_sources=["BYOK"],
+            now=day_measured,
+        )
+        ctx.state_store.create_task(
+            task_id="tz_t4_unmetered",
+            tenant_id="tenant_a",
+            initiator_id="u_a",
+            initiator_role="OPERATOR",
+            profile_id="range_local",
+            credential_id=None,
+            tier="balanced",
+            instruction="tz 4 unmetered",
+            now=day_unmetered,
+        )
+        ctx.state_store.update_task("tz_t4_unmetered", total_cost_rmb=Decimal("0.0000"), now=day_unmetered)
+        ctx.state_store.upsert_task_cost_ledger(
+            task_id="tz_t4_unmetered",
+            tenant_id="tenant_a",
+            model_source="BYOK",
+            has_byok_usage=True,
+            tenant_cost_rmb=None,
+            tenant_cost_status="UNMETERED",
+            vision_route_sources=["NONE"],
+            now=day_unmetered,
+        )
+
+        s_to_all = quote("2026-11-24T00:00:00+00:00")
+        series_all = client.get(
+            f"/api/v1/analytics/cost-series?from={s_from}&to={s_to_all}&granularity=day",
+            headers=_auth_header(tok),
+        )
+        assert series_all.status_code == 200
+        pts_all = series_all.json()["points"]
+        assert len(pts_all) == 4
+        assert_cost_point_shape(
+            pts_all[0],
+            bucket_start="2026-11-20T00:00:00+00:00",
+            task_count=1,
+            cost_rmb="0.0100",
+            tenant_cost_status="UNKNOWN",
+            tenant_cost_unknown_count=1,
+        )
+        assert_cost_point_shape(
+            pts_all[1],
+            bucket_start="2026-11-21T00:00:00+00:00",
+            task_count=1,
+            cost_rmb="0.0200",
+            tenant_cost_status="UNKNOWN",
+            tenant_cost_unknown_count=1,
+        )
+        assert_cost_point_shape(
+            pts_all[2],
+            bucket_start="2026-11-22T00:00:00+00:00",
+            task_count=1,
+            cost_rmb="0.0000",
+            tenant_cost_rmb="0.0880",
+            tenant_cost_status="MEASURED",
+            tenant_cost_unmetered_count=0,
+            tenant_cost_unknown_count=0,
+            tenant_cost_source="SELF_REPORTED",
+        )
+        assert_cost_point_shape(
+            pts_all[3],
+            bucket_start="2026-11-23T00:00:00+00:00",
+            task_count=1,
+            cost_rmb="0.0000",
+            tenant_cost_rmb=None,
+            tenant_cost_status="UNMETERED",
+            tenant_cost_unmetered_count=1,
+            tenant_cost_unknown_count=0,
+            tenant_cost_source=None,
+        )
 
 
 def test_w12_rbac_vault_summary_tier_policy_and_static_boundaries(tmp_path: Path) -> None:

@@ -12,12 +12,13 @@ import os
 from pathlib import Path
 import secrets
 import threading
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, delete, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from backend.models import AuthenticatedUser, RoleKind, StreamChannelKind
+from core.credential_vault import decrypt_aes_gcm_text, encrypt_aes_gcm_text, mask_api_key
 from core.db_engine import (
     PgNumericDecimalStr,
     PgTimestamptzIsoStr,
@@ -27,6 +28,7 @@ from core.db_engine import (
 from core.settings import AppSettings
 
 _CENT = Decimal("0.01")
+_COST_QUANT = Decimal("0.0001")
 
 
 class AuthConfigurationError(ValueError):
@@ -85,6 +87,45 @@ class StreamTicketModel(_AuthBase):
     first_used_at_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
     use_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+
+
+class TenantModelConfigORM(_AuthBase):
+    """租户级自定义模型、通道与 BYOK 密文凭证表（AES-256-GCM 独立加密落盘，严禁混入 Vault）。"""
+
+    __tablename__ = "tenant_model_configs"
+    __table_args__ = {"schema": "backend"}
+
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    preferred_channel_env: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    text_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    vision_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    require_byok_vision: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    custom_base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    api_key_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_key_nonce: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    api_key_masked: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    default_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    default_max_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_max_vision_calls: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_max_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_price_in_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_price_out_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+def _model_config_aad(tenant_id: str) -> bytes:
+    return f"{tenant_id.strip()}|tenant_model_config|api_key".encode("utf-8")
+
+
+def _format_decimal_4dp(val: Decimal | str | None) -> str | None:
+    if val is None:
+        return None
+    dec = val if isinstance(val, Decimal) else Decimal(str(val).strip())
+    return f"{dec.quantize(_COST_QUANT, rounding=ROUND_HALF_UP):.4f}"
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -184,11 +225,15 @@ class AuthStore:
         jwt_secret: str | bytes | None = None,
         settings: AppSettings | None = None,
         database_url: str | None = None,
+        vault_master_key: str | bytes | None = None,
+        vault_master_key_env: str | None = None,
     ) -> None:
         cfg = settings or AppSettings.from_env()
         self._jwt_key = decode_jwt_secret(jwt_secret, cfg.jwt_secret_key_env)
         self._jwt_expire_minutes = cfg.jwt_expire_minutes
         self._stream_ticket_ttl_sec = cfg.stream_ticket_ttl_sec
+        self._vault_master_key = vault_master_key
+        self._vault_master_key_env = vault_master_key_env or cfg.vault_master_key_env
         self.db_path = Path(db_path) if db_path is not None else Path(cfg.backend_db_path)
         self._lock = threading.Lock()
         self._engine = create_db_engine(
@@ -505,3 +550,142 @@ class AuthStore:
                 jti=f"ticket:{ticket_hash[:12]}",
                 active=True,
             )
+
+    def get_tenant_model_config(self, tenant_id: str) -> TenantModelConfigORM | None:
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            return None
+        with self._lock, self._session_factory() as db:
+            return db.get(TenantModelConfigORM, clean_tid)
+
+    def decrypt_tenant_model_api_key(
+        self,
+        tenant_id: str,
+        *,
+        master_key: str | bytes | None = None,
+        master_key_env: str | None = None,
+    ) -> str | None:
+        row = self.get_tenant_model_config(tenant_id)
+        if row is None or not row.api_key_ciphertext or not row.api_key_nonce:
+            return None
+        eff_key = master_key if master_key is not None else self._vault_master_key
+        eff_env = master_key_env or self._vault_master_key_env
+        return decrypt_aes_gcm_text(
+            row.api_key_ciphertext,
+            row.api_key_nonce,
+            master_key=eff_key,
+            master_key_env=eff_env,
+            aad=_model_config_aad(tenant_id),
+        )
+
+    def upsert_tenant_model_config(
+        self,
+        *,
+        tenant_id: str,
+        enabled: bool = True,
+        preferred_channel_env: str | None = None,
+        text_model: str | None = None,
+        vision_model: str | None = None,
+        model_source: str | None = None,
+        require_byok_vision: bool = False,
+        custom_base_url: str | None = None,
+        api_key: str | None = None,
+        api_key_action: Literal["keep", "set", "clear"] = "keep",
+        default_tier: str | None = None,
+        default_max_steps: int | None = None,
+        default_max_vision_calls: int | None = None,
+        default_max_cost_rmb: Decimal | str | None = None,
+        tenant_price_in_per_1k: Decimal | str | None = None,
+        tenant_price_out_per_1k: Decimal | str | None = None,
+        updated_by: str = "",
+        master_key: str | bytes | None = None,
+        master_key_env: str | None = None,
+        now: datetime | None = None,
+    ) -> TenantModelConfigORM:
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            raise ValueError("tenant_id 不能为空")
+        now_iso = _ensure_utc(now).isoformat()
+        eff_key = master_key if master_key is not None else self._vault_master_key
+        eff_env = master_key_env or self._vault_master_key_env
+
+        enc_ct: str | None = None
+        enc_nonce: str | None = None
+        masked: str | None = None
+        if api_key_action == "set":
+            clean_secret = str(api_key or "").strip()
+            if not clean_secret:
+                raise ValueError("api_key_action='set' 时 api_key 不能为空")
+            enc_ct, enc_nonce = encrypt_aes_gcm_text(
+                clean_secret,
+                master_key=eff_key,
+                master_key_env=eff_env,
+                aad=_model_config_aad(clean_tid),
+            )
+            masked = mask_api_key(clean_secret)
+
+        with self._lock, self._session_factory() as db:
+            row = db.get(TenantModelConfigORM, clean_tid)
+            if row is None:
+                row = TenantModelConfigORM(
+                    tenant_id=clean_tid,
+                    enabled=bool(enabled),
+                    preferred_channel_env=preferred_channel_env,
+                    text_model=text_model,
+                    vision_model=vision_model,
+                    model_source=model_source,
+                    require_byok_vision=bool(require_byok_vision),
+                    custom_base_url=custom_base_url,
+                    api_key_ciphertext=enc_ct if api_key_action == "set" else None,
+                    api_key_nonce=enc_nonce if api_key_action == "set" else None,
+                    api_key_masked=masked if api_key_action == "set" else None,
+                    default_tier=default_tier,
+                    default_max_steps=default_max_steps,
+                    default_max_vision_calls=default_max_vision_calls,
+                    default_max_cost_rmb=_format_decimal_4dp(default_max_cost_rmb),
+                    tenant_price_in_per_1k=_format_decimal_4dp(tenant_price_in_per_1k),
+                    tenant_price_out_per_1k=_format_decimal_4dp(tenant_price_out_per_1k),
+                    updated_by=updated_by.strip(),
+                    created_at_iso=now_iso,
+                    updated_at_iso=now_iso,
+                )
+                db.add(row)
+            else:
+                row.enabled = bool(enabled)
+                row.preferred_channel_env = preferred_channel_env
+                row.text_model = text_model
+                row.vision_model = vision_model
+                row.model_source = model_source
+                row.require_byok_vision = bool(require_byok_vision)
+                row.custom_base_url = custom_base_url
+                if api_key_action == "set":
+                    row.api_key_ciphertext = enc_ct
+                    row.api_key_nonce = enc_nonce
+                    row.api_key_masked = masked
+                elif api_key_action == "clear":
+                    row.api_key_ciphertext = None
+                    row.api_key_nonce = None
+                    row.api_key_masked = None
+                row.default_tier = default_tier
+                row.default_max_steps = default_max_steps
+                row.default_max_vision_calls = default_max_vision_calls
+                row.default_max_cost_rmb = _format_decimal_4dp(default_max_cost_rmb)
+                row.tenant_price_in_per_1k = _format_decimal_4dp(tenant_price_in_per_1k)
+                row.tenant_price_out_per_1k = _format_decimal_4dp(tenant_price_out_per_1k)
+                row.updated_by = updated_by.strip()
+                row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def delete_tenant_model_config(self, tenant_id: str) -> bool:
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            return False
+        with self._lock, self._session_factory() as db:
+            row = db.get(TenantModelConfigORM, clean_tid)
+            if row is None:
+                return False
+            db.delete(row)
+            db.commit()
+            return True

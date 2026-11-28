@@ -373,3 +373,26 @@
   - `GET /api/v1/audit/timeline`（`AuditTimelineResponse`：`chain_verification` 仅回传 `{"valid": bool}`）；
   - `GET /api/v1/vault/summary`（`VaultSummaryResponse`：default-deny 仅返回当前租户已绑定凭证 7 字段摘要与 `authorization_status` 枚举 `ACTIVE`/`REVOKED`/`EXPIRED`/`NOT_YET_VALID`，零密文/明文回传）。
 - `frontend/`：视觉全站切换为标书式浅色企业风（`tokens.css`，仅 `LiveCanvasPanel.vue` 直播画布保留中性暗框）；新增 `frontend/src/api/analytics.ts`、`DistillView.vue`（`/distill`）、`CostView.vue`（`/cost`）、`ComplianceView.vue`（`/compliance`）、`VaultSummaryPanel.vue`、`AuditTimelinePanel.vue`，更新 `TopNavShell.vue` 四页签与 `router/index.ts` RBAC 守卫。
+
+## 35. W12.5 租户级模型自定义配置、网关目录治理与成本两列契约（W12.5）
+
+- `core/credential_vault.py`：抽离共享 AES-256-GCM 原语 `decode_vault_master_key(...)`、`encrypt_aes_gcm_text(...)`、`decrypt_aes_gcm_text(...)`、`mask_api_key(...)`（保持 `CredentialVault` 原行为不变）。
+- `core/settings.py`：`AppSettings` 新增可配置探活参数 `model_probe_rate_limit_per_min`（`MODEL_PROBE_RATE_LIMIT_PER_MIN`，默认 `10`）、`model_probe_timeout_sec`（`MODEL_PROBE_TIMEOUT_SEC`，默认 `5.0`）、`model_probe_max_models`（`MODEL_PROBE_MAX_MODELS`，默认 `100`）。
+- `core/llm_gateway.py`：
+  - 新增 `TenantLLMContext`（`__repr__` 屏蔽 `api_key`）、`CustomBaseUrlValidationError`（SSRF/回环/私有段/DNS 重绑定/非法 URL 缺省 `status_code=422`，`STRICT_INNER_MODEL_ONLY` 阻断外部端点为 `status_code=400`）、`VisionByokRequiredError`（`error_code="VISION_BYOK_REQUIRED"`，`422`）、`extract_endpoint_host(...)`、`validate_custom_base_url(...)`；
+  - `LLMGateway` 支持可追加 `extra_catalog_path`、`reload_catalog()`、`list_catalog_models(env=None)`、`catalog_lookup_model(...)`、按优先级 `GLOBAL_LOCK (P0) > TASK_OVERRIDE (P1) > TENANT_CUSTOM (P2) > DEFAULT_FALLBACK (P3)` 裁决的 `resolve_route(...)`、`validate_vision_byok_ready(...)`、`describe_effective_tenant_config(...)` 与 `ContextVar` 短暂密钥注入（`RouteSelection`/`LLMResponse` 严禁存明文 Key）；BYOK `platform_cost_rmb` 恒为 `0.0000`，`tenant_cost_rmb` 按租户自填单价估算并量化至 `0.0001`（缺单价为 `None`），并向 `forbidden_secrets` 自动并入租户 BYOK Key。
+- `core/planner_models.py` & `core/task_planner.py`：`StepTraceRecord` 新增 `vision_route_source`（`"CATALOG" | "BYOK" | "NONE"`，视觉步严禁 `"NONE"`）、`model_source`、`platform_cost_rmb`、`tenant_cost_rmb`；`AgentRunState` 增加非敏感租户配置/成本/视觉来源/配额覆盖字段；新增 `AgentOrchestrator.bind_task_runtime(...)`（使 `HybridReplayRunner` 同步继承双源 `forbidden_secrets` 与 `TenantLLMContext`）与任务预检/首个视觉步 `VISION_BYOK_REQUIRED` fail-closed 阻断。
+- **双 `Base` 独立建表与增量迁移**：
+  - `backend/auth_store.py`（`_AuthBase`）：新增 `TenantModelConfigORM`（`backend.tenant_model_configs`，20 列，Key AES-256-GCM 密文与 `AAD=f"{tenant_id}|tenant_model_config|api_key"`）；
+  - `backend/state_store.py`（`_StateBase`）：新增 `TaskCostLedgerModel`（`backend.task_cost_ledgers`，9 列，严禁并入 `_AuthBase`）；两者独立 `create_all` 与启动顺序无关，PG 总表数 **17**（W11 15 + 2）；
+  - `scripts/migrate_sqlite_to_pg.py`：增量覆盖上述 2 张表（旧 SQLite 无表时幂等跳过，有表时幂等迁移并可保留 Key 解密）。
+- **5 个租户模型治理 REST 端点（RBAC = `PERM_TENANT_MANAGE`）**：
+  - `GET /api/v1/tenant/model-catalog`（平台内置目录 + 本租户 BYOK 模型 + `strict_inner_model_only` + 三档默认配额）；
+  - `GET /api/v1/tenant/model-config`（脱敏存储态 + 生效路由 + 视觉数据流向披露 `vision_route_source`/`vision_fallback_channel`/`vision_fallback_endpoint_host`）；
+  - `PUT /api/v1/tenant/model-config`（`ConfigDict(extra="forbid")`；平台通道严格校验目录，BYOK 端点自由模型名；SSRF 私有段/回环/DNS 重绑定返回 `422`；`STRICT_INNER_MODEL_ONLY` 或无 Key 配 `custom_base_url` 返回 `400`；`require_byok_vision=true` 缺完整 BYOK 视觉路由返回 `422 VISION_BYOK_REQUIRED`；凭证/端点/通道/视觉开关变更同步记 `SECURITY_ALERT`，纯模型/单价/配额变更记 `ACTION_PLANNED`，仅记 `key_tail_masked`）；
+  - `DELETE /api/v1/tenant/model-config`（清除自定义并回落系统默认，同步记 `SECURITY_ALERT`）；
+  - `POST /api/v1/tenant/model-config/probe`（按租户限流 `429`、复用同源 `validate_custom_base_url`、`follow_redirects=False`、先 `/models` 后降级最小 `chat/completions`、响应脱敏零 Key 回显）。
+- **成本两列与别名/三态口径（`backend/models.py` & `backend/analytics.py` & `frontend/`）**：
+  - `total_cost_rmb`（`/api/v1/analytics/summary`）与 `cost_rmb`（`/api/v1/analytics/cost-series` `points[*]`）**明确为 `platform_cost_rmb` 的只读兼容别名，Pydantic `@model_validator` 强制校验两者值恒等，计划于下一大版本移除**；
+  - `tenant_cost_status` 三态（`UNKNOWN > UNMETERED > MEASURED`，无 ledger 历史任务落 `UNKNOWN` 计入 `tenant_cost_unknown_count`）、`tenant_cost_source="SELF_REPORTED"`（仅在 `tenant_cost_rmb` 非空时返回）明确免责声明：“估算（租户自填单价，仅供内部参考，不作为对账或结算依据）”；
+  - 前端 `frontend/src/types/api.ts`、`frontend/src/api/analytics.ts`、`frontend/src/views/CostView.vue` 新增两列与三态角标展示；紧邻后继 `W13` 第一项交付 `SCRIPT_ADMIN` 模型配置管理界面并承载 `2.9` 视觉数据流向常驻提醒契约。

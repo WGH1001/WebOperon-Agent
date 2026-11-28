@@ -9,6 +9,7 @@ import {
   fetchTierPolicy,
   formatIntegerPercent,
   formatRmb,
+  formatTenantCostCell,
 } from '../api/analytics';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
@@ -57,7 +58,7 @@ const seriesBars = computed(() => {
   if (pts.length === 0) {
     return [];
   }
-  const unitsList = pts.map((p) => decimalCostToTenThousandths(p.cost_rmb));
+  const unitsList = pts.map((p) => decimalCostToTenThousandths(p.platform_cost_rmb ?? p.cost_rmb));
   let maxUnits = 0n;
   for (const u of unitsList) {
     if (u > maxUnits) {
@@ -70,10 +71,38 @@ const seriesBars = computed(() => {
       maxUnits > 0n ? Math.max(8, Number((units * 100n) / maxUnits)) : 8;
     return {
       ...pt,
+      platformDisplayCost: pt.platform_cost_rmb ?? pt.cost_rmb,
       shortDate: pt.bucket_start.slice(0, 10),
       heightPct,
     };
   });
+});
+
+const summaryPlatformCost = computed(() => {
+  if (!summary.value) {
+    return '0.0000';
+  }
+  return summary.value.platform_cost_rmb ?? summary.value.total_cost_rmb;
+});
+
+const summaryTenantCostDisplay = computed(() => {
+  if (!summary.value) {
+    return '—';
+  }
+  return formatTenantCostCell(summary.value.tenant_cost_rmb, summary.value.tenant_cost_status);
+});
+
+const summaryTenantBadgeText = computed(() => {
+  if (!summary.value) {
+    return 'UNKNOWN';
+  }
+  if (summary.value.tenant_cost_source === 'SELF_REPORTED') {
+    return 'SELF_REPORTED · 估算';
+  }
+  if (summary.value.tenant_cost_status === 'UNMETERED') {
+    return 'UNMETERED · 未计量';
+  }
+  return 'UNKNOWN · 未知/不适用';
 });
 
 async function loadCostBoard(): Promise<void> {
@@ -157,13 +186,36 @@ onMounted(() => {
         <section class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-label">
-              <span>窗口任务总成本</span>
+              <span>窗口平台实付成本</span>
               <span class="badge badge-sky">{{ summary.timezone }}</span>
             </div>
             <div class="kpi-value" data-testid="cost-total-rmb">
-              {{ formatRmb(summary.total_cost_rmb) }}
+              {{ formatRmb(summaryPlatformCost) }}
             </div>
-            <div class="kpi-sub">累计执行 {{ summary.total_tasks }} 个任务</div>
+            <div class="kpi-sub">累计执行 {{ summary.total_tasks }} 个任务 · 平台内置目录核算</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">
+              <span>租户成本估算（BYOK）</span>
+              <span class="badge badge-violet" data-testid="cost-tenant-source">
+                {{ summaryTenantBadgeText }}
+              </span>
+            </div>
+            <div class="kpi-value" data-testid="cost-tenant-rmb">
+              {{ summaryTenantCostDisplay }}
+            </div>
+            <div class="kpi-sub badge-inline-row">
+              <span class="badge badge-warn" data-testid="cost-tenant-unmetered-badge">
+                未计量 {{ summary.tenant_cost_unmetered_count ?? 0 }}
+              </span>
+              <span class="badge badge-sky" data-testid="cost-tenant-unknown-badge">
+                未知 {{ summary.tenant_cost_unknown_count ?? 0 }}
+              </span>
+            </div>
+            <div class="kpi-sub" data-testid="cost-tenant-disclaimer">
+              估算（租户自填单价，仅供内部参考，不作为对账或结算依据）
+            </div>
           </div>
 
           <div class="kpi-card">
@@ -265,7 +317,7 @@ onMounted(() => {
             <template v-else>
               <div class="bar-chart" data-testid="cost-series-chart">
                 <div v-for="bar in seriesBars" :key="bar.bucket_start" class="bar-col">
-                  <div class="bar-amount mono">{{ formatRmb(bar.cost_rmb) }}</div>
+                  <div class="bar-amount mono">{{ formatRmb(bar.platformDisplayCost) }}</div>
                   <div class="bar-track">
                     <div class="bar-fill" :style="{ height: `${bar.heightPct}%` }" />
                   </div>
@@ -278,14 +330,20 @@ onMounted(() => {
                     <tr>
                       <th>UTC 日期</th>
                       <th>任务数</th>
-                      <th>当日合计成本</th>
+                      <th>平台实付成本</th>
+                      <th>租户成本估算（租户自填单价，仅供内部参考，不作为对账或结算依据）</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr v-for="pt in costSeries?.points ?? []" :key="pt.bucket_start">
                       <td class="mono">{{ pt.bucket_start.slice(0, 10) }}</td>
                       <td class="mono">{{ pt.task_count }}</td>
-                      <td class="mono">{{ formatRmb(pt.cost_rmb) }}</td>
+                      <td class="mono" data-testid="cost-series-platform-cell">
+                        {{ formatRmb(pt.platform_cost_rmb ?? pt.cost_rmb) }}
+                      </td>
+                      <td class="mono" data-testid="cost-series-tenant-cell">
+                        {{ formatTenantCostCell(pt.tenant_cost_rmb, pt.tenant_cost_status) }}
+                      </td>
                     </tr>
                   </tbody>
                 </table>
@@ -453,5 +511,12 @@ onMounted(() => {
 .bar-date {
   font-size: 10px;
   color: var(--text-muted);
+}
+
+.badge-inline-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
 }
 </style>

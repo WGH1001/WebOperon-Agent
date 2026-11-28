@@ -200,6 +200,66 @@ def _decode_master_key(raw: str | bytes | None, env_name: str) -> bytes:
     return key_bytes
 
 
+def decode_vault_master_key(
+    raw: str | bytes | None = None,
+    env_name: str = "VAULT_MASTER_KEY",
+) -> bytes:
+    """解码并校验 32 字节（AES-256）主密钥（供 Vault 与租户模型凭证表共享）。"""
+    return _decode_master_key(raw, env_name)
+
+
+def encrypt_aes_gcm_text(
+    plaintext: str,
+    *,
+    master_key: str | bytes | None = None,
+    master_key_env: str = "VAULT_MASTER_KEY",
+    aad: bytes,
+) -> tuple[str, str]:
+    """使用 AES-256-GCM 加密文本并绑定 AAD，返回 (ciphertext_b64, nonce_b64)。"""
+    key_bytes = decode_vault_master_key(master_key, master_key_env)
+    nonce = os.urandom(12)
+    ct = AESGCM(key_bytes).encrypt(nonce, plaintext.encode("utf-8"), aad)
+    return (
+        base64.b64encode(ct).decode("ascii"),
+        base64.b64encode(nonce).decode("ascii"),
+    )
+
+
+def decrypt_aes_gcm_text(
+    ciphertext_b64: str,
+    nonce_b64: str,
+    *,
+    master_key: str | bytes | None = None,
+    master_key_env: str = "VAULT_MASTER_KEY",
+    aad: bytes,
+) -> str:
+    """使用 AES-256-GCM 解密并校验 AAD，篡改或跨上下文替换抛 VaultIntegrityError。"""
+    key_bytes = decode_vault_master_key(master_key, master_key_env)
+    try:
+        ct = base64.b64decode(ciphertext_b64.encode("ascii"), validate=True)
+        nonce = base64.b64decode(nonce_b64.encode("ascii"), validate=True)
+        if len(nonce) != 12:
+            raise ValueError("Invalid AES-GCM nonce length")
+        raw = AESGCM(key_bytes).decrypt(nonce, ct, aad)
+        return raw.decode("utf-8")
+    except (InvalidTag, ValueError, UnicodeDecodeError) as exc:
+        raise VaultIntegrityError(
+            f"AES-256-GCM integrity verification failed: {type(exc).__name__}"
+        ) from None
+
+
+def mask_api_key(raw_key: str | None) -> str | None:
+    """仅保留末 4 位脱敏掩码（长度不足 8 时统一返回 ****），绝不回显前缀或原文。"""
+    if raw_key is None:
+        return None
+    clean = str(raw_key).strip()
+    if not clean:
+        return None
+    if len(clean) >= 8:
+        return f"****{clean[-4:]}"
+    return "****"
+
+
 def _build_aad(credential_id: str, allowlist_profile_id: str, field_name: str) -> bytes:
     return f"weboperon-vault-v1|{credential_id}|{allowlist_profile_id}|{field_name}".encode("utf-8")
 
