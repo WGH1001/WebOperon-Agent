@@ -135,6 +135,8 @@ class TaskPlanner:
         forbidden_secrets: Sequence[str] = (),
         max_repair_rounds: int = 2,
         tenant_llm_context: TenantLLMContext | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
     ) -> tuple[TaskPlanSchema, list[LLMResponse]]:
         att_blocks: list[dict[str, Any]] = []
         for att in attachments:
@@ -189,6 +191,8 @@ class TaskPlanner:
             max_repair_rounds=max_repair_rounds,
             forbidden_secrets=forbidden_secrets,
             tenant_llm_context=tenant_llm_context,
+            is_batch=is_batch,
+            now_local=now_local,
         )
 
 
@@ -217,6 +221,9 @@ class AgentOrchestrator:
         self._task_llm_contexts: dict[str, TenantLLMContext] = {}
         self._task_extra_secrets: dict[str, tuple[str, ...]] = {}
         self._task_budget_overrides: dict[str, dict[str, Any]] = {}
+        self._task_is_batch: dict[str, bool] = {}
+        self._task_now_local: dict[str, datetime | None] = {}
+        self._task_offpeak_routed: dict[str, bool] = {}
 
     @contextmanager
     def bind_task_runtime(
@@ -226,8 +233,10 @@ class AgentOrchestrator:
         tenant_llm_context: TenantLLMContext | None = None,
         extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool | None = None,
+        now_local: datetime | None = None,
     ) -> Iterator[None]:
-        """为当前任务异步上下文临时绑定只读租户 LLM 上下文、双源脱敏词表与预算覆盖。"""
+        """为当前任务异步上下文临时绑定只读租户 LLM 上下文、双源脱敏词表、预算覆盖与批量路由调度态。"""
         clean_tid = str(task_id or "").strip()
         clean_secrets = tuple(dict.fromkeys(str(s) for s in extra_forbidden_secrets if s))
         with self._runtime_lock:
@@ -237,12 +246,20 @@ class AgentOrchestrator:
             prev_sec = self._task_extra_secrets.get(clean_tid)
             had_ov = clean_tid in self._task_budget_overrides
             prev_ov = self._task_budget_overrides.get(clean_tid)
+            had_batch = clean_tid in self._task_is_batch
+            prev_batch = self._task_is_batch.get(clean_tid)
+            had_now = clean_tid in self._task_now_local
+            prev_now = self._task_now_local.get(clean_tid)
             if tenant_llm_context is not None:
                 self._task_llm_contexts[clean_tid] = tenant_llm_context
             if clean_secrets:
                 self._task_extra_secrets[clean_tid] = clean_secrets
             if budget_overrides is not None:
                 self._task_budget_overrides[clean_tid] = dict(budget_overrides)
+            if is_batch is not None:
+                self._task_is_batch[clean_tid] = bool(is_batch)
+            if now_local is not None:
+                self._task_now_local[clean_tid] = now_local
         token = _ACTIVE_TASK_ID_VAR.set(clean_tid)
         try:
             yield
@@ -261,6 +278,48 @@ class AgentOrchestrator:
                     self._task_budget_overrides[clean_tid] = prev_ov
                 else:
                     self._task_budget_overrides.pop(clean_tid, None)
+                if had_batch and prev_batch is not None:
+                    self._task_is_batch[clean_tid] = prev_batch
+                else:
+                    self._task_is_batch.pop(clean_tid, None)
+                if had_now:
+                    self._task_now_local[clean_tid] = prev_now
+                else:
+                    self._task_now_local.pop(clean_tid, None)
+
+    def _get_runtime_batch_routing(
+        self,
+        task_id: str | None = None,
+        explicit_is_batch: bool = False,
+        explicit_now_local: datetime | None = None,
+    ) -> tuple[bool, datetime | None]:
+        eff_tid = (task_id or _ACTIVE_TASK_ID_VAR.get() or "").strip()
+        with self._runtime_lock:
+            bound_batch = self._task_is_batch.get(eff_tid, False) if eff_tid else False
+            bound_now = self._task_now_local.get(eff_tid) if eff_tid else None
+        return bool(explicit_is_batch or bound_batch), (
+            explicit_now_local if explicit_now_local is not None else bound_now
+        )
+
+    def _record_offpeak_responses(self, task_id: str, resps: Sequence[LLMResponse]) -> None:
+        if any(bool(getattr(r.route, "is_offpeak_active", False)) for r in resps):
+            clean_tid = str(task_id or "").strip()
+            if clean_tid:
+                with self._runtime_lock:
+                    self._task_offpeak_routed[clean_tid] = True
+
+    def was_task_offpeak_routed(self, task_id: str) -> bool:
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            return False
+        with self._runtime_lock:
+            return bool(self._task_offpeak_routed.get(clean_tid, False))
+
+    def clear_task_offpeak_routed(self, task_id: str) -> None:
+        clean_tid = str(task_id or "").strip()
+        if clean_tid:
+            with self._runtime_lock:
+                self._task_offpeak_routed.pop(clean_tid, None)
 
     def _get_runtime_context(
         self,
@@ -805,8 +864,13 @@ class AgentOrchestrator:
         tenant_llm_context: TenantLLMContext | None = None,
         extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
     ) -> AgentRunState:
         eff_llm_ctx = self._get_runtime_context(state.task_id, explicit=tenant_llm_context)
+        eff_is_batch, eff_now_local = self._get_runtime_batch_routing(
+            state.task_id, explicit_is_batch=is_batch, explicit_now_local=now_local
+        )
         tier_spec = self._resolve_effective_tier_spec(state, budget_overrides=budget_overrides)
         breaker = TierCircuitBreaker(tier_spec, initial_state=state)
         forbidden_secrets = self._collect_forbidden_secrets(
@@ -976,6 +1040,8 @@ class AgentOrchestrator:
                     validator_fn=validator,
                     forbidden_secrets=forbidden_secrets,
                     tenant_llm_context=eff_llm_ctx,
+                    is_batch=eff_is_batch,
+                    now_local=eff_now_local,
                 )
             except VisionByokRequiredError as exc:
                 out_state = self._sync_breaker_to_state(
@@ -1066,6 +1132,7 @@ class AgentOrchestrator:
                 return out_state
 
             p_tok, v_tok, c_tok, cost = breaker.record_llm_responses(resps, used_vision=use_vision)
+            self._record_offpeak_responses(state.task_id, resps)
             breaker.increment_step()
             state, step_vis_src, step_model_src, step_plat_cost, step_ten_cost = (
                 self._merge_llm_responses_into_state(state, resps, used_vision=use_vision)
@@ -1582,8 +1649,13 @@ class AgentOrchestrator:
         tenant_llm_context: TenantLLMContext | None = None,
         extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
     ) -> AgentRunState:
         eff_llm_ctx = self._get_runtime_context(state.task_id, explicit=tenant_llm_context)
+        eff_is_batch, eff_now_local = self._get_runtime_batch_routing(
+            state.task_id, explicit_is_batch=is_batch, explicit_now_local=now_local
+        )
         tier_spec = self._resolve_effective_tier_spec(state, budget_overrides=budget_overrides)
         breaker = TierCircuitBreaker(tier_spec, initial_state=state)
         forbidden_secrets = self._collect_forbidden_secrets(
@@ -1603,6 +1675,8 @@ class AgentOrchestrator:
                 clarification_answers=state.clarification_answers,
                 forbidden_secrets=forbidden_secrets,
                 tenant_llm_context=eff_llm_ctx,
+                is_batch=eff_is_batch,
+                now_local=eff_now_local,
             )
         except StructuredRepairError as exc:
             out_state = self._sync_breaker_to_state(
@@ -1621,6 +1695,7 @@ class AgentOrchestrator:
             return out_state
 
         breaker.record_llm_responses(plan_resps, used_vision=False)
+        self._record_offpeak_responses(state.task_id, plan_resps)
         state, _, _, _, _ = self._merge_llm_responses_into_state(
             state,
             plan_resps,
@@ -1712,6 +1787,8 @@ class AgentOrchestrator:
             tenant_llm_context=eff_llm_ctx,
             extra_forbidden_secrets=extra_forbidden_secrets,
             budget_overrides=budget_overrides,
+            is_batch=eff_is_batch,
+            now_local=eff_now_local,
         )
 
     async def run_task(
@@ -1736,6 +1813,8 @@ class AgentOrchestrator:
         tenant_llm_context: TenantLLMContext | None = None,
         extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
     ) -> AgentRunState:
         """启动完整自主执行闭环：附件解析 -> LLM-First 规划 -> 双模执行/自愈 -> 接管/审批挂起或完成。"""
         eff_task_id = task_id or session.task_id or f"task_{secrets.token_hex(6)}"
@@ -1863,6 +1942,8 @@ class AgentOrchestrator:
             tenant_llm_context=eff_llm_ctx,
             extra_forbidden_secrets=extra_forbidden_secrets,
             budget_overrides=ov_dict,
+            is_batch=is_batch,
+            now_local=now_local,
         )
 
     async def resume_after_clarification(
@@ -1881,6 +1962,8 @@ class AgentOrchestrator:
         tenant_llm_context: TenantLLMContext | None = None,
         extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
     ) -> AgentRunState:
         """用户补充澄清回答后重规划并无缝续跑任务闭环。"""
         if state.status != "NEEDS_CLARIFICATION":
@@ -1908,6 +1991,8 @@ class AgentOrchestrator:
             tenant_llm_context=tenant_llm_context,
             extra_forbidden_secrets=extra_forbidden_secrets,
             budget_overrides=budget_overrides,
+            is_batch=is_batch,
+            now_local=now_local,
         )
 
     async def resume_after_takeover(
@@ -1924,6 +2009,8 @@ class AgentOrchestrator:
         tenant_llm_context: TenantLLMContext | None = None,
         extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
     ) -> AgentRunState:
         """人工完成验证码/滑块接管后核验挑战已解除，并从断点继续执行。"""
         if state.status != "WAITING_HUMAN_TAKEOVER" or state.pending_takeover_packet is None:
@@ -1958,6 +2045,8 @@ class AgentOrchestrator:
             tenant_llm_context=tenant_llm_context,
             extra_forbidden_secrets=extra_forbidden_secrets,
             budget_overrides=budget_overrides,
+            is_batch=is_batch,
+            now_local=now_local,
         )
 
     async def resume_after_l3_decision(
@@ -1975,6 +2064,8 @@ class AgentOrchestrator:
         tenant_llm_context: TenantLLMContext | None = None,
         extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
     ) -> AgentRunState:
         """接收审批官一次性放行/驳回签名：APPROVE 执行终局点击拿回执，REJECT 回灌大模型修改重填。"""
         if state.status != "PENDING_HUMAN_APPROVAL" or state.pending_l3_packet is None:
@@ -2075,6 +2166,8 @@ class AgentOrchestrator:
                 tenant_llm_context=tenant_llm_context,
                 extra_forbidden_secrets=extra_forbidden_secrets,
                 budget_overrides=budget_overrides,
+                is_batch=is_batch,
+                now_local=now_local,
             )
 
         prev_l3 = (
@@ -2162,6 +2255,8 @@ class AgentOrchestrator:
         tenant_llm_context: TenantLLMContext | None = None,
         extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
     ) -> AgentRunState:
         """从既有运行状态原地接力进入自愈执行循环（供 W10 混合回放失配回落复用，强制授权守卫）。"""
         if state.credential_id and authorization is None:
@@ -2181,4 +2276,6 @@ class AgentOrchestrator:
             tenant_llm_context=tenant_llm_context,
             extra_forbidden_secrets=extra_forbidden_secrets,
             budget_overrides=budget_overrides,
+            is_batch=is_batch,
+            now_local=now_local,
         )

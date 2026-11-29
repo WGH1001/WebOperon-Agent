@@ -22,11 +22,14 @@ from sqlalchemy import text
 
 from backend.analytics import register_analytics_routes
 from backend.auth_store import AuthenticationError, AuthStore
+from backend.batch_manager import BatchManager, BatchValidationError
 from backend.live_stream import LiveStreamHub
 from backend.models import (
     AllowlistCheckRequest,
     ApprovalDecisionRequest,
     AuthorizationResponse,
+    BatchListResponse,
+    BatchResumeRequest,
     CancelTaskRequest,
     CatalogModelItemResponse,
     ClarifyTaskRequest,
@@ -37,6 +40,7 @@ from backend.models import (
     CredentialOptionResponse,
     CredentialSummaryResponse,
     DistillScriptRequest,
+    ExportFormat,
     LoginRequest,
     RotateCredentialRequest,
     ScriptDecisionRequest,
@@ -82,6 +86,12 @@ from backend.rbac import (
     authenticate_bearer_request,
     authenticate_stream_or_bearer,
     authenticate_websocket_user,
+)
+from backend.report_exporter import (
+    AuditFrameTamperedError,
+    AuditReportExporter,
+    PdfRenderer,
+    PdfRendererUnavailableError,
 )
 from backend.sse_bus import TaskEventBus
 from backend.state_store import (
@@ -294,6 +304,8 @@ class BackendContext:
         chain_store: AuditChainStore,
         script_store: DistilledScriptStore,
         task_manager: BackendTaskManager,
+        batch_manager: BatchManager,
+        report_exporter: AuditReportExporter,
         llm_gateway: LLMGateway | None = None,
         model_probe_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
@@ -311,6 +323,8 @@ class BackendContext:
         self.chain_store = chain_store
         self.script_store = script_store
         self.task_manager = task_manager
+        self.batch_manager = batch_manager
+        self.report_exporter = report_exporter
         self.llm_gateway = llm_gateway or orchestrator.llm_gateway
         self.probe_rate_limiter = _ProbeRateLimiter()
         self.model_probe_fn = model_probe_fn or _default_model_probe
@@ -428,6 +442,7 @@ def create_backend_app(
     script_store: DistilledScriptStore | None = None,
     start_background_reaper: bool = True,
     model_probe_fn: Callable[..., dict[str, Any]] | None = None,
+    pdf_renderer: PdfRenderer | None = None,
 ) -> FastAPI:
     """构建 W08 多租户 FastAPI 后端应用；JWT/Vault/HMAC 任一主密钥缺失或过短将 fail-closed 拒启。"""
     cfg = settings or AppSettings.from_env()
@@ -498,6 +513,23 @@ def create_backend_app(
         script_store=eff_script_store,
     )
     task_lock_holder.append(task_manager)
+    batch_manager = BatchManager(
+        settings=cfg,
+        auth_store=auth_store,
+        state_store=state_store,
+        task_manager=task_manager,
+        llm_gateway=eff_gateway,
+    )
+    task_manager.set_batch_terminal_callback(batch_manager.on_task_terminal)
+    report_exporter = AuditReportExporter(
+        settings=cfg,
+        auth_store=auth_store,
+        state_store=state_store,
+        audit_gateway=audit_gateway,
+        frame_store=eff_frame_store,
+        vault=eff_vault,
+        pdf_renderer=pdf_renderer,
+    )
     ctx = BackendContext(
         settings=cfg,
         auth_store=auth_store,
@@ -513,6 +545,8 @@ def create_backend_app(
         chain_store=eff_chain_store,
         script_store=eff_script_store,
         task_manager=task_manager,
+        batch_manager=batch_manager,
+        report_exporter=report_exporter,
         llm_gateway=eff_gateway,
         model_probe_fn=model_probe_fn,
     )
@@ -528,11 +562,17 @@ def create_backend_app(
             eff_script_store.prune_expired_source_traces(cfg.task_source_trace_ttl_days)
         except Exception as exc:
             _LOGGER.warning("Startup script store reconciliation/prune skipped: %s", exc)
+        try:
+            batch_manager.reconcile_interrupted_batches()
+        except Exception as exc:
+            _LOGGER.warning("Startup batch queue reconciliation skipped: %s", exc)
         if start_background_reaper:
             await task_manager.start_reaper()
+            await batch_manager.start()
         try:
             yield
         finally:
+            await batch_manager.stop()
             await task_manager.stop()
             await eff_pool.close()
             eff_script_store.close()
@@ -1413,6 +1453,42 @@ def create_backend_app(
 
     # ---------- 合规审计与取证（严格只读 AUDITOR / 管理员回收） ----------
 
+    @app.get("/api/v1/audit/tasks/{task_id}/export")
+    async def export_task_audit_report(
+        task_id: str,
+        request: Request,
+        fmt: ExportFormat = Query(default="html", alias="format"),
+        user=Depends(authenticate_bearer_request),
+    ) -> Response:
+        cur_ctx = _get_ctx(request)
+        try:
+            artifact = await cur_ctx.report_exporter.export_task_report(
+                task_id=task_id,
+                fmt=fmt,
+                user=user,
+            )
+            return Response(
+                content=artifact.content,
+                media_type=artifact.media_type,
+                headers={"Content-Disposition": f'attachment; filename="{artifact.filename}"'},
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在或不可导出") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except AuditFrameTamperedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"error_code": "AUDIT_FRAME_TAMPERED", "detail": str(exc)},
+            )
+        except PdfRendererUnavailableError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "PDF_RENDERER_UNAVAILABLE", "detail": str(exc)},
+            )
+
     @app.get("/api/v1/audit/tasks/{task_id}")
     def get_task_audit_bundle(
         task_id: str,
@@ -2261,5 +2337,286 @@ def create_backend_app(
         )
 
     register_analytics_routes(app)
+
+    # ---------- W13 批量表格列映射预览、并发调度、停靠重放与整批合规导出 ----------
+
+    @app.post("/api/v1/batches/preview")
+    async def preview_batch_upload(
+        request: Request,
+        execution_mode: str = Form(default="script"),
+        script_id: str = Form(default=""),
+        column_mapping: str | None = Form(default=None),
+        instruction_column: str | None = Form(default=None),
+        instruction_template: str | None = Form(default=None),
+        file: UploadFile = File(...),
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_TASK_CREATE)
+        cur_ctx = _get_ctx(request)
+        raw_form = await request.form()
+        cm_raw = column_mapping if column_mapping is not None else ("" if "column_mapping" in raw_form else None)
+        ic_raw = instruction_column if instruction_column is not None else ("" if "instruction_column" in raw_form else None)
+        it_raw = instruction_template if instruction_template is not None else ("" if "instruction_template" in raw_form else None)
+        raw_bytes = await file.read()
+        try:
+            preview = cur_ctx.batch_manager.preview_upload(
+                user=user,
+                filename=file.filename or "upload.csv",
+                raw_bytes=raw_bytes,
+                execution_mode=execution_mode.strip().lower(),
+                script_id=script_id.strip() or None,
+                column_mapping_raw=cm_raw,
+                instruction_column_raw=ic_raw,
+                instruction_template_raw=it_raw,
+            )
+            return preview.model_dump()
+        except BatchValidationError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail},
+            )
+        except ScriptTenantViolationError as exc:
+            raise _handle_tenant_violation(
+                cur_ctx,
+                user.tenant_id,
+                user.user_id,
+                user.role,
+                TenantIsolationViolationError(str(exc)),
+                task_id=f"script:{script_id.strip()}",
+            )
+
+    @app.post("/api/v1/batches", status_code=201)
+    async def create_batch_job(
+        request: Request,
+        title: str = Form(default=""),
+        execution_mode: str = Form(default="script"),
+        schedule_mode: str = Form(default="immediate"),
+        profile_id: str = Form(...),
+        credential_id: str = Form(default=""),
+        script_id: str = Form(default=""),
+        tier: str = Form(default=""),
+        start_url: str = Form(default=""),
+        column_mapping: str | None = Form(default=None),
+        instruction_column: str | None = Form(default=None),
+        instruction_template: str | None = Form(default=None),
+        amount_columns: str = Form(default=""),
+        quantity_columns: str = Form(default=""),
+        max_cost_rmb: str | None = Form(default=None),
+        file: UploadFile = File(...),
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_TASK_CREATE)
+        cur_ctx = _get_ctx(request)
+        raw_bytes = await file.read()
+        parsed_amt_cols = _parse_json_str_list(amount_columns)
+        parsed_qty_cols = _parse_json_str_list(quantity_columns)
+        try:
+            detail = cur_ctx.batch_manager.create_batch(
+                user=user,
+                filename=file.filename or "upload.csv",
+                raw_bytes=raw_bytes,
+                title=title,
+                execution_mode=execution_mode.strip().lower(),
+                schedule_mode=schedule_mode.strip().lower(),
+                profile_id=profile_id.strip(),
+                credential_id=credential_id.strip() or None,
+                script_id=script_id.strip() or None,
+                tier=tier.strip(),
+                start_url=start_url.strip(),
+                column_mapping_raw=column_mapping,
+                instruction_column_raw=instruction_column,
+                instruction_template_raw=instruction_template,
+                amount_columns=parsed_amt_cols,
+                quantity_columns=parsed_qty_cols,
+                max_cost_rmb_raw=max_cost_rmb,
+            )
+            return detail.model_dump()
+        except BatchValidationError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail},
+            )
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        except ScriptTenantViolationError as exc:
+            raise _handle_tenant_violation(
+                cur_ctx,
+                user.tenant_id,
+                user.user_id,
+                user.role,
+                TenantIsolationViolationError(str(exc)),
+                task_id=f"script:{script_id.strip()}",
+            )
+        except DomainNotAllowedError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+
+    @app.get("/api/v1/batches", response_model=BatchListResponse)
+    def list_batch_jobs(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        user=Depends(authenticate_bearer_request),
+    ) -> BatchListResponse:
+        cur_ctx = _get_ctx(request)
+        try:
+            items, total = cur_ctx.batch_manager.list_batches_for_user(
+                user=user,
+                limit=limit,
+                offset=offset,
+            )
+            return BatchListResponse(total=total, items=items)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+
+    @app.get("/api/v1/batches/{batch_id}")
+    def get_batch_job_detail(
+        batch_id: str,
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        cur_ctx = _get_ctx(request)
+        try:
+            return cur_ctx.batch_manager.get_batch_detail_for_user(
+                batch_id,
+                user=user,
+                limit=limit,
+                offset=offset,
+            ).model_dump()
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=f"batch:{batch_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+
+    @app.post("/api/v1/batches/{batch_id}/resume")
+    async def resume_batch_job(
+        batch_id: str,
+        request: Request,
+        req: BatchResumeRequest = Body(default_factory=BatchResumeRequest),
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        cur_ctx = _get_ctx(request)
+        try:
+            detail = await cur_ctx.batch_manager.resume_batch(
+                batch_id,
+                user=user,
+                retry_failed=req.retry_failed,
+                max_cost_rmb=req.max_cost_rmb,  # type: ignore[arg-type]
+            )
+            return detail.model_dump()
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=f"batch:{batch_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except BatchValidationError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail},
+            )
+
+    @app.post("/api/v1/batches/{batch_id}/cancel")
+    def cancel_batch_job(
+        batch_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        cur_ctx = _get_ctx(request)
+        try:
+            return cur_ctx.batch_manager.cancel_batch(batch_id, user=user).model_dump()
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=f"batch:{batch_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+
+    @app.post("/api/v1/batches/{batch_id}/items/{row_index}/replay")
+    async def replay_batch_item(
+        batch_id: str,
+        row_index: int,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        cur_ctx = _get_ctx(request)
+        try:
+            item_res = await cur_ctx.batch_manager.replay_item(batch_id, row_index, user=user)
+            return item_res.model_dump()
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量行不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=f"batch:{batch_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except BatchValidationError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail},
+            )
+
+    @app.get("/api/v1/batches/{batch_id}/items/{row_index}/parked-snapshot")
+    def get_batch_item_parked_snapshot(
+        batch_id: str,
+        row_index: int,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        cur_ctx = _get_ctx(request)
+        try:
+            snap = cur_ctx.batch_manager.get_parked_snapshot(batch_id, row_index, user=user)
+            return snap.model_dump()
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="停靠行或审批快照不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=f"batch:{batch_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except BatchValidationError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail},
+            )
+
+    @app.get("/api/v1/batches/{batch_id}/export")
+    async def export_batch_audit_report(
+        batch_id: str,
+        request: Request,
+        fmt: ExportFormat = Query(default="html", alias="format"),
+        user=Depends(authenticate_bearer_request),
+    ) -> Response:
+        cur_ctx = _get_ctx(request)
+        try:
+            artifact = await cur_ctx.report_exporter.export_batch_report(
+                batch_id=batch_id,
+                fmt=fmt,
+                user=user,
+            )
+            return Response(
+                content=artifact.content,
+                media_type=artifact.media_type,
+                headers={"Content-Disposition": f'attachment; filename="{artifact.filename}"'},
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=f"batch:{batch_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except AuditFrameTamperedError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"error_code": "AUDIT_FRAME_TAMPERED", "detail": str(exc)},
+            )
+        except PdfRendererUnavailableError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "PDF_RENDERER_UNAVAILABLE", "detail": str(exc)},
+            )
 
     return app

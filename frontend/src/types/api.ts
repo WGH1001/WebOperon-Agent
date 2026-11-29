@@ -362,3 +362,265 @@ export interface VaultSummaryResponse {
   credentials: VaultCredentialSummaryItem[];
 }
 
+export interface CatalogModelItem {
+  channel_env: string;
+  channel_kind: string;
+  model_key: string;
+  model_name: string;
+  default_base_url: string;
+  is_default: boolean;
+  supports_vision: boolean;
+  timeout_sec: number;
+  temperature: number;
+  price_in_per_1k: string;
+  price_out_per_1k: string;
+}
+
+export interface TenantCustomModelItem {
+  model_name: string;
+  channel_kind: 'text' | 'vision';
+  model_source: 'BYOK';
+  base_url_host: string;
+}
+
+export interface TenantModelCatalogResponse {
+  strict_inner_model_only: boolean;
+  platform_models: CatalogModelItem[];
+  tenant_custom_models: TenantCustomModelItem[];
+  default_tier: TierMode;
+  tier_defaults: TierPolicyItem[];
+}
+
+export interface TenantModelConfigStored {
+  tenant_id: string;
+  configured: boolean;
+  enabled: boolean;
+  preferred_channel_env: 'prod' | 'demo' | null;
+  text_model: string | null;
+  vision_model: string | null;
+  model_source: 'CATALOG' | 'BYOK' | null;
+  require_byok_vision: boolean;
+  custom_base_url: string | null;
+  has_custom_api_key: boolean;
+  api_key_masked: string | null;
+  default_tier: TierMode | null;
+  default_max_steps: number | null;
+  default_max_vision_calls: number | null;
+  default_max_cost_rmb: string | null;
+  tenant_price_in_per_1k: string | null;
+  tenant_price_out_per_1k: string | null;
+  updated_by: string;
+  updated_at_iso: string | null;
+}
+
+export interface TenantModelConfigEffective {
+  channel_env: string;
+  text_model: string;
+  vision_model: string;
+  model_source: 'CATALOG' | 'BYOK';
+  custom_base_url: string | null;
+  require_byok_vision: boolean;
+  vision_route_source: 'CATALOG' | 'BYOK' | 'NONE';
+  vision_fallback_channel: string;
+  vision_fallback_endpoint_host: string;
+  byok_vision_ready: boolean;
+  default_tier: TierMode;
+  default_max_steps: number;
+  default_max_vision_calls: number;
+  default_max_cost_rmb: string;
+  strict_inner_model_only: boolean;
+  field_sources: Record<string, string>;
+}
+
+export interface TenantModelConfigResponse {
+  stored: TenantModelConfigStored;
+  effective: TenantModelConfigEffective;
+}
+
+export interface TenantModelConfigUpdateRequest {
+  enabled: boolean;
+  preferred_channel_env: 'prod' | 'demo' | null;
+  text_model: string | null;
+  vision_model: string | null;
+  model_source: 'CATALOG' | 'BYOK' | null;
+  require_byok_vision: boolean;
+  custom_base_url: string | null;
+  api_key?: string | null;
+  default_tier: TierMode | null;
+  default_max_steps: number | null;
+  default_max_vision_calls: number | null;
+  default_max_cost_rmb: string | null;
+  tenant_price_in_per_1k: string | null;
+  tenant_price_out_per_1k: string | null;
+}
+
+export interface TenantModelProbeRequest {
+  preferred_channel_env?: 'prod' | 'demo' | null;
+  text_model?: string | null;
+  vision_model?: string | null;
+  channel_kind: 'text' | 'vision';
+  model_source?: 'CATALOG' | 'BYOK' | null;
+  custom_base_url?: string | null;
+  api_key?: string | null;
+}
+
+export interface TenantModelProbeResponse {
+  ok: boolean;
+  model_present: boolean | null;
+  models: string[];
+  latency_ms: number;
+  effective_channel: string;
+  effective_model: string;
+  target_endpoint: string;
+  message: string;
+}
+
+export type BatchExecutionMode = 'script' | 'instruction';
+export type BatchScheduleMode = 'immediate' | 'offpeak';
+export type BatchJobStatus =
+  | 'PENDING'
+  | 'WAITING_OFFPEAK'
+  | 'RUNNING'
+  | 'PENDING_BUDGET'
+  | 'COMPLETED'
+  | 'PARTIAL_FAILED'
+  | 'FAILED'
+  | 'CANCELLED';
+export type BatchItemStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'SUSPENDED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'EXPIRED';
+export type BatchSuspendedKind = '' | 'L3_PARKED' | 'TAKEOVER_HOLD';
+export type ExportFormat = 'html' | 'pdf' | 'zip';
+
+export interface BatchPreviewResponse {
+  valid: boolean;
+  execution_mode: BatchExecutionMode;
+  source_filename: string;
+  file_format: 'csv' | 'xlsx';
+  detected_encoding: string;
+  row_count: number;
+  headers: string[];
+  sample_rows: Record<string, string>[];
+  required_params: string[];
+  suggested_mapping: Record<string, string>;
+  unused_headers: string[];
+  duplicate_headers: string[];
+  missing_params: string[];
+  invalid_row_numbers: number[];
+  errors: string[];
+}
+
+export interface BatchItem {
+  item_id: string;
+  batch_id: string;
+  row_index: number;
+  status: BatchItemStatus;
+  suspended_kind: BatchSuspendedKind;
+  task_id: string | null;
+  parked_approval_id: string | null;
+  attempts: number;
+  max_retries: number;
+  error_retryable: boolean;
+  error_code: string;
+  error_message: string;
+  receipt_summary: Record<string, unknown>;
+  platform_cost_rmb: string;
+  tenant_cost_rmb: string | null;
+  tenant_cost_status: TenantCostStatus;
+  is_offpeak_routed: boolean;
+  created_at_iso: string;
+  updated_at_iso: string;
+}
+
+export interface BatchJobSummary {
+  batch_id: string;
+  tenant_id: string;
+  created_by: string;
+  created_by_role: string;
+  title: string;
+  execution_mode: BatchExecutionMode;
+  schedule_mode: BatchScheduleMode;
+  status: BatchJobStatus;
+  profile_id: string;
+  credential_id: string | null;
+  script_id: string | null;
+  script_version: number | null;
+  tier: TierMode;
+  source_filename: string;
+  source_file_format: 'csv' | 'xlsx';
+  source_encoding: string;
+  total_rows: number;
+  pending_rows: number;
+  running_rows: number;
+  suspended_rows: number;
+  completed_rows: number;
+  failed_rows: number;
+  cancelled_rows: number;
+  expired_rows: number;
+  cancel_requested: boolean;
+  max_cost_rmb: string;
+  platform_cost_rmb: string;
+  tenant_cost_rmb: string | null;
+  tenant_cost_status: TenantCostStatus;
+  tenant_cost_source: TenantCostSource | null;
+  started_at_iso: string | null;
+  finished_at_iso: string | null;
+  created_at_iso: string;
+  updated_at_iso: string;
+}
+
+export interface BatchJobDetail extends BatchJobSummary {
+  start_url: string;
+  column_mapping: Record<string, string>;
+  instruction_template: string;
+  instruction_column: string;
+  amount_columns: string[];
+  quantity_columns: string[];
+  items: BatchItem[];
+  items_total: number;
+}
+
+export interface BatchListResponse {
+  total: number;
+  items: BatchJobSummary[];
+}
+
+export interface BatchResumeRequest {
+  retry_failed?: boolean;
+  max_cost_rmb?: string | null;
+}
+
+export interface ParkedSnapshotComparisonItem {
+  field_key: string;
+  label: string;
+  kind: string;
+  expected_value: string;
+  actual_value: string;
+  matched: boolean;
+  diff_yuan: string | null;
+  error: string | null;
+}
+
+export interface ParkedSnapshotResponse {
+  batch_id: string;
+  row_index: number;
+  item_id: string;
+  task_id: string | null;
+  parked_approval_id: string;
+  original_approval_status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED_OR_STALE';
+  status_note: string;
+  target_label: string;
+  page_url: string;
+  all_matched: boolean;
+  total_diff_yuan: string;
+  comparisons: ParkedSnapshotComparisonItem[];
+  roi_image_base64: string;
+  created_at_iso: string;
+  expires_at_iso: string;
+}
+

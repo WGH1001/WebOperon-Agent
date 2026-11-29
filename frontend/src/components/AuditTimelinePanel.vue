@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { fetchAuditFrameBlobUrl, fetchAuditTimeline } from '../api/analytics';
-import type { AuditTimelineEntry } from '../types/api';
+import {
+  downloadTaskAuditReport,
+  isExportableAuditTaskId,
+  triggerBlobDownload,
+} from '../api/batch_and_models';
+import type { AuditTimelineEntry, ExportFormat } from '../types/api';
 
 const EVENT_KIND_OPTIONS = [
   'TASK_STARTED',
@@ -33,6 +38,8 @@ const previewTaskId = ref<string | null>(null);
 const previewUrl = ref<string | null>(null);
 const previewLoading = ref(false);
 const previewError = ref('');
+const exportingKey = ref<string | null>(null);
+const exportError = ref('');
 
 function revokePreviewUrl(): void {
   if (previewUrl.value) {
@@ -101,6 +108,23 @@ async function openMaskedFrame(entry: AuditTimelineEntry): Promise<void> {
     previewError.value = err instanceof Error ? err.message : '无法加载脱敏审计帧';
   } finally {
     previewLoading.value = false;
+  }
+}
+
+async function handleExportTaskReport(entry: AuditTimelineEntry, format: ExportFormat): Promise<void> {
+  if (!isExportableAuditTaskId(entry.task_id)) {
+    return;
+  }
+  const key = `${entry.seq}:${format}`;
+  exportingKey.value = key;
+  exportError.value = '';
+  try {
+    const { blob, filename } = await downloadTaskAuditReport(entry.task_id, format);
+    triggerBlobDownload(blob, filename);
+  } catch (err) {
+    exportError.value = err instanceof Error ? err.message : '导出审计报告失败';
+  } finally {
+    exportingKey.value = null;
   }
 }
 
@@ -185,6 +209,9 @@ onBeforeUnmount(() => {
     <div v-if="appliedFrom || appliedTo" class="window-meta mono">
       UTC 过滤窗: [{{ appliedFrom ?? '-∞' }}, {{ appliedTo ?? '+∞' }})
     </div>
+    <div v-if="exportError" class="state-error" data-testid="audit-export-error">
+      <span>{{ exportError }}</span>
+    </div>
 
     <div v-if="errorMsg" class="state-error" data-testid="audit-error-box">
       <span>{{ errorMsg }}</span>
@@ -211,6 +238,7 @@ onBeforeUnmount(() => {
             <th>目标 URL</th>
             <th>记录哈希</th>
             <th>脱敏帧</th>
+            <th>审计导出</th>
           </tr>
         </thead>
         <tbody>
@@ -249,6 +277,38 @@ onBeforeUnmount(() => {
                 查看脱敏帧
               </button>
               <span v-else class="muted-text">-</span>
+            </td>
+            <td>
+              <div v-if="isExportableAuditTaskId(entry.task_id)" class="export-btn-group">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="exportingKey !== null"
+                  :data-testid="`export-task-html-${entry.seq}`"
+                  @click="handleExportTaskReport(entry, 'html')"
+                >
+                  HTML
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="exportingKey !== null"
+                  :data-testid="`export-task-pdf-${entry.seq}`"
+                  @click="handleExportTaskReport(entry, 'pdf')"
+                >
+                  PDF
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="exportingKey !== null"
+                  :data-testid="`export-task-zip-${entry.seq}`"
+                  @click="handleExportTaskReport(entry, 'zip')"
+                >
+                  ZIP
+                </button>
+              </div>
+              <span v-else class="muted-text" :data-testid="`export-disabled-${entry.seq}`">-</span>
             </td>
           </tr>
         </tbody>
@@ -397,5 +457,11 @@ onBeforeUnmount(() => {
   max-width: 100%;
   max-height: 70vh;
   border-radius: 6px;
+}
+
+.export-btn-group {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
 }
 </style>

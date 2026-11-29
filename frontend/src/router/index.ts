@@ -1,10 +1,12 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 import ComplianceView from '../views/ComplianceView.vue';
+import BatchView from '../views/BatchView.vue';
 import CockpitView from '../views/CockpitView.vue';
 import CostView from '../views/CostView.vue';
 import DistillView from '../views/DistillView.vue';
 import LoginView from '../views/LoginView.vue';
+import ModelConfigView from '../views/ModelConfigView.vue';
 import type { RoleKind } from '../types/api';
 
 const router = createRouter({
@@ -39,6 +41,21 @@ const router = createRouter({
       name: 'compliance',
       component: ComplianceView,
       meta: { requiresAuth: true, allowedRoles: ['AUDITOR'] as RoleKind[] },
+    },
+    {
+      path: '/batch',
+      name: 'batch',
+      component: BatchView,
+      meta: {
+        requiresAuth: true,
+        allowedRoles: ['OPERATOR', 'SCRIPT_ADMIN', 'APPROVER'] as RoleKind[],
+      },
+    },
+    {
+      path: '/model-config',
+      name: 'model-config',
+      component: ModelConfigView,
+      meta: { requiresAuth: true, allowedRoles: ['SCRIPT_ADMIN'] as RoleKind[] },
     },
   ],
 });

@@ -633,6 +633,40 @@ class LLMGateway:
             uses_custom_api_key=False,
         )
 
+    def _resolve_catalog_route_with_offpeak_fallback(
+        self,
+        *,
+        env_name: str,
+        effective_channel: ChannelKind,
+        model_ref: str | None,
+        route_source: FieldSourceKind,
+    ) -> RouteSelection:
+        """显式选定模型未登记在 batch_offpeak 目录时回落 text 频道执行同一模型（不换模型、不享半价）。"""
+        if effective_channel == "batch_offpeak" and model_ref:
+            cfg = self._get_config()
+            env_cfg = cfg["environments"].get(env_name)
+            if not env_cfg:
+                raise KeyError(f"Unknown MODEL_ENV={env_name!r} in {self.config_path}")
+            ch_cfg = env_cfg["channels"]["batch_offpeak"]
+            _ = ch_cfg["default_model"]
+            models_map: dict[str, Any] = ch_cfg["models"]
+            in_offpeak = (model_ref in models_map) or any(
+                v.get("model_name") == model_ref for v in models_map.values()
+            )
+            if not in_offpeak:
+                return self._resolve_catalog_route(
+                    env_name=env_name,
+                    effective_channel="text",
+                    model_ref=model_ref,
+                    route_source=route_source,
+                )
+        return self._resolve_catalog_route(
+            env_name=env_name,
+            effective_channel=effective_channel,
+            model_ref=model_ref,
+            route_source=route_source,
+        )
+
     def resolve_route(
         self,
         channel: ChannelKind = "text",
@@ -657,7 +691,7 @@ class LLMGateway:
                 effective_channel = "batch_offpeak" if offpeak_now else "text"
             elif channel == "text" and is_batch and offpeak_now and "batch_offpeak" in channels:
                 effective_channel = "batch_offpeak"
-            return self._resolve_catalog_route(
+            return self._resolve_catalog_route_with_offpeak_fallback(
                 env_name=default_env,
                 effective_channel=effective_channel,
                 model_ref=model_override,
@@ -770,7 +804,7 @@ class LLMGateway:
 
         # P1 · 单任务显式内部覆盖（仅接受平台目录模型）
         if model_override:
-            return self._resolve_catalog_route(
+            return self._resolve_catalog_route_with_offpeak_fallback(
                 env_name=fallback_env,
                 effective_channel=effective_channel,
                 model_ref=model_override,
@@ -809,7 +843,7 @@ class LLMGateway:
             and not byok_endpoint_active
             and (tenant_llm_context.model_source or "CATALOG") == "CATALOG"
         ):
-            return self._resolve_catalog_route(
+            return self._resolve_catalog_route_with_offpeak_fallback(
                 env_name=fallback_env,
                 effective_channel=effective_channel,
                 model_ref=txt_model,
@@ -1116,6 +1150,9 @@ class LLMGateway:
         validator_fn: Callable[[TModel], None] | None = None,
         forbidden_secrets: Sequence[str] = (),
         tenant_llm_context: TenantLLMContext | None = None,
+        is_batch: bool = False,
+        force_offpeak: bool = False,
+        now_local: datetime | None = None,
     ) -> tuple[TModel, list[LLMResponse]]:
         """结构化感知与报错回灌自愈循环：校验失败则把精确错误回灌模型重修。"""
         convo = [dict(m) for m in messages]
@@ -1129,6 +1166,9 @@ class LLMGateway:
                 model_override=model_override,
                 forbidden_secrets=forbidden_secrets,
                 tenant_llm_context=tenant_llm_context,
+                is_batch=is_batch,
+                force_offpeak=force_offpeak,
+                now_local=now_local,
             )
             history_resps.append(resp)
             json_candidate = _extract_json_text(resp.content)

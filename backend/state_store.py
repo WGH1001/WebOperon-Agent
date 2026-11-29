@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import logging
 from pathlib import Path
 import threading
 from typing import Any, Mapping, Sequence
 
-from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, select
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -185,6 +185,86 @@ class TaskCostLedgerModel(_StateBase):
     tenant_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_cost_status: Mapped[str] = mapped_column(String(16), nullable=False, default="UNKNOWN")
     vision_route_sources_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+
+
+class BatchJobModel(_StateBase):
+    """批量任务主表（归属 _StateBase，PG16/SQLite 双驱动持久化，不引入 Redis）。"""
+
+    __tablename__ = "batch_jobs"
+    __table_args__ = {"schema": "backend"}
+
+    batch_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_by_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    schedule_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    profile_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    credential_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    script_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    script_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tier: Mapped[str] = mapped_column(String(16), nullable=False)
+    start_url: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source_filename: Mapped[str] = mapped_column(String(256), nullable=False)
+    source_file_format: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_encoding: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    column_mapping_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    instruction_template: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    instruction_column: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    amount_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    quantity_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    total_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pending_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    running_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    suspended_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completed_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cancelled_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expired_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    max_cost_rmb: Mapped[str | None] = mapped_column(PgNumericDecimalStr(scale=4), nullable=True)
+    platform_cost_rmb: Mapped[str] = mapped_column(PgNumericDecimalStr(scale=4), nullable=False, default="0.0000")
+    tenant_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_cost_status: Mapped[str] = mapped_column(String(16), nullable=False, default="UNKNOWN")
+    started_at_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
+    finished_at_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+
+
+class BatchItemModel(_StateBase):
+    """批量任务行级队列明细表（(batch_id, row_index) 唯一幂等约束）。"""
+
+    __tablename__ = "batch_items"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "row_index", name="uq_batch_item_row"),
+        {"schema": "backend"},
+    )
+
+    item_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    row_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    suspended_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    task_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    parked_approval_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_retries: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    error_retryable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    row_payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    error_code: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    receipt_summary_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    platform_cost_rmb: Mapped[str] = mapped_column(PgNumericDecimalStr(scale=4), nullable=False, default="0.0000")
+    tenant_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_cost_status: Mapped[str] = mapped_column(String(16), nullable=False, default="UNKNOWN")
+    is_offpeak_routed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
@@ -901,6 +981,653 @@ class BackendStateStore:
                 stmt = stmt.where(TaskCostLedgerModel.task_id.in_(clean_ids))
             rows = list(db.scalars(stmt).all())
         return {row.task_id: row for row in rows}
+
+    def list_approvals_for_task(self, task_id: str, *, tenant_id: str) -> list[BackendApprovalModel]:
+        """按租户与任务 ID 列出全部 L3 审批记录（含已过期与重签历史）。"""
+        clean_tid = tenant_id.strip()
+        with self._lock, self._session_factory() as db:
+            stmt = (
+                select(BackendApprovalModel)
+                .where(
+                    BackendApprovalModel.tenant_id == clean_tid,
+                    BackendApprovalModel.task_id == task_id,
+                )
+                .order_by(BackendApprovalModel.created_at_iso.asc())
+            )
+            return list(db.scalars(stmt).all())
+
+    # ---------- W13 批量作业与行级队列存储 ----------
+
+    @staticmethod
+    def _quant_cost_str(val: Decimal | str | None) -> str:
+        if val is None or val == "":
+            return "0.0000"
+        dec = val if isinstance(val, Decimal) else Decimal(str(val).strip())
+        return f"{dec.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP):.4f}"
+
+    def _recompute_batch_job_locked(
+        self,
+        db: Any,
+        job: BatchJobModel,
+        *,
+        now_iso: str,
+    ) -> BatchJobModel:
+        stmt = (
+            select(BatchItemModel)
+            .where(BatchItemModel.batch_id == job.batch_id)
+            .order_by(BatchItemModel.row_index.asc())
+        )
+        items = list(db.scalars(stmt).all())
+        counts = {
+            "PENDING": 0,
+            "RUNNING": 0,
+            "SUSPENDED": 0,
+            "COMPLETED": 0,
+            "FAILED": 0,
+            "CANCELLED": 0,
+            "EXPIRED": 0,
+        }
+        plat_total = Decimal("0.0000")
+        executed_items: list[BatchItemModel] = []
+        for it in items:
+            if it.status in counts:
+                counts[it.status] += 1
+            plat_total += Decimal(str(it.platform_cost_rmb or "0.0000"))
+            if it.task_id or it.status in ("COMPLETED", "FAILED", "SUSPENDED", "EXPIRED"):
+                executed_items.append(it)
+
+        if not executed_items:
+            agg_tenant_status = "UNKNOWN"
+            agg_tenant_cost: str | None = None
+        else:
+            statuses = {str(it.tenant_cost_status or "UNKNOWN") for it in executed_items}
+            if "UNKNOWN" in statuses:
+                agg_tenant_status = "UNKNOWN"
+                agg_tenant_cost = None
+            elif "UNMETERED" in statuses:
+                agg_tenant_status = "UNMETERED"
+                agg_tenant_cost = None
+            else:
+                all_measured = all(
+                    it.tenant_cost_status == "MEASURED" and it.tenant_cost_rmb is not None
+                    for it in executed_items
+                )
+                if all_measured:
+                    t_sum = sum(
+                        (Decimal(str(it.tenant_cost_rmb)) for it in executed_items if it.tenant_cost_rmb is not None),
+                        Decimal("0.0000"),
+                    )
+                    agg_tenant_status = "MEASURED"
+                    agg_tenant_cost = f"{t_sum.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP):.4f}"
+                else:
+                    agg_tenant_status = "UNMETERED"
+                    agg_tenant_cost = None
+
+        job.total_rows = len(items)
+        job.pending_rows = counts["PENDING"]
+        job.running_rows = counts["RUNNING"]
+        job.suspended_rows = counts["SUSPENDED"]
+        job.completed_rows = counts["COMPLETED"]
+        job.failed_rows = counts["FAILED"]
+        job.cancelled_rows = counts["CANCELLED"]
+        job.expired_rows = counts["EXPIRED"]
+        job.platform_cost_rmb = f"{plat_total.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP):.4f}"
+        job.tenant_cost_status = agg_tenant_status
+        job.tenant_cost_rmb = agg_tenant_cost
+
+        all_terminal = (counts["PENDING"] == 0 and counts["RUNNING"] == 0 and counts["SUSPENDED"] == 0)
+        if job.cancel_requested:
+            if counts["RUNNING"] == 0:
+                job.status = "CANCELLED"
+                if not job.finished_at_iso:
+                    job.finished_at_iso = now_iso
+        elif job.status == "PENDING_BUDGET":
+            if all_terminal:
+                if not job.finished_at_iso:
+                    job.finished_at_iso = now_iso
+        elif job.status == "WAITING_OFFPEAK":
+            if not all_terminal and (counts["RUNNING"] > 0 or counts["COMPLETED"] > 0 or counts["FAILED"] > 0):
+                job.status = "RUNNING"
+        elif all_terminal:
+            if not job.finished_at_iso:
+                job.finished_at_iso = now_iso
+            if counts["FAILED"] == 0 and counts["EXPIRED"] == 0 and counts["CANCELLED"] == 0:
+                job.status = "COMPLETED"
+            elif counts["COMPLETED"] == 0 and counts["CANCELLED"] == 0 and counts["SUSPENDED"] == 0:
+                job.status = "FAILED"
+            elif counts["COMPLETED"] == 0 and counts["FAILED"] == 0 and counts["EXPIRED"] == 0 and counts["CANCELLED"] > 0:
+                job.status = "CANCELLED"
+            else:
+                job.status = "PARTIAL_FAILED"
+        elif counts["RUNNING"] > 0:
+            job.status = "RUNNING"
+            job.finished_at_iso = None
+            if not job.started_at_iso:
+                job.started_at_iso = now_iso
+        elif job.status in ("COMPLETED", "FAILED", "PARTIAL_FAILED", "CANCELLED"):
+            job.status = "RUNNING" if counts["PENDING"] > 0 else "PENDING"
+            job.finished_at_iso = None
+
+        job.updated_at_iso = now_iso
+        return job
+
+    def create_batch_job_with_items(
+        self,
+        *,
+        batch_id: str,
+        tenant_id: str,
+        created_by: str,
+        created_by_role: str,
+        title: str,
+        execution_mode: str,
+        schedule_mode: str,
+        initial_status: str,
+        profile_id: str,
+        credential_id: str | None,
+        script_id: str | None,
+        script_version: int | None,
+        tier: str,
+        start_url: str,
+        source_filename: str,
+        source_file_format: str,
+        source_encoding: str,
+        source_sha256: str,
+        column_mapping: Mapping[str, str],
+        instruction_template: str,
+        instruction_column: str,
+        amount_columns: Sequence[str],
+        quantity_columns: Sequence[str],
+        max_cost_rmb: Decimal | str | None,
+        items_specs: Sequence[Mapping[str, Any]],
+        now: datetime | None = None,
+    ) -> BatchJobModel:
+        now_iso = _ensure_utc(now).isoformat()
+        clean_tid = tenant_id.strip()
+        job = BatchJobModel(
+            batch_id=batch_id,
+            tenant_id=clean_tid,
+            created_by=created_by,
+            created_by_role=created_by_role,
+            title=title,
+            execution_mode=execution_mode,
+            schedule_mode=schedule_mode,
+            status=initial_status,
+            profile_id=profile_id,
+            credential_id=credential_id,
+            script_id=script_id,
+            script_version=script_version,
+            tier=tier,
+            start_url=start_url,
+            source_filename=source_filename,
+            source_file_format=source_file_format,
+            source_encoding=source_encoding,
+            source_sha256=source_sha256,
+            column_mapping_json=json.dumps(dict(column_mapping), ensure_ascii=False),
+            instruction_template=instruction_template,
+            instruction_column=instruction_column,
+            amount_columns_json=json.dumps(list(amount_columns), ensure_ascii=False),
+            quantity_columns_json=json.dumps(list(quantity_columns), ensure_ascii=False),
+            total_rows=len(items_specs),
+            pending_rows=len(items_specs),
+            max_cost_rmb=self._quant_cost_str(max_cost_rmb) if max_cost_rmb is not None else None,
+            platform_cost_rmb="0.0000",
+            tenant_cost_rmb=None,
+            tenant_cost_status="UNKNOWN",
+            started_at_iso=now_iso if initial_status == "RUNNING" else None,
+            finished_at_iso=None,
+            created_at_iso=now_iso,
+            updated_at_iso=now_iso,
+        )
+        with self._lock, self._session_factory() as db:
+            db.add(job)
+            for spec in items_specs:
+                db.add(
+                    BatchItemModel(
+                        item_id=str(spec["item_id"]),
+                        batch_id=batch_id,
+                        tenant_id=clean_tid,
+                        row_index=int(spec["row_index"]),
+                        status="PENDING",
+                        suspended_kind="",
+                        task_id=None,
+                        parked_approval_id=None,
+                        attempts=0,
+                        max_retries=int(spec["max_retries"]),
+                        error_retryable=False,
+                        row_payload_json=str(spec["row_payload_json"]),
+                        error_code="",
+                        error_message="",
+                        receipt_summary_json="{}",
+                        platform_cost_rmb="0.0000",
+                        tenant_cost_rmb=None,
+                        tenant_cost_status="UNKNOWN",
+                        is_offpeak_routed=False,
+                        created_at_iso=now_iso,
+                        updated_at_iso=now_iso,
+                    )
+                )
+            db.commit()
+            db.refresh(job)
+            return job
+
+    def get_batch_job(self, batch_id: str) -> BatchJobModel | None:
+        with self._lock, self._session_factory() as db:
+            return db.get(BatchJobModel, batch_id)
+
+    def get_batch_job_for_tenant(self, batch_id: str, *, tenant_id: str) -> BatchJobModel:
+        with self._lock, self._session_factory() as db:
+            row = db.get(BatchJobModel, batch_id)
+        if row is None:
+            raise KeyError(f"BatchJob {batch_id!r} not found")
+        if row.tenant_id != tenant_id:
+            raise TenantIsolationViolationError(f"跨租户越权访问批量任务 {batch_id!r}")
+        return row
+
+    def list_batch_jobs(
+        self,
+        tenant_id: str,
+        *,
+        created_by: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[BatchJobModel], int]:
+        clean_tid = tenant_id.strip()
+        eff_limit = max(1, min(int(limit), 200))
+        eff_offset = max(0, int(offset))
+        with self._lock, self._session_factory() as db:
+            filters = [BatchJobModel.tenant_id == clean_tid]
+            if created_by is not None:
+                filters.append(BatchJobModel.created_by == created_by)
+            total = int(db.scalar(select(func.count()).select_from(BatchJobModel).where(*filters)) or 0)
+            stmt = (
+                select(BatchJobModel)
+                .where(*filters)
+                .order_by(BatchJobModel.created_at_iso.desc())
+                .limit(eff_limit)
+                .offset(eff_offset)
+            )
+            rows = list(db.scalars(stmt).all())
+        return rows, total
+
+    def list_batch_items(
+        self,
+        batch_id: str,
+        *,
+        tenant_id: str,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[BatchItemModel], int]:
+        self.get_batch_job_for_tenant(batch_id, tenant_id=tenant_id)
+        eff_limit = max(1, min(int(limit), 500))
+        eff_offset = max(0, int(offset))
+        with self._lock, self._session_factory() as db:
+            total = int(
+                db.scalar(
+                    select(func.count()).select_from(BatchItemModel).where(BatchItemModel.batch_id == batch_id)
+                )
+                or 0
+            )
+            stmt = (
+                select(BatchItemModel)
+                .where(BatchItemModel.batch_id == batch_id)
+                .order_by(BatchItemModel.row_index.asc())
+                .limit(eff_limit)
+                .offset(eff_offset)
+            )
+            rows = list(db.scalars(stmt).all())
+        return rows, total
+
+    def list_all_batch_items(self, batch_id: str, *, tenant_id: str) -> list[BatchItemModel]:
+        self.get_batch_job_for_tenant(batch_id, tenant_id=tenant_id)
+        with self._lock, self._session_factory() as db:
+            stmt = (
+                select(BatchItemModel)
+                .where(BatchItemModel.batch_id == batch_id)
+                .order_by(BatchItemModel.row_index.asc())
+            )
+            return list(db.scalars(stmt).all())
+
+    def get_batch_item_by_row(self, batch_id: str, row_index: int, *, tenant_id: str) -> BatchItemModel:
+        self.get_batch_job_for_tenant(batch_id, tenant_id=tenant_id)
+        with self._lock, self._session_factory() as db:
+            stmt = select(BatchItemModel).where(
+                BatchItemModel.batch_id == batch_id,
+                BatchItemModel.row_index == int(row_index),
+            )
+            item = db.scalar(stmt)
+        if item is None:
+            raise KeyError(f"BatchItem {batch_id!r} row {row_index} not found")
+        return item
+
+    def find_batch_item_by_task_id(self, task_id: str) -> BatchItemModel | None:
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            return None
+        with self._lock, self._session_factory() as db:
+            stmt = select(BatchItemModel).where(BatchItemModel.task_id == clean_tid)
+            return db.scalar(stmt)
+
+    def find_batch_job_for_task(self, task_id: str, *, tenant_id: str) -> BatchJobModel | None:
+        item = self.find_batch_item_by_task_id(task_id)
+        if item is None:
+            return None
+        if item.tenant_id != tenant_id:
+            raise TenantIsolationViolationError(f"跨租户访问批量任务关联 {task_id!r}")
+        return self.get_batch_job_for_tenant(item.batch_id, tenant_id=tenant_id)
+
+    def list_schedulable_batch_jobs(self, *, include_offpeak: bool) -> list[BatchJobModel]:
+        statuses = ["PENDING", "RUNNING"]
+        if include_offpeak:
+            statuses.append("WAITING_OFFPEAK")
+        with self._lock, self._session_factory() as db:
+            stmt = (
+                select(BatchJobModel)
+                .where(
+                    BatchJobModel.status.in_(tuple(statuses)),
+                    BatchJobModel.cancel_requested.is_(False),
+                )
+                .order_by(BatchJobModel.created_at_iso.asc())
+            )
+            return list(db.scalars(stmt).all())
+
+    def claim_next_pending_batch_item(
+        self,
+        batch_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> BatchItemModel | None:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            job = db.get(BatchJobModel, batch_id)
+            if job is None or job.cancel_requested or job.status == "PENDING_BUDGET":
+                return None
+            stmt = (
+                select(BatchItemModel)
+                .where(
+                    BatchItemModel.batch_id == batch_id,
+                    BatchItemModel.status == "PENDING",
+                )
+                .order_by(BatchItemModel.row_index.asc())
+                .limit(1)
+            )
+            item = db.scalar(stmt)
+            if item is None:
+                self._recompute_batch_job_locked(db, job, now_iso=now_iso)
+                db.commit()
+                return None
+            item.status = "RUNNING"
+            item.suspended_kind = ""
+            item.error_code = ""
+            item.error_message = ""
+            item.error_retryable = False
+            item.attempts = int(item.attempts) + 1
+            item.updated_at_iso = now_iso
+            if not job.started_at_iso:
+                job.started_at_iso = now_iso
+            job.status = "RUNNING"
+            self._recompute_batch_job_locked(db, job, now_iso=now_iso)
+            db.commit()
+            db.refresh(item)
+            return item
+
+    def update_batch_job(
+        self,
+        batch_id: str,
+        *,
+        status: str | None = None,
+        max_cost_rmb: Decimal | str | None = None,
+        cancel_requested: bool | None = None,
+        started_at_iso: str | None = None,
+        finished_at_iso: str | None = None,
+        now: datetime | None = None,
+    ) -> BatchJobModel:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            job = db.get(BatchJobModel, batch_id)
+            if job is None:
+                raise KeyError(f"BatchJob {batch_id!r} not found")
+            if status is not None:
+                job.status = status
+            if max_cost_rmb is not None:
+                job.max_cost_rmb = self._quant_cost_str(max_cost_rmb)
+            if cancel_requested is not None:
+                job.cancel_requested = bool(cancel_requested)
+            if started_at_iso is not None:
+                job.started_at_iso = started_at_iso
+            if finished_at_iso is not None:
+                job.finished_at_iso = finished_at_iso
+            job.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(job)
+            return job
+
+    def update_batch_item_and_recompute(
+        self,
+        item_id: str,
+        *,
+        status: str | None = None,
+        suspended_kind: str | None = None,
+        task_id: str | None = None,
+        parked_approval_id: str | None = None,
+        attempts: int | None = None,
+        error_retryable: bool | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        receipt_summary: Mapping[str, Any] | None = None,
+        platform_cost_rmb: Decimal | str | None = None,
+        tenant_cost_rmb: Decimal | str | None = None,
+        tenant_cost_status: str | None = None,
+        clear_tenant_cost: bool = False,
+        is_offpeak_routed: bool | None = None,
+        now: datetime | None = None,
+    ) -> tuple[BatchItemModel, BatchJobModel]:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            item = db.get(BatchItemModel, item_id)
+            if item is None:
+                raise KeyError(f"BatchItem {item_id!r} not found")
+            job = db.get(BatchJobModel, item.batch_id)
+            if job is None:
+                raise KeyError(f"BatchJob {item.batch_id!r} not found")
+
+            if status is not None:
+                item.status = status
+            if suspended_kind is not None:
+                item.suspended_kind = suspended_kind
+            if task_id is not None:
+                item.task_id = task_id
+            if parked_approval_id is not None:
+                item.parked_approval_id = parked_approval_id
+            elif status in ("RUNNING", "COMPLETED", "PENDING", "CANCELLED"):
+                if parked_approval_id is None and status != "SUSPENDED":
+                    pass
+            if attempts is not None:
+                item.attempts = int(attempts)
+            if error_retryable is not None:
+                item.error_retryable = bool(error_retryable)
+            if error_code is not None:
+                item.error_code = error_code
+            if error_message is not None:
+                item.error_message = error_message
+            if receipt_summary is not None:
+                item.receipt_summary_json = json.dumps(dict(receipt_summary), ensure_ascii=False)
+            if platform_cost_rmb is not None:
+                item.platform_cost_rmb = self._quant_cost_str(platform_cost_rmb)
+            if clear_tenant_cost:
+                item.tenant_cost_rmb = None
+            elif tenant_cost_rmb is not None:
+                item.tenant_cost_rmb = self._quant_cost_str(tenant_cost_rmb)
+            if tenant_cost_status is not None:
+                item.tenant_cost_status = tenant_cost_status
+            if is_offpeak_routed is not None:
+                item.is_offpeak_routed = bool(is_offpeak_routed)
+            item.updated_at_iso = now_iso
+
+            self._recompute_batch_job_locked(db, job, now_iso=now_iso)
+            db.commit()
+            db.refresh(item)
+            db.refresh(job)
+            return item, job
+
+    def recompute_batch_job_aggregates(
+        self,
+        batch_id: str,
+        *,
+        force_status: str | None = None,
+        now: datetime | None = None,
+    ) -> BatchJobModel:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            job = db.get(BatchJobModel, batch_id)
+            if job is None:
+                raise KeyError(f"BatchJob {batch_id!r} not found")
+            if force_status is not None:
+                job.status = force_status
+            self._recompute_batch_job_locked(db, job, now_iso=now_iso)
+            db.commit()
+            db.refresh(job)
+            return job
+
+    def reconcile_interrupted_batch_items(self, *, now: datetime | None = None) -> list[str]:
+        """进程重启恢复：将遗留 RUNNING 行回退 PENDING（attempts+1），超限（attempts > max_retries + 1）落 FAILED 并刷新父批次计数。"""
+        now_iso = _ensure_utc(now).isoformat()
+        affected_batches: set[str] = set()
+        reconciled_ids: list[str] = []
+        with self._lock, self._session_factory() as db:
+            stmt = select(BatchItemModel).where(BatchItemModel.status == "RUNNING")
+            running_items = list(db.scalars(stmt).all())
+            for item in running_items:
+                next_attempts = int(item.attempts) + 1
+                item.attempts = next_attempts
+                item.suspended_kind = ""
+                if next_attempts > int(item.max_retries) + 1:
+                    item.status = "FAILED"
+                    item.error_code = "SERVER_RESTART_RETRIES_EXHAUSTED"
+                    item.error_message = "服务重启时在途行超过最大重试次数"
+                    item.error_retryable = False
+                else:
+                    item.status = "PENDING"
+                    item.error_code = ""
+                    item.error_message = ""
+                    item.error_retryable = False
+                item.updated_at_iso = now_iso
+                affected_batches.add(item.batch_id)
+                reconciled_ids.append(item.item_id)
+
+            for bid in sorted(affected_batches):
+                job = db.get(BatchJobModel, bid)
+                if job is not None:
+                    self._recompute_batch_job_locked(db, job, now_iso=now_iso)
+            db.commit()
+        return reconciled_ids
+
+    def expire_parked_batch_items(
+        self,
+        *,
+        parked_ttl_sec: int,
+        now: datetime | None = None,
+    ) -> list[str]:
+        eff_now = _ensure_utc(now)
+        now_iso = eff_now.isoformat()
+        expired_ids: list[str] = []
+        affected_batches: set[str] = set()
+        with self._lock, self._session_factory() as db:
+            stmt = select(BatchItemModel).where(
+                BatchItemModel.status == "SUSPENDED",
+                BatchItemModel.suspended_kind == "L3_PARKED",
+            )
+            parked = list(db.scalars(stmt).all())
+            for item in parked:
+                updated_dt = _ensure_utc(datetime.fromisoformat(item.updated_at_iso))
+                if (eff_now - updated_dt).total_seconds() >= parked_ttl_sec:
+                    item.status = "EXPIRED"
+                    item.error_code = "PARKED_TTL_EXPIRED"
+                    item.error_message = "停靠 L3 行超过最长保留期已自动过期"
+                    item.error_retryable = False
+                    item.updated_at_iso = now_iso
+                    affected_batches.add(item.batch_id)
+                    expired_ids.append(item.item_id)
+
+            for bid in sorted(affected_batches):
+                job = db.get(BatchJobModel, bid)
+                if job is not None:
+                    self._recompute_batch_job_locked(db, job, now_iso=now_iso)
+            db.commit()
+        return expired_ids
+
+    def cancel_batch_job(
+        self,
+        batch_id: str,
+        *,
+        tenant_id: str,
+        now: datetime | None = None,
+    ) -> BatchJobModel:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            job = db.get(BatchJobModel, batch_id)
+            if job is None:
+                raise KeyError(f"BatchJob {batch_id!r} not found")
+            if job.tenant_id != tenant_id:
+                raise TenantIsolationViolationError(f"跨租户越权取消批量任务 {batch_id!r}")
+            job.cancel_requested = True
+            stmt = select(BatchItemModel).where(
+                BatchItemModel.batch_id == batch_id,
+                BatchItemModel.status == "PENDING",
+            )
+            for item in db.scalars(stmt).all():
+                item.status = "CANCELLED"
+                item.error_code = "BATCH_CANCELLED"
+                item.error_message = "批量任务已取消，未开始行跳过执行"
+                item.error_retryable = False
+                item.updated_at_iso = now_iso
+            self._recompute_batch_job_locked(db, job, now_iso=now_iso)
+            db.commit()
+            db.refresh(job)
+            return job
+
+    def prepare_resume_batch_job(
+        self,
+        batch_id: str,
+        *,
+        tenant_id: str,
+        retry_failed: bool,
+        max_cost_rmb: Decimal | None = None,
+        now: datetime | None = None,
+    ) -> tuple[BatchJobModel, int]:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            job = db.get(BatchJobModel, batch_id)
+            if job is None:
+                raise KeyError(f"BatchJob {batch_id!r} not found")
+            if job.tenant_id != tenant_id:
+                raise TenantIsolationViolationError(f"跨租户越权续跑批量任务 {batch_id!r}")
+            if job.cancel_requested or job.status == "CANCELLED":
+                raise ValueError("已取消的批量任务不允许续跑")
+
+            if max_cost_rmb is not None:
+                job.max_cost_rmb = self._quant_cost_str(max_cost_rmb)
+
+            reset_count = 0
+            stmt = select(BatchItemModel).where(BatchItemModel.batch_id == batch_id)
+            for item in db.scalars(stmt).all():
+                if item.status == "COMPLETED" or item.status == "SUSPENDED":
+                    continue
+                if item.status == "FAILED" and (retry_failed or item.error_retryable):
+                    item.status = "PENDING"
+                    item.suspended_kind = ""
+                    item.error_code = ""
+                    item.error_message = ""
+                    item.error_retryable = False
+                    item.updated_at_iso = now_iso
+                    reset_count += 1
+
+            if job.status in ("PENDING_BUDGET", "PARTIAL_FAILED", "FAILED"):
+                job.status = "PENDING"
+                job.finished_at_iso = None
+            self._recompute_batch_job_locked(db, job, now_iso=now_iso)
+            db.commit()
+            db.refresh(job)
+            return job, reset_count
 
 
 class TenantAuditGateway:

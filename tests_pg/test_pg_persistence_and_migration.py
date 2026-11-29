@@ -151,10 +151,15 @@ def test_01_pg_four_schemas_create_all_idempotent_and_column_types(pg_test_url: 
                 ("backend", "tenant_model_configs"),
                 ("backend", "task_cost_ledgers"),
             }
+            expected_w13_tables = {
+                ("backend", "batch_jobs"),
+                ("backend", "batch_items"),
+            }
             assert len(expected_w11_tables) == 15
             assert expected_w11_tables.issubset(tables)
             assert expected_w12_5_tables.issubset(tables)
-            assert len(tables) == 17
+            assert expected_w13_tables.issubset(tables)
+            assert len(tables) == 19
 
             col_types = {
                 (r[0], r[1], r[2]): r[3]

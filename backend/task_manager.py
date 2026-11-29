@@ -8,12 +8,13 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+import inspect
 import json
 import logging
 from pathlib import Path
 import secrets
 import threading
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from backend.auth_store import AuthStore
 from backend.live_stream import LiveStreamHub
@@ -309,6 +310,42 @@ class BackendTaskManager:
         self._task_async_locks: dict[str, asyncio.Lock] = {}
         self._reaper_task: asyncio.Task[None] | None = None
         self._stopping = False
+        self._batch_terminal_callback: Callable[..., Any] | None = None
+        self._batch_park_l3_tasks: set[str] = set()
+        self._batch_is_batch_tasks: set[str] = set()
+        self._batch_now_local_by_task: dict[str, datetime | None] = {}
+
+    def set_batch_terminal_callback(self, cb: Callable[..., Any] | None) -> None:
+        self._batch_terminal_callback = cb
+
+    async def _notify_batch_terminal(
+        self,
+        *,
+        task_id: str,
+        event: str,
+        approval_id: str | None = None,
+        error_code: str = "",
+        error_message: str = "",
+        is_offpeak_routed: bool = False,
+        now: datetime | None = None,
+    ) -> None:
+        cb = self._batch_terminal_callback
+        if cb is None:
+            return
+        try:
+            res = cb(
+                task_id=task_id,
+                event=event,
+                approval_id=approval_id,
+                error_code=error_code,
+                error_message=error_message,
+                is_offpeak_routed=is_offpeak_routed,
+                now=now,
+            )
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            _LOGGER.warning("Batch terminal callback failed on task %s (%s): %s", task_id, event, exc)
 
     def get_task_lock(self, task_id: str) -> asyncio.Lock:
         with self._lock:
@@ -539,6 +576,10 @@ class BackendTaskManager:
                 self._llm_contexts_by_task.pop(task_id, None)
                 self._budget_overrides_by_task.pop(task_id, None)
                 self._bg_tasks.pop(task_id, None)
+                self._batch_park_l3_tasks.discard(task_id)
+                self._batch_is_batch_tasks.discard(task_id)
+                self._batch_now_local_by_task.pop(task_id, None)
+                self.orchestrator.clear_task_offpeak_routed(task_id)
         if sess is not None:
             try:
                 await self.browser_pool.release(sess.session_id)
@@ -740,6 +781,13 @@ class BackendTaskManager:
             event_type="task_status",
             data={"status": "ESCALATED_TO_HUMAN", "reason": "AUDIT_WRITE_FAILED"},
             forbidden_secrets=forbidden,
+        )
+        await self._notify_batch_terminal(
+            task_id=task_id,
+            event="FAILED",
+            error_code="AUDIT_WRITE_FAILED",
+            error_message=reason,
+            now=now,
         )
         return to_task_summary(updated)
 
@@ -980,6 +1028,9 @@ class BackendTaskManager:
         forbidden = self._forbidden_secrets_for(state.credential_id, tenant_id=tenant_id)
         with self._lock:
             self._run_states_by_task[state.task_id] = state
+            replay_state = self._replay_states_by_task.get(state.task_id)
+            park_on_l3 = state.task_id in self._batch_park_l3_tasks
+        is_offpeak_routed = self.orchestrator.was_task_offpeak_routed(state.task_id)
 
         self.state_store.upsert_task_cost_ledger(
             task_id=state.task_id,
@@ -1041,6 +1092,43 @@ class BackendTaskManager:
                 expires_at_iso=pkt.challenge.expires_at_iso,
                 now=now_dt,
             )
+            if park_on_l3:
+                await self._release_task_session(state.task_id, cleanup_state=True)
+                with suppress(ValueError):
+                    self.state_store.mark_approval_resolved(
+                        pkt.challenge.approval_id,
+                        status="EXPIRED_OR_STALE",
+                        expected_statuses=None,
+                        now=now_dt,
+                    )
+                updated = self.state_store.update_task(
+                    state.task_id,
+                    status="NEEDS_RERUN",
+                    steps_used=state.steps_used,
+                    vision_calls_used=state.vision_calls_used,
+                    total_cost_rmb=state.total_cost_rmb,
+                    pending_approval_id=None,
+                    active_session_id=None,
+                    suspended_since_iso=None,
+                    error_message="批量行命中 L3 高危闸门已自动停靠并释放席位，请重放后由审批官对鲜活快照重新签批",
+                    now=now_dt,
+                )
+                self.sse_bus.publish(
+                    state.task_id,
+                    tenant_id=tenant_id,
+                    event_type="task_status",
+                    data={"status": "NEEDS_RERUN", "reason": "L3_PARKED", "parked_approval_id": pkt.challenge.approval_id},
+                    forbidden_secrets=forbidden,
+                )
+                await self._notify_batch_terminal(
+                    task_id=state.task_id,
+                    event="L3_PARKED",
+                    approval_id=pkt.challenge.approval_id,
+                    is_offpeak_routed=is_offpeak_routed,
+                    now=now_dt,
+                )
+                return to_task_summary(updated)
+
             updated = self.state_store.update_task(
                 state.task_id,
                 status="PENDING_HUMAN_APPROVAL",
@@ -1058,6 +1146,13 @@ class BackendTaskManager:
                 event_type="task_status",
                 data={"status": "PENDING_HUMAN_APPROVAL", "approval_id": pkt.challenge.approval_id},
                 forbidden_secrets=forbidden,
+            )
+            await self._notify_batch_terminal(
+                task_id=state.task_id,
+                event="PENDING_HUMAN_APPROVAL",
+                approval_id=pkt.challenge.approval_id,
+                is_offpeak_routed=is_offpeak_routed,
+                now=now_dt,
             )
             return to_task_summary(updated)
 
@@ -1099,6 +1194,12 @@ class BackendTaskManager:
                 data={"status": "WAITING_HUMAN_TAKEOVER"},
                 forbidden_secrets=forbidden,
             )
+            await self._notify_batch_terminal(
+                task_id=state.task_id,
+                event="TAKEOVER_HOLD",
+                is_offpeak_routed=is_offpeak_routed,
+                now=now_dt,
+            )
             return to_task_summary(updated)
 
         if state.status == "NEEDS_CLARIFICATION":
@@ -1119,6 +1220,14 @@ class BackendTaskManager:
                 event_type="task_status",
                 data={"status": "NEEDS_CLARIFICATION"},
                 forbidden_secrets=forbidden,
+            )
+            await self._notify_batch_terminal(
+                task_id=state.task_id,
+                event="NEEDS_CLARIFICATION",
+                error_code="NEEDS_CLARIFICATION",
+                error_message=state.error_message,
+                is_offpeak_routed=is_offpeak_routed,
+                now=now_dt,
             )
             return to_task_summary(updated)
 
@@ -1220,6 +1329,28 @@ class BackendTaskManager:
             data={"status": state.status},
             forbidden_secrets=forbidden,
         )
+        term_err_code = ""
+        if state.status != "COMPLETED":
+            if replay_state is not None and replay_state.block_reason:
+                term_err_code = str(replay_state.block_reason)
+            elif state.status == "CIRCUIT_BROKEN" and state.circuit_break_reason:
+                term_err_code = str(state.circuit_break_reason)
+            elif "VISION_BYOK_REQUIRED" in (state.error_message or ""):
+                term_err_code = "VISION_BYOK_REQUIRED"
+            elif any(r.decision == "L3_REJECTED" for r in state.trace):
+                term_err_code = "L3_REJECTED"
+            elif state.status == "TERMINATED_SECURITY":
+                term_err_code = "TERMINATED_SECURITY"
+            else:
+                term_err_code = "EXECUTION_FAILED"
+        await self._notify_batch_terminal(
+            task_id=state.task_id,
+            event=str(state.status),
+            error_code=term_err_code,
+            error_message=state.security_reason or state.error_message,
+            is_offpeak_routed=is_offpeak_routed,
+            now=now_dt,
+        )
         return to_task_summary(updated)
 
     async def _extract_semantic_fingerprint(
@@ -1262,6 +1393,11 @@ class BackendTaskManager:
         extra_expected_fields: Sequence[FieldExpectation] = (),
         script_id: str | None = None,
         script_params: Mapping[str, str] | None = None,
+        expected_script_version: int | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
+        park_on_l3: bool = False,
+        batch_item_id: str | None = None,
         now: datetime | None = None,
         wait_for_initial_pause: bool = True,
     ) -> TaskSummaryResponse:
@@ -1276,9 +1412,21 @@ class BackendTaskManager:
         if script_id:
             published_script = self.script_store.get_published_version_verified(user.tenant_id, script_id)
             if published_script is None:
+                if expected_script_version is not None:
+                    raise TaskConflictError(
+                        status_code=409,
+                        error_code="SCRIPT_NOT_PUBLISHED",
+                        detail=f"剧本 {script_id!r} 钉死版本 v{expected_script_version} 未处于 PUBLISHED 状态",
+                    )
                 self.script_store.list_script_versions(user.tenant_id, script_id)
                 raise ScriptVersionConflictError(
                     f"剧本 {script_id!r} 尚无 PUBLISHED 生效版本，无法启动 0-Token 回放"
+                )
+            if expected_script_version is not None and published_script.version != expected_script_version:
+                raise TaskConflictError(
+                    status_code=409,
+                    error_code="SCRIPT_NOT_PUBLISHED",
+                    detail=f"剧本 {script_id!r} 钉死版本为 v{expected_script_version}，当前已发布版本为 v{published_script.version}",
                 )
 
         self.browser_pool.allowlist_guard.get_profile(profile_id)
@@ -1351,6 +1499,27 @@ class BackendTaskManager:
             attachment_paths=[str(a) for a in attachments],
             now=now_dt,
         )
+        if batch_item_id:
+            try:
+                self.state_store.update_batch_item_and_recompute(
+                    batch_item_id,
+                    task_id=task_id,
+                    now=now_dt,
+                )
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Failed to bind batch_item_id=%s to task_id=%s: %s",
+                    batch_item_id,
+                    task_id,
+                    exc,
+                )
+        with self._lock:
+            if park_on_l3:
+                self._batch_park_l3_tasks.add(task_id)
+            if is_batch:
+                self._batch_is_batch_tasks.add(task_id)
+            if now_local is not None:
+                self._batch_now_local_by_task[task_id] = now_local
         self.sse_bus.publish(
             task_id,
             tenant_id=user.tenant_id,
@@ -1413,6 +1582,13 @@ class BackendTaskManager:
                 data={"status": "TERMINATED_SECURITY"},
                 forbidden_secrets=forbidden,
             )
+            await self._notify_batch_terminal(
+                task_id=task_id,
+                event="TERMINATED_SECURITY",
+                error_code="DOMAIN_NOT_ALLOWED",
+                error_message=str(exc),
+                now=now_dt,
+            )
             raise
         except Exception as exc:
             await self._release_task_session(task_id, cleanup_state=True)
@@ -1450,6 +1626,13 @@ class BackendTaskManager:
                 data={"status": "FAILED"},
                 forbidden_secrets=forbidden,
             )
+            await self._notify_batch_terminal(
+                task_id=task_id,
+                event="FAILED",
+                error_code="EXECUTION_FAILED",
+                error_message=str(exc),
+                now=now_dt,
+            )
             return to_task_summary(row)
 
         on_event = self._build_event_callback(
@@ -1472,6 +1655,8 @@ class BackendTaskManager:
                     tenant_llm_context=llm_ctx,
                     extra_forbidden_secrets=forbidden,
                     budget_overrides=budget_ov,
+                    is_batch=is_batch,
+                    now_local=now_local,
                 ):
                     if published_script is not None:
                         replay_state = await self.replay_runner.start_replay(
@@ -1518,6 +1703,8 @@ class BackendTaskManager:
                             tenant_llm_context=llm_ctx,
                             extra_forbidden_secrets=forbidden,
                             budget_overrides=budget_ov,
+                            is_batch=is_batch,
+                            now_local=now_local,
                         )
                     return await self._finalize_orchestrator_state(
                         tenant_id=user.tenant_id,
@@ -1571,6 +1758,13 @@ class BackendTaskManager:
                     data={"status": "FAILED"},
                     forbidden_secrets=forbidden,
                 )
+                await self._notify_batch_terminal(
+                    task_id=task_id,
+                    event="FAILED",
+                    error_code="EXECUTION_FAILED",
+                    error_message=str(exc),
+                    now=now_dt,
+                )
                 return to_task_summary(row)
 
         if wait_for_initial_pause:
@@ -1601,6 +1795,13 @@ class BackendTaskManager:
             if session is None or not session.is_alive() or run_state is None:
                 await self._release_task_session(task_id, cleanup_state=True)
                 self.state_store.update_task(task_id, status="NEEDS_RERUN", suspended_since_iso=None)
+                await self._notify_batch_terminal(
+                    task_id=task_id,
+                    event="NEEDS_RERUN",
+                    error_code="SESSION_EXPIRED_REQUIRES_RERUN",
+                    error_message="浏览器会话已失效，任务需要重新执行",
+                    now=now,
+                )
                 raise TaskConflictError(
                     error_code="SESSION_EXPIRED_REQUIRES_RERUN",
                     detail="浏览器会话已失效，任务需要重新执行",
@@ -1609,6 +1810,8 @@ class BackendTaskManager:
             with self._lock:
                 llm_ctx = self._llm_contexts_by_task.get(task_id)
                 budget_ov = self._budget_overrides_by_task.get(task_id)
+                eff_is_batch = task_id in self._batch_is_batch_tasks
+                eff_now_local = self._batch_now_local_by_task.get(task_id)
             forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
@@ -1631,6 +1834,8 @@ class BackendTaskManager:
                     tenant_llm_context=llm_ctx,
                     extra_forbidden_secrets=forbidden,
                     budget_overrides=budget_ov,
+                    is_batch=eff_is_batch,
+                    now_local=eff_now_local,
                 ):
                     if replay_state is not None:
                         next_replay = await self.replay_runner.resume_after_clarification(
@@ -1661,6 +1866,8 @@ class BackendTaskManager:
                             tenant_llm_context=llm_ctx,
                             extra_forbidden_secrets=forbidden,
                             budget_overrides=budget_ov,
+                            is_batch=eff_is_batch,
+                            now_local=eff_now_local,
                         )
                     return await self._finalize_orchestrator_state(
                         tenant_id=user.tenant_id,
@@ -1698,6 +1905,13 @@ class BackendTaskManager:
                         created_at=now,
                     )
                 self.state_store.update_task(task_id, status="FAILED", error_message=str(exc), now=now)
+                await self._notify_batch_terminal(
+                    task_id=task_id,
+                    event="FAILED",
+                    error_code="EXECUTION_FAILED",
+                    error_message=str(exc),
+                    now=now,
+                )
                 raise TaskConflictError(
                     status_code=500,
                     error_code="EXECUTION_FAILED",
@@ -1723,6 +1937,13 @@ class BackendTaskManager:
             if session is None or not session.is_alive() or run_state is None:
                 await self._release_task_session(task_id, cleanup_state=True)
                 self.state_store.update_task(task_id, status="NEEDS_RERUN", suspended_since_iso=None)
+                await self._notify_batch_terminal(
+                    task_id=task_id,
+                    event="NEEDS_RERUN",
+                    error_code="SESSION_EXPIRED_REQUIRES_RERUN",
+                    error_message="会话已失效，请重新发起任务",
+                    now=now,
+                )
                 raise TaskConflictError(
                     error_code="SESSION_EXPIRED_REQUIRES_RERUN",
                     detail="会话已失效，请重新发起任务",
@@ -1731,6 +1952,8 @@ class BackendTaskManager:
             with self._lock:
                 llm_ctx = self._llm_contexts_by_task.get(task_id)
                 budget_ov = self._budget_overrides_by_task.get(task_id)
+                eff_is_batch = task_id in self._batch_is_batch_tasks
+                eff_now_local = self._batch_now_local_by_task.get(task_id)
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
@@ -1752,6 +1975,8 @@ class BackendTaskManager:
                     tenant_llm_context=llm_ctx,
                     extra_forbidden_secrets=forbidden,
                     budget_overrides=budget_ov,
+                    is_batch=eff_is_batch,
+                    now_local=eff_now_local,
                 ):
                     if replay_state is not None:
                         next_replay = await self.replay_runner.resume_after_takeover(
@@ -1780,6 +2005,8 @@ class BackendTaskManager:
                             tenant_llm_context=llm_ctx,
                             extra_forbidden_secrets=forbidden,
                             budget_overrides=budget_ov,
+                            is_batch=eff_is_batch,
+                            now_local=eff_now_local,
                         )
                     return await self._finalize_orchestrator_state(
                         tenant_id=user.tenant_id,
@@ -1797,6 +2024,13 @@ class BackendTaskManager:
             except BrowserSessionClosedError:
                 await self._release_task_session(task_id, cleanup_state=True)
                 self.state_store.update_task(task_id, status="NEEDS_RERUN", suspended_since_iso=None, now=now)
+                await self._notify_batch_terminal(
+                    task_id=task_id,
+                    event="NEEDS_RERUN",
+                    error_code="SESSION_EXPIRED_REQUIRES_RERUN",
+                    error_message="会话已关闭，请重新发起任务",
+                    now=now,
+                )
                 raise TaskConflictError(
                     error_code="SESSION_EXPIRED_REQUIRES_RERUN",
                     detail="会话已关闭，请重新发起任务",
@@ -1832,6 +2066,13 @@ class BackendTaskManager:
                     task_id,
                     status="FAILED",
                     suspended_since_iso=None,
+                    error_message=str(exc),
+                    now=now,
+                )
+                await self._notify_batch_terminal(
+                    task_id=task_id,
+                    event="FAILED",
+                    error_code="EXECUTION_FAILED",
                     error_message=str(exc),
                     now=now,
                 )
@@ -1907,6 +2148,13 @@ class BackendTaskManager:
                 data={"status": "CANCELLED"},
                 forbidden_secrets=forbidden,
             )
+            await self._notify_batch_terminal(
+                task_id=task_id,
+                event="CANCELLED",
+                error_code="CANCELLED",
+                error_message=reason,
+                now=now,
+            )
             return to_task_summary(updated)
 
     async def _relocalize_and_reissue_l3(
@@ -1954,6 +2202,13 @@ class BackendTaskManager:
                 status="NEEDS_RERUN",
                 pending_approval_id=None,
                 suspended_since_iso=None,
+                error_message="浏览器会话已关闭或失效，需要重新执行任务",
+                now=now_dt,
+            )
+            await self._notify_batch_terminal(
+                task_id=task.task_id,
+                event="NEEDS_RERUN",
+                error_code="SESSION_EXPIRED_REQUIRES_RERUN",
                 error_message="浏览器会话已关闭或失效，需要重新执行任务",
                 now=now_dt,
             )
@@ -2274,6 +2529,8 @@ class BackendTaskManager:
                 with self._lock:
                     llm_ctx = self._llm_contexts_by_task.get(task.task_id)
                     budget_ov = self._budget_overrides_by_task.get(task.task_id)
+                    eff_is_batch = task.task_id in self._batch_is_batch_tasks
+                    eff_now_local = self._batch_now_local_by_task.get(task.task_id)
                 on_event = self._build_event_callback(
                     tenant_id=user.tenant_id,
                     task_id=task.task_id,
@@ -2294,6 +2551,8 @@ class BackendTaskManager:
                         tenant_llm_context=llm_ctx,
                         extra_forbidden_secrets=forbidden,
                         budget_overrides=budget_ov,
+                        is_batch=eff_is_batch,
+                        now_local=eff_now_local,
                     ):
                         if replay_state is not None:
                             next_replay = await self.replay_runner.resume_after_l3_decision(
@@ -2324,6 +2583,8 @@ class BackendTaskManager:
                                 tenant_llm_context=llm_ctx,
                                 extra_forbidden_secrets=forbidden,
                                 budget_overrides=budget_ov,
+                                is_batch=eff_is_batch,
+                                now_local=eff_now_local,
                             )
                     task_summary = await self._finalize_orchestrator_state(
                         tenant_id=user.tenant_id,
@@ -2365,6 +2626,13 @@ class BackendTaskManager:
                         status="FAILED",
                         pending_approval_id=None,
                         suspended_since_iso=None,
+                        error_message=str(exc),
+                        now=now_dt,
+                    )
+                    await self._notify_batch_terminal(
+                        task_id=task.task_id,
+                        event="FAILED",
+                        error_code="EXECUTION_FAILED",
                         error_message=str(exc),
                         now=now_dt,
                     )
@@ -2439,6 +2707,8 @@ class BackendTaskManager:
             with self._lock:
                 llm_ctx = self._llm_contexts_by_task.get(task.task_id)
                 budget_ov = self._budget_overrides_by_task.get(task.task_id)
+                eff_is_batch = task.task_id in self._batch_is_batch_tasks
+                eff_now_local = self._batch_now_local_by_task.get(task.task_id)
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
                 task_id=task.task_id,
@@ -2459,6 +2729,8 @@ class BackendTaskManager:
                     tenant_llm_context=llm_ctx,
                     extra_forbidden_secrets=forbidden,
                     budget_overrides=budget_ov,
+                    is_batch=eff_is_batch,
+                    now_local=eff_now_local,
                 ):
                     if replay_state is not None:
                         next_replay = await self.replay_runner.resume_after_l3_decision(
@@ -2489,6 +2761,8 @@ class BackendTaskManager:
                             tenant_llm_context=llm_ctx,
                             extra_forbidden_secrets=forbidden,
                             budget_overrides=budget_ov,
+                            is_batch=eff_is_batch,
+                            now_local=eff_now_local,
                         )
             except InvalidApprovalSignatureError as exc:
                 drift = "CHALLENGE_EXPIRED" if "expired" in str(exc).lower() else "DOM_DRIFT"
@@ -2532,6 +2806,13 @@ class BackendTaskManager:
                     status="FAILED",
                     pending_approval_id=None,
                     suspended_since_iso=None,
+                    error_message=str(exc),
+                    now=now_dt,
+                )
+                await self._notify_batch_terminal(
+                    task_id=task.task_id,
+                    event="FAILED",
+                    error_code="EXECUTION_FAILED",
                     error_message=str(exc),
                     now=now_dt,
                 )
@@ -2711,6 +2992,15 @@ class BackendTaskManager:
                     await self.live_hub.broadcast_session_released(
                         task.task_id,
                         reason="SUSPEND_TIMEOUT_REQUIRES_RERUN",
+                    )
+                    reap_ev = "TAKEOVER_TIMEOUT" if prev_status == "WAITING_HUMAN_TAKEOVER" else "NEEDS_RERUN"
+                    reap_code = "TAKEOVER_TIMEOUT" if prev_status == "WAITING_HUMAN_TAKEOVER" else "SUSPEND_TIMEOUT_REQUIRES_RERUN"
+                    await self._notify_batch_terminal(
+                        task_id=task.task_id,
+                        event=reap_ev,
+                        error_code=reap_code,
+                        error_message="任务挂起保活超时，已自动释放浏览器席位并转 NEEDS_RERUN",
+                        now=eff_now,
                     )
                     reaped_ids.append(task.task_id)
             except Exception as exc:

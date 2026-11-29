@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import io
 import json
 from pathlib import Path
 import re
-from typing import Sequence
+from typing import Literal, Sequence
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -108,11 +109,13 @@ def _safe_open_zip(raw_bytes: bytes) -> zipfile.ZipFile:
     return zf
 
 
-def _parse_csv_rows(raw_bytes: bytes) -> list[list[str]]:
+def _parse_csv_rows_with_encoding(raw_bytes: bytes) -> tuple[list[list[str]], str]:
     decoded: str | None = None
+    matched_encoding = ""
     for enc in ("utf-8-sig", "gb18030"):
         try:
             decoded = raw_bytes.decode(enc)
+            matched_encoding = enc
             break
         except UnicodeDecodeError:
             continue
@@ -122,6 +125,11 @@ def _parse_csv_rows(raw_bytes: bytes) -> list[list[str]]:
     rows = [[cell.strip() for cell in row] for row in reader if any(c.strip() for c in row)]
     if len(rows) > MAX_TABLE_ROWS:
         raise AttachmentParseError(f"CSV 行数 {len(rows)} 超过上限 {MAX_TABLE_ROWS}")
+    return rows, matched_encoding
+
+
+def _parse_csv_rows(raw_bytes: bytes) -> list[list[str]]:
+    rows, _ = _parse_csv_rows_with_encoding(raw_bytes)
     return rows
 
 
@@ -548,3 +556,86 @@ class AttachmentParser:
             )
 
         raise AttachmentParseError(f"不支持的附件格式 {suffix!r}，仅允许 .csv/.xlsx/.docx/.pdf/.txt/.json")
+
+
+@dataclass(frozen=True)
+class TabularBatchData:
+    """批量表格确定性读取结果（显式记录实际命中的编码/格式与表头/数据行）。"""
+
+    file_format: Literal["csv", "xlsx"]
+    detected_encoding: str
+    headers: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...]
+    date_grid: tuple[tuple[bool, ...], ...]
+    sha256: str
+
+
+def parse_tabular_rows_for_batch(
+    raw_bytes: bytes,
+    *,
+    filename: str,
+    max_rows: int = 500,
+) -> TabularBatchData:
+    """复用 CSV/XLSX 确定性底层读取器解析批量上传表格（含编码显式探测、Zip Bomb 与行数限制）。"""
+    clean_name = Path(filename or "upload").name
+    suffix = Path(clean_name).suffix.lower()
+    if suffix not in (".csv", ".xlsx"):
+        raise AttachmentParseError(f"批量上传仅支持 .csv 或 .xlsx 文件，收到 {suffix!r}")
+
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if not raw_bytes:
+        return TabularBatchData(
+            file_format="xlsx" if suffix == ".xlsx" else "csv",
+            detected_encoding="ooxml" if suffix == ".xlsx" else "",
+            headers=(),
+            rows=(),
+            date_grid=(),
+            sha256=sha256,
+        )
+
+    if suffix == ".csv":
+        raw_rows, enc = _parse_csv_rows_with_encoding(raw_bytes)
+        file_format: Literal["csv", "xlsx"] = "csv"
+        detected_encoding = enc
+        raw_dates: list[list[bool]] | None = None
+    else:
+        raw_rows, raw_dates = _parse_xlsx_grid(raw_bytes)
+        file_format = "xlsx"
+        detected_encoding = "ooxml"
+
+    if not raw_rows:
+        return TabularBatchData(
+            file_format=file_format,
+            detected_encoding=detected_encoding,
+            headers=(),
+            rows=(),
+            date_grid=(),
+            sha256=sha256,
+        )
+
+    headers = tuple(str(c).strip() for c in raw_rows[0])
+    data_raw = raw_rows[1:]
+    cap = min(MAX_TABLE_ROWS, max(1, int(max_rows)))
+    if len(data_raw) > cap:
+        raise AttachmentParseError(f"数据行数 {len(data_raw)} 超过上限 {cap}")
+
+    col_count = len(headers)
+    norm_rows: list[tuple[str, ...]] = []
+    norm_dates: list[tuple[bool, ...]] = []
+    for idx, r in enumerate(data_raw):
+        padded = [str(r[c]).strip() if c < len(r) else "" for c in range(col_count)]
+        norm_rows.append(tuple(padded))
+        if raw_dates is not None and (idx + 1) < len(raw_dates):
+            dr = raw_dates[idx + 1]
+            norm_dates.append(tuple(bool(dr[c]) if c < len(dr) else False for c in range(col_count)))
+        else:
+            norm_dates.append(tuple(False for _ in range(col_count)))
+
+    return TabularBatchData(
+        file_format=file_format,
+        detected_encoding=detected_encoding,
+        headers=headers,
+        rows=tuple(norm_rows),
+        date_grid=tuple(norm_dates),
+        sha256=sha256,
+    )

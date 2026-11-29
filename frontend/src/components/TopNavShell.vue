@@ -25,7 +25,12 @@ const roleBadgeText = computed(() => {
   return roleLabelMap[role] ?? role;
 });
 
-const isAuditor = computed(() => auth.user?.role === 'AUDITOR');
+const currentRole = computed(() => auth.user?.role ?? null);
+const canViewAuditorTabs = computed(() => currentRole.value === 'AUDITOR');
+const canViewBatchTab = computed(() =>
+  currentRole.value !== null && ['OPERATOR', 'SCRIPT_ADMIN', 'APPROVER'].includes(currentRole.value),
+);
+const canViewModelConfigTab = computed(() => currentRole.value === 'SCRIPT_ADMIN');
 const currentRouteName = computed(() => String(route?.name ?? 'cockpit'));
 
 function navigateTab(path: string): void {
@@ -63,7 +68,7 @@ function navigateTab(path: string): void {
           ② 轨迹蒸馏台
         </button>
         <button
-          v-if="isAuditor"
+          v-if="canViewAuditorTabs"
           type="button"
           class="tab-btn"
           :class="{ 'tab-active': currentRouteName === 'cost' }"
@@ -73,7 +78,7 @@ function navigateTab(path: string): void {
           ③ 成本看板
         </button>
         <button
-          v-if="isAuditor"
+          v-if="canViewAuditorTabs"
           type="button"
           class="tab-btn"
           :class="{ 'tab-active': currentRouteName === 'compliance' }"
@@ -81,6 +86,26 @@ function navigateTab(path: string): void {
           @click="navigateTab('/compliance')"
         >
           ④ 合规审计台
+        </button>
+        <button
+          v-if="canViewBatchTab"
+          type="button"
+          class="tab-btn"
+          :class="{ 'tab-active': currentRouteName === 'batch' }"
+          data-testid="tab-batch"
+          @click="navigateTab('/batch')"
+        >
+          ⑤ 批量任务
+        </button>
+        <button
+          v-if="canViewModelConfigTab"
+          type="button"
+          class="tab-btn"
+          :class="{ 'tab-active': currentRouteName === 'model-config' }"
+          data-testid="tab-model-config"
+          @click="navigateTab('/model-config')"
+        >
+          ⑥ 模型配置
         </button>
       </nav>
     </div>

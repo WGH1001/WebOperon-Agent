@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from datetime import datetime, time, timedelta, timezone, tzinfo
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -102,6 +102,29 @@ class AppSettings(BaseModel):
     model_probe_timeout_sec: float = Field(default=5.0, ge=0.5, le=30.0)
     model_probe_max_models: int = Field(default=100, ge=1, le=500)
 
+    # 批量队列调度、预算熔断与 PDF 导出独立并发配额（W13）
+    batch_max_concurrency: int = Field(default=1, ge=1)
+    batch_max_rows: int = Field(default=500, ge=1, le=5000)
+    batch_row_max_retries: int = Field(default=2, ge=0, le=10)
+    batch_offpeak_poll_interval_sec: int = Field(default=15, ge=1)
+    batch_max_cost_rmb: Decimal = Field(default=Decimal("100.0000"), gt=Decimal("0"))
+    batch_parked_ttl_sec: int = Field(default=604800, ge=3600)
+    export_pdf_max_concurrency: int = Field(default=1, ge=1, le=4)
+    export_pdf_timeout_sec: int = Field(default=60, ge=10, le=300)
+
+    @field_validator("batch_max_cost_rmb", mode="before")
+    @classmethod
+    def _validate_batch_max_cost(cls, value: object) -> Decimal:
+        if isinstance(value, (bool, float)):
+            raise ValueError("BATCH_MAX_COST_RMB 严禁使用 float/bool，请传入 Decimal 字符串")
+        try:
+            dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+        except (InvalidOperation, ValueError):
+            raise ValueError(f"非法 BATCH_MAX_COST_RMB 配置: {value!r}") from None
+        if not dec.is_finite() or dec <= Decimal("0"):
+            raise ValueError(f"BATCH_MAX_COST_RMB 必须为正有限 Decimal，收到: {value!r}")
+        return dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
     @field_validator("offpeak_start_hhmm", "offpeak_end_hhmm")
     @classmethod
     def _validate_hhmm(cls, value: str) -> str:
@@ -174,6 +197,14 @@ class AppSettings(BaseModel):
             model_probe_rate_limit_per_min=int((src.get("MODEL_PROBE_RATE_LIMIT_PER_MIN") or "10").strip()),
             model_probe_timeout_sec=float((src.get("MODEL_PROBE_TIMEOUT_SEC") or "5.0").strip()),
             model_probe_max_models=int((src.get("MODEL_PROBE_MAX_MODELS") or "100").strip()),
+            batch_max_concurrency=int((src.get("BATCH_MAX_CONCURRENCY") or "1").strip()),
+            batch_max_rows=int((src.get("BATCH_MAX_ROWS") or "500").strip()),
+            batch_row_max_retries=int((src.get("BATCH_ROW_MAX_RETRIES") or "2").strip()),
+            batch_offpeak_poll_interval_sec=int((src.get("BATCH_OFFPEAK_POLL_INTERVAL_SEC") or "15").strip()),
+            batch_max_cost_rmb=(src.get("BATCH_MAX_COST_RMB") or "100.0000").strip(),  # type: ignore[arg-type]
+            batch_parked_ttl_sec=int((src.get("BATCH_PARKED_TTL_SEC") or "604800").strip()),
+            export_pdf_max_concurrency=int((src.get("EXPORT_PDF_MAX_CONCURRENCY") or "1").strip()),
+            export_pdf_timeout_sec=int((src.get("EXPORT_PDF_TIMEOUT_SEC") or "60").strip()),
         )
 
     @staticmethod

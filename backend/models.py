@@ -753,3 +753,165 @@ class TenantModelProbeResponse(BaseModel):
     target_endpoint: str
     message: str
 
+
+BatchExecutionMode = Literal["script", "instruction"]
+BatchScheduleMode = Literal["immediate", "offpeak"]
+BatchJobStatus = Literal[
+    "PENDING",
+    "WAITING_OFFPEAK",
+    "RUNNING",
+    "PENDING_BUDGET",
+    "COMPLETED",
+    "PARTIAL_FAILED",
+    "FAILED",
+    "CANCELLED",
+]
+BatchItemStatus = Literal[
+    "PENDING",
+    "RUNNING",
+    "SUSPENDED",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+    "EXPIRED",
+]
+BatchSuspendedKind = Literal["", "L3_PARKED", "TAKEOVER_HOLD"]
+ExportFormat = Literal["html", "pdf", "zip"]
+
+
+class BatchPreviewResponse(BaseModel):
+    valid: bool
+    execution_mode: BatchExecutionMode
+    source_filename: str
+    file_format: Literal["csv", "xlsx"]
+    detected_encoding: str
+    row_count: int
+    headers: list[str]
+    sample_rows: list[dict[str, str]]
+    required_params: list[str]
+    suggested_mapping: dict[str, str]
+    unused_headers: list[str]
+    duplicate_headers: list[str]
+    missing_params: list[str]
+    invalid_row_numbers: list[int] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+class BatchResumeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    retry_failed: bool = False
+    max_cost_rmb: str | int | Decimal | None = None
+
+    @field_validator("max_cost_rmb", mode="before")
+    @classmethod
+    def _validate_max_cost(cls, val: Any) -> Decimal | None:
+        parsed = parse_optional_decimal_cost(val)
+        if parsed is not None and parsed <= Decimal("0"):
+            raise ValueError("批次成本上限 max_cost_rmb 必须大于 0")
+        return parsed
+
+
+class BatchItemResponse(BaseModel):
+    item_id: str
+    batch_id: str
+    row_index: int
+    status: BatchItemStatus
+    suspended_kind: BatchSuspendedKind
+    task_id: str | None = None
+    parked_approval_id: str | None = None
+    attempts: int
+    max_retries: int
+    error_retryable: bool
+    error_code: str = ""
+    error_message: str = ""
+    receipt_summary: dict[str, Any] = Field(default_factory=dict)
+    platform_cost_rmb: str
+    tenant_cost_rmb: str | None = None
+    tenant_cost_status: Literal["MEASURED", "UNMETERED", "UNKNOWN"] = "UNKNOWN"
+    is_offpeak_routed: bool = False
+    created_at_iso: str
+    updated_at_iso: str
+
+
+class BatchJobSummaryResponse(BaseModel):
+    batch_id: str
+    tenant_id: str
+    created_by: str
+    created_by_role: str
+    title: str
+    execution_mode: BatchExecutionMode
+    schedule_mode: BatchScheduleMode
+    status: BatchJobStatus
+    profile_id: str
+    credential_id: str | None = None
+    script_id: str | None = None
+    script_version: int | None = None
+    tier: TierMode
+    source_filename: str
+    source_file_format: Literal["csv", "xlsx"]
+    source_encoding: str
+    total_rows: int
+    pending_rows: int
+    running_rows: int
+    suspended_rows: int
+    completed_rows: int
+    failed_rows: int
+    cancelled_rows: int
+    expired_rows: int
+    cancel_requested: bool
+    max_cost_rmb: str
+    platform_cost_rmb: str
+    tenant_cost_rmb: str | None = None
+    tenant_cost_status: Literal["MEASURED", "UNMETERED", "UNKNOWN"] = "UNKNOWN"
+    tenant_cost_source: Literal["SELF_REPORTED"] | None = None
+    started_at_iso: str | None = None
+    finished_at_iso: str | None = None
+    created_at_iso: str
+    updated_at_iso: str
+
+
+class BatchJobDetailResponse(BatchJobSummaryResponse):
+    start_url: str = ""
+    column_mapping: dict[str, str] = Field(default_factory=dict)
+    instruction_template: str = ""
+    instruction_column: str = ""
+    amount_columns: list[str] = Field(default_factory=list)
+    quantity_columns: list[str] = Field(default_factory=list)
+    items: list[BatchItemResponse] = Field(default_factory=list)
+    items_total: int = 0
+
+
+class BatchListResponse(BaseModel):
+    total: int
+    items: list[BatchJobSummaryResponse]
+
+
+class ParkedSnapshotComparisonItem(BaseModel):
+    field_key: str
+    label: str
+    kind: str
+    expected_value: str
+    actual_value: str
+    matched: bool
+    diff_yuan: str | None = None
+    error: str | None = None
+
+
+class ParkedSnapshotResponse(BaseModel):
+    batch_id: str
+    row_index: int
+    item_id: str
+    task_id: str | None = None
+    parked_approval_id: str
+    original_approval_status: ApprovalRecordStatus
+    status_note: str
+    target_label: str
+    page_url: str
+    all_matched: bool = False
+    total_diff_yuan: str = "0.00"
+    comparisons: list[ParkedSnapshotComparisonItem] = Field(default_factory=list)
+    roi_image_base64: str = ""
+    created_at_iso: str
+    expires_at_iso: str
+

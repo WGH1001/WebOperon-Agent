@@ -396,3 +396,23 @@
   - `total_cost_rmb`（`/api/v1/analytics/summary`）与 `cost_rmb`（`/api/v1/analytics/cost-series` `points[*]`）**明确为 `platform_cost_rmb` 的只读兼容别名，Pydantic `@model_validator` 强制校验两者值恒等，计划于下一大版本移除**；
   - `tenant_cost_status` 三态（`UNKNOWN > UNMETERED > MEASURED`，无 ledger 历史任务落 `UNKNOWN` 计入 `tenant_cost_unknown_count`）、`tenant_cost_source="SELF_REPORTED"`（仅在 `tenant_cost_rmb` 非空时返回）明确免责声明：“估算（租户自填单价，仅供内部参考，不作为对账或结算依据）”；
   - 前端 `frontend/src/types/api.ts`、`frontend/src/api/analytics.ts`、`frontend/src/views/CostView.vue` 新增两列与三态角标展示；紧邻后继 `W13` 第一项交付 `SCRIPT_ADMIN` 模型配置管理界面并承载 `2.9` 视觉数据流向常驻提醒契约。
+
+## 36. W13 模型配置屏、批量并发队列、夜间低谷调度与合规审计导出契约（W13）
+
+- `core/settings.py`：`AppSettings` 新增并由环境变量驱动的配置项：`batch_max_concurrency`（`BATCH_MAX_CONCURRENCY`，默认 `1`）、`batch_max_rows`（`BATCH_MAX_ROWS`，默认 `500`）、`batch_row_max_retries`（`BATCH_ROW_MAX_RETRIES`，默认 `2`）、`batch_offpeak_poll_interval_sec`（`BATCH_OFFPEAK_POLL_INTERVAL_SEC`，默认 `15`）、`batch_max_cost_rmb`（`BATCH_MAX_COST_RMB`，默认 `"100.0000"`，严禁 `float`/`bool`）、`batch_parked_ttl_sec`（`BATCH_PARKED_TTL_SEC`，默认 `604800`）、`export_pdf_max_concurrency`（`EXPORT_PDF_MAX_CONCURRENCY`，默认 `1`）、`export_pdf_timeout_sec`（`EXPORT_PDF_TIMEOUT_SEC`，默认 `60`）。
+- `core/attachment_parser.py`：复用既有 CSV 解码与 OOXML 安全解析路径，新增 `TabularBatchData` 与 `parse_tabular_rows_for_batch(...)`（CSV 显式回退 `utf-8-sig` → `gb18030` 并返回 `detected_encoding`；XLSX 防 Zip Bomb 与无 `<v>` 公式单元格拦截）。
+- `core/llm_gateway.py` & `core/task_planner.py`：
+  - `LLMGateway.chat_structured_with_repair()` 新增 `is_batch: bool = False`、`force_offpeak: bool = False`、`now_local: datetime | None = None` 透传；
+  - `LLMGateway._resolve_catalog_route_with_offpeak_fallback()`：在 `is_batch=True` 且处于 `02:00-08:00` 时，平台内置 `batch_offpeak` 频道默认走 `DeepSeek` 半价档；若租户或单次覆盖显式指定未入 `batch_offpeak` 目录的模型（如 `zai-org/GLM-5.3-Flash`），保持原模型名按 `text` 频道正价执行（`is_offpeak_active=False`，严禁静默换模或抛 `KeyError`）；
+  - `AgentOrchestrator` 新增任务级运行态绑定与 `is_batch`/`now_local` 透传及逐行 `is_offpeak_routed` 记录（严禁改动 `core/planner_models.py`）。
+- **数据库与迁移（`_StateBase`，PG 共 `19` 表 = W12.5 `17` + `2`）**：
+  - `backend/state_store.py`（`_StateBase`）新增 `BatchJobModel`（`backend.batch_jobs`）与 `BatchItemModel`（`backend.batch_items`，`(batch_id, row_index)` 唯一约束）及 `list_approvals_for_task`、停靠 TTL 过期清理、重启在途恢复 `reconcile_interrupted_batch_items`（`attempts` 计总尝试次数，`BATCH_ROW_MAX_RETRIES` 计首次之后的重试次数，超限判据 `attempts > max_retries + 1`）、预算熔断 `PENDING_BUDGET` 与复跑 `update_batch_item_and_recompute` 方法；
+  - `scripts/migrate_sqlite_to_pg.py` 与 `tests_pg/test_pg_persistence_and_migration.py`、`tests_pg/test_w13_pg_batch_and_migration.py` 同步覆盖上述 2 张表（19 表）。
+- **版本钉死与批量 10 个 REST 端点（`backend/task_manager.py`, `backend/batch_manager.py`, `backend/report_exporter.py`, `backend/app.py`）**：
+  - `BackendTaskManager.start_task(..., expected_script_version: int | None = None, park_on_l3: bool = False, is_batch: bool = False, now_local: datetime | None = None, batch_item_id: str | None = None)`：批量脚本模式强制校验钉死版本处于 `PUBLISHED`，若已被取代或撤回则阻断 `SCRIPT_NOT_PUBLISHED`；批量行命中 L3 时释放浏览器池席位、将旧审批置 `EXPIRED_OR_STALE`、行落 `SUSPENDED(suspended_kind="L3_PARKED")`（人工验证码仍保留 `TAKEOVER_HOLD` 独立生命周期）；
+  - `POST /api/v1/batches/preview`（`PERM_TASK_CREATE`）：两段式预览——首次不带显式 `column_mapping`/`instruction_column`/`instruction_template` 时即使 `missing_params` 非空亦固定返回 `200` 与完整表头/建议映射/缺参清单；显式映射或模板复验、结构异常、行必填缺失返回 `422`，顶层 `error_code="BATCH_PREVIEW_INVALID"` 且 `detail` 携带完整 `BatchPreviewResponse`；
+  - `POST /api/v1/batches`、`GET /api/v1/batches`、`GET /api/v1/batches/{batch_id}`、`POST /api/v1/batches/{batch_id}/resume`（含 `PendingBudget` Decimal 上限上调校验、已完成行幂等保护与已取消批次 `409 BATCH_CANCELLED` 拒绝）、`POST /api/v1/batches/{batch_id}/cancel`、`POST /api/v1/batches/{batch_id}/items/{row_index}/replay`（已取消批次拒绝 `409 BATCH_CANCELLED`；处于 `PENDING_FRESH_L3_APPROVAL` 待签鲜活审批时拒绝二次重放 `409 ITEM_AWAITING_LIVE_APPROVAL`）；
+  - `GET /api/v1/batches/{batch_id}/items/{row_index}/parked-snapshot`（方案 A 只读脱敏投影：放行批次创建者、`SCRIPT_ADMIN`、`APPROVER`，禁止返回 `hmac_digest`/`dom_hash`/`reconciliation_digest`/Key，跨租户返回 `403` 并记 `SECURITY_ALERT`，`backend/rbac.py` 与既有 `/api/v1/approvals/{approval_id}` 保持零改动）；
+  - `GET /api/v1/audit/tasks/{task_id}/export?format=html|pdf|zip` 与 `GET /api/v1/batches/{batch_id}/export?format=html|pdf|zip`：独立 `ChromiumPdfRenderer` 渲染（拦截外网、不占业务浏览器池），确定性 ZIP 固定时间戳 `(2026,1,1,0,0,0)` 并核验 `ON_DISK`/`TAMPERED` 帧，非 `AUDITOR` 仅得 `{valid: bool}`，合成审计 ID 返回 `404`。
+- **前端（`frontend/`）**：
+  - `TopNavShell.vue` 与 `router/index.ts` 扩展 6 页签及 RBAC 守卫，补齐 `/model-config`（`ModelConfigView.vue`，含 `W12.5 §2.9` 视觉数据流向常驻提醒、`require_byok_vision`、`DELETE` 清空与 `/probe` 5 字段回执）、`/batches`（`BatchView.vue`，含两段式预览映射、`WAITING_OFFPEAK`/`PENDING_BUDGET`/`L3_PARKED` 停靠快照只读核验与重放、整批导出）以及 `AuditTimelinePanel.vue` 选择性单任务导出按钮（合成 ID 屏蔽）。
