@@ -1,3 +1,6 @@
+# 行者 · WebOperon 五容器独立 Linux 离线生产编排（postgres + redis [保留未接入] + browser-farm + app + nginx）
+# 配套环境变量模板：deploy/.env.docker.example（默认 NGINX_HTTP_PORT=80、PG 仅容器内网访问、CORS=http://127.0.0.1,http://localhost）
+# 说明：独立生产交付保留 80 口径不变；严禁在同机或生产环境分配禁用端口 8081（VMware NAT）
 services:
   postgres:
     image: postgres:16.8-alpine

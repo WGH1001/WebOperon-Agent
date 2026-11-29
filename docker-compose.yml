@@ -1,3 +1,6 @@
+# 行者 · WebOperon 五容器本地/WSL2 开发与冒烟编排（postgres + redis [保留未接入] + browser-farm + app + nginx）
+# 配套环境变量模板：deploy/.env.docker.dev.example（默认 NGINX_HTTP_PORT=8080、POSTGRES_PORT=15433、CORS=:8080）
+# 端口避让口径：避开 80（Windows HTTP.sys）、8000/15432（BidGuard-Agent）、8082（Contract-Review-Agent 覆盖端口）与全局禁用端口 8081（VMware NAT）
 services:
   postgres:
     image: postgres:16.8-alpine

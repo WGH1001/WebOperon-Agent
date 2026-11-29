@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
 
-const backendOrigin = process.env.VITE_BACKEND_ORIGIN || 'http://127.0.0.1:8000';
+const backendOrigin = process.env.VITE_BACKEND_ORIGIN || 'http://127.0.0.1:8010';
 
 export default defineConfig({
   plugins: [vue()],
