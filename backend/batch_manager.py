@@ -1056,7 +1056,7 @@ class BatchManager:
             default_max_cost_rmb=self.settings.batch_max_cost_rmb,
         )
 
-    def cancel_batch(
+    async def cancel_batch(
         self,
         batch_id: str,
         *,
@@ -1066,6 +1066,79 @@ class BatchManager:
         job = self.state_store.get_batch_job_for_tenant(batch_id, tenant_id=user.tenant_id)
         self._assert_can_manage_batch(job, user)
         updated = self.state_store.cancel_batch_job(batch_id, tenant_id=user.tenant_id, now=now_utc)
+
+        all_items = self.state_store.list_all_batch_items(batch_id, tenant_id=user.tenant_id)
+        cancelled_live_task_ids: list[str] = []
+        revoked_approval_ids: list[str] = []
+        for it in all_items:
+            if not (
+                it.status == "SUSPENDED"
+                and it.suspended_kind == "L3_PARKED"
+                and it.error_code == "PENDING_FRESH_L3_APPROVAL"
+                and it.task_id
+            ):
+                continue
+            tid = it.task_id
+            open_before = [
+                a.approval_id
+                for a in self.state_store.list_approvals_for_task(tid, tenant_id=user.tenant_id)
+                if a.status in ("PENDING", "AWAITING_SECOND_APPROVER")
+            ]
+            with suppress(KeyError):
+                await self.task_manager.cancel_task(
+                    user=user,
+                    task_id=tid,
+                    reason=f"所属批量任务 {batch_id} 已取消，鲜活 L3 审批连带撤回",
+                    now=now_utc,
+                )
+
+            task_after = None
+            with suppress(KeyError):
+                task_after = self.state_store.get_task_for_tenant(tid, tenant_id=user.tenant_id)
+            aprs_after = self.state_store.list_approvals_for_task(tid, tenant_id=user.tenant_id)
+            apr_status_by_id = {a.approval_id: a.status for a in aprs_after}
+            for apr_id in open_before:
+                if apr_status_by_id.get(apr_id) == "EXPIRED_OR_STALE" and apr_id not in revoked_approval_ids:
+                    revoked_approval_ids.append(apr_id)
+
+            # 兜底：若关联任务因异常边界已终局或 pending_approval_id 已清空，但仍遗留未决审批单，原子作废之
+            for apr in aprs_after:
+                if apr.status in ("PENDING", "AWAITING_SECOND_APPROVER"):
+                    resolved_ok = False
+                    with suppress(ValueError, KeyError):
+                        self.state_store.mark_approval_resolved(
+                            apr.approval_id,
+                            status="EXPIRED_OR_STALE",
+                            expected_statuses=("PENDING", "AWAITING_SECOND_APPROVER"),
+                            now=now_utc,
+                        )
+                        resolved_ok = True
+                    if resolved_ok and apr.approval_id not in revoked_approval_ids:
+                        revoked_approval_ids.append(apr.approval_id)
+
+            if task_after is not None and task_after.status == "CANCELLED" and tid not in cancelled_live_task_ids:
+                cancelled_live_task_ids.append(tid)
+
+            # 兜底行收口：绝不改写关联任务已 COMPLETED 的完成事实
+            cur_it = self.state_store.get_batch_item_by_row(batch_id, it.row_index, tenant_id=user.tenant_id)
+            task_is_completed = task_after is not None and task_after.status == "COMPLETED"
+            if (
+                not task_is_completed
+                and cur_it.status == "SUSPENDED"
+                and cur_it.suspended_kind == "L3_PARKED"
+                and cur_it.error_code == "PENDING_FRESH_L3_APPROVAL"
+            ):
+                self.state_store.update_batch_item_and_recompute(
+                    cur_it.item_id,
+                    status="CANCELLED",
+                    suspended_kind="",
+                    error_code="BATCH_CANCELLED",
+                    error_message=f"所属批量任务 {batch_id} 已取消，鲜活 L3 审批连带撤回",
+                    error_retryable=False,
+                    now=now_utc,
+                )
+
+        updated = self.state_store.recompute_batch_job_aggregates(batch_id, now=now_utc)
         self._append_batch_audit(
             tenant_id=user.tenant_id,
             batch_id=batch_id,
@@ -1077,6 +1150,10 @@ class BatchManager:
                 "status": updated.status,
                 "cancelled_rows": updated.cancelled_rows,
                 "running_rows": updated.running_rows,
+                "cancelled_live_task_count": len(cancelled_live_task_ids),
+                "cancelled_live_task_ids": cancelled_live_task_ids,
+                "revoked_approval_count": len(revoked_approval_ids),
+                "revoked_approval_ids": revoked_approval_ids,
             },
             now=now_utc,
         )

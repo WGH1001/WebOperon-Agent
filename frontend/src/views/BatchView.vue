@@ -315,9 +315,8 @@ async function handleCancel(): Promise<void> {
   errorMsg.value = '';
   try {
     const detail = await cancelBatchJob(selectedBatch.value.batch_id);
-    selectedBatch.value = detail;
-    successMsg.value = `批次 ${detail.batch_id} 已请求取消 (${detail.status})`;
-    startPollingIfNeeded(detail);
+    await refreshSelectedBatch(detail.batch_id);
+    successMsg.value = `批次 ${detail.batch_id} 已取消 (${detail.status})；若存在重放待签的鲜活 L3 审批，已同步作废并释放浏览器席位`;
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '取消批次失败';
   } finally {

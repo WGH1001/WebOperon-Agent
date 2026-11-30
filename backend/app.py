@@ -2522,14 +2522,15 @@ def create_backend_app(
             )
 
     @app.post("/api/v1/batches/{batch_id}/cancel")
-    def cancel_batch_job(
+    async def cancel_batch_job(
         batch_id: str,
         request: Request,
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
         cur_ctx = _get_ctx(request)
         try:
-            return cur_ctx.batch_manager.cancel_batch(batch_id, user=user).model_dump()
+            res = await cur_ctx.batch_manager.cancel_batch(batch_id, user=user)
+            return res.model_dump()
         except KeyError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量任务不存在") from None
         except TenantIsolationViolationError as exc:

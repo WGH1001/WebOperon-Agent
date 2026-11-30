@@ -595,4 +595,146 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
     expect(wrap.find('[data-testid="replay-item-btn-1"]').exists()).toBe(false);
     expect((wrap.find('[data-testid="batch-resume-btn"]').element as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('refreshes pendingApprovals and revokes live approval hint after cancelling batch', async () => {
+    seedRole('APPROVER', 'apr_reviewer');
+    await router.push('/batch');
+
+    vi.spyOn(batchModelsApi, 'fetchBatchProfiles').mockResolvedValue([]);
+    vi.spyOn(batchModelsApi, 'fetchBatchCredentials').mockResolvedValue([]);
+    vi.spyOn(batchModelsApi, 'fetchBatchScripts').mockResolvedValue([]);
+
+    const liveItem = {
+      item_id: 'bitem_live_cancel',
+      batch_id: 'batch_cancel_live',
+      row_index: 1,
+      status: 'SUSPENDED' as const,
+      suspended_kind: 'L3_PARKED' as const,
+      task_id: 'task_live_cancel_1',
+      parked_approval_id: 'apr_old_cancel_1',
+      attempts: 2,
+      max_retries: 2,
+      error_retryable: false,
+      error_code: 'PENDING_FRESH_L3_APPROVAL',
+      error_message: '等待 APPROVER 签批',
+      receipt_summary: {},
+      platform_cost_rmb: '0.0000',
+      tenant_cost_rmb: null,
+      tenant_cost_status: 'UNKNOWN' as const,
+      is_offpeak_routed: false,
+      created_at_iso: '2026-11-29T01:00:00Z',
+      updated_at_iso: '2026-11-29T01:00:00Z',
+    };
+
+    const beforeBatch = {
+      batch_id: 'batch_cancel_live',
+      tenant_id: 'tenant_a',
+      created_by: 'op_creator',
+      created_by_role: 'OPERATOR',
+      title: '级联作废测试批',
+      execution_mode: 'instruction' as const,
+      schedule_mode: 'immediate' as const,
+      status: 'SUSPENDED' as const,
+      profile_id: 'builtin_range',
+      credential_id: null,
+      script_id: null,
+      script_version: null,
+      tier: 'balanced' as const,
+      source_filename: 'cancel_live.csv',
+      source_file_format: 'csv' as const,
+      source_encoding: 'utf-8-sig',
+      total_rows: 1,
+      pending_rows: 0,
+      running_rows: 0,
+      suspended_rows: 1,
+      completed_rows: 0,
+      failed_rows: 0,
+      cancelled_rows: 0,
+      expired_rows: 0,
+      cancel_requested: false,
+      max_cost_rmb: '10.0000',
+      platform_cost_rmb: '0.0000',
+      tenant_cost_rmb: null,
+      tenant_cost_status: 'UNKNOWN' as const,
+      tenant_cost_source: null,
+      started_at_iso: '2026-11-29T01:00:00Z',
+      finished_at_iso: null,
+      created_at_iso: '2026-11-29T01:00:00Z',
+      updated_at_iso: '2026-11-29T01:00:00Z',
+      start_url: '',
+      column_mapping: {},
+      instruction_template: '',
+      instruction_column: 'req',
+      amount_columns: [],
+      quantity_columns: [],
+      items_total: 1,
+      items: [liveItem],
+    };
+
+    const afterCancelBatch = {
+      ...beforeBatch,
+      status: 'CANCELLED' as const,
+      cancel_requested: true,
+      suspended_rows: 0,
+      cancelled_rows: 1,
+      items: [{ ...liveItem, status: 'CANCELLED' as const, suspended_kind: '' as const, error_code: 'CANCELLED' }],
+    };
+
+    let batchCancelled = false;
+    vi.spyOn(batchModelsApi, 'fetchBatches').mockImplementation(async () => ({
+      total: 1,
+      items: [batchCancelled ? afterCancelBatch : beforeBatch],
+    }));
+    vi.spyOn(batchModelsApi, 'fetchBatchDetail').mockImplementation(async () =>
+      batchCancelled ? afterCancelBatch : beforeBatch,
+    );
+    const pendingSpy = vi
+      .spyOn(batchModelsApi, 'fetchPendingApprovalsForBatch')
+      .mockImplementation(async () =>
+        batchCancelled
+          ? []
+          : [
+              {
+                approval_id: 'apr_live_99',
+                task_id: 'task_live_cancel_1',
+                tenant_id: 'tenant_a',
+                profile_id: 'builtin_range',
+                initiator_id: 'op_creator',
+                status: 'PENDING',
+                dual_review_required: false,
+                approval_stage: 'AWAITING_FIRST',
+                target_label: '确认提交',
+                page_url: 'http://127.0.0.1:18900/declare',
+                created_at_iso: '2026-11-29T01:00:00Z',
+                expires_at_iso: '2099-01-01T00:00:00Z',
+              },
+            ],
+      );
+
+    const wrapApr = mount(BatchView, { global: { plugins: [router] } });
+    await flushPromises();
+    expect(wrapApr.find('[data-testid="approve-live-item-btn-1"]').exists()).toBe(true);
+
+    // 模拟 SCRIPT_ADMIN 执行取消并刷新审批列表
+    seedRole('SCRIPT_ADMIN', 'admin_w13_1');
+    const cancelSpy = vi.spyOn(batchModelsApi, 'cancelBatchJob').mockImplementation(async () => {
+      batchCancelled = true;
+      return afterCancelBatch;
+    });
+    const wrapAdmin = mount(BatchView, { global: { plugins: [router] } });
+    await flushPromises();
+    await wrapAdmin.find('[data-testid="batch-cancel-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(cancelSpy).toHaveBeenCalledWith('batch_cancel_live');
+    expect(wrapAdmin.text()).toContain('已同步作废并释放浏览器席位');
+
+    // 再切回 APPROVER 刷新详情，pendingApprovals 已被清空，签批按钮不再可见
+    seedRole('APPROVER', 'apr_reviewer');
+    await flushPromises();
+    const wrapAprAfter = mount(BatchView, { global: { plugins: [router] } });
+    await flushPromises();
+    expect(pendingSpy).toHaveBeenCalled();
+    expect(wrapAprAfter.find('[data-testid="approve-live-item-btn-1"]').exists()).toBe(false);
+  });
 });
