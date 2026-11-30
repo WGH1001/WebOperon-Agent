@@ -2,27 +2,43 @@
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
+  deleteAdminUserModelConfig,
   deleteTenantModelConfig,
+  deleteUserModelConfig,
+  fetchAdminUserModelConfig,
+  fetchAdminUserModelConfigs,
   fetchModelCatalog,
   fetchTenantModelConfig,
+  fetchUserModelConfig,
   probeTenantModelConfig,
+  probeUserModelConfig,
+  updateAdminUserModelConfig,
   updateTenantModelConfig,
+  updateUserModelConfig,
 } from '../api/batch_and_models';
 import { ApiError } from '../api/client';
 import TopNavShell from '../components/TopNavShell.vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import type {
+  AdminUserModelConfigItem,
+  AdminUserModelConfigListResponse,
   CatalogModelItem,
   TenantModelCatalogResponse,
+  TenantModelConfigEffective,
   TenantModelConfigResponse,
+  TenantModelConfigStored,
   TenantModelProbeResponse,
   TierMode,
+  UserModelConfigResponse,
 } from '../types/api';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
 const router = useRouter();
+
+const isAdmin = computed(() => auth.isAdmin);
+const activeAdminTab = ref<'global' | 'users'>('global');
 
 const loading = ref(false);
 const saving = ref(false);
@@ -31,32 +47,90 @@ const errorMsg = ref('');
 const successMsg = ref('');
 
 const catalog = ref<TenantModelCatalogResponse | null>(null);
-const configData = ref<TenantModelConfigResponse | null>(null);
+const tenantConfigData = ref<TenantModelConfigResponse | null>(null);
+const userConfigData = ref<UserModelConfigResponse | null>(null);
 const probeResult = ref<TenantModelProbeResponse | null>(null);
 
-const form = reactive({
-  enabled: true,
-  model_source: 'CATALOG' as 'CATALOG' | 'BYOK',
-  preferred_channel_env: '' as '' | 'prod' | 'demo',
-  text_model: '',
-  vision_model: '',
-  custom_base_url: '',
-  api_key: '',
-  clear_api_key: false,
-  require_byok_vision: false,
-  default_tier: '' as '' | TierMode,
-  default_max_steps: '',
-  default_max_vision_calls: '',
-  default_max_cost_rmb: '',
-  tenant_price_in_per_1k: '',
-  tenant_price_out_per_1k: '',
+// 管理员「按用户管理」状态
+const adminUsersLoading = ref(false);
+const adminUsersSaving = ref(false);
+const adminUsersList = ref<AdminUserModelConfigListResponse | null>(null);
+const adminUsersLimit = ref(20);
+const adminUsersOffset = ref(0);
+const selectedAdminUser = ref<AdminUserModelConfigItem | null>(null);
+const selectedAdminUserDetail = ref<UserModelConfigResponse | null>(null);
+
+interface ModelConfigDraft {
+  enabled: boolean;
+  model_source: 'CATALOG' | 'BYOK';
+  preferred_channel_env: '' | 'prod' | 'demo';
+  text_model: string;
+  vision_model: string;
+  custom_base_url: string;
+  api_key: string;
+  clear_api_key: boolean;
+  require_byok_vision: boolean;
+  default_tier: '' | TierMode;
+  default_max_steps: string;
+  default_max_vision_calls: string;
+  default_max_cost_rmb: string;
+  tenant_price_in_per_1k: string;
+  tenant_price_out_per_1k: string;
+}
+
+function createEmptyDraft(): ModelConfigDraft {
+  return {
+    enabled: true,
+    model_source: 'CATALOG',
+    preferred_channel_env: '',
+    text_model: '',
+    vision_model: '',
+    custom_base_url: '',
+    api_key: '',
+    clear_api_key: false,
+    require_byok_vision: false,
+    default_tier: '',
+    default_max_steps: '',
+    default_max_vision_calls: '',
+    default_max_cost_rmb: '',
+    tenant_price_in_per_1k: '',
+    tenant_price_out_per_1k: '',
+  };
+}
+
+const form = reactive<ModelConfigDraft>(createEmptyDraft());
+const adminUserForm = reactive<ModelConfigDraft>(createEmptyDraft());
+
+const activeStored = computed<TenantModelConfigStored | null>(() => {
+  return isAdmin.value
+    ? (tenantConfigData.value?.stored ?? null)
+    : (userConfigData.value?.stored ?? null);
 });
 
-const hasSavedKey = computed(() => Boolean(configData.value?.stored.has_custom_api_key));
-const apiKeyMasked = computed(() => configData.value?.stored.api_key_masked ?? null);
+const activeEffective = computed<TenantModelConfigEffective | null>(() => {
+  return isAdmin.value
+    ? (tenantConfigData.value?.effective ?? null)
+    : (userConfigData.value?.effective ?? null);
+});
 
-// W13.4 两角色：USER 只读租户默认模型配置（GET 已开放），仅 ADMIN 可写 / 探活（W13.5 再开个人配置）
-const canManageModelConfig = computed(() => auth.canManageModelConfig);
+const hasSavedKey = computed(() => Boolean(activeStored.value?.has_custom_api_key));
+const apiKeyMasked = computed(() => activeStored.value?.api_key_masked ?? null);
+
+const userByokBlocked = computed(() => {
+  return !isAdmin.value && Boolean(userConfigData.value?.user_byok_blocked);
+});
+
+const canEditMainForm = computed(() => {
+  if (isAdmin.value) {
+    return true;
+  }
+  return !userByokBlocked.value;
+});
+
+const canResetMainForm = computed(() => {
+  // USER 在 allow_user_byok=false 时仍允许 DELETE 清除既有个人 Key
+  return !saving.value;
+});
 
 const draftHasByokEndpoint = computed(() => {
   if (form.model_source !== 'BYOK') {
@@ -84,19 +158,19 @@ const showRequireByokIncompleteError = computed(() => {
 });
 
 const effectiveVisionModelDisplay = computed(() => {
-  return form.vision_model.trim() || configData.value?.effective.vision_model || '';
+  return form.vision_model.trim() || activeEffective.value?.vision_model || '';
 });
 
 const visionFallbackChannel = computed(() => {
-  return configData.value?.effective.vision_fallback_channel || 'demo/vision';
+  return activeEffective.value?.vision_fallback_channel || 'demo/vision';
 });
 
 const visionFallbackEndpointHost = computed(() => {
-  return configData.value?.effective.vision_fallback_endpoint_host || 'api.siliconflow.cn';
+  return activeEffective.value?.vision_fallback_endpoint_host || 'api.siliconflow.cn';
 });
 
 const canSave = computed(() => {
-  if (!canManageModelConfig.value) {
+  if (!canEditMainForm.value) {
     return false;
   }
   if (saving.value) {
@@ -108,36 +182,66 @@ const canSave = computed(() => {
   return true;
 });
 
-function syncFormFromResponse(res: TenantModelConfigResponse): void {
-  const s = res.stored;
-  form.enabled = s.enabled;
-  form.model_source = s.model_source === 'BYOK' ? 'BYOK' : 'CATALOG';
-  form.preferred_channel_env = s.preferred_channel_env ?? '';
-  form.text_model = s.text_model ?? '';
-  form.vision_model = s.vision_model ?? '';
-  form.custom_base_url = s.custom_base_url ?? '';
-  form.api_key = '';
-  form.clear_api_key = false;
-  form.require_byok_vision = Boolean(s.require_byok_vision);
-  form.default_tier = s.default_tier ?? '';
-  form.default_max_steps = s.default_max_steps != null ? String(s.default_max_steps) : '';
-  form.default_max_vision_calls = s.default_max_vision_calls != null ? String(s.default_max_vision_calls) : '';
-  form.default_max_cost_rmb = s.default_max_cost_rmb ?? '';
-  form.tenant_price_in_per_1k = s.tenant_price_in_per_1k ?? '';
-  form.tenant_price_out_per_1k = s.tenant_price_out_per_1k ?? '';
+const adminSelectedHasSavedKey = computed(() =>
+  Boolean(selectedAdminUserDetail.value?.stored.has_custom_api_key),
+);
+const adminSelectedKeyMasked = computed(
+  () => selectedAdminUserDetail.value?.stored.api_key_masked ?? null,
+);
+const adminSelectedRequireByokIncomplete = computed(() => {
+  if (!adminUserForm.require_byok_vision) {
+    return false;
+  }
+  if (adminUserForm.model_source !== 'BYOK') {
+    return true;
+  }
+  const hasUrl = Boolean(adminUserForm.custom_base_url.trim());
+  const hasKey =
+    Boolean(adminUserForm.api_key.trim()) ||
+    (adminSelectedHasSavedKey.value && !adminUserForm.clear_api_key);
+  return !(hasUrl && hasKey && Boolean(adminUserForm.vision_model.trim()));
+});
+
+function syncDraftFromStored(target: ModelConfigDraft, s: TenantModelConfigStored): void {
+  target.enabled = s.enabled;
+  target.model_source = s.model_source === 'BYOK' ? 'BYOK' : 'CATALOG';
+  target.preferred_channel_env = s.preferred_channel_env ?? '';
+  target.text_model = s.text_model ?? '';
+  target.vision_model = s.vision_model ?? '';
+  target.custom_base_url = s.custom_base_url ?? '';
+  target.api_key = '';
+  target.clear_api_key = false;
+  target.require_byok_vision = Boolean(s.require_byok_vision);
+  target.default_tier = s.default_tier ?? '';
+  target.default_max_steps = s.default_max_steps != null ? String(s.default_max_steps) : '';
+  target.default_max_vision_calls =
+    s.default_max_vision_calls != null ? String(s.default_max_vision_calls) : '';
+  target.default_max_cost_rmb = s.default_max_cost_rmb ?? '';
+  target.tenant_price_in_per_1k = s.tenant_price_in_per_1k ?? '';
+  target.tenant_price_out_per_1k = s.tenant_price_out_per_1k ?? '';
 }
 
 async function loadData(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
-    const [catRes, cfgRes] = await Promise.all([
-      fetchModelCatalog(),
-      fetchTenantModelConfig(),
-    ]);
-    catalog.value = catRes;
-    configData.value = cfgRes;
-    syncFormFromResponse(cfgRes);
+    if (isAdmin.value) {
+      const [catRes, cfgRes] = await Promise.all([
+        fetchModelCatalog(),
+        fetchTenantModelConfig(),
+      ]);
+      catalog.value = catRes;
+      tenantConfigData.value = cfgRes;
+      syncDraftFromStored(form, cfgRes.stored);
+    } else {
+      const [catRes, userRes] = await Promise.all([
+        fetchModelCatalog(),
+        fetchUserModelConfig(),
+      ]);
+      catalog.value = catRes;
+      userConfigData.value = userRes;
+      syncDraftFromStored(form, userRes.stored);
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载模型配置失败';
   } finally {
@@ -145,11 +249,133 @@ async function loadData(): Promise<void> {
   }
 }
 
+async function loadAdminUsersPage(offset = adminUsersOffset.value): Promise<void> {
+  if (!isAdmin.value) {
+    return;
+  }
+  adminUsersLoading.value = true;
+  errorMsg.value = '';
+  try {
+    adminUsersOffset.value = Math.max(0, offset);
+    adminUsersList.value = await fetchAdminUserModelConfigs(
+      adminUsersLimit.value,
+      adminUsersOffset.value,
+    );
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '加载用户模型配置列表失败';
+  } finally {
+    adminUsersLoading.value = false;
+  }
+}
+
+async function switchAdminTab(tab: 'global' | 'users'): Promise<void> {
+  if (!isAdmin.value) {
+    return;
+  }
+  activeAdminTab.value = tab;
+  errorMsg.value = '';
+  successMsg.value = '';
+  if (tab === 'users' && !adminUsersList.value) {
+    await loadAdminUsersPage(0);
+  }
+}
+
+async function openAdminUserEditor(item: AdminUserModelConfigItem): Promise<void> {
+  if (!isAdmin.value) {
+    return;
+  }
+  selectedAdminUser.value = item;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const detail = await fetchAdminUserModelConfig(item.user_id);
+    selectedAdminUserDetail.value = detail;
+    syncDraftFromStored(adminUserForm, detail.stored);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '读取用户配置失败';
+  }
+}
+
+async function handleSaveAdminUser(): Promise<void> {
+  if (!isAdmin.value || !selectedAdminUser.value || adminUsersSaving.value) {
+    return;
+  }
+  if (adminSelectedRequireByokIncomplete.value) {
+    return;
+  }
+  adminUsersSaving.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    let apiKeyPayload: string | null | undefined = undefined;
+    if (adminUserForm.clear_api_key) {
+      apiKeyPayload = '';
+    } else if (adminUserForm.api_key.trim()) {
+      apiKeyPayload = adminUserForm.api_key.trim();
+    }
+    const detail = await updateAdminUserModelConfig(selectedAdminUser.value.user_id, {
+      enabled: adminUserForm.enabled,
+      preferred_channel_env: adminUserForm.preferred_channel_env || null,
+      text_model: adminUserForm.text_model.trim() || null,
+      vision_model: adminUserForm.vision_model.trim() || null,
+      model_source: adminUserForm.model_source,
+      require_byok_vision: adminUserForm.require_byok_vision,
+      custom_base_url:
+        adminUserForm.model_source === 'BYOK'
+          ? (adminUserForm.custom_base_url.trim() || null)
+          : null,
+      api_key: apiKeyPayload,
+      default_tier: adminUserForm.default_tier || null,
+      default_max_steps: adminUserForm.default_max_steps.trim()
+        ? Number(adminUserForm.default_max_steps.trim())
+        : null,
+      default_max_vision_calls: adminUserForm.default_max_vision_calls.trim()
+        ? Number(adminUserForm.default_max_vision_calls.trim())
+        : null,
+      default_max_cost_rmb: adminUserForm.default_max_cost_rmb.trim() || null,
+      tenant_price_in_per_1k: adminUserForm.tenant_price_in_per_1k.trim() || null,
+      tenant_price_out_per_1k: adminUserForm.tenant_price_out_per_1k.trim() || null,
+    });
+    selectedAdminUserDetail.value = detail;
+    syncDraftFromStored(adminUserForm, detail.stored);
+    successMsg.value = `用户 ${selectedAdminUser.value.username} 的个人模型配置已保存并写入审计链`;
+    await loadAdminUsersPage(adminUsersOffset.value);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '保存用户模型配置失败';
+  } finally {
+    adminUsersSaving.value = false;
+  }
+}
+
+async function handleDeleteAdminUser(item: AdminUserModelConfigItem): Promise<void> {
+  if (!isAdmin.value || adminUsersSaving.value) {
+    return;
+  }
+  adminUsersSaving.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const detail = await deleteAdminUserModelConfig(item.user_id);
+    if (selectedAdminUser.value?.user_id === item.user_id) {
+      selectedAdminUserDetail.value = detail;
+      syncDraftFromStored(adminUserForm, detail.stored);
+    }
+    successMsg.value = `已清除用户 ${item.username} 的个人模型配置并恢复继承全局默认`;
+    await loadAdminUsersPage(adminUsersOffset.value);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '清除用户模型配置失败';
+  } finally {
+    adminUsersSaving.value = false;
+  }
+}
+
 function applyCatalogTemplate(item: CatalogModelItem): void {
+  if (!canEditMainForm.value) {
+    return;
+  }
   form.model_source = 'CATALOG';
-  form.preferred_channel_env = (item.channel_env === 'prod' || item.channel_env === 'demo')
-    ? item.channel_env
-    : '';
+  form.preferred_channel_env =
+    item.channel_env === 'prod' || item.channel_env === 'demo' ? item.channel_env : '';
   form.custom_base_url = '';
   if (item.channel_kind === 'vision') {
     form.vision_model = item.model_name;
@@ -161,22 +387,26 @@ function applyCatalogTemplate(item: CatalogModelItem): void {
 }
 
 async function handleProbe(channelKind: 'text' | 'vision'): Promise<void> {
-  if (!canManageModelConfig.value) {
+  if (!canEditMainForm.value) {
     return;
   }
   probing.value = true;
   errorMsg.value = '';
   successMsg.value = '';
   try {
-    const res = await probeTenantModelConfig({
+    const payload = {
       preferred_channel_env: form.preferred_channel_env || null,
       text_model: form.text_model.trim() || null,
       vision_model: form.vision_model.trim() || null,
       channel_kind: channelKind,
       model_source: form.model_source,
-      custom_base_url: form.model_source === 'BYOK' ? (form.custom_base_url.trim() || null) : null,
+      custom_base_url:
+        form.model_source === 'BYOK' ? (form.custom_base_url.trim() || null) : null,
       api_key: form.api_key.trim() || null,
-    });
+    };
+    const res = isAdmin.value
+      ? await probeTenantModelConfig(payload)
+      : await probeUserModelConfig(payload);
     probeResult.value = res;
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '模型探活失败';
@@ -200,27 +430,55 @@ async function handleSave(): Promise<void> {
       apiKeyPayload = form.api_key.trim();
     }
 
-    const res = await updateTenantModelConfig({
-      enabled: form.enabled,
-      preferred_channel_env: form.preferred_channel_env || null,
-      text_model: form.text_model.trim() || null,
-      vision_model: form.vision_model.trim() || null,
-      model_source: form.model_source,
-      require_byok_vision: form.require_byok_vision,
-      custom_base_url: form.model_source === 'BYOK' ? (form.custom_base_url.trim() || null) : null,
-      api_key: apiKeyPayload,
-      default_tier: form.default_tier || null,
-      default_max_steps: form.default_max_steps.trim() ? Number(form.default_max_steps.trim()) : null,
-      default_max_vision_calls: form.default_max_vision_calls.trim()
-        ? Number(form.default_max_vision_calls.trim())
-        : null,
-      default_max_cost_rmb: form.default_max_cost_rmb.trim() || null,
-      tenant_price_in_per_1k: form.tenant_price_in_per_1k.trim() || null,
-      tenant_price_out_per_1k: form.tenant_price_out_per_1k.trim() || null,
-    });
-    configData.value = res;
-    syncFormFromResponse(res);
-    successMsg.value = '租户模型配置已保存并同步写入审计链';
+    if (isAdmin.value) {
+      const res = await updateTenantModelConfig({
+        enabled: form.enabled,
+        preferred_channel_env: form.preferred_channel_env || null,
+        text_model: form.text_model.trim() || null,
+        vision_model: form.vision_model.trim() || null,
+        model_source: form.model_source,
+        require_byok_vision: form.require_byok_vision,
+        custom_base_url:
+          form.model_source === 'BYOK' ? (form.custom_base_url.trim() || null) : null,
+        api_key: apiKeyPayload,
+        default_tier: form.default_tier || null,
+        default_max_steps: form.default_max_steps.trim()
+          ? Number(form.default_max_steps.trim())
+          : null,
+        default_max_vision_calls: form.default_max_vision_calls.trim()
+          ? Number(form.default_max_vision_calls.trim())
+          : null,
+        default_max_cost_rmb: form.default_max_cost_rmb.trim() || null,
+        tenant_price_in_per_1k: form.tenant_price_in_per_1k.trim() || null,
+        tenant_price_out_per_1k: form.tenant_price_out_per_1k.trim() || null,
+      });
+      tenantConfigData.value = res;
+      syncDraftFromStored(form, res.stored);
+      successMsg.value = '租户全局默认模型配置已保存并同步写入审计链';
+    } else {
+      const res = await updateUserModelConfig({
+        enabled: form.enabled,
+        preferred_channel_env: form.preferred_channel_env || null,
+        text_model: form.text_model.trim() || null,
+        vision_model: form.vision_model.trim() || null,
+        model_source: form.model_source,
+        require_byok_vision: form.require_byok_vision,
+        custom_base_url:
+          form.model_source === 'BYOK' ? (form.custom_base_url.trim() || null) : null,
+        api_key: apiKeyPayload,
+        default_tier: form.default_tier || null,
+        default_max_steps: form.default_max_steps.trim()
+          ? Number(form.default_max_steps.trim())
+          : null,
+        default_max_vision_calls: form.default_max_vision_calls.trim()
+          ? Number(form.default_max_vision_calls.trim())
+          : null,
+        default_max_cost_rmb: form.default_max_cost_rmb.trim() || null,
+      });
+      userConfigData.value = res;
+      syncDraftFromStored(form, res.stored);
+      successMsg.value = '个人模型配置已保存并同步写入审计链';
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '保存模型配置失败';
   } finally {
@@ -229,18 +487,26 @@ async function handleSave(): Promise<void> {
 }
 
 async function handleReset(): Promise<void> {
-  if (!canManageModelConfig.value) {
+  if (!canResetMainForm.value) {
     return;
   }
   saving.value = true;
   errorMsg.value = '';
   successMsg.value = '';
   try {
-    const res = await deleteTenantModelConfig();
-    configData.value = res;
-    syncFormFromResponse(res);
-    probeResult.value = null;
-    successMsg.value = '已解绑自定义模型配置并回落系统默认路由';
+    if (isAdmin.value) {
+      const res = await deleteTenantModelConfig();
+      tenantConfigData.value = res;
+      syncDraftFromStored(form, res.stored);
+      probeResult.value = null;
+      successMsg.value = '已解绑全局默认自定义模型配置并回落系统默认路由';
+    } else {
+      const res = await deleteUserModelConfig();
+      userConfigData.value = res;
+      syncDraftFromStored(form, res.stored);
+      probeResult.value = null;
+      successMsg.value = '已清除个人模型配置与密钥，恢复继承管理员全局默认';
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '重置模型配置失败';
   } finally {
@@ -265,14 +531,19 @@ onMounted(() => {
     <main class="view-container">
       <div class="view-header-row">
         <div>
-          <h1 class="view-title">租户模型与 BYOK 网关配置台</h1>
+          <h1 class="view-title">
+            {{ isAdmin ? '租户模型与 BYOK 网关配置台' : '我的模型与 BYOK 配置' }}
+          </h1>
           <p class="view-subtitle">
-            全局默认模型与 BYOK 网关配置：支持平台目录模板与 BYOK 自定义 OpenAI 兼容端点、视觉数据流向披露及 /probe 连通性验证
+            <template v-if="isAdmin">
+              支持维护管理员全局默认模型配置与按用户查看/管理个人配置；包含平台目录模板、BYOK 端点、视觉数据流向披露与 /probe 连通性验证
+            </template>
+            <template v-else>
+              配置仅在当前账号生效；未配置时自动继承管理员全局默认。API Key 加密落库且绝不明文回显
+            </template>
           </p>
         </div>
-        <div v-if="!canManageModelConfig" class="readonly-notice" data-testid="model-config-readonly-hint">
-          当前账号仅可查看租户全局默认模型配置，修改与探活仅 ADMIN 可操作。
-        </div>
+
         <div class="header-badges">
           <span
             v-if="catalog?.strict_inner_model_only"
@@ -281,10 +552,58 @@ onMounted(() => {
           >
             STRICT_INNER_MODEL_ONLY 已锁定 prod 内网通道
           </span>
-          <span v-if="apiKeyMasked" class="badge badge-ok mono" data-testid="stored-key-masked">
+          <span
+            v-if="!isAdmin && userConfigData && userConfigData.inheriting_tenant_default && !userByokBlocked"
+            class="badge badge-sky"
+            data-testid="inheriting-tenant-default-badge"
+          >
+            当前状态：继承全局默认
+          </span>
+          <span
+            v-if="!isAdmin && userConfigData && !userConfigData.inheriting_tenant_default && !userByokBlocked"
+            class="badge badge-ok"
+            data-testid="personal-config-active-badge"
+          >
+            当前状态：个人配置已生效（USER_CUSTOM）
+          </span>
+          <span
+            v-if="apiKeyMasked && (!isAdmin || activeAdminTab === 'global')"
+            class="badge badge-ok mono"
+            data-testid="stored-key-masked"
+          >
             已存密钥: {{ apiKeyMasked }}
           </span>
         </div>
+      </div>
+
+      <div v-if="isAdmin" class="subtab-bar" data-testid="model-config-admin-tabs">
+        <button
+          type="button"
+          class="btn"
+          :class="{ 'btn-primary': activeAdminTab === 'global' }"
+          data-testid="tab-global-default"
+          @click="switchAdminTab('global')"
+        >
+          全局默认
+        </button>
+        <button
+          type="button"
+          class="btn"
+          :class="{ 'btn-primary': activeAdminTab === 'users' }"
+          data-testid="tab-user-configs"
+          @click="switchAdminTab('users')"
+        >
+          按用户管理
+        </button>
+      </div>
+
+      <div
+        v-if="userByokBlocked"
+        class="notice-box notice-warn"
+        data-testid="user-byok-disabled-notice"
+      >
+        <strong>个人自定义模型配置已停用（USER_BYOK_DISABLED）：</strong>
+        管理员已关闭普通用户自带模型/Key 开关（allow_user_byok=false），当前整行个人配置不参与路由，统一继承租户全局默认；你仍可查看生效配置或点击下方按钮清除既有个人密钥。
       </div>
 
       <div v-if="errorMsg" class="state-error" data-testid="model-config-error">
@@ -294,10 +613,338 @@ onMounted(() => {
         <span>{{ successMsg }}</span>
       </div>
 
-      <section v-if="loading && !configData" class="panel-card" data-testid="model-config-loading">
-        正在加载租户模型目录与生效配置...
+      <section v-if="loading && !activeEffective" class="panel-card" data-testid="model-config-loading">
+        正在加载模型目录与生效配置...
       </section>
 
+      <!-- ADMIN · 按用户管理子页签 -->
+      <section
+        v-else-if="isAdmin && activeAdminTab === 'users'"
+        class="admin-users-section"
+        data-testid="admin-user-configs-panel"
+      >
+        <div class="panel-card">
+          <div class="subhead-row">
+            <div>
+              <h2 class="panel-title">
+                租户内用户个人模型配置（共 {{ adminUsersList?.total ?? 0 }} 人）
+              </h2>
+              <p class="panel-desc">
+                仅展示脱敏密钥掩码与生效来源；单价字段仅 ADMIN 可维护，普通用户个人保存接口不可写入。
+              </p>
+            </div>
+            <div class="header-badges">
+              <span
+                class="badge"
+                :class="adminUsersList?.allow_user_byok !== false ? 'badge-ok' : 'badge-danger'"
+                data-testid="admin-allow-user-byok-badge"
+              >
+                allow_user_byok={{ adminUsersList?.allow_user_byok !== false ? 'true' : 'false' }}
+              </span>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="adminUsersLoading"
+                data-testid="admin-refresh-user-configs-btn"
+                @click="loadAdminUsersPage(adminUsersOffset)"
+              >
+                刷新列表
+              </button>
+            </div>
+          </div>
+
+          <div v-if="adminUsersLoading && !adminUsersList" class="state-box">
+            正在加载用户个人模型配置...
+          </div>
+
+          <table v-else class="data-table" data-testid="admin-user-configs-table">
+            <thead>
+              <tr>
+                <th>用户</th>
+                <th>角色</th>
+                <th>配置状态</th>
+                <th>生效模型 / 来源</th>
+                <th>已存密钥掩码</th>
+                <th>自报单价（入/出）</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="item in adminUsersList?.items ?? []"
+                :key="item.user_id"
+                :data-testid="`admin-user-row-${item.user_id}`"
+              >
+                <td>
+                  <div class="mono">{{ item.username }}</div>
+                  <div class="muted-text">{{ item.display_name }} ({{ item.user_id }})</div>
+                </td>
+                <td class="mono">{{ item.role }}</td>
+                <td>
+                  <span v-if="item.user_byok_blocked" class="badge badge-danger">策略已禁用·继承默认</span>
+                  <span v-else-if="!item.inheriting_tenant_default" class="badge badge-ok">个人配置生效</span>
+                  <span v-else class="badge badge-sky">继承全局默认</span>
+                </td>
+                <td class="mono">
+                  <div>{{ item.effective.model_source }} / {{ item.effective.text_model }}</div>
+                  <div class="muted-text">
+                    vision={{ item.effective.vision_model }} ({{ item.effective.vision_route_source }})
+                  </div>
+                </td>
+                <td class="mono">{{ item.stored.api_key_masked || '未配置' }}</td>
+                <td class="mono">
+                  {{ item.stored.tenant_price_in_per_1k || '-' }} / {{ item.stored.tenant_price_out_per_1k || '-' }}
+                </td>
+                <td class="row-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :data-testid="`admin-edit-user-cfg-${item.user_id}`"
+                    @click="openAdminUserEditor(item)"
+                  >
+                    管理配置
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-danger"
+                    :disabled="adminUsersSaving || !item.stored.configured"
+                    :data-testid="`admin-delete-user-cfg-${item.user_id}`"
+                    @click="handleDeleteAdminUser(item)"
+                  >
+                    清除
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div
+            v-if="adminUsersList && adminUsersList.total > adminUsersLimit"
+            class="pagination-row"
+            data-testid="admin-user-configs-pagination"
+          >
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="adminUsersOffset <= 0 || adminUsersLoading"
+              @click="loadAdminUsersPage(Math.max(0, adminUsersOffset - adminUsersLimit))"
+            >
+              上一页
+            </button>
+            <span class="muted-text mono">
+              {{ adminUsersOffset + 1 }}-{{ Math.min(adminUsersOffset + adminUsersLimit, adminUsersList.total) }} / {{ adminUsersList.total }}
+            </span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="adminUsersOffset + adminUsersLimit >= adminUsersList.total || adminUsersLoading"
+              @click="loadAdminUsersPage(adminUsersOffset + adminUsersLimit)"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="selectedAdminUser && selectedAdminUserDetail"
+          class="panel-card"
+          data-testid="admin-user-editor"
+        >
+          <div class="subhead-row">
+            <h2 class="panel-title">
+              编辑用户配置：{{ selectedAdminUser.username }}（{{ selectedAdminUser.user_id }}）
+            </h2>
+            <span v-if="adminSelectedKeyMasked" class="badge badge-ok mono" data-testid="admin-user-key-masked">
+              已存密钥: {{ adminSelectedKeyMasked }}
+            </span>
+          </div>
+
+          <div class="form-grid">
+            <label class="checkbox-row">
+              <input
+                v-model="adminUserForm.enabled"
+                type="checkbox"
+                data-testid="admin-user-enabled-checkbox"
+              />
+              <span>启用该用户个人配置覆盖</span>
+            </label>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-source">模型来源（model_source）</label>
+              <select
+                id="admin-u-source"
+                v-model="adminUserForm.model_source"
+                class="select-control"
+                data-testid="admin-user-source-select"
+              >
+                <option value="CATALOG">CATALOG · 平台内置目录</option>
+                <option value="BYOK">BYOK · 自定义 OpenAI 兼容端点</option>
+              </select>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-env">平台内置通道环境</label>
+              <select
+                id="admin-u-env"
+                v-model="adminUserForm.preferred_channel_env"
+                class="select-control"
+                :disabled="Boolean(catalog?.strict_inner_model_only)"
+                data-testid="admin-user-env-select"
+              >
+                <option value="">跟随租户/系统默认</option>
+                <option value="prod">prod · 企业内网网关</option>
+                <option value="demo">demo · 硅基流动</option>
+              </select>
+            </div>
+
+            <div v-if="adminUserForm.model_source === 'BYOK'" class="field-row">
+              <label class="field-label" for="admin-u-url">Base URL（HTTPS / 白名单内网）</label>
+              <input
+                id="admin-u-url"
+                v-model="adminUserForm.custom_base_url"
+                type="text"
+                class="input-control mono"
+                placeholder="https://api.example.com/v1"
+                data-testid="admin-user-base-url-input"
+              />
+            </div>
+
+            <div v-if="adminUserForm.model_source === 'BYOK'" class="field-row">
+              <label class="field-label" for="admin-u-key">
+                个人 API Key（{{ adminSelectedKeyMasked ? `已保存 ${adminSelectedKeyMasked}，留空保持原密钥` : 'AES-256-GCM 独立 AAD 加密' }}）
+              </label>
+              <input
+                id="admin-u-key"
+                v-model="adminUserForm.api_key"
+                type="password"
+                autocomplete="new-password"
+                class="input-control mono"
+                data-testid="admin-user-api-key-input"
+              />
+              <label v-if="adminSelectedHasSavedKey" class="checkbox-row">
+                <input
+                  v-model="adminUserForm.clear_api_key"
+                  type="checkbox"
+                  data-testid="admin-user-clear-key-checkbox"
+                />
+                <span>清空该用户已保存的个人 BYOK Key</span>
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-text">文本/规划模型（text_model）</label>
+              <input
+                id="admin-u-text"
+                v-model="adminUserForm.text_model"
+                type="text"
+                class="input-control mono"
+                data-testid="admin-user-text-model-input"
+              />
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-vision">视觉/多模态模型（vision_model）</label>
+              <input
+                id="admin-u-vision"
+                v-model="adminUserForm.vision_model"
+                type="text"
+                class="input-control mono"
+                data-testid="admin-user-vision-model-input"
+              />
+            </div>
+
+            <label class="checkbox-row">
+              <input
+                v-model="adminUserForm.require_byok_vision"
+                type="checkbox"
+                data-testid="admin-user-require-byok-vision"
+              />
+              <span>强制视觉仅走 BYOK（require_byok_vision）</span>
+            </label>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-pin">输入单价（元 / 1K Tokens，仅 ADMIN 可维护）</label>
+              <input
+                id="admin-u-pin"
+                v-model="adminUserForm.tenant_price_in_per_1k"
+                type="text"
+                class="input-control mono"
+                placeholder="如 0.0020"
+                data-testid="admin-user-price-in-input"
+              />
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-pout">输出单价（元 / 1K Tokens，仅 ADMIN 可维护）</label>
+              <input
+                id="admin-u-pout"
+                v-model="adminUserForm.tenant_price_out_per_1k"
+                type="text"
+                class="input-control mono"
+                placeholder="如 0.0080"
+                data-testid="admin-user-price-out-input"
+              />
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-tier">默认降级档位</label>
+              <select
+                id="admin-u-tier"
+                v-model="adminUserForm.default_tier"
+                class="select-control"
+                data-testid="admin-user-tier-select"
+              >
+                <option value="">跟随租户/平台默认</option>
+                <option value="fast">fast</option>
+                <option value="balanced">balanced</option>
+                <option value="precision">precision</option>
+              </select>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-cost">单任务预算封顶（元）</label>
+              <input
+                id="admin-u-cost"
+                v-model="adminUserForm.default_max_cost_rmb"
+                type="text"
+                class="input-control mono"
+                placeholder="如 2.0000"
+                data-testid="admin-user-max-cost-input"
+              />
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="adminUsersSaving || adminSelectedRequireByokIncomplete"
+              data-testid="admin-user-save-btn"
+              @click="handleSaveAdminUser"
+            >
+              {{ adminUsersSaving ? '保存中...' : '保存该用户配置' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger"
+              :disabled="adminUsersSaving"
+              data-testid="admin-user-reset-btn"
+              @click="handleDeleteAdminUser(selectedAdminUser)"
+            >
+              清除并恢复继承全局默认
+            </button>
+            <button
+              type="button"
+              class="btn"
+              @click="selectedAdminUser = null; selectedAdminUserDetail = null"
+            >
+              收起
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 主表单区：ADMIN 处于「全局默认」页签，或 USER 处于「我的模型配置」 -->
       <div v-else class="config-grid">
         <section class="panel-card">
           <h2 class="panel-title">1. 平台实测目录快捷模板（非静态白名单）</h2>
@@ -308,7 +955,7 @@ onMounted(() => {
               :key="`${item.channel_env}:${item.channel_kind}:${item.model_key}`"
               type="button"
               class="btn btn-sm catalog-btn"
-              :disabled="!canManageModelConfig"
+              :disabled="!canEditMainForm"
               :data-testid="`catalog-tpl-${item.channel_env}-${item.channel_kind}-${item.model_key}`"
               @click="applyCatalogTemplate(item)"
             >
@@ -323,10 +970,10 @@ onMounted(() => {
               <input
                 v-model="form.enabled"
                 type="checkbox"
-                :disabled="!canManageModelConfig"
+                :disabled="!canEditMainForm"
                 data-testid="model-enabled-checkbox"
               />
-              <span>启用租户级模型覆盖配置</span>
+              <span>{{ isAdmin ? '启用租户级全局默认覆盖配置' : '启用个人模型覆盖配置（关闭则继承全局默认）' }}</span>
             </label>
 
             <div class="field-row">
@@ -335,7 +982,7 @@ onMounted(() => {
                 id="model-source-select"
                 v-model="form.model_source"
                 class="select-control"
-                :disabled="!canManageModelConfig"
+                :disabled="!canEditMainForm"
                 data-testid="model-source-select"
               >
                 <option value="CATALOG">CATALOG · 平台内置目录</option>
@@ -349,10 +996,10 @@ onMounted(() => {
                 id="channel-env-select"
                 v-model="form.preferred_channel_env"
                 class="select-control"
-                :disabled="Boolean(catalog?.strict_inner_model_only) || !canManageModelConfig"
+                :disabled="Boolean(catalog?.strict_inner_model_only) || !canEditMainForm"
                 data-testid="preferred-channel-env-select"
               >
-                <option value="">跟随系统默认</option>
+                <option value="">{{ isAdmin ? '跟随系统默认' : '跟随租户/系统默认' }}</option>
                 <option value="prod">prod · 企业内网网关</option>
                 <option value="demo">demo · 硅基流动</option>
               </select>
@@ -365,7 +1012,7 @@ onMounted(() => {
                 v-model="form.custom_base_url"
                 type="text"
                 class="input-control mono"
-                :disabled="!canManageModelConfig"
+                :disabled="!canEditMainForm"
                 placeholder="https://api.example.com/v1"
                 data-testid="custom-base-url-input"
               />
@@ -381,15 +1028,15 @@ onMounted(() => {
                 type="password"
                 autocomplete="new-password"
                 class="input-control mono"
-                :disabled="!canManageModelConfig"
-                :placeholder="apiKeyMasked ? `已保存 ${apiKeyMasked}，留空保持原密钥` : '请输入租户自备 API Key'"
+                :disabled="!canEditMainForm"
+                :placeholder="apiKeyMasked ? `已保存 ${apiKeyMasked}，留空保持原密钥` : (isAdmin ? '请输入租户自备 API Key' : '请输入个人自备 API Key')"
                 data-testid="byok-api-key-input"
               />
               <label v-if="hasSavedKey" class="checkbox-row">
                 <input
                   v-model="form.clear_api_key"
                   type="checkbox"
-                  :disabled="!canManageModelConfig"
+                  :disabled="!canEditMainForm"
                   data-testid="clear-api-key-checkbox"
                 />
                 <span>清空已保存的 BYOK API Key</span>
@@ -403,7 +1050,7 @@ onMounted(() => {
                 v-model="form.text_model"
                 type="text"
                 class="input-control mono"
-                :disabled="!canManageModelConfig"
+                :disabled="!canEditMainForm"
                 placeholder="如 deepseek-ai/DeepSeek-V4.1-Flash 或自定义模型名"
                 data-testid="text-model-input"
               />
@@ -416,7 +1063,7 @@ onMounted(() => {
                 v-model="form.vision_model"
                 type="text"
                 class="input-control mono"
-                :disabled="!canManageModelConfig"
+                :disabled="!canEditMainForm"
                 placeholder="留空则按 require_byok_vision 决定是否回落平台；可与 text_model 填同一多模态模型"
                 data-testid="vision-model-input"
               />
@@ -446,7 +1093,7 @@ onMounted(() => {
               <input
                 v-model="form.require_byok_vision"
                 type="checkbox"
-                :disabled="!canManageModelConfig"
+                :disabled="!canEditMainForm"
                 data-testid="require-byok-vision-toggle"
               />
               <strong>强制视觉仅走 BYOK（require_byok_vision）</strong>
@@ -472,31 +1119,34 @@ onMounted(() => {
             测速只验证连通性与模型存在，不证明支持视觉；请用真实截图验证。
           </div>
 
-          <h2 class="panel-title" style="margin-top: 16px;">3. 租户自填单价与降级预算封顶（可选）</h2>
-          <p class="panel-desc">
+          <h2 class="panel-title" style="margin-top: 16px;">
+            {{ isAdmin ? '3. 租户自填单价与降级预算封顶（可选）' : '3. 降级档位与单任务预算封顶（可选）' }}
+          </h2>
+          <p v-if="isAdmin" class="panel-desc">
             以下单价用于估算租户侧内部参考成本（tenant_cost_source=SELF_REPORTED），不作为对账或结算依据；留空时 BYOK 任务计为“未计量”。
           </p>
+          <p v-else class="panel-desc">
+            个人配置可自定义默认档位与不超过平台上限的单任务预算封顶；BYOK 估算单价统一由管理员维护。
+          </p>
           <div class="two-col-grid">
-            <div class="field-row">
+            <div v-if="isAdmin" class="field-row">
               <label class="field-label" for="price-in">输入单价（元 / 1K Tokens，Decimal 4 位）</label>
               <input
                 id="price-in"
                 v-model="form.tenant_price_in_per_1k"
                 type="text"
                 class="input-control mono"
-                :disabled="!canManageModelConfig"
                 placeholder="如 0.0020"
                 data-testid="tenant-price-in-input"
               />
             </div>
-            <div class="field-row">
+            <div v-if="isAdmin" class="field-row">
               <label class="field-label" for="price-out">输出单价（元 / 1K Tokens，Decimal 4 位）</label>
               <input
                 id="price-out"
                 v-model="form.tenant_price_out_per_1k"
                 type="text"
                 class="input-control mono"
-                :disabled="!canManageModelConfig"
                 placeholder="如 0.0080"
                 data-testid="tenant-price-out-input"
               />
@@ -507,10 +1157,10 @@ onMounted(() => {
                 id="default-tier-select"
                 v-model="form.default_tier"
                 class="select-control"
-                :disabled="!canManageModelConfig"
+                :disabled="!canEditMainForm"
                 data-testid="default-tier-select"
               >
-                <option value="">跟随平台默认</option>
+                <option value="">{{ isAdmin ? '跟随平台默认' : '跟随租户/平台默认' }}</option>
                 <option value="fast">fast</option>
                 <option value="balanced">balanced</option>
                 <option value="precision">precision</option>
@@ -523,7 +1173,7 @@ onMounted(() => {
                 v-model="form.default_max_cost_rmb"
                 type="text"
                 class="input-control mono"
-                :disabled="!canManageModelConfig"
+                :disabled="!canEditMainForm"
                 placeholder="如 2.0000"
                 data-testid="default-max-cost-input"
               />
@@ -534,7 +1184,7 @@ onMounted(() => {
             <button
               type="button"
               class="btn"
-              :disabled="probing || !canManageModelConfig"
+              :disabled="probing || !canEditMainForm"
               data-testid="probe-text-btn"
               @click="handleProbe('text')"
             >
@@ -543,7 +1193,7 @@ onMounted(() => {
             <button
               type="button"
               class="btn"
-              :disabled="probing || !canManageModelConfig"
+              :disabled="probing || !canEditMainForm"
               data-testid="probe-vision-btn"
               @click="handleProbe('vision')"
             >
@@ -556,16 +1206,16 @@ onMounted(() => {
               data-testid="save-model-config-btn"
               @click="handleSave"
             >
-              {{ saving ? '保存中...' : '保存配置' }}
+              {{ saving ? '保存中...' : (isAdmin ? '保存配置' : '保存我的配置') }}
             </button>
             <button
               type="button"
               class="btn btn-danger"
-              :disabled="saving || !canManageModelConfig"
+              :disabled="!canResetMainForm"
               data-testid="reset-model-config-btn"
               @click="handleReset"
             >
-              解绑并恢复默认
+              {{ isAdmin ? '解绑并恢复默认' : '清除个人配置并继承默认' }}
             </button>
           </div>
         </section>
@@ -606,35 +1256,74 @@ onMounted(() => {
             尚未执行连通性探测；点击左侧“测试连通性”可核验目标端点与 /models 列表（绝不回显密钥，且测速不代表支持视觉）。
           </div>
 
-          <h2 class="panel-title" style="margin-top: 16px;">当前租户生效快照</h2>
-          <table v-if="configData" class="data-table" data-testid="effective-config-table">
+          <h2 class="panel-title" style="margin-top: 16px;">
+            {{ isAdmin ? '当前租户生效快照' : '当前账号生效快照' }}
+          </h2>
+          <table v-if="activeEffective" class="data-table" data-testid="effective-config-table">
             <tbody>
               <tr>
                 <th>生效来源 / 通道</th>
-                <td class="mono">{{ configData.effective.model_source }} / {{ configData.effective.channel_env }}</td>
+                <td class="mono">
+                  {{ activeEffective.model_source }} / {{ activeEffective.channel_env }}
+                  <span v-if="activeEffective.field_sources.channel_env" class="chip">
+                    {{ activeEffective.field_sources.channel_env }}
+                  </span>
+                </td>
               </tr>
               <tr>
                 <th>text_model</th>
-                <td class="mono">{{ configData.effective.text_model }}</td>
+                <td class="mono">
+                  {{ activeEffective.text_model }}
+                  <span v-if="activeEffective.field_sources.text_model" class="chip">
+                    {{ activeEffective.field_sources.text_model }}
+                  </span>
+                </td>
               </tr>
               <tr>
                 <th>vision_model / 路由</th>
-                <td class="mono">{{ configData.effective.vision_model }} ({{ configData.effective.vision_route_source }})</td>
+                <td class="mono">
+                  {{ activeEffective.vision_model }} ({{ activeEffective.vision_route_source }})
+                  <span v-if="activeEffective.field_sources.vision_model" class="chip">
+                    {{ activeEffective.field_sources.vision_model }}
+                  </span>
+                </td>
               </tr>
               <tr>
                 <th>require_byok_vision</th>
-                <td class="mono">{{ configData.effective.require_byok_vision }}</td>
+                <td class="mono">{{ activeEffective.require_byok_vision }}</td>
               </tr>
               <tr>
                 <th>回落视觉通道 Host</th>
-                <td class="mono">{{ configData.effective.vision_fallback_channel }} → {{ configData.effective.vision_fallback_endpoint_host }}</td>
+                <td class="mono">{{ activeEffective.vision_fallback_channel }} → {{ activeEffective.vision_fallback_endpoint_host }}</td>
               </tr>
               <tr>
                 <th>默认档位 / 预算封顶</th>
-                <td class="mono">{{ configData.effective.default_tier }} / ¥{{ configData.effective.default_max_cost_rmb }}</td>
+                <td class="mono">
+                  {{ activeEffective.default_tier }} / ¥{{ activeEffective.default_max_cost_rmb }}
+                  <span v-if="activeEffective.field_sources.default_tier" class="chip">
+                    {{ activeEffective.field_sources.default_tier }}
+                  </span>
+                </td>
               </tr>
             </tbody>
           </table>
+
+          <div
+            v-if="!isAdmin && userConfigData"
+            class="tenant-default-box"
+            data-testid="tenant-default-summary"
+          >
+            <h3 class="panel-subtitle">管理员全局默认（未配置个人覆盖时自动继承）</h3>
+            <div class="mono muted-text">
+              来源={{ userConfigData.tenant_default.model_source }} / {{ userConfigData.tenant_default.channel_env }}
+            </div>
+            <div class="mono muted-text">
+              text={{ userConfigData.tenant_default.text_model }} | vision={{ userConfigData.tenant_default.vision_model }} ({{ userConfigData.tenant_default.vision_route_source }})
+            </div>
+            <div class="mono muted-text">
+              tier={{ userConfigData.tenant_default.default_tier }} | cap=¥{{ userConfigData.tenant_default.default_max_cost_rmb }}
+            </div>
+          </div>
         </aside>
       </div>
     </main>
@@ -660,10 +1349,49 @@ onMounted(() => {
   flex-wrap: wrap;
 }
 
+.subtab-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.subhead-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.admin-users-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pagination-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.row-actions {
+  display: flex;
+  gap: 6px;
+}
+
 .panel-title {
   margin: 0 0 6px;
   font-size: 15px;
   font-weight: 700;
+  color: var(--text-primary);
+}
+
+.panel-subtitle {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
@@ -711,6 +1439,7 @@ onMounted(() => {
 
 .notice-box {
   margin-top: 12px;
+  margin-bottom: 12px;
   padding: 10px 12px;
   border-radius: 8px;
   font-size: 12px;
@@ -735,6 +1464,17 @@ onMounted(() => {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel);
+}
+
+.tenant-default-box {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .action-bar {
@@ -779,6 +1519,7 @@ onMounted(() => {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   font-size: 11px;
+  margin-left: 4px;
 }
 
 .state-ok {

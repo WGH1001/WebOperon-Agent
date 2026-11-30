@@ -1,6 +1,7 @@
 import { useAuthStore } from '../stores/auth';
 import { ApiError } from './client';
 import type {
+  AdminUserModelConfigListResponse,
   AllowlistProfile,
   ApprovalDecisionResponse,
   ApprovalDetail,
@@ -20,6 +21,8 @@ import type {
   TenantModelConfigUpdateRequest,
   TenantModelProbeRequest,
   TenantModelProbeResponse,
+  UserModelConfigResponse,
+  UserModelConfigUpdateRequest,
 } from '../types/api';
 
 async function requestAuthedJson<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -150,6 +153,74 @@ export function probeTenantModelConfig(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+// ---------- W13.5 个人模型配置与管理员按用户管理 API ----------
+
+export function fetchUserModelConfig(): Promise<UserModelConfigResponse> {
+  return requestAuthedJson<UserModelConfigResponse>('/api/v1/user/model-config');
+}
+
+export function updateUserModelConfig(
+  payload: UserModelConfigUpdateRequest,
+): Promise<UserModelConfigResponse> {
+  return requestAuthedJson<UserModelConfigResponse>('/api/v1/user/model-config', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteUserModelConfig(): Promise<UserModelConfigResponse> {
+  return requestAuthedJson<UserModelConfigResponse>('/api/v1/user/model-config', {
+    method: 'DELETE',
+  });
+}
+
+export function probeUserModelConfig(
+  payload: TenantModelProbeRequest,
+): Promise<TenantModelProbeResponse> {
+  return requestAuthedJson<TenantModelProbeResponse>('/api/v1/user/model-config/probe', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchAdminUserModelConfigs(
+  limit = 50,
+  offset = 0,
+): Promise<AdminUserModelConfigListResponse> {
+  const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  return requestAuthedJson<AdminUserModelConfigListResponse>(
+    `/api/v1/tenant/user-model-configs?${qs.toString()}`,
+  );
+}
+
+export function fetchAdminUserModelConfig(userId: string): Promise<UserModelConfigResponse> {
+  return requestAuthedJson<UserModelConfigResponse>(
+    `/api/v1/tenant/user-model-configs/${encodeURIComponent(userId)}`,
+  );
+}
+
+export function updateAdminUserModelConfig(
+  userId: string,
+  payload: TenantModelConfigUpdateRequest,
+): Promise<UserModelConfigResponse> {
+  return requestAuthedJson<UserModelConfigResponse>(
+    `/api/v1/tenant/user-model-configs/${encodeURIComponent(userId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function deleteAdminUserModelConfig(userId: string): Promise<UserModelConfigResponse> {
+  return requestAuthedJson<UserModelConfigResponse>(
+    `/api/v1/tenant/user-model-configs/${encodeURIComponent(userId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
 }
 
 // ---------- W13 批量队列、停靠快照重放与导出 API ----------

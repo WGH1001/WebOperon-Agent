@@ -238,8 +238,18 @@ class BatchManager:
             return plat_cap
         return min(plat_cap, _quant_cost(job.max_cost_rmb))
 
-    def _collect_forbidden_secrets(self, credential_id: str | None, *, tenant_id: str) -> tuple[str, ...]:
-        return self.task_manager._forbidden_secrets_for(credential_id, tenant_id=tenant_id)
+    def _collect_forbidden_secrets(
+        self,
+        credential_id: str | None,
+        *,
+        tenant_id: str,
+        user_id: str | None = None,
+    ) -> tuple[str, ...]:
+        return self.task_manager._forbidden_secrets_for(
+            credential_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
 
     def _append_batch_audit(
         self,
@@ -707,6 +717,7 @@ class BatchManager:
 
         eff_tier, llm_ctx, _ = self.task_manager._build_tenant_llm_snapshot(
             user.tenant_id,
+            user_id=user.user_id,
             explicit_tier=explicit_tier,
         )
         if llm_ctx.require_byok_vision:
@@ -766,7 +777,11 @@ class BatchManager:
         )
         assert table is not None
 
-        forbidden = self._collect_forbidden_secrets(clean_cred, tenant_id=user.tenant_id)
+        forbidden = self._collect_forbidden_secrets(
+            clean_cred,
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+        )
         try:
             items_specs = self._build_sanitized_row_payloads(
                 table=table,
@@ -927,7 +942,11 @@ class BatchManager:
                 detail=f"第 {row_index} 行尚无停靠 L3 审批快照",
             )
         apr = self.state_store.get_approval_for_tenant(item.parked_approval_id, tenant_id=user.tenant_id)
-        forbidden = self._collect_forbidden_secrets(job.credential_id, tenant_id=user.tenant_id)
+        forbidden = self._collect_forbidden_secrets(
+            job.credential_id,
+            tenant_id=user.tenant_id,
+            user_id=job.created_by,
+        )
 
         def _clean_snap(raw: Any) -> str:
             s = str(raw or "")

@@ -16,6 +16,7 @@ import type {
   TenantModelCatalogResponse,
   TenantModelConfigResponse,
   TenantPolicy,
+  UserModelConfigResponse,
   UserProfile,
 } from '../src/types/api';
 import AdminUsersView from '../src/views/AdminUsersView.vue';
@@ -37,13 +38,14 @@ function seedAuth(role: RoleKind, userId = `u_${role.toLowerCase()}`) {
   return auth;
 }
 
-function makePolicy(strict: boolean): TenantPolicy {
+function makePolicy(strict: boolean, allowUserByok = true): TenantPolicy {
   return {
     tenant_id: 'tenant_a',
     name: 'tenant_a',
     dual_review_enabled: false,
     dual_review_amount_threshold_yuan: null,
     strict_admin_approval: strict,
+    allow_user_byok: allowUserByok,
     updated_at_iso: '2026-11-30T00:00:00Z',
   };
 }
@@ -480,13 +482,31 @@ describe('W13.4.1 workspace regression fixes and hardening', () => {
     secondWrap.unmount();
   });
 
-  it('(g) ModelConfigView disables catalog templates and every form control for USER read-only mode', async () => {
+  it('(g) ModelConfigView disables catalog templates and form edits for USER when allow_user_byok=false while keeping ADMIN editable', async () => {
     seedAuth('USER');
     await router.push('/model-config');
     vi.spyOn(batchModelsApi, 'fetchModelCatalog').mockResolvedValue(catalogResponse);
-    vi.spyOn(batchModelsApi, 'fetchTenantModelConfig').mockResolvedValue(configResponse);
+    const blockedUserConfig: UserModelConfigResponse = {
+      tenant_id: 'tenant_a',
+      user_id: 'u_user',
+      allow_user_byok: false,
+      user_byok_blocked: true,
+      inheriting_tenant_default: true,
+      stored: {
+        ...configResponse.stored,
+        user_id: 'u_user',
+      },
+      tenant_default: configResponse.effective,
+      effective: configResponse.effective,
+    };
+    vi.spyOn(batchModelsApi, 'fetchUserModelConfig').mockResolvedValue(blockedUserConfig);
     const userWrap = mount(ModelConfigView, { global: { plugins: [router] } });
     await flushPromises();
+
+    expect(userWrap.find('[data-testid="user-byok-disabled-notice"]').exists()).toBe(true);
+    // 个人视图不渲染管理员维护的单价输入框
+    expect(userWrap.find('[data-testid="tenant-price-in-input"]').exists()).toBe(false);
+    expect(userWrap.find('[data-testid="tenant-price-out-input"]').exists()).toBe(false);
 
     const mustBeDisabled = [
       'catalog-tpl-demo-text-deepseek-v4-flash',
@@ -499,16 +519,21 @@ describe('W13.4.1 workspace regression fixes and hardening', () => {
       'text-model-input',
       'vision-model-input',
       'require-byok-vision-toggle',
-      'tenant-price-in-input',
-      'tenant-price-out-input',
       'default-tier-select',
       'default-max-cost-input',
+      'probe-text-btn',
+      'probe-vision-btn',
+      'save-model-config-btn',
     ];
     for (const id of mustBeDisabled) {
       const el = userWrap.find(`[data-testid="${id}"]`);
       expect(el.exists(), `${id} exists`).toBe(true);
       expect((el.element as HTMLInputElement).disabled, `${id} disabled`).toBe(true);
     }
+    // allow_user_byok=false 时仍允许清除既有个人 Key
+    expect(
+      (userWrap.find('[data-testid="reset-model-config-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(false);
 
     setActivePinia(createPinia());
     seedAuth('ADMIN');

@@ -180,6 +180,7 @@ class TenantPolicyResponse(BaseModel):
     dual_review_enabled: bool
     dual_review_amount_threshold_yuan: str | None = None
     strict_admin_approval: bool = False
+    allow_user_byok: bool = True
     updated_at_iso: str
 
 
@@ -189,6 +190,7 @@ class TenantPolicyUpdateRequest(BaseModel):
     dual_review_enabled: bool | None = None
     dual_review_amount_threshold_yuan: str | int | Decimal | None = None
     strict_admin_approval: bool | None = None
+    allow_user_byok: bool | None = None
 
     @field_validator("dual_review_amount_threshold_yuan", mode="before")
     @classmethod
@@ -804,6 +806,79 @@ class TenantModelProbeResponse(BaseModel):
     effective_model: str
     target_endpoint: str
     message: str
+
+
+class UserModelConfigStoredResponse(TenantModelConfigStoredResponse):
+    user_id: str
+
+
+class UserModelConfigResponse(BaseModel):
+    tenant_id: str
+    user_id: str
+    allow_user_byok: bool = True
+    user_byok_blocked: bool = False
+    inheriting_tenant_default: bool = True
+    stored: UserModelConfigStoredResponse
+    tenant_default: TenantModelConfigEffectiveResponse
+    effective: TenantModelConfigEffectiveResponse
+
+
+class UserModelConfigUpdateRequest(BaseModel):
+    """W13.5 · 个人模型配置更新请求（extra='forbid'，严禁接收单价字段，仅 ADMIN 端点维护单价）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    preferred_channel_env: Literal["prod", "demo"] | None = None
+    text_model: str | None = Field(default=None, max_length=128)
+    vision_model: str | None = Field(default=None, max_length=128)
+    model_source: Literal["CATALOG", "BYOK"] | None = None
+    require_byok_vision: bool = False
+    custom_base_url: str | None = Field(default=None, max_length=512)
+    api_key: str | None = Field(default=None, max_length=512)
+    default_tier: TierMode | None = None
+    default_max_steps: int | None = Field(default=None, ge=1, le=200)
+    default_max_vision_calls: int | None = Field(default=None, ge=0, le=100)
+    default_max_cost_rmb: str | int | Decimal | None = None
+
+    @field_validator("text_model", "vision_model", "custom_base_url", mode="before")
+    @classmethod
+    def _norm_opt_str(cls, val: Any) -> str | None:
+        return _clean_optional_str(val)
+
+    @field_validator("default_max_steps", "default_max_vision_calls", mode="before")
+    @classmethod
+    def _reject_bool_int(cls, val: Any) -> Any:
+        if isinstance(val, (bool, float)):
+            raise ValueError("步数或次数上限必须为整数")
+        return val
+
+    @field_validator("default_max_cost_rmb", mode="before")
+    @classmethod
+    def _validate_decimal_cost_field(cls, val: Any) -> Decimal | None:
+        return parse_optional_decimal_cost(val)
+
+
+class AdminUserModelConfigItemResponse(BaseModel):
+    user_id: str
+    username: str
+    display_name: str
+    role: RoleKind
+    active: bool
+    allow_user_byok: bool = True
+    user_byok_blocked: bool = False
+    inheriting_tenant_default: bool = True
+    stored: UserModelConfigStoredResponse
+    effective: TenantModelConfigEffectiveResponse
+
+
+class AdminUserModelConfigListResponse(BaseModel):
+    tenant_id: str
+    allow_user_byok: bool = True
+    total: int
+    limit: int
+    offset: int
+    items: list[AdminUserModelConfigItemResponse] = Field(default_factory=list)
 
 
 BatchExecutionMode = Literal["script", "instruction"]

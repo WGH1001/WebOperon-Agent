@@ -231,6 +231,7 @@ class AuditReportExporter:
         *,
         tenant_id: str,
         credential_ids: Sequence[str | None],
+        user_ids: Sequence[str | None] = (),
     ) -> tuple[str, ...]:
         secrets_out: list[str] = []
         for cid in credential_ids:
@@ -241,6 +242,16 @@ class AuditReportExporter:
             byok_key = self.auth_store.decrypt_tenant_model_api_key(tenant_id)
             if byok_key:
                 secrets_out.append(byok_key)
+        seen_uids: set[str] = set()
+        for uid in user_ids:
+            clean_uid = str(uid or "").strip()
+            if not clean_uid or clean_uid in seen_uids:
+                continue
+            seen_uids.add(clean_uid)
+            with suppress(Exception):
+                user_byok_key = self.auth_store.decrypt_user_model_api_key(tenant_id, clean_uid)
+                if user_byok_key:
+                    secrets_out.append(user_byok_key)
         return tuple(dict.fromkeys(str(s) for s in secrets_out if s))
 
     def _assert_task_export_authorized(
@@ -427,6 +438,7 @@ class AuditReportExporter:
         forbidden = self._collect_forbidden_secrets(
             tenant_id=user.tenant_id,
             credential_ids=(task_row.credential_id, batch_job.credential_id if batch_job else None),
+            user_ids=(task_row.initiator_id, batch_job.created_by if batch_job else None),
         )
 
         receipt = _load_json_obj(task_row.receipt_summary_json)
@@ -697,7 +709,17 @@ class AuditReportExporter:
         job = self.state_store.get_batch_job_for_tenant(batch_id, tenant_id=user.tenant_id)
         self._assert_batch_export_authorized(user=user, job=job)
         items = self.state_store.list_all_batch_items(batch_id, tenant_id=user.tenant_id)
-        forbidden = self._collect_forbidden_secrets(tenant_id=user.tenant_id, credential_ids=(job.credential_id,))
+        item_user_ids: list[str | None] = [job.created_by]
+        for it in items:
+            if it.task_id:
+                with suppress(Exception):
+                    t_item = self.state_store.get_task_for_tenant(it.task_id, tenant_id=user.tenant_id)
+                    item_user_ids.append(t_item.initiator_id)
+        forbidden = self._collect_forbidden_secrets(
+            tenant_id=user.tenant_id,
+            credential_ids=(job.credential_id,),
+            user_ids=item_user_ids,
+        )
 
         plat_cost = str(job.platform_cost_rmb or "0.0000")
         t_status = job.tenant_cost_status or "UNKNOWN"

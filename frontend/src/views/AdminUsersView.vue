@@ -170,6 +170,25 @@ async function saveStrictPolicy(next: boolean): Promise<void> {
   }
 }
 
+async function saveAllowUserByokPolicy(next: boolean): Promise<void> {
+  if (!auth.canManageTenant || policySaving.value) {
+    return;
+  }
+  policySaving.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    policy.value = await auth.client.updateTenantPolicy({ allow_user_byok: next });
+    successMsg.value = next
+      ? '已允许普通用户配置个人模型与 BYOK 密钥'
+      : '已关闭普通用户自定义模型配置：普通用户将统一继承管理员全局默认（ADMIN 不受影响）';
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '更新策略失败';
+  } finally {
+    policySaving.value = false;
+  }
+}
+
 async function handleLogout(): Promise<void> {
   cockpit.resetWorkspace();
   auth.logout();
@@ -283,6 +302,36 @@ onMounted(() => {
               @click="saveStrictPolicy(true)"
             >
               要求他人审批
+            </button>
+          </div>
+        </div>
+        <div class="policy-row policy-row-divider" data-testid="allow-user-byok-policy-row">
+          <div>
+            <strong>允许普通用户自带模型/Key（allow_user_byok）</strong>
+            <p class="field-hint">
+              开启后普通 USER 可配置个人模型与 BYOK 密钥并覆盖全局默认；关闭后普通 USER 的个人配置将全部回落至管理员全局默认（仍允许查看状态与清除既有密钥，ADMIN 不受影响）。
+            </p>
+          </div>
+          <div class="policy-actions">
+            <button
+              type="button"
+              class="btn"
+              :class="{ 'btn-primary': policy?.allow_user_byok !== false }"
+              :disabled="policySaving"
+              data-testid="toggle-user-byok-on"
+              @click="saveAllowUserByokPolicy(true)"
+            >
+              允许个人配置
+            </button>
+            <button
+              type="button"
+              class="btn"
+              :class="{ 'btn-primary': policy?.allow_user_byok === false }"
+              :disabled="policySaving"
+              data-testid="toggle-user-byok-off"
+              @click="saveAllowUserByokPolicy(false)"
+            >
+              关闭个人配置
             </button>
           </div>
         </div>
@@ -420,6 +469,12 @@ onMounted(() => {
   justify-content: space-between;
   align-items: center;
   gap: 16px;
+}
+
+.policy-row-divider {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .policy-actions {

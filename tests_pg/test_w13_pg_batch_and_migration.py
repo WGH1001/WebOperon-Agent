@@ -44,6 +44,7 @@ def test_w13_pg_standalone_19_tables_and_batch_constraints(pg_test_url: str) -> 
             assert ("backend", "batch_items") in tables
             assert ("backend", "task_cost_ledgers") in tables
             assert ("backend", "tenant_model_configs") in tables
+            assert ("backend", "user_model_configs") in tables
 
             insp = inspect(eng)
             cols_jobs = {c["name"] for c in insp.get_columns("batch_jobs", schema="backend")}

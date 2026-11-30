@@ -8,6 +8,7 @@ export interface TenantPolicy {
   dual_review_enabled: boolean;
   dual_review_amount_threshold_yuan: string | null;
   strict_admin_approval: boolean;
+  allow_user_byok: boolean;
   updated_at_iso: string;
 }
 
@@ -15,6 +16,7 @@ export interface TenantPolicyUpdateRequest {
   dual_review_enabled?: boolean;
   dual_review_amount_threshold_yuan?: string | null;
   strict_admin_approval?: boolean;
+  allow_user_byok?: boolean;
 }
 
 export interface CreateUserRequest {
@@ -516,6 +518,58 @@ export interface TenantModelProbeResponse {
   effective_model: string;
   target_endpoint: string;
   message: string;
+}
+
+export interface UserModelConfigStored extends TenantModelConfigStored {
+  user_id: string;
+}
+
+export interface UserModelConfigResponse {
+  tenant_id: string;
+  user_id: string;
+  allow_user_byok: boolean;
+  user_byok_blocked: boolean;
+  inheriting_tenant_default: boolean;
+  stored: UserModelConfigStored;
+  tenant_default: TenantModelConfigEffective;
+  effective: TenantModelConfigEffective;
+}
+
+export interface UserModelConfigUpdateRequest {
+  enabled: boolean;
+  preferred_channel_env: 'prod' | 'demo' | null;
+  text_model: string | null;
+  vision_model: string | null;
+  model_source: 'CATALOG' | 'BYOK' | null;
+  require_byok_vision: boolean;
+  custom_base_url: string | null;
+  api_key?: string | null;
+  default_tier: TierMode | null;
+  default_max_steps: number | null;
+  default_max_vision_calls: number | null;
+  default_max_cost_rmb: string | null;
+}
+
+export interface AdminUserModelConfigItem {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: RoleKind;
+  active: boolean;
+  allow_user_byok: boolean;
+  user_byok_blocked: boolean;
+  inheriting_tenant_default: boolean;
+  stored: UserModelConfigStored;
+  effective: TenantModelConfigEffective;
+}
+
+export interface AdminUserModelConfigListResponse {
+  tenant_id: string;
+  allow_user_byok: boolean;
+  total: number;
+  limit: number;
+  offset: number;
+  items: AdminUserModelConfigItem[];
 }
 
 export type BatchExecutionMode = 'script' | 'instruction';

@@ -25,6 +25,8 @@ from backend.auth_store import AuthenticationError, AuthStore
 from backend.batch_manager import BatchManager, BatchValidationError
 from backend.live_stream import LiveStreamHub
 from backend.models import (
+    AdminUserModelConfigItemResponse,
+    AdminUserModelConfigListResponse,
     AllowlistCheckRequest,
     ApprovalDecisionRequest,
     AuthenticatedUser,
@@ -68,6 +70,9 @@ from backend.models import (
     TierPolicyItemResponse,
     TokenResponse,
     UpdateUserRequest,
+    UserModelConfigResponse,
+    UserModelConfigStoredResponse,
+    UserModelConfigUpdateRequest,
     UserProfileResponse,
 )
 from backend.rbac import (
@@ -113,6 +118,7 @@ from backend.state_store import (
 from backend.task_manager import (
     BackendTaskManager,
     TaskConflictError,
+    resolve_effective_model_snapshot,
     to_approval_detail,
     to_approval_summary,
     to_task_summary,
@@ -810,6 +816,7 @@ def create_backend_app(
             dual_review_enabled=pol.dual_review_enabled,
             dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
             strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
+            allow_user_byok=bool(getattr(pol, "allow_user_byok", True)),
             updated_at_iso=pol.updated_at_iso,
         )
 
@@ -827,6 +834,7 @@ def create_backend_app(
             dual_review_amount_threshold_yuan=req.dual_review_amount_threshold_yuan,  # type: ignore[arg-type]
             clear_threshold=clear_thresh,
             strict_admin_approval=req.strict_admin_approval,
+            allow_user_byok=req.allow_user_byok,
         )
         return TenantPolicyResponse(
             tenant_id=pol.tenant_id,
@@ -834,6 +842,7 @@ def create_backend_app(
             dual_review_enabled=pol.dual_review_enabled,
             dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
             strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
+            allow_user_byok=bool(getattr(pol, "allow_user_byok", True)),
             updated_at_iso=pol.updated_at_iso,
         )
 
@@ -2199,17 +2208,19 @@ def create_backend_app(
         cur_ctx = _get_ctx(request)
         return _build_tenant_model_config_response(cur_ctx, user.tenant_id)
 
-    @app.put("/api/v1/tenant/model-config", response_model=TenantModelConfigResponse)
-    def put_tenant_model_config(
-        req: TenantModelConfigUpdateRequest,
-        request: Request,
-        user=Depends(authenticate_bearer_request),
-    ) -> Any:
-        assert_permission(user, PERM_TENANT_MANAGE)
-        cur_ctx = _get_ctx(request)
-        existing = cur_ctx.auth_store.get_tenant_model_config(user.tenant_id)
-        old_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id) if existing else None
+    def _validate_model_config_update(
+        cur_ctx: BackendContext,
+        req: TenantModelConfigUpdateRequest | UserModelConfigUpdateRequest,
+        *,
+        old_key: str | None,
+        owner_label: str,
+    ) -> tuple[str, str | None, str | None, str | None] | JSONResponse:
+        """租户 PUT / 个人 PUT / 管理员管用户 PUT 共用的确定性校验。
 
+        返回 (api_key_action, eff_new_key, norm_custom_url, eff_model_source) 或 JSONResponse(422)。
+        凭据原子组校验：custom_base_url 必须与本层自备 api_key 成对，否则 400 Bad Request；
+        SSRF/非法 URL 与 VISION_BYOK_REQUIRED 返回 422。
+        """
         if req.api_key is None:
             api_key_action = "keep"
             eff_new_key = old_key
@@ -2244,14 +2255,14 @@ def create_backend_app(
             if not eff_new_key:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="配置自定义 custom_base_url 时必须同时提供租户自备 api_key，平台密钥禁止发往自定义端点",
+                    detail=f"配置自定义 custom_base_url 时必须同时提供{owner_label}自备 api_key，平台或他层密钥禁止发往自定义端点",
                 )
-            eff_model_source = "BYOK"
+            eff_model_source: str | None = "BYOK"
         else:
             if req.model_source == "BYOK":
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="model_source='BYOK' 必须提供 custom_base_url 与租户自备 api_key",
+                    detail=f"model_source='BYOK' 必须提供 custom_base_url 与{owner_label}自备 api_key",
                 )
             eff_model_source = "CATALOG" if (req.text_model or req.vision_model or req.model_source == "CATALOG") else None
             eff_env = (
@@ -2317,6 +2328,302 @@ def create_backend_app(
                     },
                 )
 
+        return api_key_action, eff_new_key, norm_custom_url, eff_model_source
+
+    def _classify_model_config_audit_event(
+        *,
+        existing: Any | None,
+        saved: Any,
+        api_key_action: str,
+        old_key: str | None,
+        norm_custom_url: str | None,
+        preferred_channel_env: str | None,
+        require_byok_vision: bool,
+    ) -> tuple[bool, str]:
+        old_url = existing.custom_base_url if existing else None
+        old_env = existing.preferred_channel_env if existing else None
+        old_req_byok = bool(existing.require_byok_vision) if existing else False
+
+        if api_key_action == "clear" and old_key:
+            return True, "KEY_CLEARED"
+        if api_key_action == "set":
+            return True, ("KEY_ROTATED" if old_key else "KEY_SET")
+        if (old_url or None) != norm_custom_url:
+            return True, "ENDPOINT_CHANGED"
+        if (old_env or None) != preferred_channel_env:
+            return True, "CHANNEL_CHANGED"
+        if old_req_byok != bool(require_byok_vision):
+            return True, "VISION_BYOK_REQUIRED_SET"
+        if (
+            (existing.tenant_price_in_per_1k if existing else None) != saved.tenant_price_in_per_1k
+            or (existing.tenant_price_out_per_1k if existing else None) != saved.tenant_price_out_per_1k
+        ):
+            return False, "TENANT_PRICE_UPDATED"
+        if (
+            (existing.default_tier if existing else None) != saved.default_tier
+            or (existing.default_max_steps if existing else None) != saved.default_max_steps
+            or (existing.default_max_vision_calls if existing else None) != saved.default_max_vision_calls
+            or (existing.default_max_cost_rmb if existing else None) != saved.default_max_cost_rmb
+        ):
+            return False, "TIER_QUOTA_UPDATED"
+        return False, "MODEL_SWITCHED"
+
+    def _to_user_model_config_stored(
+        *,
+        tenant_id: str,
+        user_id: str,
+        row: Any | None,
+    ) -> UserModelConfigStoredResponse:
+        if row is None:
+            return UserModelConfigStoredResponse(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                configured=False,
+                enabled=True,
+                preferred_channel_env=None,
+                text_model=None,
+                vision_model=None,
+                model_source=None,
+                require_byok_vision=False,
+                custom_base_url=None,
+                has_custom_api_key=False,
+                api_key_masked=None,
+                default_tier=None,
+                default_max_steps=None,
+                default_max_vision_calls=None,
+                default_max_cost_rmb=None,
+                tenant_price_in_per_1k=None,
+                tenant_price_out_per_1k=None,
+                updated_by="",
+                updated_at_iso=None,
+            )
+        return UserModelConfigStoredResponse(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            configured=True,
+            enabled=bool(row.enabled),
+            preferred_channel_env=row.preferred_channel_env,  # type: ignore[arg-type]
+            text_model=row.text_model,
+            vision_model=row.vision_model,
+            model_source=row.model_source,  # type: ignore[arg-type]
+            require_byok_vision=bool(row.require_byok_vision),
+            custom_base_url=row.custom_base_url,
+            has_custom_api_key=bool(row.api_key_ciphertext),
+            api_key_masked=row.api_key_masked,
+            default_tier=row.default_tier,  # type: ignore[arg-type]
+            default_max_steps=row.default_max_steps,
+            default_max_vision_calls=row.default_max_vision_calls,
+            default_max_cost_rmb=row.default_max_cost_rmb,
+            tenant_price_in_per_1k=row.tenant_price_in_per_1k,
+            tenant_price_out_per_1k=row.tenant_price_out_per_1k,
+            updated_by=row.updated_by,
+            updated_at_iso=row.updated_at_iso,
+        )
+
+    def _build_user_model_config_response(
+        cur_ctx: BackendContext,
+        *,
+        tenant_id: str,
+        user_id: str,
+    ) -> UserModelConfigResponse:
+        row = cur_ctx.auth_store.get_user_model_config(tenant_id, user_id)
+        stored = _to_user_model_config_stored(tenant_id=tenant_id, user_id=user_id, row=row)
+        tenant_resp = _build_tenant_model_config_response(cur_ctx, tenant_id)
+        policy_store = TierPolicyStore(cur_ctx.settings.tier_budgets_path)
+        _, llm_ctx, budget_ov, meta = resolve_effective_model_snapshot(
+            cur_ctx.auth_store,
+            tenant_id=tenant_id,
+            default_tier=cur_ctx.settings.default_tier,
+            user_id=user_id,
+        )
+        eff_dict = cur_ctx.llm_gateway.describe_effective_tenant_config(
+            llm_ctx,
+            tier_policy_store=policy_store,
+            default_tier_override=meta["default_tier_override"],
+            budget_overrides=budget_ov,
+        )
+        return UserModelConfigResponse(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            allow_user_byok=bool(meta["allow_user_byok"]),
+            user_byok_blocked=bool(meta["user_byok_blocked"]),
+            inheriting_tenant_default=not bool(meta["user_row_active"]),
+            stored=stored,
+            tenant_default=tenant_resp.effective,
+            effective=TenantModelConfigEffectiveResponse(**eff_dict),
+        )
+
+    def _execute_model_probe(
+        cur_ctx: BackendContext,
+        *,
+        req: TenantModelProbeRequest,
+        user: AuthenticatedUser,
+        rate_limit_key: str,
+        audit_task_id: str,
+        existing: Any | None,
+        saved_key: str | None,
+        owner_label: str,
+        extra_forbidden: Sequence[str] = (),
+    ) -> TenantModelProbeResponse:
+        if not cur_ctx.probe_rate_limiter.allow(
+            rate_limit_key, cur_ctx.settings.model_probe_rate_limit_per_min
+        ):
+            cur_ctx.audit_gateway.append_tenant_event(
+                tenant_id=user.tenant_id,
+                task_id=audit_task_id,
+                step_index=0,
+                actor_role=user.role,
+                actor_id=user.user_id,
+                event_kind=AuditEventKind.SECURITY_ALERT,
+                payload={"model_config_event": "PROBE_RATE_LIMITED"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="模型端点探活请求过于频繁，请稍后再试",
+            )
+
+        cand_base_url = (
+            req.custom_base_url
+            if req.custom_base_url is not None
+            else (existing.custom_base_url if (existing and req.model_source != "CATALOG") else None)
+        )
+        cand_key = (
+            req.api_key.strip()
+            if (req.api_key is not None and req.api_key.strip())
+            else saved_key
+        )
+        cand_env = (
+            req.preferred_channel_env
+            if req.preferred_channel_env is not None
+            else (existing.preferred_channel_env if existing else None)
+        )
+        if cur_ctx.settings.strict_inner_model_only and cand_env == "demo":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="STRICT_INNER_MODEL_ONLY 已开启，禁止探测外网 demo 通道",
+            )
+
+        if cand_base_url:
+            try:
+                norm_url = validate_custom_base_url(
+                    cand_base_url,
+                    settings=cur_ctx.settings,
+                    allowed_inner_hosts=cur_ctx.llm_gateway.get_allowed_inner_hosts(),
+                )
+            except CustomBaseUrlValidationError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+            if not cand_key:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"自定义 custom_base_url 探活必须配置{owner_label}自备 BYOK api_key，拒绝使用平台或他层密钥",
+                )
+            target_model = (
+                (req.vision_model or (existing.vision_model if existing else None) or "")
+                if req.channel_kind == "vision"
+                else (req.text_model or (existing.text_model if existing else None) or "")
+            ).strip()
+            if not target_model:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"探活目标 {req.channel_kind} 模型名不能为空",
+                )
+            probe_url = norm_url
+            eff_channel = f"BYOK/{req.channel_kind}"
+            active_key = cand_key
+        else:
+            eff_env = (
+                "prod"
+                if cur_ctx.settings.strict_inner_model_only
+                else (cand_env or cur_ctx.llm_gateway._resolve_env_name())
+            )
+            requested_model = (
+                (req.vision_model or (existing.vision_model if existing else None))
+                if req.channel_kind == "vision"
+                else (req.text_model or (existing.text_model if existing else None))
+            )
+            if requested_model and cur_ctx.llm_gateway.catalog_lookup_model(
+                requested_model, env=eff_env, channel=req.channel_kind
+            ) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"平台内置通道 ({eff_env}/{req.channel_kind}) 未登记模型 {requested_model!r}",
+                )
+            route = cur_ctx.llm_gateway.resolve_route(
+                req.channel_kind,
+                model_override=requested_model,
+                tenant_llm_context=TenantLLMContext(
+                    tenant_id=user.tenant_id,
+                    enabled=True,
+                    preferred_channel_env=eff_env,
+                ),
+            )
+            probe_url = route.base_url.rstrip("/")
+            target_model = route.model_name
+            eff_channel = f"{route.env_name}/{req.channel_kind}"
+            import os as _os
+
+            active_key = _os.environ.get(route.api_key_env, "").strip()
+
+        forbidden = list(dict.fromkeys(s for s in (active_key, cand_key, saved_key, *extra_forbidden) if s))
+        raw_res = cur_ctx.model_probe_fn(
+            base_url=probe_url,
+            model_name=target_model,
+            api_key=active_key,
+            timeout_sec=cur_ctx.settings.model_probe_timeout_sec,
+            max_models=cur_ctx.settings.model_probe_max_models,
+            forbidden_secrets=forbidden,
+        )
+        clean_models = [
+            _scrub_probe_text(str(m), forbidden)
+            for m in (raw_res.get("models") or ())[: cur_ctx.settings.model_probe_max_models]
+        ]
+        clean_msg = _scrub_probe_text(str(raw_res.get("message") or ""), forbidden)
+        return TenantModelProbeResponse(
+            ok=bool(raw_res.get("ok", False)),
+            model_present=raw_res.get("model_present"),
+            models=clean_models,
+            latency_ms=int(raw_res.get("latency_ms", 0)),
+            effective_channel=eff_channel,
+            effective_model=target_model,
+            target_endpoint=extract_endpoint_host(probe_url),
+            message=clean_msg,
+        )
+
+    def _require_same_tenant_user(
+        cur_ctx: BackendContext,
+        *,
+        tenant_id: str,
+        user_id: str,
+    ) -> Any:
+        target = cur_ctx.auth_store.get_user(user_id)
+        if target is None or target.tenant_id != tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"用户 {user_id!r} 不存在",
+            )
+        return target
+
+    @app.put("/api/v1/tenant/model-config", response_model=TenantModelConfigResponse)
+    def put_tenant_model_config(
+        req: TenantModelConfigUpdateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        existing = cur_ctx.auth_store.get_tenant_model_config(user.tenant_id)
+        old_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id) if existing else None
+
+        validated = _validate_model_config_update(
+            cur_ctx,
+            req,
+            old_key=old_key,
+            owner_label="租户",
+        )
+        if isinstance(validated, JSONResponse):
+            return validated
+        api_key_action, eff_new_key, norm_custom_url, eff_model_source = validated
+
         saved = cur_ctx.auth_store.upsert_tenant_model_config(
             tenant_id=user.tenant_id,
             enabled=req.enabled,
@@ -2337,40 +2644,16 @@ def create_backend_app(
             updated_by=user.user_id,
         )
 
-        old_url = existing.custom_base_url if existing else None
-        old_env = existing.preferred_channel_env if existing else None
-        old_req_byok = bool(existing.require_byok_vision) if existing else False
         old_masked = existing.api_key_masked if existing else None
-
-        is_security_change = False
-        sub_event = "MODEL_SWITCHED"
-        if api_key_action == "clear" and old_key:
-            is_security_change = True
-            sub_event = "KEY_CLEARED"
-        elif api_key_action == "set":
-            is_security_change = True
-            sub_event = "KEY_ROTATED" if old_key else "KEY_SET"
-        elif (old_url or None) != norm_custom_url:
-            is_security_change = True
-            sub_event = "ENDPOINT_CHANGED"
-        elif (old_env or None) != req.preferred_channel_env:
-            is_security_change = True
-            sub_event = "CHANNEL_CHANGED"
-        elif old_req_byok != bool(req.require_byok_vision):
-            is_security_change = True
-            sub_event = "VISION_BYOK_REQUIRED_SET"
-        elif (
-            (existing.tenant_price_in_per_1k if existing else None) != saved.tenant_price_in_per_1k
-            or (existing.tenant_price_out_per_1k if existing else None) != saved.tenant_price_out_per_1k
-        ):
-            sub_event = "TENANT_PRICE_UPDATED"
-        elif (
-            (existing.default_tier if existing else None) != saved.default_tier
-            or (existing.default_max_steps if existing else None) != saved.default_max_steps
-            or (existing.default_max_vision_calls if existing else None) != saved.default_max_vision_calls
-            or (existing.default_max_cost_rmb if existing else None) != saved.default_max_cost_rmb
-        ):
-            sub_event = "TIER_QUOTA_UPDATED"
+        is_security_change, sub_event = _classify_model_config_audit_event(
+            existing=existing,
+            saved=saved,
+            api_key_action=api_key_action,
+            old_key=old_key,
+            norm_custom_url=norm_custom_url,
+            preferred_channel_env=req.preferred_channel_env,
+            require_byok_vision=req.require_byok_vision,
+        )
 
         forbidden = [s for s in (old_key, eff_new_key) if s]
         audit_payload = {
@@ -2439,132 +2722,399 @@ def create_backend_app(
     ) -> TenantModelProbeResponse:
         assert_permission(user, PERM_TENANT_MANAGE)
         cur_ctx = _get_ctx(request)
-
-        if not cur_ctx.probe_rate_limiter.allow(
-            user.tenant_id, cur_ctx.settings.model_probe_rate_limit_per_min
-        ):
-            cur_ctx.audit_gateway.append_tenant_event(
-                tenant_id=user.tenant_id,
-                task_id=f"model_config:{user.tenant_id}",
-                step_index=0,
-                actor_role=user.role,
-                actor_id=user.user_id,
-                event_kind=AuditEventKind.SECURITY_ALERT,
-                payload={"model_config_event": "PROBE_RATE_LIMITED"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="模型端点探活请求过于频繁，请稍后再试",
-            )
-
         existing = cur_ctx.auth_store.get_tenant_model_config(user.tenant_id)
         saved_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id) if existing else None
-
-        cand_base_url = (
-            req.custom_base_url
-            if req.custom_base_url is not None
-            else (existing.custom_base_url if (existing and req.model_source != "CATALOG") else None)
+        return _execute_model_probe(
+            cur_ctx,
+            req=req,
+            user=user,
+            rate_limit_key=user.tenant_id,
+            audit_task_id=f"model_config:{user.tenant_id}",
+            existing=existing,
+            saved_key=saved_key,
+            owner_label="租户",
         )
-        cand_key = (
-            req.api_key.strip()
-            if (req.api_key is not None and req.api_key.strip())
-            else saved_key
+
+    # ---------- W13.5 个人模型配置与管理员按用户管理 ----------
+
+    @app.get("/api/v1/user/model-config", response_model=UserModelConfigResponse)
+    def get_user_model_config(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> UserModelConfigResponse:
+        assert_permission(user, PERM_MODEL_CONFIG_READ)
+        cur_ctx = _get_ctx(request)
+        return _build_user_model_config_response(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
         )
-        cand_env = (
-            req.preferred_channel_env
-            if req.preferred_channel_env is not None
-            else (existing.preferred_channel_env if existing else None)
+
+    @app.put("/api/v1/user/model-config", response_model=UserModelConfigResponse)
+    def put_user_model_config(
+        req: UserModelConfigUpdateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_MODEL_CONFIG_READ)
+        cur_ctx = _get_ctx(request)
+        pol = cur_ctx.auth_store.get_tenant_policy(user.tenant_id)
+        if user.role != "ADMIN" and not bool(getattr(pol, "allow_user_byok", True)):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "error_code": "USER_BYOK_DISABLED",
+                    "detail": "管理员已关闭普通用户自带模型配置权限，当前统一继承租户全局默认",
+                },
+            )
+
+        existing = cur_ctx.auth_store.get_user_model_config(user.tenant_id, user.user_id)
+        old_key = (
+            cur_ctx.auth_store.decrypt_user_model_api_key(user.tenant_id, user.user_id)
+            if existing
+            else None
         )
-        if cur_ctx.settings.strict_inner_model_only and cand_env == "demo":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="STRICT_INNER_MODEL_ONLY 已开启，禁止探测外网 demo 通道",
-            )
+        tenant_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id)
+        validated = _validate_model_config_update(
+            cur_ctx,
+            req,
+            old_key=old_key,
+            owner_label="个人",
+        )
+        if isinstance(validated, JSONResponse):
+            return validated
+        api_key_action, eff_new_key, norm_custom_url, eff_model_source = validated
 
-        if cand_base_url:
-            try:
-                norm_url = validate_custom_base_url(
-                    cand_base_url,
-                    settings=cur_ctx.settings,
-                    allowed_inner_hosts=cur_ctx.llm_gateway.get_allowed_inner_hosts(),
-                )
-            except CustomBaseUrlValidationError as exc:
-                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-            if not cand_key:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="自定义 custom_base_url 探活必须配置租户自备 BYOK api_key，拒绝使用平台密钥",
-                )
-            target_model = (
-                (req.vision_model or (existing.vision_model if existing else None) or "")
-                if req.channel_kind == "vision"
-                else (req.text_model or (existing.text_model if existing else None) or "")
-            ).strip()
-            if not target_model:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"探活目标 {req.channel_kind} 模型名不能为空",
-                )
-            probe_url = norm_url
-            eff_channel = f"BYOK/{req.channel_kind}"
-            active_key = cand_key
-        else:
-            eff_env = (
-                "prod"
-                if cur_ctx.settings.strict_inner_model_only
-                else (cand_env or cur_ctx.llm_gateway._resolve_env_name())
-            )
-            requested_model = (
-                (req.vision_model or (existing.vision_model if existing else None))
-                if req.channel_kind == "vision"
-                else (req.text_model or (existing.text_model if existing else None))
-            )
-            if requested_model and cur_ctx.llm_gateway.catalog_lookup_model(
-                requested_model, env=eff_env, channel=req.channel_kind
-            ) is None:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"平台内置通道 ({eff_env}/{req.channel_kind}) 未登记模型 {requested_model!r}",
-                )
-            route = cur_ctx.llm_gateway.resolve_route(
-                req.channel_kind,
-                model_override=requested_model,
-                tenant_llm_context=TenantLLMContext(
-                    tenant_id=user.tenant_id,
-                    enabled=True,
-                    preferred_channel_env=eff_env,
-                ),
-            )
-            probe_url = route.base_url.rstrip("/")
-            target_model = route.model_name
-            eff_channel = f"{route.env_name}/{req.channel_kind}"
-            import os as _os
+        saved = cur_ctx.auth_store.upsert_user_model_config(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            enabled=req.enabled,
+            preferred_channel_env=req.preferred_channel_env,
+            text_model=req.text_model,
+            vision_model=req.vision_model,
+            model_source=eff_model_source,
+            require_byok_vision=req.require_byok_vision,
+            custom_base_url=norm_custom_url,
+            api_key=req.api_key,
+            api_key_action=api_key_action,  # type: ignore[arg-type]
+            default_tier=req.default_tier,
+            default_max_steps=req.default_max_steps,
+            default_max_vision_calls=req.default_max_vision_calls,
+            default_max_cost_rmb=req.default_max_cost_rmb,  # type: ignore[arg-type]
+            preserve_prices=True,
+            updated_by=user.user_id,
+        )
 
-            active_key = _os.environ.get(route.api_key_env, "").strip()
-
-        forbidden = [s for s in (active_key, cand_key, saved_key) if s]
-        raw_res = cur_ctx.model_probe_fn(
-            base_url=probe_url,
-            model_name=target_model,
-            api_key=active_key,
-            timeout_sec=cur_ctx.settings.model_probe_timeout_sec,
-            max_models=cur_ctx.settings.model_probe_max_models,
+        old_masked = existing.api_key_masked if existing else None
+        is_security_change, sub_event = _classify_model_config_audit_event(
+            existing=existing,
+            saved=saved,
+            api_key_action=api_key_action,
+            old_key=old_key,
+            norm_custom_url=norm_custom_url,
+            preferred_channel_env=req.preferred_channel_env,
+            require_byok_vision=req.require_byok_vision,
+        )
+        forbidden = [s for s in (old_key, eff_new_key, tenant_key) if s]
+        cur_ctx.audit_gateway.append_tenant_event(
+            tenant_id=user.tenant_id,
+            task_id=f"model_config:{user.tenant_id}:{user.user_id}",
+            step_index=0,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=(
+                AuditEventKind.SECURITY_ALERT
+                if is_security_change
+                else AuditEventKind.ACTION_PLANNED
+            ),
+            target_url=extract_endpoint_host(norm_custom_url or ""),
+            payload={
+                "model_config_event": sub_event,
+                "config_scope": "USER",
+                "target_user_id": user.user_id,
+                "model_source": saved.model_source or "CATALOG",
+                "preferred_channel_env": saved.preferred_channel_env,
+                "text_model": saved.text_model,
+                "vision_model": saved.vision_model,
+                "require_byok_vision": bool(saved.require_byok_vision),
+                "key_tail_masked": saved.api_key_masked or old_masked or "",
+                "has_custom_api_key": bool(saved.api_key_ciphertext),
+                "default_tier": saved.default_tier,
+            },
             forbidden_secrets=forbidden,
         )
-        clean_models = [
-            _scrub_probe_text(str(m), forbidden)
-            for m in (raw_res.get("models") or ())[: cur_ctx.settings.model_probe_max_models]
-        ]
-        clean_msg = _scrub_probe_text(str(raw_res.get("message") or ""), forbidden)
-        return TenantModelProbeResponse(
-            ok=bool(raw_res.get("ok", False)),
-            model_present=raw_res.get("model_present"),
-            models=clean_models,
-            latency_ms=int(raw_res.get("latency_ms", 0)),
-            effective_channel=eff_channel,
-            effective_model=target_model,
-            target_endpoint=extract_endpoint_host(probe_url),
-            message=clean_msg,
+        return _build_user_model_config_response(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+        )
+
+    @app.delete("/api/v1/user/model-config", response_model=UserModelConfigResponse)
+    def delete_user_model_config(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> UserModelConfigResponse:
+        assert_permission(user, PERM_MODEL_CONFIG_READ)
+        cur_ctx = _get_ctx(request)
+        existing = cur_ctx.auth_store.get_user_model_config(user.tenant_id, user.user_id)
+        old_key = (
+            cur_ctx.auth_store.decrypt_user_model_api_key(user.tenant_id, user.user_id)
+            if existing
+            else None
+        )
+        old_masked = existing.api_key_masked if existing else ""
+        existed = cur_ctx.auth_store.delete_user_model_config(user.tenant_id, user.user_id)
+        cur_ctx.audit_gateway.append_tenant_event(
+            tenant_id=user.tenant_id,
+            task_id=f"model_config:{user.tenant_id}:{user.user_id}",
+            step_index=0,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=AuditEventKind.SECURITY_ALERT,
+            target_url="",
+            payload={
+                "model_config_event": "CONFIG_RESET",
+                "config_scope": "USER",
+                "target_user_id": user.user_id,
+                "existed": bool(existed),
+                "key_tail_masked": old_masked or "",
+            },
+            forbidden_secrets=[old_key] if old_key else (),
+        )
+        return _build_user_model_config_response(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+        )
+
+    @app.post("/api/v1/user/model-config/probe", response_model=TenantModelProbeResponse)
+    def probe_user_model_config(
+        req: TenantModelProbeRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_MODEL_CONFIG_READ)
+        cur_ctx = _get_ctx(request)
+        pol = cur_ctx.auth_store.get_tenant_policy(user.tenant_id)
+        if user.role != "ADMIN" and not bool(getattr(pol, "allow_user_byok", True)):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "error_code": "USER_BYOK_DISABLED",
+                    "detail": "管理员已关闭普通用户自带模型探活权限",
+                },
+            )
+        existing = cur_ctx.auth_store.get_user_model_config(user.tenant_id, user.user_id)
+        saved_key = (
+            cur_ctx.auth_store.decrypt_user_model_api_key(user.tenant_id, user.user_id)
+            if existing
+            else None
+        )
+        tenant_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id)
+        return _execute_model_probe(
+            cur_ctx,
+            req=req,
+            user=user,
+            rate_limit_key=f"{user.tenant_id}:{user.user_id}",
+            audit_task_id=f"model_config:{user.tenant_id}:{user.user_id}",
+            existing=existing,
+            saved_key=saved_key,
+            owner_label="个人",
+            extra_forbidden=[tenant_key] if tenant_key else (),
+        )
+
+    @app.get("/api/v1/tenant/user-model-configs", response_model=AdminUserModelConfigListResponse)
+    def list_admin_user_model_configs(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        user=Depends(authenticate_bearer_request),
+    ) -> AdminUserModelConfigListResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        pol = cur_ctx.auth_store.get_tenant_policy(user.tenant_id)
+        allow_user_byok = bool(getattr(pol, "allow_user_byok", True))
+        all_users = cur_ctx.auth_store.list_users(user.tenant_id)
+        total = len(all_users)
+        page_users = all_users[offset : offset + limit]
+        items: list[AdminUserModelConfigItemResponse] = []
+        for u_row in page_users:
+            u_resp = _build_user_model_config_response(
+                cur_ctx,
+                tenant_id=user.tenant_id,
+                user_id=u_row.user_id,
+            )
+            items.append(
+                AdminUserModelConfigItemResponse(
+                    user_id=u_row.user_id,
+                    username=u_row.username,
+                    display_name=u_row.display_name,
+                    role=u_row.role,  # type: ignore[arg-type]
+                    active=bool(u_row.active),
+                    allow_user_byok=u_resp.allow_user_byok,
+                    user_byok_blocked=u_resp.user_byok_blocked,
+                    inheriting_tenant_default=u_resp.inheriting_tenant_default,
+                    stored=u_resp.stored,
+                    effective=u_resp.effective,
+                )
+            )
+        return AdminUserModelConfigListResponse(
+            tenant_id=user.tenant_id,
+            allow_user_byok=allow_user_byok,
+            total=total,
+            limit=limit,
+            offset=offset,
+            items=items,
+        )
+
+    @app.get("/api/v1/tenant/user-model-configs/{target_user_id}", response_model=UserModelConfigResponse)
+    def get_admin_user_model_config(
+        target_user_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> UserModelConfigResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        target = _require_same_tenant_user(cur_ctx, tenant_id=user.tenant_id, user_id=target_user_id)
+        return _build_user_model_config_response(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            user_id=target.user_id,
+        )
+
+    @app.put("/api/v1/tenant/user-model-configs/{target_user_id}", response_model=UserModelConfigResponse)
+    def put_admin_user_model_config(
+        target_user_id: str,
+        req: TenantModelConfigUpdateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        target = _require_same_tenant_user(cur_ctx, tenant_id=user.tenant_id, user_id=target_user_id)
+        existing = cur_ctx.auth_store.get_user_model_config(user.tenant_id, target.user_id)
+        old_key = (
+            cur_ctx.auth_store.decrypt_user_model_api_key(user.tenant_id, target.user_id)
+            if existing
+            else None
+        )
+        tenant_key = cur_ctx.auth_store.decrypt_tenant_model_api_key(user.tenant_id)
+        validated = _validate_model_config_update(
+            cur_ctx,
+            req,
+            old_key=old_key,
+            owner_label="个人",
+        )
+        if isinstance(validated, JSONResponse):
+            return validated
+        api_key_action, eff_new_key, norm_custom_url, eff_model_source = validated
+
+        saved = cur_ctx.auth_store.upsert_user_model_config(
+            tenant_id=user.tenant_id,
+            user_id=target.user_id,
+            enabled=req.enabled,
+            preferred_channel_env=req.preferred_channel_env,
+            text_model=req.text_model,
+            vision_model=req.vision_model,
+            model_source=eff_model_source,
+            require_byok_vision=req.require_byok_vision,
+            custom_base_url=norm_custom_url,
+            api_key=req.api_key,
+            api_key_action=api_key_action,  # type: ignore[arg-type]
+            default_tier=req.default_tier,
+            default_max_steps=req.default_max_steps,
+            default_max_vision_calls=req.default_max_vision_calls,
+            default_max_cost_rmb=req.default_max_cost_rmb,  # type: ignore[arg-type]
+            tenant_price_in_per_1k=req.tenant_price_in_per_1k,  # type: ignore[arg-type]
+            tenant_price_out_per_1k=req.tenant_price_out_per_1k,  # type: ignore[arg-type]
+            preserve_prices=False,
+            updated_by=user.user_id,
+        )
+
+        old_masked = existing.api_key_masked if existing else None
+        is_security_change, sub_event = _classify_model_config_audit_event(
+            existing=existing,
+            saved=saved,
+            api_key_action=api_key_action,
+            old_key=old_key,
+            norm_custom_url=norm_custom_url,
+            preferred_channel_env=req.preferred_channel_env,
+            require_byok_vision=req.require_byok_vision,
+        )
+        forbidden = [s for s in (old_key, eff_new_key, tenant_key) if s]
+        cur_ctx.audit_gateway.append_tenant_event(
+            tenant_id=user.tenant_id,
+            task_id=f"model_config:{user.tenant_id}:{target.user_id}",
+            step_index=0,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=(
+                AuditEventKind.SECURITY_ALERT
+                if is_security_change
+                else AuditEventKind.ACTION_PLANNED
+            ),
+            target_url=extract_endpoint_host(norm_custom_url or ""),
+            payload={
+                "model_config_event": sub_event,
+                "config_scope": "ADMIN_USER_MANAGE",
+                "target_user_id": target.user_id,
+                "model_source": saved.model_source or "CATALOG",
+                "preferred_channel_env": saved.preferred_channel_env,
+                "text_model": saved.text_model,
+                "vision_model": saved.vision_model,
+                "require_byok_vision": bool(saved.require_byok_vision),
+                "key_tail_masked": saved.api_key_masked or old_masked or "",
+                "has_custom_api_key": bool(saved.api_key_ciphertext),
+                "default_tier": saved.default_tier,
+                "tenant_price_in_per_1k": saved.tenant_price_in_per_1k,
+                "tenant_price_out_per_1k": saved.tenant_price_out_per_1k,
+            },
+            forbidden_secrets=forbidden,
+        )
+        return _build_user_model_config_response(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            user_id=target.user_id,
+        )
+
+    @app.delete("/api/v1/tenant/user-model-configs/{target_user_id}", response_model=UserModelConfigResponse)
+    def delete_admin_user_model_config(
+        target_user_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> UserModelConfigResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        target = _require_same_tenant_user(cur_ctx, tenant_id=user.tenant_id, user_id=target_user_id)
+        existing = cur_ctx.auth_store.get_user_model_config(user.tenant_id, target.user_id)
+        old_key = (
+            cur_ctx.auth_store.decrypt_user_model_api_key(user.tenant_id, target.user_id)
+            if existing
+            else None
+        )
+        old_masked = existing.api_key_masked if existing else ""
+        existed = cur_ctx.auth_store.delete_user_model_config(user.tenant_id, target.user_id)
+        cur_ctx.audit_gateway.append_tenant_event(
+            tenant_id=user.tenant_id,
+            task_id=f"model_config:{user.tenant_id}:{target.user_id}",
+            step_index=0,
+            actor_role=user.role,
+            actor_id=user.user_id,
+            event_kind=AuditEventKind.SECURITY_ALERT,
+            target_url="",
+            payload={
+                "model_config_event": "CONFIG_RESET",
+                "config_scope": "ADMIN_USER_MANAGE",
+                "target_user_id": target.user_id,
+                "existed": bool(existed),
+                "key_tail_masked": old_masked or "",
+            },
+            forbidden_secrets=[old_key] if old_key else (),
+        )
+        return _build_user_model_config_response(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            user_id=target.user_id,
         )
 
     register_analytics_routes(app)

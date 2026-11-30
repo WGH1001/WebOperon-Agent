@@ -187,7 +187,7 @@ describe('W13 ModelConfigView, BatchView, 2-role tab RBAC & Compliance export', 
     expect(wrap.find('[data-testid="model-config-readonly-hint"]').exists()).toBe(false);
   });
 
-  it('renders ModelConfigView read-only for USER: page loads but all four action buttons are disabled', async () => {
+  it('renders personal editable ModelConfigView for USER with inherit state and no admin tabs', async () => {
     seedRole('USER');
     await router.push('/model-config');
 
@@ -198,56 +198,71 @@ describe('W13 ModelConfigView, BatchView, 2-role tab RBAC & Compliance export', 
       default_tier: 'balanced',
       tier_defaults: [],
     });
-    vi.spyOn(batchModelsApi, 'fetchTenantModelConfig').mockResolvedValue({
+    const baseEffective = {
+      channel_env: 'demo',
+      text_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+      vision_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+      model_source: 'CATALOG' as const,
+      custom_base_url: null,
+      require_byok_vision: false,
+      vision_route_source: 'CATALOG' as const,
+      vision_fallback_channel: 'demo/vision',
+      vision_fallback_endpoint_host: 'api.siliconflow.cn',
+      byok_vision_ready: false,
+      default_tier: 'balanced' as const,
+      default_max_steps: 25,
+      default_max_vision_calls: 6,
+      default_max_cost_rmb: '1.5000',
+      strict_inner_model_only: false,
+      field_sources: { text_model: 'TENANT_CUSTOM' },
+    };
+    const userResp = {
+      tenant_id: 'tenant_a',
+      user_id: 'u_user',
+      allow_user_byok: true,
+      user_byok_blocked: false,
+      inheriting_tenant_default: true,
       stored: {
         tenant_id: 'tenant_a',
-        configured: true,
+        user_id: 'u_user',
+        configured: false,
         enabled: true,
         preferred_channel_env: null,
-        text_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+        text_model: null,
         vision_model: null,
-        model_source: 'CATALOG',
+        model_source: null,
         require_byok_vision: false,
         custom_base_url: null,
         has_custom_api_key: false,
         api_key_masked: null,
-        default_tier: 'balanced',
-        default_max_steps: 25,
-        default_max_vision_calls: 6,
-        default_max_cost_rmb: '1.5000',
+        default_tier: null,
+        default_max_steps: null,
+        default_max_vision_calls: null,
+        default_max_cost_rmb: null,
         tenant_price_in_per_1k: null,
         tenant_price_out_per_1k: null,
-        updated_by: 'admin1',
-        updated_at_iso: '2026-11-29T00:00:00+00:00',
+        updated_by: '',
+        updated_at_iso: null,
       },
-      effective: {
-        channel_env: 'demo',
-        text_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
-        vision_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
-        model_source: 'CATALOG',
-        custom_base_url: null,
-        require_byok_vision: false,
-        vision_route_source: 'CATALOG',
-        vision_fallback_channel: 'demo/vision',
-        vision_fallback_endpoint_host: 'api.siliconflow.cn',
-        byok_vision_ready: false,
-        default_tier: 'balanced',
-        default_max_steps: 25,
-        default_max_vision_calls: 6,
-        default_max_cost_rmb: '1.5000',
-        strict_inner_model_only: false,
-        field_sources: {},
-      },
+      tenant_default: baseEffective,
+      effective: baseEffective,
+    };
+    vi.spyOn(batchModelsApi, 'fetchUserModelConfig').mockResolvedValue(userResp);
+    const tenantUpdateSpy = vi.spyOn(batchModelsApi, 'updateTenantModelConfig');
+    const userUpdateSpy = vi.spyOn(batchModelsApi, 'updateUserModelConfig').mockResolvedValue({
+      ...userResp,
+      inheriting_tenant_default: false,
+      stored: { ...userResp.stored, configured: true, text_model: 'zai-org/GLM-5.3-Flash', model_source: 'CATALOG' },
+      effective: { ...baseEffective, text_model: 'zai-org/GLM-5.3-Flash', field_sources: { text_model: 'USER_CUSTOM' } },
     });
-    const probeSpy = vi.spyOn(batchModelsApi, 'probeTenantModelConfig');
-    const updateSpy = vi.spyOn(batchModelsApi, 'updateTenantModelConfig');
-    const deleteSpy = vi.spyOn(batchModelsApi, 'deleteTenantModelConfig');
 
     const wrap = mount(ModelConfigView, { global: { plugins: [router] } });
     await flushPromises();
 
-    // USER 可看页面内容（生效快照表渲染），但四个写操作按钮全部 disabled 且显示只读提示
-    expect(wrap.find('[data-testid="model-config-readonly-hint"]').text()).toContain('仅 ADMIN 可操作');
+    // W13.5：USER 显示「我的模型与 BYOK 配置」+ 继承状态，无管理员子页签、无单价输入框，但可编辑保存个人配置
+    expect(wrap.find('[data-testid="model-config-admin-tabs"]').exists()).toBe(false);
+    expect(wrap.find('[data-testid="inheriting-tenant-default-badge"]').text()).toContain('继承全局默认');
+    expect(wrap.find('[data-testid="tenant-price-in-input"]').exists()).toBe(false);
     expect(wrap.find('[data-testid="effective-config-table"]').exists()).toBe(true);
     for (const btnId of [
       'probe-text-btn',
@@ -257,17 +272,15 @@ describe('W13 ModelConfigView, BatchView, 2-role tab RBAC & Compliance export', 
     ]) {
       const btn = wrap.find(`[data-testid="${btnId}"]`);
       expect(btn.exists(), `${btnId} should render`).toBe(true);
-      expect((btn.element as HTMLButtonElement).disabled, `${btnId} should be disabled`).toBe(true);
+      expect((btn.element as HTMLButtonElement).disabled, `${btnId} should be enabled for personal config`).toBe(false);
     }
 
-    // 即便强行触发点击也不会调用写端点
-    await wrap.find('[data-testid="probe-text-btn"]').trigger('click');
+    await wrap.find('[data-testid="text-model-input"]').setValue('zai-org/GLM-5.3-Flash');
     await wrap.find('[data-testid="save-model-config-btn"]').trigger('click');
-    await wrap.find('[data-testid="reset-model-config-btn"]').trigger('click');
     await flushPromises();
-    expect(probeSpy).not.toHaveBeenCalled();
-    expect(updateSpy).not.toHaveBeenCalled();
-    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(userUpdateSpy).toHaveBeenCalledTimes(1);
+    expect(tenantUpdateSpy).not.toHaveBeenCalled();
+    expect(wrap.find('[data-testid="personal-config-active-badge"]').exists()).toBe(true);
   });
 
   it('supports two-stage BatchView preview, parked snapshot replay, bounded polling & ComplianceView selective exports', async () => {

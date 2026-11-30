@@ -28,7 +28,7 @@ from core.settings import AppSettings, TierMode
 ChannelKind = Literal["text", "vision", "batch_offpeak"]
 ModelSourceKind = Literal["CATALOG", "BYOK"]
 VisionRouteSourceKind = Literal["CATALOG", "BYOK", "NONE"]
-FieldSourceKind = Literal["GLOBAL_LOCK", "TASK_OVERRIDE", "TENANT_CUSTOM", "DEFAULT_FALLBACK"]
+FieldSourceKind = Literal["GLOBAL_LOCK", "TASK_OVERRIDE", "USER_CUSTOM", "TENANT_CUSTOM", "DEFAULT_FALLBACK"]
 TModel = TypeVar("TModel", bound=BaseModel)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +68,7 @@ class StructuredRepairError(RuntimeError):
 
 @dataclass(frozen=True)
 class TenantLLMContext:
-    """单任务/单调用只读租户模型与密钥上下文（绝不修改共享 LLMGateway.settings）。"""
+    """单任务/单调用只读租户/个人模型与密钥上下文（绝不修改共享 LLMGateway.settings）。"""
 
     tenant_id: str
     enabled: bool = True
@@ -81,11 +81,19 @@ class TenantLLMContext:
     api_key: str | None = None
     tenant_price_in_per_1k: Decimal | None = None
     tenant_price_out_per_1k: Decimal | None = None
+    config_source: FieldSourceKind = "TENANT_CUSTOM"
+    field_source_overrides: Mapping[str, FieldSourceKind] | None = None
+
+    def source_for(self, field_name: str) -> FieldSourceKind:
+        if self.field_source_overrides and field_name in self.field_source_overrides:
+            return self.field_source_overrides[field_name]
+        return self.config_source
 
     def __repr__(self) -> str:
         key_flag = "***" if self.api_key else "None"
         return (
             f"TenantLLMContext(tenant_id={self.tenant_id!r}, enabled={self.enabled!r}, "
+            f"config_source={self.config_source!r}, "
             f"preferred_channel_env={self.preferred_channel_env!r}, "
             f"text_model={self.text_model!r}, vision_model={self.vision_model!r}, "
             f"model_source={self.model_source!r}, require_byok_vision={self.require_byok_vision!r}, "
@@ -698,13 +706,13 @@ class LLMGateway:
                 route_source=("TASK_OVERRIDE" if model_override else "DEFAULT_FALLBACK"),
             )
 
-        # P0 · 全局安全硬锁（STRICT_INNER_MODEL_ONLY=1 压制租户 demo / 外部 URL）
+        # P0 · 全局安全硬锁（STRICT_INNER_MODEL_ONLY=1 压制租户/个人 demo / 外部 URL）
         if self.settings.strict_inner_model_only:
             fallback_env = "prod"
             env_source: FieldSourceKind = "GLOBAL_LOCK"
         elif tenant_llm_context.enabled and tenant_llm_context.preferred_channel_env:
             fallback_env = tenant_llm_context.preferred_channel_env
-            env_source = "TENANT_CUSTOM"
+            env_source = tenant_llm_context.source_for("channel_env")
         else:
             fallback_env = default_env
             env_source = "DEFAULT_FALLBACK"
@@ -720,10 +728,14 @@ class LLMGateway:
         elif channel == "text" and is_batch and offpeak_now and "batch_offpeak" in channels:
             effective_channel = "batch_offpeak"
 
-        # 计算租户自定义 BYOK 端点状态（不把平台 Key 发往自定义端点；P0 开启时压制外部 URL）
+        # 计算自定义 BYOK 端点状态（不把平台 Key 发往自定义端点；P0 开启时压制外部 URL；CATALOG 模式解析层兜底阻断）
         byok_norm_url: str | None = None
         byok_endpoint_active = False
-        if tenant_llm_context.enabled and (tenant_llm_context.custom_base_url or "").strip():
+        if (
+            tenant_llm_context.enabled
+            and (tenant_llm_context.custom_base_url or "").strip()
+            and tenant_llm_context.model_source != "CATALOG"
+        ):
             raw_url = str(tenant_llm_context.custom_base_url).strip()
             if self.settings.strict_inner_model_only:
                 try:
@@ -743,18 +755,48 @@ class LLMGateway:
                     allowed_inner_hosts=self.get_allowed_inner_hosts(),
                 )
                 if not (tenant_llm_context.api_key or "").strip():
-                    raise ValueError("BYOK custom_base_url 必须同时提供租户自备 api_key，严禁下发平台全局密钥")
+                    raise ValueError("BYOK custom_base_url 必须同时提供自备 api_key，严禁下发平台或他层密钥")
                 byok_endpoint_active = True
 
-        # 视觉路由先行判定 require_byok_vision
+        # 视觉路由：require_byok_vision 硬门禁最先 -> TASK_OVERRIDE -> BYOK 视觉 -> 目录回落
         if effective_channel == "vision":
             vis_model = str(tenant_llm_context.vision_model or "").strip() if tenant_llm_context.enabled else ""
-            if (
+            byok_vis_ready = (
                 byok_endpoint_active
                 and byok_norm_url is not None
-                and vis_model
+                and bool(vis_model)
                 and (tenant_llm_context.model_source or "BYOK") == "BYOK"
-            ):
+            )
+            if tenant_llm_context.require_byok_vision:
+                if byok_vis_ready and byok_norm_url is not None:
+                    return RouteSelection(
+                        env_name=fallback_env,
+                        channel="vision",
+                        model_key=vis_model,
+                        model_name=vis_model,
+                        base_url=byok_norm_url,
+                        api_key_env="",
+                        timeout_sec=60.0,
+                        temperature=0.1,
+                        price_in_per_1k=Decimal("0.0000"),
+                        price_out_per_1k=Decimal("0.0000"),
+                        is_offpeak_active=False,
+                        model_source="BYOK",
+                        route_source=tenant_llm_context.source_for("vision_model"),
+                        vision_route_source="BYOK",
+                        uses_custom_api_key=True,
+                    )
+                self.validate_vision_byok_ready(tenant_llm_context)
+                raise VisionByokRequiredError("VISION_BYOK_REQUIRED: 缺少完整 BYOK 视觉路由")
+
+            if model_override:
+                return self._resolve_catalog_route(
+                    env_name=fallback_env,
+                    effective_channel="vision",
+                    model_ref=model_override,
+                    route_source="TASK_OVERRIDE",
+                )
+            if byok_vis_ready and byok_norm_url is not None:
                 return RouteSelection(
                     env_name=fallback_env,
                     channel="vision",
@@ -768,20 +810,9 @@ class LLMGateway:
                     price_out_per_1k=Decimal("0.0000"),
                     is_offpeak_active=False,
                     model_source="BYOK",
-                    route_source="TENANT_CUSTOM",
+                    route_source=tenant_llm_context.source_for("vision_model"),
                     vision_route_source="BYOK",
                     uses_custom_api_key=True,
-                )
-            if tenant_llm_context.require_byok_vision:
-                self.validate_vision_byok_ready(tenant_llm_context)
-                raise VisionByokRequiredError("VISION_BYOK_REQUIRED: 缺少完整 BYOK 视觉路由")
-
-            if model_override:
-                return self._resolve_catalog_route(
-                    env_name=fallback_env,
-                    effective_channel="vision",
-                    model_ref=model_override,
-                    route_source="TASK_OVERRIDE",
                 )
             if (
                 tenant_llm_context.enabled
@@ -793,7 +824,11 @@ class LLMGateway:
                     env_name=fallback_env,
                     effective_channel="vision",
                     model_ref=vis_model,
-                    route_source="GLOBAL_LOCK" if env_source == "GLOBAL_LOCK" else "TENANT_CUSTOM",
+                    route_source=(
+                        "GLOBAL_LOCK"
+                        if env_source == "GLOBAL_LOCK"
+                        else tenant_llm_context.source_for("vision_model")
+                    ),
                 )
             return self._resolve_catalog_route(
                 env_name=fallback_env,
@@ -811,7 +846,7 @@ class LLMGateway:
                 route_source="TASK_OVERRIDE",
             )
 
-        # P2 · 租户 BYOK 文本/批量路由
+        # P2 · 自定义 BYOK 文本/批量路由
         txt_model = str(tenant_llm_context.text_model or "").strip() if tenant_llm_context.enabled else ""
         if (
             byok_endpoint_active
@@ -832,7 +867,7 @@ class LLMGateway:
                 price_out_per_1k=Decimal("0.0000"),
                 is_offpeak_active=False,
                 model_source="BYOK",
-                route_source="TENANT_CUSTOM",
+                route_source=tenant_llm_context.source_for("text_model"),
                 vision_route_source="NONE",
                 uses_custom_api_key=True,
             )
@@ -847,7 +882,11 @@ class LLMGateway:
                 env_name=fallback_env,
                 effective_channel=effective_channel,
                 model_ref=txt_model,
-                route_source="GLOBAL_LOCK" if env_source == "GLOBAL_LOCK" else "TENANT_CUSTOM",
+                route_source=(
+                    "GLOBAL_LOCK"
+                    if env_source == "GLOBAL_LOCK"
+                    else tenant_llm_context.source_for("text_model")
+                ),
             )
 
         return self._resolve_catalog_route(
@@ -872,7 +911,7 @@ class LLMGateway:
             env_src: FieldSourceKind = "GLOBAL_LOCK"
         elif tenant_llm_context and tenant_llm_context.enabled and tenant_llm_context.preferred_channel_env:
             eff_env = tenant_llm_context.preferred_channel_env
-            env_src = "TENANT_CUSTOM"
+            env_src = tenant_llm_context.source_for("channel_env")
         else:
             eff_env = default_env
             env_src = "DEFAULT_FALLBACK"
@@ -898,13 +937,19 @@ class LLMGateway:
             eff_vis_route = self.resolve_route("vision", tenant_llm_context=tenant_llm_context)
             vis_model_val = eff_vis_route.model_name
             vis_route_source: VisionRouteSourceKind = "BYOK"
-            vis_field_src: FieldSourceKind = "TENANT_CUSTOM"
+            vis_field_src: FieldSourceKind = (
+                tenant_llm_context.source_for("vision_model") if tenant_llm_context else "TENANT_CUSTOM"
+            )
             eff_model_source: ModelSourceKind = "BYOK" if txt_route.model_source == "BYOK" else "BYOK"
             eff_base_url: str | None = eff_vis_route.base_url
         elif req_byok_vis:
             vis_model_val = (tenant_llm_context.vision_model or "").strip() if tenant_llm_context else ""
             vis_route_source = "NONE"
-            vis_field_src = "TENANT_CUSTOM" if vis_model_val else "DEFAULT_FALLBACK"
+            vis_field_src = (
+                tenant_llm_context.source_for("vision_model")
+                if (vis_model_val and tenant_llm_context)
+                else "DEFAULT_FALLBACK"
+            )
             eff_model_source = txt_route.model_source
             eff_base_url = txt_route.base_url if txt_route.model_source == "BYOK" else None
         else:
@@ -917,7 +962,7 @@ class LLMGateway:
 
         if tenant_llm_context and tenant_llm_context.enabled and default_tier_override is not None:
             eff_tier: TierMode = default_tier_override
-            tier_src: FieldSourceKind = "TENANT_CUSTOM"
+            tier_src: FieldSourceKind = tenant_llm_context.source_for("default_tier")
         else:
             eff_tier = self.settings.default_tier
             tier_src = "DEFAULT_FALLBACK"
@@ -928,25 +973,37 @@ class LLMGateway:
         steps_src: FieldSourceKind = "DEFAULT_FALLBACK"
         if ov.get("default_max_steps") is not None:
             eff_steps = min(spec.max_steps, int(ov["default_max_steps"]))
-            steps_src = "TENANT_CUSTOM"
+            steps_src = (
+                tenant_llm_context.source_for("default_max_steps") if tenant_llm_context else "TENANT_CUSTOM"
+            )
 
         eff_vis_calls = spec.max_vision_calls
         vis_calls_src: FieldSourceKind = "DEFAULT_FALLBACK"
         if ov.get("default_max_vision_calls") is not None:
             eff_vis_calls = min(spec.max_vision_calls, int(ov["default_max_vision_calls"]))
-            vis_calls_src = "TENANT_CUSTOM"
+            vis_calls_src = (
+                tenant_llm_context.source_for("default_max_vision_calls")
+                if tenant_llm_context
+                else "TENANT_CUSTOM"
+            )
 
         eff_max_cost = spec.max_cost_rmb
         cost_src: FieldSourceKind = "DEFAULT_FALLBACK"
         if ov.get("default_max_cost_rmb") is not None:
             cand_cost = _quantize_cost(Decimal(str(ov["default_max_cost_rmb"])))
             eff_max_cost = min(spec.max_cost_rmb, cand_cost)
-            cost_src = "TENANT_CUSTOM"
+            cost_src = (
+                tenant_llm_context.source_for("default_max_cost_rmb")
+                if tenant_llm_context
+                else "TENANT_CUSTOM"
+            )
 
         if eff_base_url is None:
             base_url_src: FieldSourceKind = "GLOBAL_LOCK" if self.settings.strict_inner_model_only else "DEFAULT_FALLBACK"
         else:
-            base_url_src = "TENANT_CUSTOM"
+            base_url_src = (
+                tenant_llm_context.source_for("custom_base_url") if tenant_llm_context else "TENANT_CUSTOM"
+            )
 
         return {
             "channel_env": eff_env,

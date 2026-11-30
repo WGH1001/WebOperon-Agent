@@ -155,11 +155,15 @@ def test_01_pg_four_schemas_create_all_idempotent_and_column_types(pg_test_url: 
                 ("backend", "batch_jobs"),
                 ("backend", "batch_items"),
             }
+            expected_w13_5_tables = {
+                ("backend", "user_model_configs"),
+            }
             assert len(expected_w11_tables) == 15
             assert expected_w11_tables.issubset(tables)
             assert expected_w12_5_tables.issubset(tables)
             assert expected_w13_tables.issubset(tables)
-            assert len(tables) == 19
+            assert expected_w13_5_tables.issubset(tables)
+            assert len(tables) == 20
 
             col_types = {
                 (r[0], r[1], r[2]): r[3]
@@ -175,6 +179,7 @@ def test_01_pg_four_schemas_create_all_idempotent_and_column_types(pg_test_url: 
             }
             assert col_types[("backend", "backend_tasks", "total_cost_rmb")] == "numeric"
             assert col_types[("backend", "tenants", "dual_review_amount_threshold_yuan")] == "numeric"
+            assert col_types[("backend", "tenants", "allow_user_byok")] == "boolean"
             assert col_types[("vault", "authorization_records", "max_single_amount_yuan")] == "numeric"
             assert col_types[("backend", "backend_tasks", "created_at_iso")] == "timestamp with time zone"
             assert col_types[("vault", "vault_secret_fields", "ciphertext")] == "bytea"

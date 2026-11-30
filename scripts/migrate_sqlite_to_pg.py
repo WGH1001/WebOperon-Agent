@@ -126,6 +126,11 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
                 "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS strict_admin_approval BOOLEAN NOT NULL DEFAULT FALSE"
             )
         )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE"
+            )
+        )
     ensure_append_only_triggers(engine)
     pg_script_backend = PostgresScriptBackend(database_url=database_url)
     pg_script_backend.close()
@@ -207,7 +212,7 @@ def migrate_sqlite_to_pg(
                             """
                             TRUNCATE TABLE
                                 backend.tenants, backend.users, backend.stream_tickets,
-                                backend.tenant_model_configs,
+                                backend.tenant_model_configs, backend.user_model_configs,
                                 backend.backend_tasks, backend.backend_approvals,
                                 backend.tenant_vault_bindings, backend.frame_task_bindings,
                                 backend.backend_authorizations, backend.task_cost_ledgers,
@@ -238,6 +243,7 @@ def migrate_sqlite_to_pg(
                 (
                     "tenant_id", "name", "dual_review_enabled",
                     "dual_review_amount_threshold_yuan", "strict_admin_approval",
+                    "allow_user_byok",
                     "created_at_iso", "updated_at_iso",
                 ),
                 ("tenant_id",),
@@ -247,6 +253,7 @@ def migrate_sqlite_to_pg(
                     "dual_review_enabled": bool(r["dual_review_enabled"]),
                     "dual_review_amount_threshold_yuan": _parse_decimal(r["dual_review_amount_threshold_yuan"]),
                     "strict_admin_approval": bool(r.get("strict_admin_approval", False)),
+                    "allow_user_byok": bool(r["allow_user_byok"]) if r.get("allow_user_byok") is not None else True,
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                     "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),
                 },
@@ -380,6 +387,42 @@ def migrate_sqlite_to_pg(
                 ("tenant_id",),
                 lambda r: {
                     "tenant_id": r["tenant_id"],
+                    "enabled": bool(r.get("enabled", True)),
+                    "preferred_channel_env": r.get("preferred_channel_env"),
+                    "text_model": r.get("text_model"),
+                    "vision_model": r.get("vision_model"),
+                    "model_source": r.get("model_source"),
+                    "require_byok_vision": bool(r.get("require_byok_vision", False)),
+                    "custom_base_url": r.get("custom_base_url"),
+                    "api_key_ciphertext": r.get("api_key_ciphertext"),
+                    "api_key_nonce": r.get("api_key_nonce"),
+                    "api_key_masked": r.get("api_key_masked"),
+                    "default_tier": r.get("default_tier"),
+                    "default_max_steps": int(r["default_max_steps"]) if r.get("default_max_steps") is not None else None,
+                    "default_max_vision_calls": (
+                        int(r["default_max_vision_calls"]) if r.get("default_max_vision_calls") is not None else None
+                    ),
+                    "default_max_cost_rmb": r.get("default_max_cost_rmb"),
+                    "tenant_price_in_per_1k": r.get("tenant_price_in_per_1k"),
+                    "tenant_price_out_per_1k": r.get("tenant_price_out_per_1k"),
+                    "updated_by": str(r.get("updated_by") or ""),
+                    "created_at_iso": str(r["created_at_iso"]),
+                    "updated_at_iso": str(r["updated_at_iso"]),
+                },
+            ),
+            (
+                "user_model_configs",
+                (
+                    "tenant_id", "user_id", "enabled", "preferred_channel_env", "text_model", "vision_model",
+                    "model_source", "require_byok_vision", "custom_base_url", "api_key_ciphertext",
+                    "api_key_nonce", "api_key_masked", "default_tier", "default_max_steps",
+                    "default_max_vision_calls", "default_max_cost_rmb", "tenant_price_in_per_1k",
+                    "tenant_price_out_per_1k", "updated_by", "created_at_iso", "updated_at_iso",
+                ),
+                ("tenant_id", "user_id"),
+                lambda r: {
+                    "tenant_id": r["tenant_id"],
+                    "user_id": r["user_id"],
                     "enabled": bool(r.get("enabled", True)),
                     "preferred_channel_env": r.get("preferred_channel_env"),
                     "text_model": r.get("text_model"),

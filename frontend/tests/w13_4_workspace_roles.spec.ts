@@ -17,6 +17,7 @@ import type {
   TenantModelCatalogResponse,
   TenantModelConfigResponse,
   TenantPolicy,
+  UserModelConfigResponse,
   UserProfile,
 } from '../src/types/api';
 import AdminUsersView from '../src/views/AdminUsersView.vue';
@@ -72,13 +73,14 @@ function makeApprovalDetail(
   };
 }
 
-function makePolicy(strict: boolean): TenantPolicy {
+function makePolicy(strict: boolean, allowUserByok = true): TenantPolicy {
   return {
     tenant_id: 'tenant_a',
     name: 'tenant_a',
     dual_review_enabled: false,
     dual_review_amount_threshold_yuan: null,
     strict_admin_approval: strict,
+    allow_user_byok: allowUserByok,
     updated_at_iso: '2026-11-30T00:00:00Z',
   };
 }
@@ -149,9 +151,35 @@ const configResponse: TenantModelConfigResponse = {
   },
 };
 
-function mockModelConfigApis(): void {
+function makeUserConfigResponse(blocked = false): UserModelConfigResponse {
+  return {
+    tenant_id: 'tenant_a',
+    user_id: 'u_user',
+    allow_user_byok: !blocked,
+    user_byok_blocked: blocked,
+    inheriting_tenant_default: true,
+    stored: {
+      ...configResponse.stored,
+      user_id: 'u_user',
+      configured: false,
+      text_model: null,
+      model_source: null,
+      default_tier: null,
+      default_max_steps: null,
+      default_max_vision_calls: null,
+      default_max_cost_rmb: null,
+      updated_by: '',
+      updated_at_iso: null,
+    },
+    tenant_default: configResponse.effective,
+    effective: configResponse.effective,
+  };
+}
+
+function mockModelConfigApis(userBlocked = false): void {
   vi.spyOn(batchModelsApi, 'fetchModelCatalog').mockResolvedValue(catalogResponse);
   vi.spyOn(batchModelsApi, 'fetchTenantModelConfig').mockResolvedValue(configResponse);
+  vi.spyOn(batchModelsApi, 'fetchUserModelConfig').mockResolvedValue(makeUserConfigResponse(userBlocked));
 }
 
 function mockAuditTimeline(timelineApi: typeof analyticsApi): void {
@@ -202,31 +230,36 @@ describe('W13.4 two-role workspace: tabs, scope switches, model config read-only
     expect(adminWrap.find('[data-testid="task-scope-all"]').exists()).toBe(true);
   });
 
-  it('(c) disables ModelConfigView write actions with readonly hint for USER and enables them for ADMIN', async () => {
+  it('(c) lets USER manage personal config (without global admin tabs) and lets ADMIN manage global default & per-user configs', async () => {
     seedAuth('USER');
     await router.push('/model-config');
-    mockModelConfigApis();
+    mockModelConfigApis(false);
     const userWrap = mount(ModelConfigView, { global: { plugins: [router] } });
     await flushPromises();
 
-    expect(userWrap.find('[data-testid="model-config-readonly-hint"]').exists()).toBe(true);
+    // W13.5：USER 可编辑个人模型配置，无管理员子页签，无单价字段
+    expect(userWrap.find('[data-testid="model-config-admin-tabs"]').exists()).toBe(false);
+    expect(userWrap.find('[data-testid="inheriting-tenant-default-badge"]').exists()).toBe(true);
+    expect(userWrap.find('[data-testid="tenant-price-in-input"]').exists()).toBe(false);
     for (const btnId of [
       'probe-text-btn',
       'probe-vision-btn',
       'save-model-config-btn',
       'reset-model-config-btn',
     ]) {
-      expect((userWrap.find(`[data-testid="${btnId}"]`).element as HTMLButtonElement).disabled).toBe(true);
+      expect((userWrap.find(`[data-testid="${btnId}"]`).element as HTMLButtonElement).disabled).toBe(false);
     }
 
     setActivePinia(createPinia());
     seedAuth('ADMIN');
     await router.push('/model-config');
-    mockModelConfigApis();
+    mockModelConfigApis(false);
     const adminWrap = mount(ModelConfigView, { global: { plugins: [router] } });
     await flushPromises();
 
-    expect(adminWrap.find('[data-testid="model-config-readonly-hint"]').exists()).toBe(false);
+    expect(adminWrap.find('[data-testid="model-config-admin-tabs"]').exists()).toBe(true);
+    expect(adminWrap.find('[data-testid="tab-global-default"]').exists()).toBe(true);
+    expect(adminWrap.find('[data-testid="tab-user-configs"]').exists()).toBe(true);
     for (const btnId of [
       'probe-text-btn',
       'probe-vision-btn',

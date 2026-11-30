@@ -49,10 +49,11 @@ def test_01_pg_dual_base_independent_creation_and_17_tables(pg_test_url: str) ->
             }
         assert "task_cost_ledgers" in t_state
         assert "tenant_model_configs" not in t_state
+        assert "user_model_configs" not in t_state
     finally:
         state.close()
 
-    # 2) AuthStore 单独初始化，建出 tenant_model_configs
+    # 2) AuthStore 单独初始化，建出 tenant_model_configs 与 user_model_configs
     auth = AuthStore(
         jwt_secret=AuthStore.generate_jwt_secret(),
         database_url=pg_test_url,
@@ -66,7 +67,14 @@ def test_01_pg_dual_base_independent_creation_and_17_tables(pg_test_url: str) ->
                     text("SELECT table_name FROM information_schema.tables WHERE table_schema = 'backend'")
                 ).fetchall()
             }
-        assert {"tenants", "users", "stream_tickets", "tenant_model_configs", "task_cost_ledgers"}.issubset(t_all)
+        assert {
+            "tenants",
+            "users",
+            "stream_tickets",
+            "tenant_model_configs",
+            "user_model_configs",
+            "task_cost_ledgers",
+        }.issubset(t_all)
     finally:
         auth.close()
 

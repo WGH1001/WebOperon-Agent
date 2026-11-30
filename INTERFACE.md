@@ -473,3 +473,26 @@
 - **审计时间轴显式 `task_id` 口径（覆盖 §39「200 空且留 warning」）**：`scope=own` 且显式传 `task_id` 时，同租户他人任务 `403` + `OWNER_ISOLATION_VIOLATION`；跨租户 `403` + `TENANT_ISOLATION_VIOLATION`；不存在的 `task_id` 仍返回 `200` 空列表。
 - **`SafetyGate` 签章策略记录清理（`core/safety_gate.py`）**：上下文、动作指纹、URL、DOM、对账摘要五个失配分支在抛错前同步 `pop` 对应 `_signed_policies` 记录；核销策略来源与一次性签章语义不变。
 - **演示种子 `--reset`（`scripts/seed_dev_accounts.py`）**：除重置密码外，同步把已存在演示账号恢复为 `DEMO_LOGIN_ACCOUNTS` 定义的 `role` 与 `active=True`。
+
+## 41. W13.5 个人模型配置与管理员全局默认契约（W13.5）
+
+- **数据表与迁移（`backend/auth_store.py`, `scripts/migrate_sqlite_to_pg.py`）**：
+  - `_AuthBase` 新增 `UserModelConfigORM`（`backend.user_model_configs`，复合主键 `(tenant_id, user_id)`，字段与 `TenantModelConfigORM` 对齐；PG 总表数 `19 -> 20`，`task_cost_ledgers` 不变）；
+  - 加密 AAD 强绑定 `f"{tenant_id.strip()}|{user_id.strip()}|user_model_config|api_key"`，严禁与 `tenant_model_configs` 共用 AAD；`api_key_masked` 仅存掩码；
+  - `TenantModel` 新增 `allow_user_byok: bool = True`（SQLite 通过 `PRAGMA table_info(tenants)` + `ALTER TABLE tenants ADD COLUMN allow_user_byok BOOLEAN NOT NULL DEFAULT 1`，PG 通过 `ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE` 幂等补列）；`GET / PATCH /api/v1/tenant/policy` 暴露并支持维护该字段；
+  - `AuthStore` 新增 `get_user_model_config`、`list_user_model_configs`、`decrypt_user_model_api_key`、`upsert_user_model_config(..., preserve_prices: bool = False)`、`delete_user_model_config`；`scripts/migrate_sqlite_to_pg.py` 同步 `tenants.allow_user_byok` 与 `backend.user_model_configs` 幂等迁移。
+- **网关来源枚举与视觉通道顺序（`core/llm_gateway.py`）**：
+  - `FieldSourceKind = Literal["GLOBAL_LOCK", "TASK_OVERRIDE", "USER_CUSTOM", "TENANT_CUSTOM", "DEFAULT_FALLBACK"]`（保留既有 `TENANT_CUSTOM`，新增 `USER_CUSTOM`）；
+  - `TenantLLMContext` 新增 `config_source: FieldSourceKind = "TENANT_CUSTOM"`、`field_source_overrides: Mapping[str, FieldSourceKind] | None = None` 及 `source_for(field_name)`，用于 `route_source` 与 `describe_effective_tenant_config().field_sources` 逐字段来源标注；`vision_route_source` 保持 `CATALOG | BYOK | NONE` 语义不变；
+  - 文本通道优先级维持 `GLOBAL_LOCK > TASK_OVERRIDE > USER_CUSTOM > TENANT_CUSTOM > DEFAULT_FALLBACK`；视觉通道顺序修订为「`require_byok_vision` 硬门禁最先（开启时严禁任何目录覆盖，含 `TASK_OVERRIDE`）→ `TASK_OVERRIDE` → BYOK 视觉 → 目录回落」。
+- **单一真相源合并点与凭据原子组防泄（`backend/task_manager.py`, `backend/batch_manager.py`, `backend/report_exporter.py`）**：
+  - `resolve_effective_model_snapshot(auth_store, *, tenant_id, default_tier, user_id=None, explicit_tier=None)` 与 `BackendTaskManager._build_tenant_llm_snapshot(tenant_id, *, user_id=None, explicit_tier=None)` 合并租户默认与启用个人行；`BatchManager` 在 `create_batch` 与行执行（经 `start_task(user=batch_user, ...)`）均按用户维度装配；
+  - **凭据原子组（红线）**：`model_source` / `custom_base_url` / `api_key` 必须整组覆盖——个人声明 `BYOK` 或 `custom_base_url` 时仅使用个人 `api_key`，严禁继承租户 Key；个人选 `CATALOG` 时强制清空继承的租户 `custom_base_url` 与租户 Key；API 层不配对返回 `400 Bad Request`（`422` 仅用于 SSRF/非法 URL、档位超限与 `VISION_BYOK_REQUIRED`），解析层再做二次隔离兜底；
+  - **`require_byok_vision` 租户下限**：合并函数固定按 `tenant_req or user_req` 计算；租户 `require_byok_vision=True` 时，个人配置（含 `CATALOG` / 无视觉模型 BYOK / 仅档位覆盖）不得关闭该硬门禁，未补齐完整 BYOK 视觉路由仍触发 `422 VISION_BYOK_REQUIRED`；
+  - **`allow_user_byok=False` 三处一致**：任务运行时、批次运行时与 `GET /api/v1/user/model-config` 的 `effective` 均忽略非 `ADMIN` 用户的整行个人配置（含个人 `CATALOG` 与预算覆盖），回落租户默认；`ADMIN` 不受影响；
+  - **防泄全链路**：个人 BYOK Key 同步进入 `_forbidden_secrets_for(..., user_id=...)`、`get_forbidden_secrets_for_task`、`batch_manager._collect_forbidden_secrets(..., user_id=...)` 与 `report_exporter._collect_forbidden_secrets(..., user_ids=...)`；`decide_approval` 仅在 `_forbidden_secrets_for(...)` 调用处补传 `user_id=task.initiator_id`，L3 裁决/签章/自批/双审/重定位逻辑零改动。
+- **新增 REST 端点与探活/审计口径（`backend/app.py`, `backend/models.py`）**：
+  - 个人端点（`PERM_MODEL_CONFIG_READ`，`USER`/`ADMIN` 操作本人）：`GET / PUT / DELETE /api/v1/user/model-config`、`POST /api/v1/user/model-config/probe`；`UserModelConfigUpdateRequest` 使用 `extra="forbid"`，不接受 `tenant_price_in_per_1k` / `tenant_price_out_per_1k`（个人 PUT 保留 ADMIN 维护的既有单价）；`allow_user_byok=False` 时 `USER` 的 PUT / probe 返回 `403 USER_BYOK_DISABLED`，GET 仍可读，DELETE 仍允许清除个人 Key；
+  - 管理员用户配置端点（`PERM_TENANT_MANAGE`，仅 `ADMIN`）：`GET /api/v1/tenant/user-model-configs`（分页脱敏列表）、`GET / PUT / DELETE /api/v1/tenant/user-model-configs/{user_id}`（`{user_id}` 必须存在且同租户，否则 `404`；PUT 支持维护单价字段，加密 AAD 使用目标 `user_id`）；
+  - 个人探活复用共享探活（`follow_redirects=False`、SSRF `422`、零 Key 回显、5 字段回执），限流键隔离为 `f"{tenant_id}:{user_id}"`，命中记 `PROBE_RATE_LIMITED`；模型配置变更审计事件 `task_id` 前缀固定为 `model_config:{tenant_id}` 或 `model_config:{tenant_id}:{user_id}`，不进入 L3 审批链；个人 BYOK 成本口径与租户 BYOK 保持一致（`platform_cost_rmb=0`、`tenant_cost_source="SELF_REPORTED"`）。
+- **前端（`frontend/src/`）**：`TenantPolicy` 补 `allow_user_byok`；`AdminUsersView.vue` 租户策略面板新增 `allow_user_byok` 开关（与 `strict_admin_approval` 并列）；`ModelConfigView.vue` 对 `USER` 展示「我的模型与 BYOK 配置」表单与「继承全局默认」/「个人配置生效」/「策略禁用」状态（无单价输入、无管理员页签、策略禁用时仍允许清除个人 Key），对 `ADMIN` 提供「全局默认」与「按用户管理」双子页签；Key 绝不明文回显。

@@ -126,6 +126,7 @@ describe('Screen 3 · L3 reconciliation, 2-role self-sign branches, and 409 re-p
       dual_review_enabled: false,
       dual_review_amount_threshold_yuan: null,
       strict_admin_approval: true,
+      allow_user_byok: true,
       updated_at_iso: '2026-11-26T00:00:00Z',
     };
     cockpit.activeApprovalId = 'apr_strict';
@@ -159,6 +160,7 @@ describe('Screen 3 · L3 reconciliation, 2-role self-sign branches, and 409 re-p
       dual_review_enabled: false,
       dual_review_amount_threshold_yuan: null,
       strict_admin_approval: false,
+      allow_user_byok: true,
       updated_at_iso: '2026-11-26T00:00:00Z',
     };
     cockpit.activeApprovalId = 'apr_lenient';

@@ -51,7 +51,7 @@ from core.executor_models import (
     L3ApprovalPacket,
 )
 from core.hybrid_replay import HybridReplayRunner
-from core.llm_gateway import TenantLLMContext, VisionByokRequiredError
+from core.llm_gateway import FieldSourceKind, TenantLLMContext, VisionByokRequiredError
 from core.perception_models import AXNode
 from core.planner_models import AgentRunState
 from core.privacy_sanitizer import SecretLeakBlockedError, sanitize_text
@@ -199,6 +199,271 @@ def _serialize_reconciliation(rec: Any) -> dict[str, Any]:
             for c in rec.comparisons
         ],
     }
+
+
+def resolve_effective_model_snapshot(
+    auth_store: AuthStore,
+    *,
+    tenant_id: str,
+    default_tier: TierMode,
+    user_id: str | None = None,
+    explicit_tier: TierMode | None = None,
+) -> tuple[TierMode, TenantLLMContext, dict[str, Any], dict[str, Any]]:
+    """W13.5 · 合并租户全局默认与个人模型配置（单一真相源，供运行时与 API 共用）。
+
+    安全红线：
+    - 凭据原子组（model_source / custom_base_url / api_key）必须整组覆盖，严禁跨层混拼：
+      个人声明 BYOK 或 custom_base_url 时只能用个人 api_key，绝不继承租户 Key；
+      个人选择 CATALOG 时强制清空继承自租户的 custom_base_url 与租户 Key。
+    - allow_user_byok=False 时：非 ADMIN 用户的整行个人配置不参与路由（含个人 CATALOG 与预算覆盖），
+      全部回落租户全局默认；ADMIN 不受影响。
+    - 租户级 require_byok_vision=True 为下限：个人配置（含 CATALOG / 缺视觉模型的 BYOK / 仅档位覆盖）
+      不得把最终 require_byok_vision 置为 False。
+    """
+    clean_tid = tenant_id.strip()
+    allow_user_byok = True
+    try:
+        pol = auth_store.get_tenant_policy(clean_tid)
+        allow_user_byok = bool(pol.allow_user_byok)
+    except KeyError:
+        allow_user_byok = True
+
+    t_row = auth_store.get_tenant_model_config(clean_tid)
+    t_enabled = bool(t_row is not None and t_row.enabled)
+    t_key = auth_store.decrypt_tenant_model_api_key(clean_tid) if t_enabled else None
+    tenant_req_byok_vis = bool(t_enabled and t_row is not None and t_row.require_byok_vision)
+
+    clean_uid = (user_id or "").strip() or None
+    is_admin = False
+    u_row = None
+    if clean_uid:
+        u_obj = auth_store.get_user(clean_uid)
+        if u_obj is not None and u_obj.tenant_id == clean_tid:
+            is_admin = u_obj.role == "ADMIN"
+            u_row = auth_store.get_user_model_config(clean_tid, clean_uid)
+        elif u_obj is None:
+            # 轻量级单测可能未建 UserModel 仅写了个人模型配置行，此时按非 ADMIN 处理
+            u_row = auth_store.get_user_model_config(clean_tid, clean_uid)
+
+    user_byok_blocked = bool(clean_uid and (not allow_user_byok) and (not is_admin))
+    user_row_active = bool(u_row is not None and u_row.enabled and (allow_user_byok or is_admin))
+
+    # 无生效个人行：完全沿用 W12.5 租户默认路径
+    if not user_row_active:
+        if t_row is None:
+            eff_tier: TierMode = explicit_tier or default_tier
+            return (
+                eff_tier,
+                TenantLLMContext(
+                    tenant_id=clean_tid,
+                    enabled=False,
+                    require_byok_vision=False,
+                    config_source="TENANT_CUSTOM",
+                ),
+                {},
+                {
+                    "allow_user_byok": allow_user_byok,
+                    "user_byok_blocked": user_byok_blocked,
+                    "user_row_active": False,
+                    "default_tier_override": None,
+                },
+            )
+        t_p_in = Decimal(t_row.tenant_price_in_per_1k) if t_row.tenant_price_in_per_1k else None
+        t_p_out = Decimal(t_row.tenant_price_out_per_1k) if t_row.tenant_price_out_per_1k else None
+        t_raw_key = auth_store.decrypt_tenant_model_api_key(clean_tid)
+        llm_ctx = TenantLLMContext(
+            tenant_id=clean_tid,
+            enabled=t_enabled,
+            preferred_channel_env=t_row.preferred_channel_env,
+            text_model=t_row.text_model,
+            vision_model=t_row.vision_model,
+            model_source=t_row.model_source,  # type: ignore[arg-type]
+            require_byok_vision=bool(t_row.require_byok_vision),
+            custom_base_url=t_row.custom_base_url,
+            api_key=t_raw_key,
+            tenant_price_in_per_1k=t_p_in,
+            tenant_price_out_per_1k=t_p_out,
+            config_source="TENANT_CUSTOM",
+        )
+        t_tier_override: TierMode | None = t_row.default_tier if (t_enabled and t_row.default_tier) else None  # type: ignore[assignment]
+        eff_tier = explicit_tier or t_tier_override or default_tier
+        budget_ov: dict[str, Any] = {}
+        if t_enabled:
+            if t_row.default_max_steps is not None:
+                budget_ov["default_max_steps"] = t_row.default_max_steps
+            if t_row.default_max_vision_calls is not None:
+                budget_ov["default_max_vision_calls"] = t_row.default_max_vision_calls
+            if t_row.default_max_cost_rmb is not None:
+                budget_ov["default_max_cost_rmb"] = Decimal(t_row.default_max_cost_rmb)
+        return (
+            eff_tier,
+            llm_ctx,
+            budget_ov,
+            {
+                "allow_user_byok": allow_user_byok,
+                "user_byok_blocked": user_byok_blocked,
+                "user_row_active": False,
+                "default_tier_override": t_tier_override,
+            },
+        )
+
+    assert u_row is not None and clean_uid is not None
+    u_key = auth_store.decrypt_user_model_api_key(clean_tid, clean_uid)
+    field_sources: dict[str, FieldSourceKind] = {}
+
+    # 1) 平台内置通道环境
+    if u_row.preferred_channel_env:
+        eff_pref_env: str | None = u_row.preferred_channel_env
+        field_sources["channel_env"] = "USER_CUSTOM"
+    elif t_enabled and t_row is not None and t_row.preferred_channel_env:
+        eff_pref_env = t_row.preferred_channel_env
+        field_sources["channel_env"] = "TENANT_CUSTOM"
+    else:
+        eff_pref_env = None
+
+    # 2) 凭据原子组：model_source / custom_base_url / api_key 整组覆盖，严禁跨层混拼
+    u_url = (u_row.custom_base_url or "").strip() or None
+    user_is_byok = (u_row.model_source == "BYOK") or bool(u_url)
+    user_is_catalog = (u_row.model_source == "CATALOG") and (not u_url)
+
+    eff_model_source: str | None = None
+    eff_custom_base_url: str | None = None
+    eff_api_key: str | None = None
+    eff_p_in: Decimal | None = None
+    eff_p_out: Decimal | None = None
+    eff_req_byok_vis: bool = False
+    eff_text_model: str | None = None
+    eff_vision_model: str | None = None
+
+    if user_is_byok:
+        # 个人 BYOK 凭据组完全隔离：严禁继承租户 api_key、custom_base_url 或租户端点单价
+        eff_model_source = "BYOK"
+        eff_custom_base_url = u_url
+        eff_api_key = u_key
+        eff_p_in = Decimal(u_row.tenant_price_in_per_1k) if u_row.tenant_price_in_per_1k else None
+        eff_p_out = Decimal(u_row.tenant_price_out_per_1k) if u_row.tenant_price_out_per_1k else None
+        eff_req_byok_vis = tenant_req_byok_vis or bool(u_row.require_byok_vision)
+        field_sources["custom_base_url"] = "USER_CUSTOM"
+        if u_row.text_model:
+            eff_text_model = u_row.text_model
+            field_sources["text_model"] = "USER_CUSTOM"
+        if u_row.vision_model:
+            eff_vision_model = u_row.vision_model
+            field_sources["vision_model"] = "USER_CUSTOM"
+    elif user_is_catalog:
+        # 个人选择 CATALOG：强制清空继承自租户的 custom_base_url 与租户 api_key
+        eff_model_source = "CATALOG"
+        eff_custom_base_url = None
+        eff_api_key = None
+        eff_p_in = None
+        eff_p_out = None
+        eff_req_byok_vis = tenant_req_byok_vis or bool(u_row.require_byok_vision)
+        tenant_is_catalog = bool(
+            t_enabled and t_row is not None and (t_row.model_source or "CATALOG") == "CATALOG" and not t_row.custom_base_url
+        )
+        if u_row.text_model:
+            eff_text_model = u_row.text_model
+            field_sources["text_model"] = "USER_CUSTOM"
+        elif tenant_is_catalog and t_row is not None and t_row.text_model:
+            eff_text_model = t_row.text_model
+            field_sources["text_model"] = "TENANT_CUSTOM"
+        if u_row.vision_model:
+            eff_vision_model = u_row.vision_model
+            field_sources["vision_model"] = "USER_CUSTOM"
+        elif tenant_is_catalog and t_row is not None and t_row.vision_model:
+            eff_vision_model = t_row.vision_model
+            field_sources["vision_model"] = "TENANT_CUSTOM"
+    else:
+        # 个人未声明凭据组（例如仅覆盖档位/预算/通道）：凭据原子组整组继承租户默认
+        eff_req_byok_vis = tenant_req_byok_vis or bool(u_row.require_byok_vision)
+        if t_enabled and t_row is not None:
+            eff_model_source = t_row.model_source
+            eff_custom_base_url = t_row.custom_base_url
+            eff_api_key = t_key
+            eff_p_in = Decimal(t_row.tenant_price_in_per_1k) if t_row.tenant_price_in_per_1k else None
+            eff_p_out = Decimal(t_row.tenant_price_out_per_1k) if t_row.tenant_price_out_per_1k else None
+            if eff_custom_base_url:
+                field_sources["custom_base_url"] = "TENANT_CUSTOM"
+        else:
+            eff_model_source = "CATALOG" if (u_row.text_model or u_row.vision_model) else None
+        if u_row.text_model:
+            eff_text_model = u_row.text_model
+            field_sources["text_model"] = "USER_CUSTOM"
+        elif t_enabled and t_row is not None and t_row.text_model:
+            eff_text_model = t_row.text_model
+            field_sources["text_model"] = "TENANT_CUSTOM"
+        if u_row.vision_model:
+            eff_vision_model = u_row.vision_model
+            field_sources["vision_model"] = "USER_CUSTOM"
+        elif t_enabled and t_row is not None and t_row.vision_model:
+            eff_vision_model = t_row.vision_model
+            field_sources["vision_model"] = "TENANT_CUSTOM"
+
+    # 解析层防御性二次隔离兜底
+    if eff_model_source == "CATALOG":
+        eff_custom_base_url = None
+        eff_api_key = None
+    if u_url is not None:
+        eff_api_key = u_key
+
+    # 3) 默认档位与预算封顶（逐字段个人覆盖租户）
+    merged_tier_override: TierMode | None = None
+    if u_row.default_tier:
+        merged_tier_override = u_row.default_tier  # type: ignore[assignment]
+        field_sources["default_tier"] = "USER_CUSTOM"
+    elif t_enabled and t_row is not None and t_row.default_tier:
+        merged_tier_override = t_row.default_tier  # type: ignore[assignment]
+        field_sources["default_tier"] = "TENANT_CUSTOM"
+
+    budget_ov = {}
+    if u_row.default_max_steps is not None:
+        budget_ov["default_max_steps"] = u_row.default_max_steps
+        field_sources["default_max_steps"] = "USER_CUSTOM"
+    elif t_enabled and t_row is not None and t_row.default_max_steps is not None:
+        budget_ov["default_max_steps"] = t_row.default_max_steps
+        field_sources["default_max_steps"] = "TENANT_CUSTOM"
+
+    if u_row.default_max_vision_calls is not None:
+        budget_ov["default_max_vision_calls"] = u_row.default_max_vision_calls
+        field_sources["default_max_vision_calls"] = "USER_CUSTOM"
+    elif t_enabled and t_row is not None and t_row.default_max_vision_calls is not None:
+        budget_ov["default_max_vision_calls"] = t_row.default_max_vision_calls
+        field_sources["default_max_vision_calls"] = "TENANT_CUSTOM"
+
+    if u_row.default_max_cost_rmb is not None:
+        budget_ov["default_max_cost_rmb"] = Decimal(u_row.default_max_cost_rmb)
+        field_sources["default_max_cost_rmb"] = "USER_CUSTOM"
+    elif t_enabled and t_row is not None and t_row.default_max_cost_rmb is not None:
+        budget_ov["default_max_cost_rmb"] = Decimal(t_row.default_max_cost_rmb)
+        field_sources["default_max_cost_rmb"] = "TENANT_CUSTOM"
+
+    eff_tier = explicit_tier or merged_tier_override or default_tier
+    llm_ctx = TenantLLMContext(
+        tenant_id=clean_tid,
+        enabled=True,
+        preferred_channel_env=eff_pref_env,
+        text_model=eff_text_model,
+        vision_model=eff_vision_model,
+        model_source=eff_model_source,  # type: ignore[arg-type]
+        require_byok_vision=eff_req_byok_vis,
+        custom_base_url=eff_custom_base_url,
+        api_key=eff_api_key,
+        tenant_price_in_per_1k=eff_p_in,
+        tenant_price_out_per_1k=eff_p_out,
+        config_source="USER_CUSTOM",
+        field_source_overrides=field_sources,
+    )
+    return (
+        eff_tier,
+        llm_ctx,
+        budget_ov,
+        {
+            "allow_user_byok": allow_user_byok,
+            "user_byok_blocked": user_byok_blocked,
+            "user_row_active": True,
+            "default_tier_override": merged_tier_override,
+        },
+    )
 
 
 def to_task_summary(row: BackendTaskModel) -> TaskSummaryResponse:
@@ -360,7 +625,11 @@ class BackendTaskManager:
         task = self.state_store.get_task(task_id)
         if task is None:
             return ()
-        return self._forbidden_secrets_for(task.credential_id, tenant_id=task.tenant_id)
+        return self._forbidden_secrets_for(
+            task.credential_id,
+            tenant_id=task.tenant_id,
+            user_id=task.initiator_id,
+        )
 
     def get_session(self, task_id: str) -> BrowserSession | None:
         with self._lock:
@@ -486,6 +755,7 @@ class BackendTaskManager:
         credential_id: str | None,
         *,
         tenant_id: str | None = None,
+        user_id: str | None = None,
     ) -> tuple[str, ...]:
         secrets_out: list[str] = []
         if credential_id:
@@ -496,50 +766,27 @@ class BackendTaskManager:
                 byok_key = self.auth_store.decrypt_tenant_model_api_key(tenant_id)
                 if byok_key:
                     secrets_out.append(byok_key)
+            if user_id:
+                with suppress(Exception):
+                    user_byok_key = self.auth_store.decrypt_user_model_api_key(tenant_id, user_id)
+                    if user_byok_key:
+                        secrets_out.append(user_byok_key)
         return tuple(dict.fromkeys(str(s) for s in secrets_out if s))
 
     def _build_tenant_llm_snapshot(
         self,
         tenant_id: str,
         *,
+        user_id: str | None = None,
         explicit_tier: TierMode | None = None,
     ) -> tuple[TierMode, TenantLLMContext, dict[str, Any]]:
-        cfg = self.auth_store.get_tenant_model_config(tenant_id)
-        if cfg is None:
-            eff_tier: TierMode = explicit_tier or self.settings.default_tier
-            return (
-                eff_tier,
-                TenantLLMContext(tenant_id=tenant_id, enabled=False, require_byok_vision=False),
-                {},
-            )
-        api_key = self.auth_store.decrypt_tenant_model_api_key(tenant_id)
-        p_in = Decimal(cfg.tenant_price_in_per_1k) if cfg.tenant_price_in_per_1k else None
-        p_out = Decimal(cfg.tenant_price_out_per_1k) if cfg.tenant_price_out_per_1k else None
-        enabled = bool(cfg.enabled)
-        llm_ctx = TenantLLMContext(
+        eff_tier, llm_ctx, budget_ov, _ = resolve_effective_model_snapshot(
+            self.auth_store,
             tenant_id=tenant_id,
-            enabled=enabled,
-            preferred_channel_env=cfg.preferred_channel_env,
-            text_model=cfg.text_model,
-            vision_model=cfg.vision_model,
-            model_source=cfg.model_source,  # type: ignore[arg-type]
-            require_byok_vision=bool(cfg.require_byok_vision),
-            custom_base_url=cfg.custom_base_url,
-            api_key=api_key,
-            tenant_price_in_per_1k=p_in,
-            tenant_price_out_per_1k=p_out,
+            default_tier=self.settings.default_tier,
+            user_id=user_id,
+            explicit_tier=explicit_tier,
         )
-        eff_tier = explicit_tier or (
-            cfg.default_tier if (enabled and cfg.default_tier) else self.settings.default_tier
-        )  # type: ignore[assignment]
-        budget_ov: dict[str, Any] = {}
-        if enabled:
-            if cfg.default_max_steps is not None:
-                budget_ov["default_max_steps"] = cfg.default_max_steps
-            if cfg.default_max_vision_calls is not None:
-                budget_ov["default_max_vision_calls"] = cfg.default_max_vision_calls
-            if cfg.default_max_cost_rmb is not None:
-                budget_ov["default_max_cost_rmb"] = Decimal(cfg.default_max_cost_rmb)
         return eff_tier, llm_ctx, budget_ov
 
     def _is_dual_review_required(self, tenant_id: str, state: AgentRunState) -> bool:
@@ -650,7 +897,11 @@ class BackendTaskManager:
             has_replay_steps = any(r.execution_mode == "REPLAY_0TOKEN" for r in state.trace)
             origin_sid = origin_pair[0] if origin_pair is not None else ("__REPLAY__" if has_replay_steps else None)
             origin_ver = origin_pair[1] if origin_pair is not None else None
-            forbidden = self._forbidden_secrets_for(state.credential_id, tenant_id=tenant_id)
+            forbidden = self._forbidden_secrets_for(
+                state.credential_id,
+                tenant_id=tenant_id,
+                user_id=task_row.initiator_id if task_row is not None else None,
+            )
 
             sanitized_trace = tuple(
                 replace(
@@ -842,9 +1093,16 @@ class BackendTaskManager:
         tenant_id: str,
         task_id: str,
         credential_id: str | None,
+        user_id: str | None = None,
     ):
         """SSE 专用 best-effort 事件回调：严禁在此写审计链。"""
-        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=tenant_id)
+        eff_uid = user_id
+        if eff_uid is None:
+            with suppress(Exception):
+                t_row = self.state_store.get_task(task_id)
+                if t_row is not None:
+                    eff_uid = t_row.initiator_id
+        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=tenant_id, user_id=eff_uid)
 
         async def _cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "task_status")
@@ -867,9 +1125,18 @@ class BackendTaskManager:
         actor_role: str,
         actor_id: str,
         credential_id: str | None,
+        user_id: str | None = None,
     ):
         """审计链专用严格回调（fail-closed）：写链失败直接抛 AuditPersistenceError 中止任务。"""
-        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=tenant_id)
+        eff_uid = user_id
+        if eff_uid is None:
+            with suppress(Exception):
+                t_row = self.state_store.get_task(task_id)
+                if t_row is not None:
+                    eff_uid = t_row.initiator_id
+        if eff_uid is None:
+            eff_uid = actor_id
+        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=tenant_id, user_id=eff_uid)
 
         async def _audit_cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "")
@@ -1027,7 +1294,7 @@ class BackendTaskManager:
         now: datetime | None = None,
     ) -> TaskSummaryResponse:
         now_dt = _ensure_utc(now)
-        forbidden = self._forbidden_secrets_for(state.credential_id, tenant_id=tenant_id)
+        forbidden = self._forbidden_secrets_for(state.credential_id, tenant_id=tenant_id, user_id=user_id)
         with self._lock:
             self._run_states_by_task[state.task_id] = state
             replay_state = self._replay_states_by_task.get(state.task_id)
@@ -1447,6 +1714,7 @@ class BackendTaskManager:
 
         eff_tier, llm_ctx, budget_ov = self._build_tenant_llm_snapshot(
             user.tenant_id,
+            user_id=user.user_id,
             explicit_tier=tier,
         )
         if llm_ctx.require_byok_vision:
@@ -1468,7 +1736,7 @@ class BackendTaskManager:
                 tenant_id=user.tenant_id,
             )
 
-        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=user.tenant_id)
+        forbidden = self._forbidden_secrets_for(credential_id, tenant_id=user.tenant_id, user_id=user.user_id)
         start_payload: dict[str, Any] = {
             "profile_id": profile_id,
             "tier": eff_tier,
@@ -1644,6 +1912,7 @@ class BackendTaskManager:
             tenant_id=user.tenant_id,
             task_id=task_id,
             credential_id=credential_id,
+            user_id=user.user_id,
         )
         on_audit = self._build_audit_callback(
             tenant_id=user.tenant_id,
@@ -1651,6 +1920,7 @@ class BackendTaskManager:
             actor_role=user.role,
             actor_id=user.user_id,
             credential_id=credential_id,
+            user_id=user.user_id,
         )
 
         async def _runner() -> TaskSummaryResponse:
@@ -1818,11 +2088,16 @@ class BackendTaskManager:
                 budget_ov = self._budget_overrides_by_task.get(task_id)
                 eff_is_batch = task_id in self._batch_is_batch_tasks
                 eff_now_local = self._batch_now_local_by_task.get(task_id)
-            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
+            forbidden = self._forbidden_secrets_for(
+                task.credential_id,
+                tenant_id=user.tenant_id,
+                user_id=task.initiator_id,
+            )
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
                 credential_id=task.credential_id,
+                user_id=task.initiator_id,
             )
             on_audit = self._build_audit_callback(
                 tenant_id=user.tenant_id,
@@ -1830,6 +2105,7 @@ class BackendTaskManager:
                 actor_role=user.role,
                 actor_id=user.user_id,
                 credential_id=task.credential_id,
+                user_id=task.initiator_id,
             )
             self.state_store.update_task(task_id, status="RUNNING", now=now)
             try:
@@ -1965,6 +2241,7 @@ class BackendTaskManager:
                 tenant_id=user.tenant_id,
                 task_id=task_id,
                 credential_id=task.credential_id,
+                user_id=task.initiator_id,
             )
             on_audit = self._build_audit_callback(
                 tenant_id=user.tenant_id,
@@ -1972,8 +2249,13 @@ class BackendTaskManager:
                 actor_role=user.role,
                 actor_id=user.user_id,
                 credential_id=task.credential_id,
+                user_id=task.initiator_id,
             )
-            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
+            forbidden = self._forbidden_secrets_for(
+                task.credential_id,
+                tenant_id=user.tenant_id,
+                user_id=task.initiator_id,
+            )
             try:
                 with self._lock:
                     replay_state = self._replay_states_by_task.get(task_id)
@@ -2115,7 +2397,11 @@ class BackendTaskManager:
                 return to_task_summary(task)
 
             await self._release_task_session(task_id, cleanup_state=True)
-            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
+            forbidden = self._forbidden_secrets_for(
+                task.credential_id,
+                tenant_id=user.tenant_id,
+                user_id=task.initiator_id,
+            )
             self._append_audit_strict(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
@@ -2177,7 +2463,11 @@ class BackendTaskManager:
     ) -> TaskConflictError:
         """L3 过期或 DOM 漂移时：严禁重放旧 target_id，严格只读语义重定位并重新拍照签发。"""
         now_dt = _ensure_utc(now)
-        forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=task.tenant_id)
+        forbidden = self._forbidden_secrets_for(
+            task.credential_id,
+            tenant_id=task.tenant_id,
+            user_id=task.initiator_id,
+        )
         self._append_audit_strict(
             tenant_id=task.tenant_id,
             task_id=task.task_id,
@@ -2503,7 +2793,7 @@ class BackendTaskManager:
                     now=now_dt,
                 )
 
-            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id)
+            forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id, user_id=task.initiator_id)
 
             # 驳回直接生效（单审或双审任一阶段驳回均先写链再更新审批投影并回灌大模型重填）
             if decision == "REJECT":
@@ -2970,7 +3260,11 @@ class BackendTaskManager:
 
                     prev_status = task.status
                     released_sid = task.active_session_id or ""
-                    forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=task.tenant_id)
+                    forbidden = self._forbidden_secrets_for(
+                        task.credential_id,
+                        tenant_id=task.tenant_id,
+                        user_id=task.initiator_id,
+                    )
                     await self._release_task_session(task.task_id, cleanup_state=True)
 
                     try:
@@ -3090,7 +3384,11 @@ class BackendTaskManager:
             script_id=script_id,
             name=name,
             allow_business_vault_fields=allow_business_vault_fields,
-            forbidden_secrets=self._forbidden_secrets_for(source_trace.credential_id, tenant_id=user.tenant_id),
+            forbidden_secrets=self._forbidden_secrets_for(
+                source_trace.credential_id,
+                tenant_id=user.tenant_id,
+                user_id=task_row.initiator_id,
+            ),
             now=now_dt,
         )
         draft = replace(draft, created_by_user_id=task_row.initiator_id)

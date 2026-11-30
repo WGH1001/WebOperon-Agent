@@ -14,7 +14,7 @@ import secrets
 import threading
 from typing import Any, Literal
 
-from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, delete, select, text, update
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, delete, func, select, text, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from backend.models import LEGACY_ROLE_MAP, AuthenticatedUser, RoleKind, StreamChannelKind, normalize_role
@@ -54,6 +54,7 @@ class TenantModel(_AuthBase):
         PgNumericDecimalStr(scale=2), nullable=True
     )
     strict_admin_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    allow_user_byok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
@@ -118,8 +119,41 @@ class TenantModelConfigORM(_AuthBase):
     updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
 
 
+class UserModelConfigORM(_AuthBase):
+    """W13.5 · 个人模型、通道与 BYOK 密文凭证表（AES-256-GCM 独立加密，AAD 绑定 tenant_id + user_id）。"""
+
+    __tablename__ = "user_model_configs"
+    __table_args__ = {"schema": "backend"}
+
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    preferred_channel_env: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    text_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    vision_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    require_byok_vision: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    custom_base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    api_key_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_key_nonce: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    api_key_masked: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    default_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    default_max_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_max_vision_calls: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_max_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_price_in_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_price_out_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 def _model_config_aad(tenant_id: str) -> bytes:
     return f"{tenant_id.strip()}|tenant_model_config|api_key".encode("utf-8")
+
+
+def _user_model_config_aad(tenant_id: str, user_id: str) -> bytes:
+    return f"{tenant_id.strip()}|{user_id.strip()}|user_model_config|api_key".encode("utf-8")
 
 
 def _format_decimal_4dp(val: Decimal | str | None) -> str | None:
@@ -262,10 +296,21 @@ class AuthStore:
                                 "ALTER TABLE tenants ADD COLUMN strict_admin_approval BOOLEAN NOT NULL DEFAULT 0"
                             )
                         )
+                    if "allow_user_byok" not in cols:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE tenants ADD COLUMN allow_user_byok BOOLEAN NOT NULL DEFAULT 1"
+                            )
+                        )
                 else:
                     conn.execute(
                         text(
                             "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS strict_admin_approval BOOLEAN NOT NULL DEFAULT FALSE"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE"
                         )
                     )
                 for old_role, new_role in LEGACY_ROLE_MAP.items():
@@ -295,6 +340,7 @@ class AuthStore:
         dual_review_enabled: bool = False,
         dual_review_amount_threshold_yuan: Decimal | None = None,
         strict_admin_approval: bool = False,
+        allow_user_byok: bool = True,
         now: datetime | None = None,
     ) -> TenantModel:
         now_iso = _ensure_utc(now).isoformat()
@@ -312,6 +358,7 @@ class AuthStore:
                     dual_review_enabled=dual_review_enabled,
                     dual_review_amount_threshold_yuan=thresh_str,
                     strict_admin_approval=bool(strict_admin_approval),
+                    allow_user_byok=bool(allow_user_byok),
                     created_at_iso=now_iso,
                     updated_at_iso=now_iso,
                 )
@@ -335,6 +382,7 @@ class AuthStore:
         dual_review_amount_threshold_yuan: Decimal | None = None,
         clear_threshold: bool = False,
         strict_admin_approval: bool | None = None,
+        allow_user_byok: bool | None = None,
         now: datetime | None = None,
     ) -> TenantModel:
         now_iso = _ensure_utc(now).isoformat()
@@ -352,6 +400,8 @@ class AuthStore:
                 )
             if strict_admin_approval is not None:
                 row.strict_admin_approval = bool(strict_admin_approval)
+            if allow_user_byok is not None:
+                row.allow_user_byok = bool(allow_user_byok)
             row.updated_at_iso = now_iso
             db.commit()
             db.refresh(row)
@@ -383,6 +433,7 @@ class AuthStore:
                         dual_review_enabled=False,
                         dual_review_amount_threshold_yuan=None,
                         strict_admin_approval=False,
+                        allow_user_byok=True,
                         created_at_iso=now_iso,
                         updated_at_iso=now_iso,
                     )
@@ -820,6 +871,187 @@ class AuthStore:
             return False
         with self._lock, self._session_factory() as db:
             row = db.get(TenantModelConfigORM, clean_tid)
+            if row is None:
+                return False
+            db.delete(row)
+            db.commit()
+            return True
+
+    def get_user_model_config(self, tenant_id: str, user_id: str) -> UserModelConfigORM | None:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        if not clean_tid or not clean_uid:
+            return None
+        with self._lock, self._session_factory() as db:
+            return db.get(UserModelConfigORM, (clean_tid, clean_uid))
+
+    def list_user_model_configs(
+        self,
+        tenant_id: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[int, list[UserModelConfigORM]]:
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            return 0, []
+        with self._lock, self._session_factory() as db:
+            total = int(
+                db.scalar(
+                    select(func.count())
+                    .select_from(UserModelConfigORM)
+                    .where(UserModelConfigORM.tenant_id == clean_tid)
+                )
+                or 0
+            )
+            rows = list(
+                db.scalars(
+                    select(UserModelConfigORM)
+                    .where(UserModelConfigORM.tenant_id == clean_tid)
+                    .order_by(UserModelConfigORM.user_id.asc())
+                    .limit(max(1, int(limit)))
+                    .offset(max(0, int(offset)))
+                ).all()
+            )
+            return total, rows
+
+    def decrypt_user_model_api_key(
+        self,
+        tenant_id: str,
+        user_id: str,
+        *,
+        master_key: str | bytes | None = None,
+        master_key_env: str | None = None,
+    ) -> str | None:
+        row = self.get_user_model_config(tenant_id, user_id)
+        if row is None or not row.api_key_ciphertext or not row.api_key_nonce:
+            return None
+        eff_key = master_key if master_key is not None else self._vault_master_key
+        eff_env = master_key_env or self._vault_master_key_env
+        return decrypt_aes_gcm_text(
+            row.api_key_ciphertext,
+            row.api_key_nonce,
+            master_key=eff_key,
+            master_key_env=eff_env,
+            aad=_user_model_config_aad(tenant_id, user_id),
+        )
+
+    def upsert_user_model_config(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        enabled: bool = True,
+        preferred_channel_env: str | None = None,
+        text_model: str | None = None,
+        vision_model: str | None = None,
+        model_source: str | None = None,
+        require_byok_vision: bool = False,
+        custom_base_url: str | None = None,
+        api_key: str | None = None,
+        api_key_action: Literal["keep", "set", "clear"] = "keep",
+        default_tier: str | None = None,
+        default_max_steps: int | None = None,
+        default_max_vision_calls: int | None = None,
+        default_max_cost_rmb: Decimal | str | None = None,
+        tenant_price_in_per_1k: Decimal | str | None = None,
+        tenant_price_out_per_1k: Decimal | str | None = None,
+        preserve_prices: bool = False,
+        updated_by: str = "",
+        master_key: str | bytes | None = None,
+        master_key_env: str | None = None,
+        now: datetime | None = None,
+    ) -> UserModelConfigORM:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        if not clean_tid or not clean_uid:
+            raise ValueError("tenant_id 与 user_id 不能为空")
+        now_iso = _ensure_utc(now).isoformat()
+        eff_key = master_key if master_key is not None else self._vault_master_key
+        eff_env = master_key_env or self._vault_master_key_env
+
+        enc_ct: str | None = None
+        enc_nonce: str | None = None
+        masked: str | None = None
+        if api_key_action == "set":
+            clean_secret = str(api_key or "").strip()
+            if not clean_secret:
+                raise ValueError("api_key_action='set' 时 api_key 不能为空")
+            enc_ct, enc_nonce = encrypt_aes_gcm_text(
+                clean_secret,
+                master_key=eff_key,
+                master_key_env=eff_env,
+                aad=_user_model_config_aad(clean_tid, clean_uid),
+            )
+            masked = mask_api_key(clean_secret)
+
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModelConfigORM, (clean_tid, clean_uid))
+            if row is None:
+                row = UserModelConfigORM(
+                    tenant_id=clean_tid,
+                    user_id=clean_uid,
+                    enabled=bool(enabled),
+                    preferred_channel_env=preferred_channel_env,
+                    text_model=text_model,
+                    vision_model=vision_model,
+                    model_source=model_source,
+                    require_byok_vision=bool(require_byok_vision),
+                    custom_base_url=custom_base_url,
+                    api_key_ciphertext=enc_ct if api_key_action == "set" else None,
+                    api_key_nonce=enc_nonce if api_key_action == "set" else None,
+                    api_key_masked=masked if api_key_action == "set" else None,
+                    default_tier=default_tier,
+                    default_max_steps=default_max_steps,
+                    default_max_vision_calls=default_max_vision_calls,
+                    default_max_cost_rmb=_format_decimal_4dp(default_max_cost_rmb),
+                    tenant_price_in_per_1k=(
+                        None if preserve_prices else _format_decimal_4dp(tenant_price_in_per_1k)
+                    ),
+                    tenant_price_out_per_1k=(
+                        None if preserve_prices else _format_decimal_4dp(tenant_price_out_per_1k)
+                    ),
+                    updated_by=updated_by.strip(),
+                    created_at_iso=now_iso,
+                    updated_at_iso=now_iso,
+                )
+                db.add(row)
+            else:
+                row.enabled = bool(enabled)
+                row.preferred_channel_env = preferred_channel_env
+                row.text_model = text_model
+                row.vision_model = vision_model
+                row.model_source = model_source
+                row.require_byok_vision = bool(require_byok_vision)
+                row.custom_base_url = custom_base_url
+                if api_key_action == "set":
+                    row.api_key_ciphertext = enc_ct
+                    row.api_key_nonce = enc_nonce
+                    row.api_key_masked = masked
+                elif api_key_action == "clear":
+                    row.api_key_ciphertext = None
+                    row.api_key_nonce = None
+                    row.api_key_masked = None
+                row.default_tier = default_tier
+                row.default_max_steps = default_max_steps
+                row.default_max_vision_calls = default_max_vision_calls
+                row.default_max_cost_rmb = _format_decimal_4dp(default_max_cost_rmb)
+                if not preserve_prices:
+                    row.tenant_price_in_per_1k = _format_decimal_4dp(tenant_price_in_per_1k)
+                    row.tenant_price_out_per_1k = _format_decimal_4dp(tenant_price_out_per_1k)
+                row.updated_by = updated_by.strip()
+                row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def delete_user_model_config(self, tenant_id: str, user_id: str) -> bool:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        if not clean_tid or not clean_uid:
+            return False
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModelConfigORM, (clean_tid, clean_uid))
             if row is None:
                 return False
             db.delete(row)
