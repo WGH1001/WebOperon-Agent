@@ -129,7 +129,7 @@ export interface ApprovalSummary {
   tenant_id: string;
   profile_id: string;
   initiator_id: string;
-  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED_OR_STALE';
+  status: 'PENDING' | 'AWAITING_SECOND_APPROVER' | 'APPROVED' | 'REJECTED' | 'EXPIRED_OR_STALE';
   dual_review_required: boolean;
   approval_stage: 'AWAITING_FIRST' | 'AWAITING_SECOND_APPROVER' | 'RESOLVED';
   first_approver_id: string | null;

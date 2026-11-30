@@ -22,8 +22,7 @@ onBeforeUnmount(() => {
 });
 
 async function handleLogout(): Promise<void> {
-  cockpit.cleanupStreams();
-  cockpit.resetMemoryTelemetry();
+  cockpit.resetWorkspace();
   auth.logout();
   await router.push('/login');
 }

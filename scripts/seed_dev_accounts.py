@@ -58,6 +58,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"created {created.tenant_id} {created.username} {created.role}")
             summary_rows.append((created.tenant_id, created.username, created.role))
         elif args.reset:
+            # W13.4.1：--reset 除重置密码外，同步将已存在演示账号恢复为种子定义的 role 与 active=True。
+            store.update_user(
+                tenant_id=tenant_id,
+                user_id=existing_map[uname].user_id,
+                role=role,  # type: ignore[arg-type]
+                active=True,
+            )
             updated = store.reset_user_password(
                 tenant_id=tenant_id,
                 username=uname,

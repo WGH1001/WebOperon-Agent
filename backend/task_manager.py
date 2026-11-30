@@ -2433,7 +2433,7 @@ class BackendTaskManager:
         comment: str = "",
         now: datetime | None = None,
     ) -> ApprovalDecisionResponse:
-        """L3 审批签章：任务级互斥锁 + 强制发起人≠审批人、双人会签与过期/DOM漂移只读重定位重签。"""
+        """L3 审批签章：任务级互斥锁 + 自批策略（严格模式/双人复核拦截）与过期/DOM漂移只读重定位重签。"""
         now_dt = _ensure_utc(now)
         initial_apr = self.state_store.get_approval_for_tenant(approval_id, tenant_id=user.tenant_id)
 
@@ -2727,7 +2727,11 @@ class BackendTaskManager:
 
             is_second = approval.dual_review_required and approval.status == "AWAITING_SECOND_APPROVER"
             if is_second and approval.first_approver_id == user.user_id:
-                raise PermissionError("双人复核要求两位不同的用户独立会签，一审人与二审人不可为同一人")
+                raise TaskConflictError(
+                    status_code=403,
+                    error_code="DUAL_REVIEW_SAME_APPROVER",
+                    detail="双人复核要求两位不同的用户独立会签，一审人与二审人不可为同一人",
+                )
 
             sig = self.executor.approval_authority.sign_approval(
                 challenge_obj,

@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
+import TopNavShell from '../components/TopNavShell.vue';
 import { useAuthStore } from '../stores/auth';
+import { useCockpitStore } from '../stores/cockpit';
 import type { RoleKind, TenantPolicy, UserProfile } from '../types/api';
 
 const auth = useAuthStore();
+const cockpit = useCockpitStore();
 const router = useRouter();
 
 const loading = ref(false);
@@ -168,6 +171,7 @@ async function saveStrictPolicy(next: boolean): Promise<void> {
 }
 
 async function handleLogout(): Promise<void> {
+  cockpit.resetWorkspace();
   auth.logout();
   await router.push('/login');
 }
@@ -178,195 +182,197 @@ onMounted(() => {
 </script>
 
 <template>
-  <main class="view-page">
-    <div class="view-head">
-      <div>
-        <h1 class="view-title">管理 · 用户与策略</h1>
-        <p class="view-sub">仅 ADMIN 可见：用户启停 / 改角色 / 重置密码与租户严格审批开关</p>
-      </div>
-      <div class="head-actions">
-        <button type="button" class="btn" data-testid="admin-logout-btn" @click="handleLogout">退出登录</button>
-        <button
-          type="button"
-          class="btn btn-primary"
-          data-testid="admin-toggle-create"
-          @click="showCreate = !showCreate"
-        >
-          {{ showCreate ? '收起新建' : '新建用户' }}
-        </button>
-      </div>
-    </div>
-
-    <div v-if="errorMsg" class="state-error" data-testid="admin-error-box">
-      <span>{{ errorMsg }}</span>
-    </div>
-    <div v-if="successMsg" class="state-ok" data-testid="admin-success-box">
-      <span>{{ successMsg }}</span>
-    </div>
-
-    <section v-if="showCreate" class="panel-card" data-testid="admin-create-panel">
-      <h2 class="panel-title">新建用户</h2>
-      <form class="form-grid" @submit.prevent="handleCreate">
-        <div class="field-row">
-          <label class="field-label" for="new-username">用户名</label>
-          <input
-            id="new-username"
-            v-model="createForm.username"
-            type="text"
-            class="input-control"
-            data-testid="admin-new-username"
-          />
-        </div>
-        <div class="field-row">
-          <label class="field-label" for="new-password">初始密码（至少 8 位）</label>
-          <input
-            id="new-password"
-            v-model="createForm.password"
-            type="password"
-            class="input-control"
-            data-testid="admin-new-password"
-          />
-        </div>
-        <div class="field-row">
-          <label class="field-label" for="new-role">角色</label>
-          <select id="new-role" v-model="createForm.role" class="input-control" data-testid="admin-new-role">
-            <option value="USER">USER · 普通用户</option>
-            <option value="ADMIN">ADMIN · 管理员</option>
-          </select>
-        </div>
-        <div class="field-row">
-          <label class="field-label" for="new-display">显示名（可选）</label>
-          <input id="new-display" v-model="createForm.display_name" type="text" class="input-control" />
-        </div>
-        <button
-          type="submit"
-          class="btn btn-primary"
-          :disabled="createDisabled"
-          data-testid="admin-create-submit"
-        >
-          {{ creating ? '创建中…' : '创建用户' }}
-        </button>
-      </form>
-    </section>
-
-    <section class="panel-card" data-testid="admin-policy-panel">
-      <h2 class="panel-title">租户策略</h2>
-      <div class="policy-row">
+  <div class="view-shell" data-testid="admin-users-view">
+    <TopNavShell @logout="handleLogout" />
+    <main class="view-page">
+      <div class="view-head">
         <div>
-          <strong>严格审批模式（strict_admin_approval）</strong>
-          <p class="field-hint">
-            开启后发起人不可自批 L3 不可逆动作，必须由他人审批；关闭时发起人可自批，但每次自批写入审计链（SELF_APPROVAL）。
-          </p>
-        </div>
-        <div class="policy-actions">
-          <button
-            type="button"
-            class="btn"
-            :class="{ 'btn-primary': policy?.strict_admin_approval === false }"
-            :disabled="policySaving"
-            data-testid="toggle-strict-off"
-            @click="saveStrictPolicy(false)"
-          >
-            允许自批
-          </button>
-          <button
-            type="button"
-            class="btn"
-            :class="{ 'btn-primary': policy?.strict_admin_approval === true }"
-            :disabled="policySaving"
-            data-testid="toggle-strict-on"
-            @click="saveStrictPolicy(true)"
-          >
-            要求他人审批
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel-card" data-testid="admin-users-panel">
-      <h2 class="panel-title">用户列表（{{ users.length }}）</h2>
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>用户名</th>
-            <th>角色</th>
-            <th>状态</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="u in users" :key="u.user_id">
-            <td>
-              <span class="mono">{{ u.username }}</span>
-              <span v-if="u.user_id === auth.user?.user_id" class="field-hint">（当前账号）</span>
-              <div class="field-hint">{{ u.display_name }}</div>
-            </td>
-            <td>
-              <select
-                class="input-control"
-                :value="u.role"
-                :disabled="u.user_id === auth.user?.user_id"
-                :data-testid="`admin-role-${u.username}`"
-                @change="changeRole(u, $event)"
-              >
-                <option value="USER">USER</option>
-                <option value="ADMIN">ADMIN</option>
-              </select>
-            </td>
-            <td :data-testid="`admin-status-${u.username}`">
-              {{ u.active ? '启用' : '已停用' }}
-              <span v-if="u.role === 'ADMIN' && u.active && adminCount <= 1" class="field-hint">
-                · 最后一个 ADMIN
-              </span>
-            </td>
-            <td class="row-actions">
-              <button
-                v-if="u.user_id !== auth.user?.user_id"
-                type="button"
-                class="btn btn-xs"
-                :data-testid="`admin-toggle-active-${u.username}`"
-                @click="toggleActive(u)"
-              >
-                {{ u.active ? '停用' : '启用' }}
-              </button>
-              <button
-                type="button"
-                class="btn btn-xs"
-                :data-testid="`admin-reset-open-${u.username}`"
-                @click="openReset(u)"
-              >
-                重置密码
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </section>
-
-    <section v-if="resetTarget" class="panel-card" data-testid="admin-reset-panel">
-      <h2 class="panel-title">重置密码：{{ resetTarget.username }}</h2>
-      <form class="form-grid" @submit.prevent="handleResetPassword">
-        <div class="field-row">
-          <label class="field-label" for="reset-password">新密码（至少 8 位，不回显）</label>
-          <input
-            id="reset-password"
-            v-model="resetPassword"
-            type="password"
-            class="input-control"
-            data-testid="admin-reset-password"
-          />
+          <h1 class="view-title">管理 · 用户与策略</h1>
+          <p class="view-sub">仅 ADMIN 可见：用户启停 / 改角色 / 重置密码与租户严格审批开关</p>
         </div>
         <div class="head-actions">
-          <button type="submit" class="btn btn-primary" :disabled="resetting" data-testid="admin-reset-submit">
-            {{ resetting ? '提交中…' : '确认重置' }}
-          </button>
-          <button type="button" class="btn" data-testid="admin-reset-cancel" @click="resetTarget = null">
-            取消
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="admin-toggle-create"
+            @click="showCreate = !showCreate"
+          >
+            {{ showCreate ? '收起新建' : '新建用户' }}
           </button>
         </div>
-      </form>
-    </section>
-  </main>
+      </div>
+
+      <div v-if="errorMsg" class="state-error" data-testid="admin-error-box">
+        <span>{{ errorMsg }}</span>
+      </div>
+      <div v-if="successMsg" class="state-ok" data-testid="admin-success-box">
+        <span>{{ successMsg }}</span>
+      </div>
+
+      <section v-if="showCreate" class="panel-card" data-testid="admin-create-panel">
+        <h2 class="panel-title">新建用户</h2>
+        <form class="form-grid" @submit.prevent="handleCreate">
+          <div class="field-row">
+            <label class="field-label" for="new-username">用户名</label>
+            <input
+              id="new-username"
+              v-model="createForm.username"
+              type="text"
+              class="input-control"
+              data-testid="admin-new-username"
+            />
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="new-password">初始密码（至少 8 位）</label>
+            <input
+              id="new-password"
+              v-model="createForm.password"
+              type="password"
+              class="input-control"
+              data-testid="admin-new-password"
+            />
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="new-role">角色</label>
+            <select id="new-role" v-model="createForm.role" class="input-control" data-testid="admin-new-role">
+              <option value="USER">USER · 普通用户</option>
+              <option value="ADMIN">ADMIN · 管理员</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="new-display">显示名（可选）</label>
+            <input id="new-display" v-model="createForm.display_name" type="text" class="input-control" />
+          </div>
+          <button
+            type="submit"
+            class="btn btn-primary"
+            :disabled="createDisabled"
+            data-testid="admin-create-submit"
+          >
+            {{ creating ? '创建中…' : '创建用户' }}
+          </button>
+        </form>
+      </section>
+
+      <section class="panel-card" data-testid="admin-policy-panel">
+        <h2 class="panel-title">租户策略</h2>
+        <div class="policy-row">
+          <div>
+            <strong>严格审批模式（strict_admin_approval）</strong>
+            <p class="field-hint">
+              开启后发起人不可自批 L3 不可逆动作，必须由他人审批；关闭时发起人可自批，但每次自批写入审计链（SELF_APPROVAL）。
+            </p>
+          </div>
+          <div class="policy-actions">
+            <button
+              type="button"
+              class="btn"
+              :class="{ 'btn-primary': policy?.strict_admin_approval === false }"
+              :disabled="policySaving"
+              data-testid="toggle-strict-off"
+              @click="saveStrictPolicy(false)"
+            >
+              允许自批
+            </button>
+            <button
+              type="button"
+              class="btn"
+              :class="{ 'btn-primary': policy?.strict_admin_approval === true }"
+              :disabled="policySaving"
+              data-testid="toggle-strict-on"
+              @click="saveStrictPolicy(true)"
+            >
+              要求他人审批
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel-card" data-testid="admin-users-panel">
+        <h2 class="panel-title">用户列表（{{ users.length }}）</h2>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>用户名</th>
+              <th>角色</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="u in users" :key="u.user_id">
+              <td>
+                <span class="mono">{{ u.username }}</span>
+                <span v-if="u.user_id === auth.user?.user_id" class="field-hint">（当前账号）</span>
+                <div class="field-hint">{{ u.display_name }}</div>
+              </td>
+              <td>
+                <select
+                  class="input-control"
+                  :value="u.role"
+                  :disabled="u.user_id === auth.user?.user_id"
+                  :data-testid="`admin-role-${u.username}`"
+                  @change="changeRole(u, $event)"
+                >
+                  <option value="USER">USER</option>
+                  <option value="ADMIN">ADMIN</option>
+                </select>
+              </td>
+              <td :data-testid="`admin-status-${u.username}`">
+                {{ u.active ? '启用' : '已停用' }}
+                <span v-if="u.role === 'ADMIN' && u.active && adminCount <= 1" class="field-hint">
+                  · 最后一个 ADMIN
+                </span>
+              </td>
+              <td class="row-actions">
+                <button
+                  v-if="u.user_id !== auth.user?.user_id"
+                  type="button"
+                  class="btn btn-xs"
+                  :data-testid="`admin-toggle-active-${u.username}`"
+                  @click="toggleActive(u)"
+                >
+                  {{ u.active ? '停用' : '启用' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :data-testid="`admin-reset-open-${u.username}`"
+                  @click="openReset(u)"
+                >
+                  重置密码
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section v-if="resetTarget" class="panel-card" data-testid="admin-reset-panel">
+        <h2 class="panel-title">重置密码：{{ resetTarget.username }}</h2>
+        <form class="form-grid" @submit.prevent="handleResetPassword">
+          <div class="field-row">
+            <label class="field-label" for="reset-password">新密码（至少 8 位，不回显）</label>
+            <input
+              id="reset-password"
+              v-model="resetPassword"
+              type="password"
+              class="input-control"
+              data-testid="admin-reset-password"
+            />
+          </div>
+          <div class="head-actions">
+            <button type="submit" class="btn btn-primary" :disabled="resetting" data-testid="admin-reset-submit">
+              {{ resetting ? '提交中…' : '确认重置' }}
+            </button>
+            <button type="button" class="btn" data-testid="admin-reset-cancel" @click="resetTarget = null">
+              取消
+            </button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
 </template>
 
 <style scoped>

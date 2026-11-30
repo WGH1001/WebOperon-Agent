@@ -107,6 +107,57 @@ const liveApprovalModal = ref<ApprovalDetail | null>(null);
 const liveApprovalComment = ref('');
 const liveApprovalSubmitting = ref(false);
 
+// W13.4.1：鲜活 L3 弹窗与 L3ApprovalPanel 口径一致——ROI/Decimal 对账、自批提示与二审同人拦截。
+const liveIsInitiator = computed(() => {
+  const modal = liveApprovalModal.value;
+  if (!modal || !auth.user) {
+    return false;
+  }
+  return modal.initiator_id === auth.user.user_id;
+});
+
+const liveStrictApproval = computed(() => Boolean(cockpit.tenantPolicy?.strict_admin_approval));
+
+const liveSelfApprovalBlocked = computed(() => {
+  const modal = liveApprovalModal.value;
+  if (!modal || !liveIsInitiator.value) {
+    return false;
+  }
+  return liveStrictApproval.value || Boolean(modal.dual_review_required);
+});
+
+const liveSecondStageSameApprover = computed(() => {
+  const modal = liveApprovalModal.value;
+  if (!modal || !auth.user) {
+    return false;
+  }
+  return modal.status === 'AWAITING_SECOND_APPROVER' && modal.first_approver_id === auth.user.user_id;
+});
+
+const liveApprovalDecidable = computed(() => {
+  const modal = liveApprovalModal.value;
+  if (!modal) {
+    return false;
+  }
+  if (modal.status !== 'PENDING' && modal.status !== 'AWAITING_SECOND_APPROVER') {
+    return false;
+  }
+  return !liveSelfApprovalBlocked.value && !liveSecondStageSameApprover.value;
+});
+
+const liveRoiDataUrl = computed(() => {
+  const b64 = liveApprovalModal.value?.roi_image_base64 ?? '';
+  if (!b64) {
+    return '';
+  }
+  let mime = 'image/png';
+  if (b64.startsWith('UklGR')) mime = 'image/webp';
+  else if (b64.startsWith('/9j/')) mime = 'image/jpeg';
+  return `data:${mime};base64,${b64}`;
+});
+
+const liveComparisons = computed(() => liveApprovalModal.value?.reconciliation?.comparisons ?? []);
+
 let pollTimer: number | null = null;
 
 function stopPolling(): void {
@@ -373,7 +424,11 @@ async function handleOpenParkedSnapshot(item: BatchItem): Promise<void> {
 async function handleOpenLiveApproval(aprSummary: ApprovalSummary): Promise<void> {
   errorMsg.value = '';
   try {
-    liveApprovalModal.value = await fetchApprovalDetailForBatch(aprSummary.approval_id);
+    const [detail] = await Promise.all([
+      fetchApprovalDetailForBatch(aprSummary.approval_id),
+      cockpit.loadTenantPolicy(),
+    ]);
+    liveApprovalModal.value = detail;
     liveApprovalComment.value = '';
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载鲜活审批单失败';
@@ -471,8 +526,7 @@ async function initPage(): Promise<void> {
 
 async function handleLogout(): Promise<void> {
   stopPolling();
-  cockpit.cleanupStreams();
-  cockpit.resetMemoryTelemetry();
+  cockpit.resetWorkspace();
   auth.logout();
   await router.push('/login');
 }
@@ -985,6 +1039,81 @@ onBeforeUnmount(() => {
             <button type="button" class="btn btn-sm" @click="liveApprovalModal = null">关闭</button>
           </div>
           <div class="mono">目标：{{ liveApprovalModal.target_label }} | 页面：{{ liveApprovalModal.page_url }}</div>
+          <div class="mono muted-text">
+            状态：{{ liveApprovalModal.status }} | 阶段：{{ liveApprovalModal.approval_stage }}
+            <template v-if="liveApprovalModal.first_approver_id">
+              | 一审签章人：{{ liveApprovalModal.first_approver_id }}
+            </template>
+          </div>
+
+          <!-- 局部 ROI 核验截图 -->
+          <div class="preview-panel">
+            <div class="field-label">局部 ROI 核验截图</div>
+            <img
+              v-if="liveRoiDataUrl"
+              :src="liveRoiDataUrl"
+              alt="鲜活 L3 动作局部 ROI 核验截图"
+              class="live-roi-img"
+              data-testid="live-approval-roi-image"
+            />
+            <div v-else class="muted-text">暂无 ROI 核验截图</div>
+          </div>
+
+          <!-- Decimal 逐字段反读对账表（零前端浮点运算） -->
+          <div class="preview-panel">
+            <div class="list-head">
+              <span class="field-label">Decimal 逐字段回读对账表</span>
+              <span
+                class="badge mono"
+                :class="liveApprovalModal.reconciliation?.all_matched ? 'badge-ok' : 'badge-danger'"
+              >
+                {{ liveApprovalModal.reconciliation?.all_matched ? '全字段一致' : '存在不一致' }}
+                (总差额 ¥{{ liveApprovalModal.reconciliation?.total_diff_yuan ?? '0.00' }})
+              </span>
+            </div>
+            <table class="data-table" data-testid="live-approval-reconciliation-table">
+              <thead>
+                <tr><th>字段</th><th>预期值</th><th>网页回读</th><th>差额</th></tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="row in liveComparisons"
+                  :key="row.field_key"
+                  :class="{ 'row-mismatch': !row.matched }"
+                >
+                  <td>{{ row.label }}</td>
+                  <td class="mono">{{ row.expected_value }}</td>
+                  <td class="mono">{{ row.actual_value }}</td>
+                  <td class="mono">{{ row.diff_yuan ?? '-' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div
+            v-if="liveSecondStageSameApprover"
+            class="notice-box notice-warn"
+            data-testid="live-approval-second-approver-guard"
+          >
+            你已完成一审签章，双人复核二审须由另一名用户完成。
+          </div>
+          <div
+            v-else-if="liveSelfApprovalBlocked"
+            class="notice-box notice-warn"
+            data-testid="live-approval-self-guard"
+          >
+            {{ liveStrictApproval
+              ? '当前租户要求他人审批：已开启严格审批模式，发起人不可放行本人发起的 L3 动作。'
+              : '当前任务启用双人复核，禁止发起人自批，必须由另一名用户完成审批。' }}
+          </div>
+          <div
+            v-else-if="liveIsInitiator"
+            class="notice-box notice-warn"
+            data-testid="live-approval-self-warning"
+          >
+            你正在放行自己发起的不可逆操作，本次操作会写入审计链（SELF_APPROVAL）。请再次核对 ROI 截图与 Decimal 对账表。
+          </div>
+
           <textarea
             v-model="liveApprovalComment"
             class="input-control"
@@ -996,7 +1125,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn-primary"
-              :disabled="liveApprovalSubmitting"
+              :disabled="liveApprovalSubmitting || !liveApprovalDecidable"
               data-testid="live-approval-approve-btn"
               @click="handleDecideLiveApproval('APPROVE')"
             >
@@ -1005,7 +1134,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn-danger"
-              :disabled="liveApprovalSubmitting"
+              :disabled="liveApprovalSubmitting || !liveApprovalDecidable"
               data-testid="live-approval-reject-btn"
               @click="handleDecideLiveApproval('REJECT')"
             >
@@ -1117,6 +1246,20 @@ onBeforeUnmount(() => {
 
 .selected-row {
   background: var(--accent-soft);
+}
+
+.live-roi-img {
+  width: 100%;
+  max-height: 260px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  display: block;
+}
+
+.row-mismatch {
+  background: var(--danger-soft);
+  color: var(--danger-text);
 }
 
 .row-actions {

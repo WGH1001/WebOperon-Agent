@@ -249,8 +249,7 @@ async function handleReset(): Promise<void> {
 }
 
 async function handleLogout(): Promise<void> {
-  cockpit.cleanupStreams();
-  cockpit.resetMemoryTelemetry();
+  cockpit.resetWorkspace();
   auth.logout();
   await router.push('/login');
 }
@@ -309,6 +308,7 @@ onMounted(() => {
               :key="`${item.channel_env}:${item.channel_kind}:${item.model_key}`"
               type="button"
               class="btn btn-sm catalog-btn"
+              :disabled="!canManageModelConfig"
               :data-testid="`catalog-tpl-${item.channel_env}-${item.channel_kind}-${item.model_key}`"
               @click="applyCatalogTemplate(item)"
             >
@@ -320,7 +320,12 @@ onMounted(() => {
           <h2 class="panel-title" style="margin-top: 16px;">2. 路由模式与端点凭据</h2>
           <div class="form-grid">
             <label class="checkbox-row">
-              <input v-model="form.enabled" type="checkbox" data-testid="model-enabled-checkbox" />
+              <input
+                v-model="form.enabled"
+                type="checkbox"
+                :disabled="!canManageModelConfig"
+                data-testid="model-enabled-checkbox"
+              />
               <span>启用租户级模型覆盖配置</span>
             </label>
 
@@ -330,6 +335,7 @@ onMounted(() => {
                 id="model-source-select"
                 v-model="form.model_source"
                 class="select-control"
+                :disabled="!canManageModelConfig"
                 data-testid="model-source-select"
               >
                 <option value="CATALOG">CATALOG · 平台内置目录</option>
@@ -343,7 +349,7 @@ onMounted(() => {
                 id="channel-env-select"
                 v-model="form.preferred_channel_env"
                 class="select-control"
-                :disabled="Boolean(catalog?.strict_inner_model_only)"
+                :disabled="Boolean(catalog?.strict_inner_model_only) || !canManageModelConfig"
                 data-testid="preferred-channel-env-select"
               >
                 <option value="">跟随系统默认</option>
@@ -359,6 +365,7 @@ onMounted(() => {
                 v-model="form.custom_base_url"
                 type="text"
                 class="input-control mono"
+                :disabled="!canManageModelConfig"
                 placeholder="https://api.example.com/v1"
                 data-testid="custom-base-url-input"
               />
@@ -374,11 +381,17 @@ onMounted(() => {
                 type="password"
                 autocomplete="new-password"
                 class="input-control mono"
+                :disabled="!canManageModelConfig"
                 :placeholder="apiKeyMasked ? `已保存 ${apiKeyMasked}，留空保持原密钥` : '请输入租户自备 API Key'"
                 data-testid="byok-api-key-input"
               />
               <label v-if="hasSavedKey" class="checkbox-row">
-                <input v-model="form.clear_api_key" type="checkbox" data-testid="clear-api-key-checkbox" />
+                <input
+                  v-model="form.clear_api_key"
+                  type="checkbox"
+                  :disabled="!canManageModelConfig"
+                  data-testid="clear-api-key-checkbox"
+                />
                 <span>清空已保存的 BYOK API Key</span>
               </label>
             </div>
@@ -390,6 +403,7 @@ onMounted(() => {
                 v-model="form.text_model"
                 type="text"
                 class="input-control mono"
+                :disabled="!canManageModelConfig"
                 placeholder="如 deepseek-ai/DeepSeek-V4.1-Flash 或自定义模型名"
                 data-testid="text-model-input"
               />
@@ -402,6 +416,7 @@ onMounted(() => {
                 v-model="form.vision_model"
                 type="text"
                 class="input-control mono"
+                :disabled="!canManageModelConfig"
                 placeholder="留空则按 require_byok_vision 决定是否回落平台；可与 text_model 填同一多模态模型"
                 data-testid="vision-model-input"
               />
@@ -431,6 +446,7 @@ onMounted(() => {
               <input
                 v-model="form.require_byok_vision"
                 type="checkbox"
+                :disabled="!canManageModelConfig"
                 data-testid="require-byok-vision-toggle"
               />
               <strong>强制视觉仅走 BYOK（require_byok_vision）</strong>
@@ -468,6 +484,7 @@ onMounted(() => {
                 v-model="form.tenant_price_in_per_1k"
                 type="text"
                 class="input-control mono"
+                :disabled="!canManageModelConfig"
                 placeholder="如 0.0020"
                 data-testid="tenant-price-in-input"
               />
@@ -479,6 +496,7 @@ onMounted(() => {
                 v-model="form.tenant_price_out_per_1k"
                 type="text"
                 class="input-control mono"
+                :disabled="!canManageModelConfig"
                 placeholder="如 0.0080"
                 data-testid="tenant-price-out-input"
               />
@@ -489,6 +507,7 @@ onMounted(() => {
                 id="default-tier-select"
                 v-model="form.default_tier"
                 class="select-control"
+                :disabled="!canManageModelConfig"
                 data-testid="default-tier-select"
               >
                 <option value="">跟随平台默认</option>
@@ -504,6 +523,7 @@ onMounted(() => {
                 v-model="form.default_max_cost_rmb"
                 type="text"
                 class="input-control mono"
+                :disabled="!canManageModelConfig"
                 placeholder="如 2.0000"
                 data-testid="default-max-cost-input"
               />

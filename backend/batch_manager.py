@@ -22,6 +22,7 @@ from backend.models import (
     BatchPreviewResponse,
     ParkedSnapshotComparisonItem,
     ParkedSnapshotResponse,
+    normalize_role,
 )
 from backend.rbac import assert_owner_or_admin, resolve_query_scope
 from backend.state_store import (
@@ -54,9 +55,14 @@ _NON_RETRYABLE_ERROR_CODES = frozenset(
         "DECIMAL_MISMATCH",
         "CANCELLED",
         "BATCH_CANCELLED",
+        "BATCH_CREATOR_INACTIVE",
         "UNAUTHORIZED_UPLOAD_PATH",
     }
 )
+
+
+class BatchCreatorInactiveError(RuntimeError):
+    """W13.4.1：批量创建人已停用/不存在/租户不一致时，禁止后台调度继续以其身份执行。"""
 
 
 class BatchValidationError(ValueError):
@@ -1160,12 +1166,26 @@ class BatchManager:
         )
 
     def _build_batch_user(self, job: BatchJobModel) -> AuthenticatedUser:
+        """W13.4.1：调度前实时重查创建人账号状态与最新角色，绝不信任建批时的静态快照。"""
+        user_row = self.auth_store.get_user(job.created_by)
+        if user_row is None:
+            raise BatchCreatorInactiveError(f"批量任务创建人 {job.created_by!r} 已不存在，禁止继续以其身份执行")
+        if user_row.tenant_id != job.tenant_id:
+            raise BatchCreatorInactiveError(
+                f"批量任务创建人 {job.created_by!r} 的租户归属与批次不一致，禁止继续执行"
+            )
+        if not bool(user_row.active):
+            raise BatchCreatorInactiveError(f"批量任务创建人 {job.created_by!r} 已被停用，禁止继续以其身份执行")
+        try:
+            role = normalize_role(user_row.role)
+        except ValueError as exc:
+            raise BatchCreatorInactiveError(f"批量任务创建人 {job.created_by!r} 的角色值非法：{user_row.role!r}") from exc
         return AuthenticatedUser(
-            user_id=job.created_by,
-            username=job.created_by,
-            tenant_id=job.tenant_id,
-            role=job.created_by_role,  # type: ignore[arg-type]
-            display_name=job.created_by,
+            user_id=user_row.user_id,
+            username=user_row.username,
+            tenant_id=user_row.tenant_id,
+            role=role,
+            display_name=user_row.display_name or user_row.username,
             jti=f"batch_{job.batch_id}",
             active=True,
         )
@@ -1180,7 +1200,34 @@ class BatchManager:
         now_utc: datetime | None,
     ) -> BatchItemModel:
         row_payload = _load_json_dict(item.row_payload_json)
-        batch_user = self._build_batch_user(job)
+        try:
+            batch_user = self._build_batch_user(job)
+        except BatchCreatorInactiveError as exc:
+            # W13.4.1：创建人停用/不存在即中止该行执行，行级失败不可自动重试，并写审计留档。
+            self.state_store.update_batch_item_and_recompute(
+                item.item_id,
+                status="FAILED",
+                suspended_kind="",
+                error_code="BATCH_CREATOR_INACTIVE",
+                error_message=str(exc),
+                error_retryable=False,
+                now=now_utc,
+            )
+            self._append_batch_audit(
+                tenant_id=job.tenant_id,
+                batch_id=job.batch_id,
+                actor_role="SYSTEM",
+                actor_id="batch_scheduler",
+                event_kind=AuditEventKind.SECURITY_ALERT,
+                payload={
+                    "batch_event": "BATCH_CREATOR_INACTIVE",
+                    "row_index": int(item.row_index),
+                    "created_by": job.created_by,
+                    "detail": str(exc),
+                },
+                now=now_utc,
+            )
+            return self.state_store.get_batch_item_by_row(job.batch_id, item.row_index, tenant_id=job.tenant_id)
         amt_cols = tuple(_load_json_list(job.amount_columns_json))
         qty_cols = tuple(_load_json_list(job.quantity_columns_json))
 

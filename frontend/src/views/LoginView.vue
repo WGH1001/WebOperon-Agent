@@ -2,8 +2,10 @@
 import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
+import { useCockpitStore } from '../stores/cockpit';
 
 const auth = useAuthStore();
+const cockpit = useCockpitStore();
 const router = useRouter();
 
 const tenantId = ref('tenant_a');
@@ -19,6 +21,7 @@ async function handleLogin(): Promise<void> {
   errorMsg.value = '';
   try {
     await auth.login(tenantId.value, username.value, password.value);
+    cockpit.resetWorkspace();
     await router.push('/');
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '认证失败';
@@ -29,6 +32,7 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
   errorMsg.value = '';
   try {
     await auth.demoLogin(targetUsername);
+    cockpit.resetWorkspace();
     await router.push('/');
   } catch (err) {
     errorMsg.value = auth.authError || (err instanceof Error ? err.message : '快捷登录失败');
@@ -112,6 +116,9 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
             @click="handleDemoLogin(acc.username)"
           >
             <span class="demo-card-label">{{ acc.label }}</span>
+            <span class="demo-card-role badge badge-sky mono" :data-testid="`demo-role-${acc.username}`">
+              {{ acc.role }}
+            </span>
             <span class="demo-card-meta mono">{{ acc.username }} @ {{ auth.loginOptions.tenant_id }}</span>
           </button>
         </div>
@@ -222,5 +229,10 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
 .demo-card-meta {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.demo-card-role {
+  align-self: flex-start;
+  margin-top: 2px;
 }
 </style>

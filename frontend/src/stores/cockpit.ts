@@ -125,6 +125,27 @@ export const useCockpitStore = defineStore('cockpit', () => {
     streamNotice.value = '';
   }
 
+  // W13.4.1：登出/换号时彻底清空工作台状态，防止跨账号串数据或拿旧 task_id 请求后端误写 SECURITY_ALERT。
+  function resetWorkspace(): void {
+    cleanupStreams();
+    resetMemoryTelemetry();
+    tasks.value = [];
+    activeTaskId.value = null;
+    activeTask.value = null;
+    pendingApprovals.value = [];
+    activeApprovalId.value = null;
+    activeApprovalDetail.value = null;
+    approvalNotice.value = '';
+    approvalError.value = '';
+    approvalLockedStale.value = false;
+    taskScope.value = 'own';
+    tenantPolicy.value = null;
+    rerunDraft.value = null;
+    scripts.value = [];
+    credentialOptions.value = [];
+    allowlistProfiles.value = [];
+  }
+
   async function loadInitialWorkspace(): Promise<void> {
     const calls: Promise<unknown>[] = [
       auth.client.listAllowlistProfiles().then((res) => {
@@ -377,7 +398,10 @@ export const useCockpitStore = defineStore('cockpit', () => {
     try {
       const res = await auth.client.decideApproval(approvalId, decision, comment);
       activeTask.value = res.task;
-      if (res.approval.status === 'PENDING' && res.approval.approval_stage === 'AWAITING_SECOND_APPROVER') {
+      if (
+        res.approval.status === 'AWAITING_SECOND_APPROVER' ||
+        res.approval.approval_stage === 'AWAITING_SECOND_APPROVER'
+      ) {
         approvalNotice.value = '一审签章已记录，等待第二位不同审批官完成双人复核会签。';
       } else {
         approvalNotice.value =
@@ -466,5 +490,6 @@ export const useCockpitStore = defineStore('cockpit', () => {
     submitApprovalDecision,
     cleanupStreams,
     resetMemoryTelemetry,
+    resetWorkspace,
   };
 });

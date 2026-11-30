@@ -24,6 +24,15 @@ const selfApprovalBlocked = computed(() => {
   return strictAdminApproval.value || Boolean(detail.value.dual_review_required);
 });
 
+// 双人复核二审同人拦截：一审签章人不得在二审阶段再次放行/驳回
+const isSecondStageSameApprover = computed(() => {
+  if (!detail.value || !auth.user) return false;
+  return (
+    detail.value.status === 'AWAITING_SECOND_APPROVER' &&
+    detail.value.first_approver_id === auth.user.user_id
+  );
+});
+
 const roiDataUrl = computed(() => {
   const b64 = detail.value?.roi_image_base64 ?? '';
   if (!b64) return '';
@@ -38,16 +47,16 @@ const comparisons = computed(() => detail.value?.reconciliation?.comparisons ?? 
 const canClickApprove = computed(() => {
   if (!auth.canDecideApproval || !detail.value) return false;
   if (cockpit.approvalLockedStale || cockpit.approvalSubmitting) return false;
-  if (selfApprovalBlocked.value) return false;
-  if (detail.value.status !== 'PENDING') return false;
+  if (selfApprovalBlocked.value || isSecondStageSameApprover.value) return false;
+  if (detail.value.status !== 'PENDING' && detail.value.status !== 'AWAITING_SECOND_APPROVER') return false;
   return true;
 });
 
 const canClickReject = computed(() => {
   if (!auth.canDecideApproval || !detail.value) return false;
   if (cockpit.approvalLockedStale || cockpit.approvalSubmitting) return false;
-  if (selfApprovalBlocked.value) return false;
-  if (detail.value.status !== 'PENDING') return false;
+  if (selfApprovalBlocked.value || isSecondStageSameApprover.value) return false;
+  if (detail.value.status !== 'PENDING' && detail.value.status !== 'AWAITING_SECOND_APPROVER') return false;
   return true;
 });
 
@@ -176,6 +185,14 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
 
       <div v-if="!auth.canDecideApproval" class="sub-panel role-hint" data-testid="approval-role-guard">
         当前角色仅可查看，无权执行放行/驳回签章（当前角色：{{ auth.role }}）。
+      </div>
+
+      <div
+        v-else-if="isSecondStageSameApprover"
+        class="error-box"
+        data-testid="second-approver-guard"
+      >
+        你已完成一审签章，双人复核二审须由另一名用户完成。
       </div>
 
       <div

@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 import json
-import logging
 from pathlib import Path
 from urllib.parse import quote
 
@@ -612,7 +611,6 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
 def test_w12_pg_tenant_isolation_vault_summary_and_read_side_effects(
     pg_test_url: str,
     tmp_path: Path,
-    caplog,
 ) -> None:
     app, _ = _create_pg_app(pg_test_url, tmp_path)
     ctx: BackendContext = app.state.backend_ctx
@@ -759,23 +757,18 @@ def test_w12_pg_tenant_isolation_vault_summary_and_read_side_effects(
         assert all(e["task_id"] == "pg_task_a" for e in tl_json["entries"])
         assert not any(e["frame_id"] == "pg_frame_b" for e in tl_json["entries"])
 
-        # 时间轴跨租户/越权探测 -> 200 空、不写 SECURITY_ALERT、caplog 留一条无标识 warning
-        # （W13.4：own 模式在归属过滤处更早拦截，warning 文案为 owner-scoped；两条路径均不得输出被探测标识）
-        with caplog.at_level(logging.WARNING):
-            cross = client.get("/api/v1/audit/timeline?task_id=pg_task_b", headers=_auth_header(tok_a))
-        assert cross.status_code == 200
-        assert cross.json()["entries"] == []
-        assert not any(e.event_kind == AuditEventKind.SECURITY_ALERT for e in ctx.chain_store.list_entries())
-        warn_msgs = [
-            r.getMessage()
-            for r in caplog.records
-            if r.levelno == logging.WARNING
-            and ("timeline cross-tenant frame suppressed" in r.getMessage() or "audit timeline owner-scoped probe suppressed" in r.getMessage())
+        # 时间轴跨租户显式 task_id 探测 -> 403 且新增 1 条 TENANT_ISOLATION_VIOLATION SECURITY_ALERT
+        # （W13.4.1：与其它按 ID 只读入口统一走 _handle_tenant_violation）
+        alerts_before_cross = sum(
+            1 for e in ctx.chain_store.list_entries() if e.event_kind == AuditEventKind.SECURITY_ALERT
+        )
+        cross = client.get("/api/v1/audit/timeline?task_id=pg_task_b", headers=_auth_header(tok_a))
+        assert cross.status_code == 403
+        cross_alerts = [
+            e for e in ctx.chain_store.list_entries() if e.event_kind == AuditEventKind.SECURITY_ALERT
         ]
-        assert len(warn_msgs) >= 1
-        for msg in warn_msgs:
-            for forbidden in ("pg_frame_b", "pg_task_b", "tenant_b", "tenant_a"):
-                assert forbidden not in msg
+        assert len(cross_alerts) == alerts_before_cross + 1
+        assert json.loads(cross_alerts[-1].payload_json).get("reason") == "TENANT_ISOLATION_VIOLATION"
 
         # 单帧取证跨租户探测 -> 404 且新增 1 条 SECURITY_ALERT
         ctx.chain_store.append_event(

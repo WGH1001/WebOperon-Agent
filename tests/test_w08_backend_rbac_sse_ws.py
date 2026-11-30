@@ -883,8 +883,19 @@ def test_l3_challenge_expired_semantic_relocalization_reissue(tmp_path: Path, mo
             assert exp_body["error_code"] == "L3_CHALLENGE_EXPIRED"
             new_apr_id = exp_body["new_approval_id"]
             assert new_apr_id != old_apr_id
-            # 已完结审批单按归属隔离：非发起人的普通 USER 不可读，ADMIN 可读
-            assert client.get(f"/api/v1/approvals/{old_apr_id}", headers={"Authorization": f"Bearer {tok_apr1}"}).status_code == 403
+            # 已完结审批单：签批参与人（此处 apr1 为 old_apr_id 的一审签章人）与 ADMIN 可读且不写 SECURITY_ALERT；
+            # 无关普通 USER 仍按归属隔离 403（W13.4.1 终态审批参与人只读口径）
+            alerts_before_read = sum(
+                1 for e in ctx.chain_store.list_entries() if e.event_kind == AuditEventKind.SECURITY_ALERT
+            )
+            apr1_read = client.get(f"/api/v1/approvals/{old_apr_id}", headers={"Authorization": f"Bearer {tok_apr1}"})
+            assert apr1_read.status_code == 200
+            assert apr1_read.json()["first_approver_id"] is not None
+            alerts_after_read = sum(
+                1 for e in ctx.chain_store.list_entries() if e.event_kind == AuditEventKind.SECURITY_ALERT
+            )
+            assert alerts_after_read == alerts_before_read
+            assert client.get(f"/api/v1/approvals/{old_apr_id}", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
             assert client.get(f"/api/v1/approvals/{old_apr_id}", headers={"Authorization": f"Bearer {tok_adm}"}).json()["status"] == "EXPIRED_OR_STALE"
 
             # 校验重签推送新 SSE l3_approval_required（含 new_approval_id / reissued_from）

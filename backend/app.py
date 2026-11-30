@@ -1496,7 +1496,13 @@ def create_backend_app(
         except TenantIsolationViolationError as exc:
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
         if row.status not in ("PENDING", "AWAITING_SECOND_APPROVER"):
-            assert_owner_or_admin(user, row.initiator_id, resource_label="已完结审批单", resource_id=row.approval_id)
+            # W13.4.1：终态审批单对发起人与已参与签批的审批人放行只读，
+            # 仅对无关第三方执行归属校验（避免他人签批后前端刷新详情误报 403 与虚假 SECURITY_ALERT）。
+            participants = {
+                p for p in (row.initiator_id, row.first_approver_id, row.second_approver_id) if p
+            }
+            if user.user_id not in participants:
+                assert_owner_or_admin(user, row.initiator_id, resource_label="已完结审批单", resource_id=row.approval_id)
         return to_approval_detail(row).model_dump()
 
     @app.post("/api/v1/approvals/{approval_id}/decision")
@@ -1634,6 +1640,11 @@ def create_backend_app(
                 _LOGGER.error("Failed to append WS TENANT_ISOLATION_VIOLATION alert on task %s: %s", task_id, audit_exc)
             await websocket.close(code=4403)
             return
+        except AuditPersistenceError as exc:
+            # W13.4.1：归属越权审计写链失败时 fail-closed 优雅关闭，按约定自定义关闭码 4503。
+            _LOGGER.error("WS live stream audit persistence failed, closing 4503 (task %s): %s", task_id, exc)
+            await websocket.close(code=4503)
+            return
 
         await cur_ctx.live_hub.serve_websocket(
             websocket=websocket,
@@ -1642,7 +1653,7 @@ def create_backend_app(
             get_session_fn=cur_ctx.task_manager.get_session,
         )
 
-    # ---------- 合规审计与取证（严格只读 AUDITOR / 管理员回收） ----------
+    # ---------- 合规审计与取证（严格只读 · 发起人本人 / 管理员回收） ----------
 
     @app.get("/api/v1/audit/tasks/{task_id}/export")
     async def export_task_audit_report(

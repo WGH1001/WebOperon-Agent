@@ -25,10 +25,12 @@ from backend.models import (
 )
 from backend.rbac import (
     PERM_AUDIT_READ,
+    assert_owner_or_admin,
     assert_permission,
     authenticate_bearer_request,
     resolve_query_scope,
 )
+from backend.state_store import TenantIsolationViolationError
 from core.audit_models import AuditEventKind
 from core.settings import TierMode
 from core.tier_controller import TierPolicyStore
@@ -413,6 +415,31 @@ def register_analytics_routes(app: FastAPI) -> None:
                 ) from None
 
         clean_task_id = task_id.strip() if task_id and task_id.strip() else None
+        # W13.4.1：own 模式显式按 task_id 查询时，同租户他人任务必须 403 并写 OWNER_ISOLATION_VIOLATION，
+        # 与其它按 ID 只读入口同一口径；不存在的 task_id 仍返回空列表，跨租户走租户隔离告警。
+        if eff_scope == "own" and clean_task_id is not None:
+            try:
+                target_task = ctx.state_store.get_task_for_tenant(clean_task_id, tenant_id=user.tenant_id)
+            except KeyError:
+                target_task = None
+            except TenantIsolationViolationError as exc:
+                from backend.app import _handle_tenant_violation
+
+                raise _handle_tenant_violation(
+                    ctx,
+                    user.tenant_id,
+                    user.user_id,
+                    user.role,
+                    exc,
+                    task_id=clean_task_id,
+                ) from None
+            if target_task is not None:
+                assert_owner_or_admin(
+                    user,
+                    target_task.initiator_id,
+                    resource_label="任务审计时间轴",
+                    resource_id=target_task.task_id,
+                )
         allowed_task_ids: set[str] | None = None
         if eff_scope == "own":
             allowed_task_ids = {

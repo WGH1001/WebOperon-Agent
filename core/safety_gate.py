@@ -706,21 +706,26 @@ class ApprovalAuthority:
                 return signature
 
             if current_task_id != challenge.task_id or current_profile_id != challenge.profile_id:
+                self._signed_policies.pop((challenge.approval_id, signature.signature_hex), None)
                 raise InvalidApprovalSignatureError("Task or profile context mismatch on L3 resume")
 
             cur_fp = compute_action_fingerprint(current_action)
             if not hmac.compare_digest(cur_fp, challenge.action_fingerprint):
+                self._signed_policies.pop((challenge.approval_id, signature.signature_hex), None)
                 raise InvalidApprovalSignatureError("Pending action fingerprint modified after approval")
 
             if current_url != challenge.page_url:
+                self._signed_policies.pop((challenge.approval_id, signature.signature_hex), None)
                 raise InvalidApprovalSignatureError(
                     f"Page URL changed while pending L3 approval: {challenge.page_url!r} -> {current_url!r}"
                 )
             if current_dom_hash != challenge.dom_hash:
+                self._signed_policies.pop((challenge.approval_id, signature.signature_hex), None)
                 raise InvalidApprovalSignatureError(
                     "Page DOM hash changed while pending L3 approval (tamper blocked)"
                 )
             if current_reconciliation_digest != challenge.reconciliation_digest:
+                self._signed_policies.pop((challenge.approval_id, signature.signature_hex), None)
                 raise InvalidApprovalSignatureError(
                     "Form Decimal reconciliation digest changed while pending L3 approval"
                 )
