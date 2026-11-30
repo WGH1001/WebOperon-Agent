@@ -416,3 +416,21 @@
   - `GET /api/v1/audit/tasks/{task_id}/export?format=html|pdf|zip` 与 `GET /api/v1/batches/{batch_id}/export?format=html|pdf|zip`：独立 `ChromiumPdfRenderer` 渲染（拦截外网、不占业务浏览器池），确定性 ZIP 固定时间戳 `(2026,1,1,0,0,0)` 并核验 `ON_DISK`/`TAMPERED` 帧，非 `AUDITOR` 仅得 `{valid: bool}`，合成审计 ID 返回 `404`。
 - **前端（`frontend/`）**：
   - `TopNavShell.vue` 与 `router/index.ts` 扩展 6 页签及 RBAC 守卫，补齐 `/model-config`（`ModelConfigView.vue`，含 `W12.5 §2.9` 视觉数据流向常驻提醒、`require_byok_vision`、`DELETE` 清空与 `/probe` 5 字段回执）、`/batches`（`BatchView.vue`，含两段式预览映射、`WAITING_OFFPEAK`/`PENDING_BUDGET`/`L3_PARKED` 停靠快照只读核验与重放、整批导出）以及 `AuditTimelinePanel.vue` 选择性单任务导出按钮（合成 ID 屏蔽）。
+
+## 37. W13.1 取消批次连带作废鲜活 L3 审批与会话释放契约（W13.1）
+
+- `backend/batch_manager.py` & `backend/app.py`：
+  - `BatchManager.cancel_batch()` 升级为 `async def`，`POST /api/v1/batches/{batch_id}/cancel` 改为 `async def` 路由，外部 HTTP 路径、权限（`_assert_can_manage_batch` 放行创建者与 `SCRIPT_ADMIN`，级联路径不校验 `PERM_TASK_CANCEL`）与响应模型保持不变；
+  - 取消批次先通过 `state_store.cancel_batch_job()` 置 `cancel_requested=True` 与 `PENDING -> CANCELLED`，再通过 `state_store.list_all_batch_items()` 全量扫描命中 `SUSPENDED / L3_PARKED / error_code == "PENDING_FRESH_L3_APPROVAL"` 的行，逐行级联调用 `task_manager.cancel_task()`（复用 `get_task_lock(task_id)` 与 `decide_approval()` 互斥、作废 `PENDING`/`AWAITING_SECOND_APPROVER` 鲜活审批为 `EXPIRED_OR_STALE` 并释放浏览器池席位），并对遗留未决审批单做兜底作废（关联任务已 `COMPLETED` 时只作废遗留审批单，绝不改写已完成行事实）；
+  - `RUNNING` 行保持“跑完当前行即停”不强制中断；`TAKEOVER_HOLD`（人工接管滑块/验证码）保持既有 `SUSPENDED_TASK_MAX_HOLD_SEC` 保活与超时释放契约（取消后接管行在保活窗内仍可完成，需在 `W14` 红队用例与文档中明示）。
+- `frontend/src/views/BatchView.vue`：`handleCancel()` 取消成功后同步调用 `refreshSelectedBatch()` 刷新 `pendingApprovals`，立即清理 `APPROVER` 鲜活签批入口并提示已连带作废鲜活审批与释放席位。
+
+## 38. W13.3 本地演示快捷登录与开发种子账号契约（W13.3）
+
+- `core/settings.py`：`AppSettings` 新增 `demo_login_enabled: bool = False`、`demo_login_tenant_id: str = "tenant_a"`、`demo_login_password: SecretStr = SecretStr("")`；开启时要求 `demo_login_password` 至少 8 位且 `demo_login_tenant_id` 非空，若 `model_env == "prod"` 与 `demo_login_enabled == True` 同时出现则在构造阶段 fail-closed 抛出 `ValueError`；`SecretStr` 保护口令不被 `repr()` / 日志序列化暴露。
+- `backend/models.py` & `backend/app.py`：
+  - 新增公开（无需 Bearer）端点 `GET /api/v1/auth/login-options -> LoginOptionsResponse` 与 `POST /api/v1/auth/demo-login (DemoLoginRequest(extra="forbid"), body 仅 {"username"}) -> TokenResponse`；
+  - 服务端固定 4 角色演示白名单 `DEMO_LOGIN_ACCOUNTS`（`op1 / OPERATOR`、`apr1 / APPROVER`、`admin1 / SCRIPT_ADMIN`、`aud1 / AUDITOR`），关闭态 `/login-options` 返回 `demo_login_enabled=false` + 空列表、`/demo-login` 返回 `404`；开启态未知用户名返回 `403`，已签发逻辑严格经 `auth_store.authenticate_user(..., password=secret.get_secret_value())` + scrypt 验证（服务端密码错误返回 `401`），绝无免密旁路与口令明文下发，同时记录 `WARNING DEMO_LOGIN` 安全审计日志；
+  - `backend/auth_store.py` 新增 `AuthStore.reset_user_password(*, tenant_id, username, password, now=None)`（校验 `len >= 8`、账号不存在抛 `KeyError`、重算 scrypt 哈希）。
+- `scripts/seed_dev_accounts.py`：支持 `--reset` 的幂等开发种子脚本（创建 4 个固定演示账号；重复运行输出 `exists` 且不覆写密码；`--reset` 显式调用 `reset_user_password()` 重置口令；`DEMO_LOGIN_ENABLED` 关闭或口令不足 8 位返回退出码 `2`；标准输出绝不打印口令原文）。
+- `frontend/src/types/api.ts`, `frontend/src/api/client.ts`, `frontend/src/stores/auth.ts`, `frontend/src/views/LoginView.vue`：新增 `getLoginOptions()` / `demoLogin(username)`，对 `/api/v1/auth/demo-login` 与 `/api/v1/auth/login` 的 `401` 豁免 `onUnauthorized` 误清会话；仅在服务端返回 `demo_login_enabled=true` 时在登录页渲染 4 张快捷角色卡片（`[data-testid="demo-login-*"]`）。

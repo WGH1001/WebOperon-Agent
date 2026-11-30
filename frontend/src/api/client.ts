@@ -5,6 +5,7 @@ import type {
   ApprovalSummary,
   CredentialOption,
   DistilledScriptSummary,
+  LoginOptionsResponse,
   StreamTicketResponse,
   TaskSummary,
   TierMode,
@@ -70,7 +71,7 @@ export class ApiClient {
       headers,
     });
 
-    if (resp.status === 401 && path !== '/api/v1/auth/login') {
+    if (resp.status === 401 && path !== '/api/v1/auth/login' && path !== '/api/v1/auth/demo-login') {
       this.onUnauthorized();
     }
 
@@ -103,6 +104,19 @@ export class ApiClient {
         tenant_id: tenantId,
         username,
         password,
+      }),
+    });
+  }
+
+  getLoginOptions(): Promise<LoginOptionsResponse> {
+    return this.requestJson<LoginOptionsResponse>('/api/v1/auth/login-options');
+  }
+
+  demoLogin(username: string): Promise<TokenResponse> {
+    return this.requestJson<TokenResponse>('/api/v1/auth/demo-login', {
+      method: 'POST',
+      body: JSON.stringify({
+        username,
       }),
     });
   }

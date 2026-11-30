@@ -374,6 +374,34 @@ class AuthStore:
             db.refresh(user)
             return user
 
+    def reset_user_password(
+        self,
+        *,
+        tenant_id: str,
+        username: str,
+        password: str,
+        now: datetime | None = None,
+    ) -> UserModel:
+        _ = now
+        if not password or len(password) < 8:
+            raise ValueError("密码不能为空且长度至少 8 位")
+        clean_tid = tenant_id.strip()
+        clean_uname = username.strip()
+        pw_hash = hash_password_scrypt(password)
+        with self._lock, self._session_factory() as db:
+            row = db.scalar(
+                select(UserModel).where(
+                    UserModel.tenant_id == clean_tid,
+                    UserModel.username == clean_uname,
+                )
+            )
+            if row is None:
+                raise KeyError(f"User {clean_uname!r} not found in tenant {clean_tid!r}")
+            row.password_hash = pw_hash
+            db.commit()
+            db.refresh(row)
+            return row
+
     def list_users(self, tenant_id: str) -> list[UserModel]:
         with self._lock, self._session_factory() as db:
             stmt = select(UserModel).where(UserModel.tenant_id == tenant_id).order_by(UserModel.created_at_iso.asc())

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 
@@ -11,6 +11,10 @@ const username = ref('op1');
 const password = ref('');
 const errorMsg = ref('');
 
+onMounted(() => {
+  void auth.loadLoginOptions();
+});
+
 async function handleLogin(): Promise<void> {
   errorMsg.value = '';
   try {
@@ -18,6 +22,16 @@ async function handleLogin(): Promise<void> {
     await router.push('/');
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '认证失败';
+  }
+}
+
+async function handleDemoLogin(targetUsername: string): Promise<void> {
+  errorMsg.value = '';
+  try {
+    await auth.demoLogin(targetUsername);
+    await router.push('/');
+  } catch (err) {
+    errorMsg.value = auth.authError || (err instanceof Error ? err.message : '快捷登录失败');
   }
 }
 </script>
@@ -80,6 +94,28 @@ async function handleLogin(): Promise<void> {
           {{ auth.loading ? '认证鉴权中...' : '登录主驾驶舱' }}
         </button>
       </form>
+
+      <section
+        v-if="auth.loginOptions?.demo_login_enabled && auth.loginOptions.accounts.length > 0"
+        class="demo-login-box"
+        data-testid="demo-login-section"
+      >
+        <div class="demo-login-title">快捷登录（仅本地演示环境）</div>
+        <div class="demo-login-grid">
+          <button
+            v-for="acc in auth.loginOptions.accounts"
+            :key="acc.username"
+            type="button"
+            class="demo-card"
+            :disabled="auth.loading"
+            :data-testid="`demo-login-${acc.username}`"
+            @click="handleDemoLogin(acc.username)"
+          >
+            <span class="demo-card-label">{{ acc.label }}</span>
+            <span class="demo-card-meta mono">{{ acc.username }} @ {{ auth.loginOptions.tenant_id }}</span>
+          </button>
+        </div>
+      </section>
     </section>
   </main>
 </template>
@@ -131,5 +167,60 @@ async function handleLogin(): Promise<void> {
 .login-btn {
   width: 100%;
   padding: 9px 12px;
+}
+
+.demo-login-box {
+  border-top: 1px solid var(--border-subtle, #e2e8f0);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.demo-login-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.demo-login-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.demo-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle, #cbd5e1);
+  background: var(--bg-soft, #f8fafc);
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.demo-card:hover:not(:disabled) {
+  border-color: var(--accent-sky, #2563eb);
+  background: #eff6ff;
+}
+
+.demo-card:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.demo-card-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.demo-card-meta {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 </style>

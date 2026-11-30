@@ -1,0 +1,80 @@
+# -*- coding: utf-8 -*-
+"""W13.3 · 本地开发与演示环境四角色种子账号幂等初始化脚本（支持 --reset；零密码输出）。"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+from typing import Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from backend.app import DEMO_LOGIN_ACCOUNTS  # noqa: E402
+from backend.auth_store import AuthStore  # noqa: E402
+from core.settings import AppSettings  # noqa: E402
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Idempotently seed the 4 fixed demo RBAC accounts from DEMO_LOGIN_* env vars.",
+    )
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Reset existing demo accounts to the current DEMO_LOGIN_PASSWORD.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        settings = AppSettings.from_env()
+    except ValueError as exc:
+        print(f"ERROR: invalid runtime configuration ({exc})", file=sys.stderr)
+        return 2
+
+    pw = settings.demo_login_password.get_secret_value()
+    if not settings.demo_login_enabled or len(pw) < 8:
+        print(
+            "ERROR: DEMO_LOGIN_ENABLED=1 and DEMO_LOGIN_PASSWORD (len >= 8) are required to seed demo accounts.",
+            file=sys.stderr,
+        )
+        return 2
+
+    tenant_id = settings.demo_login_tenant_id.strip()
+    store = AuthStore(settings=settings)
+    summary_rows: list[tuple[str, str, str]] = []
+    existing_map = {u.username: u for u in store.list_users(tenant_id)}
+
+    for uname, role, label in DEMO_LOGIN_ACCOUNTS:
+        if uname not in existing_map:
+            created = store.create_user(
+                tenant_id=tenant_id,
+                username=uname,
+                password=pw,
+                role=role,  # type: ignore[arg-type]
+                display_name=label,
+            )
+            print(f"created {created.tenant_id} {created.username} {created.role}")
+            summary_rows.append((created.tenant_id, created.username, created.role))
+        elif args.reset:
+            updated = store.reset_user_password(
+                tenant_id=tenant_id,
+                username=uname,
+                password=pw,
+            )
+            print(f"reset {updated.tenant_id} {updated.username} {updated.role}")
+            summary_rows.append((updated.tenant_id, updated.username, updated.role))
+        else:
+            existing = existing_map[uname]
+            print(f"exists {existing.tenant_id} {existing.username} {existing.role}")
+            summary_rows.append((existing.tenant_id, existing.username, existing.role))
+
+    print(f"SUMMARY total={len(summary_rows)} tenant={tenant_id}")
+    for tid, uname, role in summary_rows:
+        print(f"- {tid} {uname} {role}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

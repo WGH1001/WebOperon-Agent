@@ -1,7 +1,7 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { ApiClient } from '../api/client';
-import type { RoleKind, UserProfile } from '../types/api';
+import type { LoginOptionsResponse, RoleKind, UserProfile } from '../types/api';
 
 const SESSION_KEY = 'weboperon.auth.session';
 
@@ -46,6 +46,7 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<UserProfile | null>(restored?.user ?? null);
   const authError = ref<string>('');
   const loading = ref<boolean>(false);
+  const loginOptions = ref<LoginOptionsResponse | null>(null);
 
   const isAuthenticated = computed(() => Boolean(token.value && user.value));
   const role = computed<RoleKind | null>(() => user.value?.role ?? null);
@@ -86,6 +87,30 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function loadLoginOptions(): Promise<void> {
+    try {
+      loginOptions.value = await client.getLoginOptions();
+    } catch {
+      loginOptions.value = null;
+    }
+  }
+
+  async function demoLogin(username: string): Promise<void> {
+    loading.value = true;
+    authError.value = '';
+    try {
+      const res = await client.demoLogin(username.trim());
+      token.value = res.access_token;
+      user.value = res.user;
+      writeSession({ token: res.access_token, user: res.user });
+    } catch (err) {
+      authError.value = err instanceof Error ? err.message : '快捷登录失败';
+      throw err;
+    } finally {
+      loading.value = false;
+    }
+  }
+
   async function refreshProfile(): Promise<void> {
     if (!token.value) {
       return;
@@ -108,6 +133,7 @@ export const useAuthStore = defineStore('auth', () => {
     user,
     authError,
     loading,
+    loginOptions,
     isAuthenticated,
     role,
     canCreateTask,
@@ -117,6 +143,8 @@ export const useAuthStore = defineStore('auth', () => {
     isReadOnlyRole,
     client,
     login,
+    loadLoginOptions,
+    demoLogin,
     refreshProfile,
     logout,
     clearSession,

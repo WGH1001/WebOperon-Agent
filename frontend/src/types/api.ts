@@ -33,6 +33,18 @@ export interface TokenResponse {
   user: UserProfile;
 }
 
+export interface DemoAccountOption {
+  username: string;
+  role: RoleKind;
+  label: string;
+}
+
+export interface LoginOptionsResponse {
+  demo_login_enabled: boolean;
+  tenant_id: string;
+  accounts: DemoAccountOption[];
+}
+
 export interface StreamTicketResponse {
   ticket: string;
   task_id: string;

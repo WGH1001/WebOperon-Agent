@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 TierMode = Literal["fast", "balanced", "precision"]
 AuditImageFormat = Literal["webp", "jpeg"]
@@ -112,6 +112,22 @@ class AppSettings(BaseModel):
     export_pdf_max_concurrency: int = Field(default=1, ge=1, le=4)
     export_pdf_timeout_sec: int = Field(default=60, ge=10, le=300)
 
+    # 本地演示快捷登录与开发种子配置（W13.3；生产默认关闭且严禁与 MODEL_ENV=prod 同时开启）
+    demo_login_enabled: bool = Field(default=False)
+    demo_login_tenant_id: str = Field(default="tenant_a")
+    demo_login_password: SecretStr = Field(default_factory=lambda: SecretStr(""))
+
+    @model_validator(mode="after")
+    def _validate_demo_login(self) -> "AppSettings":
+        if self.demo_login_enabled:
+            if self.model_env.strip().lower() == "prod":
+                raise ValueError("DEMO_LOGIN_ENABLED is forbidden when MODEL_ENV=prod")
+            if not self.demo_login_tenant_id.strip():
+                raise ValueError("DEMO_LOGIN_TENANT_ID must not be empty when DEMO_LOGIN_ENABLED=1")
+            if len(self.demo_login_password.get_secret_value()) < 8:
+                raise ValueError("DEMO_LOGIN_PASSWORD must be at least 8 characters when DEMO_LOGIN_ENABLED=1")
+        return self
+
     @field_validator("batch_max_cost_rmb", mode="before")
     @classmethod
     def _validate_batch_max_cost(cls, value: object) -> Decimal:
@@ -205,6 +221,13 @@ class AppSettings(BaseModel):
             batch_parked_ttl_sec=int((src.get("BATCH_PARKED_TTL_SEC") or "604800").strip()),
             export_pdf_max_concurrency=int((src.get("EXPORT_PDF_MAX_CONCURRENCY") or "1").strip()),
             export_pdf_timeout_sec=int((src.get("EXPORT_PDF_TIMEOUT_SEC") or "60").strip()),
+            demo_login_enabled=_parse_bool(src.get("DEMO_LOGIN_ENABLED"), False),
+            demo_login_tenant_id=(
+                "tenant_a"
+                if src.get("DEMO_LOGIN_TENANT_ID") is None
+                else str(src.get("DEMO_LOGIN_TENANT_ID")).strip()
+            ),
+            demo_login_password=SecretStr(src.get("DEMO_LOGIN_PASSWORD") or ""),
         )
 
     @staticmethod

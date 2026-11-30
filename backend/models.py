@@ -109,6 +109,24 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class DemoAccountOptionResponse(BaseModel):
+    username: str
+    role: RoleKind
+    label: str
+
+
+class LoginOptionsResponse(BaseModel):
+    demo_login_enabled: bool
+    tenant_id: str
+    accounts: list[DemoAccountOptionResponse]
+
+
+class DemoLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=64)
+
+
 class UserProfileResponse(BaseModel):
     user_id: str
     username: str

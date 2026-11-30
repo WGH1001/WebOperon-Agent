@@ -39,8 +39,11 @@ from backend.models import (
     CreateUserRequest,
     CredentialOptionResponse,
     CredentialSummaryResponse,
+    DemoAccountOptionResponse,
+    DemoLoginRequest,
     DistillScriptRequest,
     ExportFormat,
+    LoginOptionsResponse,
     LoginRequest,
     RotateCredentialRequest,
     ScriptDecisionRequest,
@@ -138,6 +141,13 @@ from core.trajectory_distiller import DistillationError
 _ALLOWED_UPLOAD_EXTENSIONS = frozenset({".xlsx", ".csv", ".pdf", ".docx", ".txt", ".json"})
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._\u4e00-\u9fff-]+")
 _LOGGER = logging.getLogger(__name__)
+DEMO_LOGIN_ACCOUNTS: tuple[tuple[str, str, str], ...] = (
+    ("op1", "OPERATOR", "操作员 · 任务下发"),
+    ("apr1", "APPROVER", "审批员 · L3 放行"),
+    ("admin1", "SCRIPT_ADMIN", "脚本管理员 · 模型配置"),
+    ("aud1", "AUDITOR", "审计员 · 只读台账"),
+)
+_DEMO_LOGIN_USERNAMES = frozenset(name for name, _, _ in DEMO_LOGIN_ACCOUNTS)
 
 
 class _ProbeRateLimiter:
@@ -634,6 +644,59 @@ def create_backend_app(
         except AuthenticationError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from None
         token, exp_iso = cur_ctx.auth_store.issue_access_token(user_row)
+        return TokenResponse(
+            access_token=token,
+            expires_at_iso=exp_iso,
+            user=UserProfileResponse(
+                user_id=user_row.user_id,
+                username=user_row.username,
+                tenant_id=user_row.tenant_id,
+                role=user_row.role,  # type: ignore[arg-type]
+                display_name=user_row.display_name,
+                active=user_row.active,
+            ),
+        )
+
+    @app.get("/api/v1/auth/login-options", response_model=LoginOptionsResponse)
+    def auth_login_options(request: Request) -> LoginOptionsResponse:
+        cur_ctx = _get_ctx(request)
+        cfg = cur_ctx.settings
+        if not cfg.demo_login_enabled or len(cfg.demo_login_password.get_secret_value()) < 8:
+            return LoginOptionsResponse(demo_login_enabled=False, tenant_id="", accounts=[])
+        return LoginOptionsResponse(
+            demo_login_enabled=True,
+            tenant_id=cfg.demo_login_tenant_id.strip(),
+            accounts=[
+                DemoAccountOptionResponse(
+                    username=uname,
+                    role=role,  # type: ignore[arg-type]
+                    label=label,
+                )
+                for uname, role, label in DEMO_LOGIN_ACCOUNTS
+            ],
+        )
+
+    @app.post("/api/v1/auth/demo-login", response_model=TokenResponse)
+    def auth_demo_login(req: DemoLoginRequest, request: Request) -> TokenResponse:
+        cur_ctx = _get_ctx(request)
+        cfg = cur_ctx.settings
+        raw_pw = cfg.demo_login_password.get_secret_value()
+        if not cfg.demo_login_enabled or len(raw_pw) < 8:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="演示快捷登录未启用")
+
+        clean_uname = req.username.strip()
+        if clean_uname not in _DEMO_LOGIN_USERNAMES:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="演示账号不在允许列表")
+
+        fixed_tid = cfg.demo_login_tenant_id.strip()
+        try:
+            user_row = cur_ctx.auth_store.authenticate_user(fixed_tid, clean_uname, raw_pw)
+        except AuthenticationError:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="演示账号未就绪或密码不匹配") from None
+
+        token, exp_iso = cur_ctx.auth_store.issue_access_token(user_row)
+        client_host = request.client.host if request.client is not None else "unknown"
+        _LOGGER.warning("DEMO_LOGIN tenant=%s username=%s client=%s", user_row.tenant_id, user_row.username, client_host)
         return TokenResponse(
             access_token=token,
             expires_at_iso=exp_iso,
