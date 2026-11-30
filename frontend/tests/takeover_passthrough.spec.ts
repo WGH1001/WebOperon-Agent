@@ -25,13 +25,37 @@ describe('Screen 2 · Pure passthrough human takeover (zero computation / zero i
     setActivePinia(createPinia());
   });
 
-  it('strictly unlocks control only for OPERATOR in WAITING_HUMAN_TAKEOVER state', () => {
-    expect(canSendTakeoverControl('OPERATOR', 'WAITING_HUMAN_TAKEOVER')).toBe(true);
-    expect(canSendTakeoverControl('OPERATOR', 'PENDING_HUMAN_APPROVAL')).toBe(false);
-    expect(canSendTakeoverControl('OPERATOR', 'RUNNING')).toBe(false);
-    expect(canSendTakeoverControl('APPROVER', 'WAITING_HUMAN_TAKEOVER')).toBe(false);
-    expect(canSendTakeoverControl('AUDITOR', 'WAITING_HUMAN_TAKEOVER')).toBe(false);
-    expect(canSendTakeoverControl('SCRIPT_ADMIN', 'WAITING_HUMAN_TAKEOVER')).toBe(false);
+  it('unlocks control only in WAITING_HUMAN_TAKEOVER: USER for own tasks, ADMIN for any task', () => {
+    // 状态门禁：非 WAITING_HUMAN_TAKEOVER 一律 false（与角色、归属无关）
+    expect(canSendTakeoverControl('USER', 'WAITING_HUMAN_TAKEOVER', 'u1', 'u1')).toBe(true);
+    expect(canSendTakeoverControl('USER', 'WAITING_HUMAN_TAKEOVER', 'u1', 'u2')).toBe(false);
+    expect(canSendTakeoverControl('USER', 'WAITING_HUMAN_TAKEOVER', 'u2', 'u1')).toBe(false);
+    expect(canSendTakeoverControl('USER', 'PENDING_HUMAN_APPROVAL', 'u1', 'u1')).toBe(false);
+    expect(canSendTakeoverControl('USER', 'RUNNING', 'u1', 'u1')).toBe(false);
+    expect(canSendTakeoverControl('USER', null, 'u1', 'u1')).toBe(false);
+
+    // ADMIN 可接管同租户全部任务，但仍受状态门禁
+    expect(canSendTakeoverControl('ADMIN', 'WAITING_HUMAN_TAKEOVER', 'u1', 'u2')).toBe(true);
+    expect(canSendTakeoverControl('ADMIN', 'WAITING_HUMAN_TAKEOVER', 'u1', 'u1')).toBe(true);
+    expect(canSendTakeoverControl('ADMIN', 'WAITING_HUMAN_TAKEOVER')).toBe(true);
+    expect(canSendTakeoverControl('ADMIN', 'PENDING_HUMAN_APPROVAL', 'u1', 'u2')).toBe(false);
+    expect(canSendTakeoverControl('ADMIN', 'RUNNING')).toBe(false);
+
+    // owner / current 任一缺省时 USER fail-closed（不因归属信息缺失而解锁人工接管画布）
+    expect(canSendTakeoverControl('USER', 'WAITING_HUMAN_TAKEOVER')).toBe(false);
+    expect(canSendTakeoverControl('USER', 'WAITING_HUMAN_TAKEOVER', 'u1', null)).toBe(false);
+    expect(canSendTakeoverControl('USER', 'WAITING_HUMAN_TAKEOVER', null, 'u1')).toBe(false);
+    expect(canSendTakeoverControl('USER', 'WAITING_HUMAN_TAKEOVER', '', 'u1')).toBe(false);
+
+    // 未登录 / 旧四角色字符串不再放行（收敛为两角色后落入「非 USER」分支）
+    expect(canSendTakeoverControl(null, 'WAITING_HUMAN_TAKEOVER', 'u1', 'u1')).toBe(false);
+    expect(canSendTakeoverControl(undefined, 'WAITING_HUMAN_TAKEOVER')).toBe(false);
+    expect(
+      canSendTakeoverControl('OPERATOR' as unknown as 'USER', 'WAITING_HUMAN_TAKEOVER', 'u1', 'u1'),
+    ).toBe(false);
+    expect(canSendTakeoverControl('APPROVER' as unknown as 'USER', 'WAITING_HUMAN_TAKEOVER')).toBe(false);
+    expect(canSendTakeoverControl('SCRIPT_ADMIN' as unknown as 'ADMIN', 'WAITING_HUMAN_TAKEOVER')).toBe(false);
+    expect(canSendTakeoverControl('AUDITOR' as unknown as 'USER', 'WAITING_HUMAN_TAKEOVER')).toBe(false);
   });
 
   it('scales coordinates proportionally and collects exact human drag samples without synthetic interpolation', () => {
@@ -59,13 +83,13 @@ describe('Screen 2 · Pure passthrough human takeover (zero computation / zero i
 
   it('blocks pointer drag in PENDING_HUMAN_APPROVAL and forwards raw drag points in WAITING_HUMAN_TAKEOVER', async () => {
     const auth = useAuthStore();
-    auth.token = 'jwt_op';
+    auth.token = 'jwt_user';
     auth.user = {
-      user_id: 'op_1',
-      username: 'op1',
+      user_id: 'user_1',
+      username: 'user1',
       tenant_id: 'tenant_a',
-      role: 'OPERATOR',
-      display_name: '操作员',
+      role: 'USER',
+      display_name: '普通用户',
       active: true,
     };
 
@@ -85,8 +109,9 @@ describe('Screen 2 · Pure passthrough human takeover (zero computation / zero i
     cockpit.activeTask = {
       task_id: 'task_takeover',
       tenant_id: 'tenant_a',
-      initiator_id: 'op_1',
-      initiator_role: 'OPERATOR',
+      // W13.4：isTakeoverUnlocked 依赖 initiator_id 与 auth.user.user_id 一致（USER 仅可接管本人任务）
+      initiator_id: 'user_1',
+      initiator_role: 'USER',
       profile_id: 'builtin_range',
       credential_id: 'cred_1',
       tier: 'balanced',

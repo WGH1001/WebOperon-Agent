@@ -27,6 +27,7 @@ from backend.models import (
     ScriptVersionResponse,
     TaskSummaryResponse,
 )
+from backend.rbac import assert_owner_or_admin
 from backend.sse_bus import TaskEventBus
 from backend.state_store import (
     AuditPersistenceError,
@@ -408,7 +409,7 @@ class BackendTaskManager:
         tenant_id: str,
         authorization_id: str,
         grantor_name: str,
-        grantee_role: str = "OPERATOR",
+        grantee_role: str = "USER",
         allowlist_profile_id: str,
         allowed_actions: Sequence[str] = ("login", "declare"),
         max_single_amount_yuan: Decimal | str | None = None,
@@ -449,8 +450,8 @@ class BackendTaskManager:
         username: str,
         password: str,
         extra_fields: Mapping[str, str] | None = None,
-        allowed_roles: Sequence[str] = ("OPERATOR",),
-        actor_role: str = "SCRIPT_ADMIN",
+        allowed_roles: Sequence[str] = ("USER", "ADMIN"),
+        actor_role: str = "ADMIN",
         now: datetime | None = None,
     ) -> Any:
         """核验授权归属本租户后在 Vault 落盘凭证并绑定租户映射（绝不回显明文）。"""
@@ -596,6 +597,7 @@ class BackendTaskManager:
             status=ver.status,
             name=ver.name,
             profile_id=ver.profile_id,
+            created_by_user_id=ver.created_by_user_id,
             source_task_id=ver.source_task_id,
             last_seen_task_id=ver.last_seen_task_id,
             parent_version=ver.parent_version,
@@ -1110,7 +1112,7 @@ class BackendTaskManager:
                     pending_approval_id=None,
                     active_session_id=None,
                     suspended_since_iso=None,
-                    error_message="批量行命中 L3 高危闸门已自动停靠并释放席位，请重放后由审批官对鲜活快照重新签批",
+                    error_message="批量行命中 L3 高危闸门已自动停靠并释放席位，请重放后由人工对鲜活快照重新签批",
                     now=now_dt,
                 )
                 self.sse_bus.publish(
@@ -1410,6 +1412,9 @@ class BackendTaskManager:
 
         published_script: DistilledScriptVersion | None = None
         if script_id:
+            with suppress(KeyError):
+                script_owner = self.script_store.get_script_owner(user.tenant_id, script_id)
+                assert_owner_or_admin(user, script_owner, resource_label="剧本", resource_id=script_id)
             published_script = self.script_store.get_published_version_verified(user.tenant_id, script_id)
             if published_script is None:
                 if expected_script_version is not None:
@@ -1785,6 +1790,7 @@ class BackendTaskManager:
     ) -> TaskSummaryResponse:
         async with self.get_task_lock(task_id):
             task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            assert_owner_or_admin(user, task.initiator_id, resource_label="任务", resource_id=task.task_id)
             if task.status != "NEEDS_CLARIFICATION":
                 raise TaskConflictError(
                     error_code="INVALID_TASK_STATE",
@@ -1927,6 +1933,7 @@ class BackendTaskManager:
     ) -> TaskSummaryResponse:
         async with self.get_task_lock(task_id):
             task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            assert_owner_or_admin(user, task.initiator_id, resource_label="任务", resource_id=task.task_id)
             if task.status != "WAITING_HUMAN_TAKEOVER":
                 raise TaskConflictError(
                     error_code="INVALID_TASK_STATE",
@@ -2091,6 +2098,7 @@ class BackendTaskManager:
         now: datetime | None = None,
     ) -> TaskSummaryResponse:
         task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        assert_owner_or_admin(user, task.initiator_id, resource_label="任务", resource_id=task.task_id)
         if task.status in ("COMPLETED", "FAILED", "CANCELLED", "TERMINATED_SECURITY"):
             return to_task_summary(task)
 
@@ -2432,9 +2440,27 @@ class BackendTaskManager:
         async with self.get_task_lock(initial_apr.task_id):
             approval = self.state_store.get_approval_for_tenant(approval_id, tenant_id=user.tenant_id)
             task = self.state_store.get_task_for_tenant(approval.task_id, tenant_id=user.tenant_id)
-
-            if user.user_id == approval.initiator_id:
-                raise PermissionError("发起人与放行人必须分离，严禁自签放行自己的 L3 任务")
+            pol = self.auth_store.get_tenant_policy(user.tenant_id)
+            # W13.4 纵深防御：自批判定同时比对审批单发起人与任务发起人，任一命中即视为自批。
+            # approval.initiator_id 取自 L3 challenge，正常与 task.initiator_id 一致；若两者因任何原因不一致，
+            # 以更严格者为准，杜绝「审批单发起人被写错」绕过严格模式 / 双人复核。
+            is_self = user.user_id in (approval.initiator_id, task.initiator_id)
+            if is_self and approval.dual_review_required:
+                raise TaskConflictError(
+                    status_code=403,
+                    error_code="SELF_APPROVAL_FORBIDDEN",
+                    detail="双人复核场景下禁止发起人自批，必须由另一名用户完成二审",
+                )
+            if is_self and pol.strict_admin_approval:
+                raise TaskConflictError(
+                    status_code=403,
+                    error_code="SELF_APPROVAL_FORBIDDEN",
+                    detail="当前租户已开启严格审批模式，发起人与放行人必须分离",
+                )
+            allow_self_flag = (not pol.strict_admin_approval) and (not approval.dual_review_required)
+            allow_same_role_flag = True
+            decision_event_kind = AuditEventKind.SELF_APPROVAL if is_self else AuditEventKind.L3_APPROVAL_DECISION
+            approval_mode = "SELF" if is_self else "PEER"
             if approval.status not in ("PENDING", "AWAITING_SECOND_APPROVER"):
                 raise TaskConflictError(
                     error_code="APPROVAL_ALREADY_RESOLVED",
@@ -2487,6 +2513,8 @@ class BackendTaskManager:
                     approver_role=user.role,
                     decision="REJECT",
                     comment=comment,
+                    allow_self_approval=allow_self_flag,
+                    allow_same_role=allow_same_role_flag,
                     now=now_dt,
                 )
                 stage_label = "SECOND" if approval.status == "AWAITING_SECOND_APPROVER" else (
@@ -2498,13 +2526,16 @@ class BackendTaskManager:
                     step_index=task.steps_used,
                     actor_role=user.role,
                     actor_id=user.user_id,
-                    event_kind=AuditEventKind.L3_APPROVAL_DECISION,
+                    event_kind=decision_event_kind,
                     target_url=challenge_obj.page_url,
                     payload={
                         "approval_id": approval_id,
                         "approval_stage": stage_label,
                         "decision": "REJECT",
                         "approver_id": user.user_id,
+                        "initiator_id": approval.initiator_id,
+                        "self_approval": is_self,
+                        "approval_mode": approval_mode,
                     },
                     forbidden_secrets=forbidden,
                     created_at=now_dt,
@@ -2658,6 +2689,9 @@ class BackendTaskManager:
                         "approval_stage": "FIRST",
                         "decision": "APPROVE",
                         "approver_id": user.user_id,
+                        "initiator_id": approval.initiator_id,
+                        "self_approval": False,
+                        "approval_mode": "PEER",
                     },
                     forbidden_secrets=forbidden,
                     created_at=now_dt,
@@ -2693,7 +2727,7 @@ class BackendTaskManager:
 
             is_second = approval.dual_review_required and approval.status == "AWAITING_SECOND_APPROVER"
             if is_second and approval.first_approver_id == user.user_id:
-                raise PermissionError("双人复核要求两位不同的 APPROVER 独立会签，一审人与二审人不可为同一人")
+                raise PermissionError("双人复核要求两位不同的用户独立会签，一审人与二审人不可为同一人")
 
             sig = self.executor.approval_authority.sign_approval(
                 challenge_obj,
@@ -2701,6 +2735,8 @@ class BackendTaskManager:
                 approver_role=user.role,
                 decision="APPROVE",
                 comment=comment,
+                allow_self_approval=allow_self_flag,
+                allow_same_role=allow_same_role_flag,
                 now=now_dt,
             )
             auth = self._authorizations_by_task.get(task.task_id)
@@ -2847,13 +2883,16 @@ class BackendTaskManager:
                 step_index=task.steps_used,
                 actor_role=user.role,
                 actor_id=user.user_id,
-                event_kind=AuditEventKind.L3_APPROVAL_DECISION,
+                event_kind=decision_event_kind,
                 target_url=challenge_obj.page_url,
                 payload={
                     "approval_id": approval_id,
                     "approval_stage": stage_label,
                     "decision": "APPROVE",
                     "approver_id": user.user_id,
+                    "initiator_id": approval.initiator_id,
+                    "self_approval": is_self,
+                    "approval_mode": approval_mode,
                 },
                 forbidden_secrets=forbidden,
                 created_at=now_dt,
@@ -3022,6 +3061,7 @@ class BackendTaskManager:
         """从已完成的非回放任务轨迹确定性蒸馏 DRAFT 剧本（audit-first）。"""
         now_dt = _ensure_utc(now)
         task_row = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        assert_owner_or_admin(user, task_row.initiator_id, resource_label="任务", resource_id=task_row.task_id)
         if task_row.status != "COMPLETED":
             raise DistillationError(
                 f"仅允许蒸馏 COMPLETED 终态任务，当前状态为 {task_row.status!r}",
@@ -3034,6 +3074,8 @@ class BackendTaskManager:
                 error_code="SOURCE_TRACE_NOT_FOUND",
             )
         try:
+            existing_owner = self.script_store.get_script_owner(user.tenant_id, script_id)
+            assert_owner_or_admin(user, existing_owner, resource_label="剧本", resource_id=script_id)
             existing_vers = self.script_store.list_script_versions(user.tenant_id, script_id)
             next_ver = max(v.version for v in existing_vers) + 1
         except KeyError:
@@ -3047,6 +3089,7 @@ class BackendTaskManager:
             forbidden_secrets=self._forbidden_secrets_for(source_trace.credential_id, tenant_id=user.tenant_id),
             now=now_dt,
         )
+        draft = replace(draft, created_by_user_id=task_row.initiator_id)
         self._append_audit_strict(
             tenant_id=user.tenant_id,
             task_id=f"script-gov:{script_id}",
@@ -3079,8 +3122,10 @@ class BackendTaskManager:
         comment: str = "",
         now: datetime | None = None,
     ) -> ScriptVersionResponse:
-        """审批准许发布剧本版本：先校验 SHA-256 与写 audit.db，再原子切换 PUBLISHED。"""
+        """审批准许发布剧本版本：先校验归属、SHA-256 与写 audit.db，再原子切换 PUBLISHED。"""
         now_dt = _ensure_utc(now)
+        owner_uid = self.script_store.get_script_owner(user.tenant_id, script_id)
+        assert_owner_or_admin(user, owner_uid, resource_label="剧本", resource_id=script_id)
         loaded = self.script_store.load_version_verified(user.tenant_id, script_id, version)
         if loaded.status not in ("DRAFT", "PROPOSAL_PENDING", "SUPERSEDED", "ROLLED_BACK"):
             raise ScriptVersionConflictError(
@@ -3143,8 +3188,10 @@ class BackendTaskManager:
         comment: str = "",
         now: datetime | None = None,
     ) -> ScriptVersionResponse:
-        """驳回自愈修订提案：先写 audit.db，再落盘 REJECTED。"""
+        """驳回自愈修订提案：先校验归属与写 audit.db，再落盘 REJECTED。"""
         now_dt = _ensure_utc(now)
+        owner_uid = self.script_store.get_script_owner(user.tenant_id, script_id)
+        assert_owner_or_admin(user, owner_uid, resource_label="剧本", resource_id=script_id)
         loaded = self.script_store.load_version_verified(user.tenant_id, script_id, version)
         if loaded.status != "PROPOSAL_PENDING":
             raise ScriptVersionConflictError(
@@ -3184,8 +3231,10 @@ class BackendTaskManager:
         reason: str = "",
         now: datetime | None = None,
     ) -> ScriptVersionResponse:
-        """回滚激活目标历史版本：先校验 SHA-256 与写 audit.db，再原子切换状态。"""
+        """回滚激活目标历史版本：先校验归属、SHA-256 与写 audit.db，再原子切换状态。"""
         now_dt = _ensure_utc(now)
+        owner_uid = self.script_store.get_script_owner(user.tenant_id, script_id)
+        assert_owner_or_admin(user, owner_uid, resource_label="剧本", resource_id=script_id)
         target = self.script_store.load_version_verified(user.tenant_id, script_id, to_version)
         if target.status == "PUBLISHED":
             raise ScriptVersionConflictError(f"版本 v{to_version} 当前已是 PUBLISHED，无需回滚")

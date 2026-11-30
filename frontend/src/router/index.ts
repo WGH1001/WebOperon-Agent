@@ -7,6 +7,7 @@ import CostView from '../views/CostView.vue';
 import DistillView from '../views/DistillView.vue';
 import LoginView from '../views/LoginView.vue';
 import ModelConfigView from '../views/ModelConfigView.vue';
+import AdminUsersView from '../views/AdminUsersView.vue';
 import type { RoleKind } from '../types/api';
 
 const router = createRouter({
@@ -34,28 +35,31 @@ const router = createRouter({
       path: '/cost',
       name: 'cost',
       component: CostView,
-      meta: { requiresAuth: true, allowedRoles: ['AUDITOR'] as RoleKind[] },
+      meta: { requiresAuth: true },
     },
     {
       path: '/compliance',
       name: 'compliance',
       component: ComplianceView,
-      meta: { requiresAuth: true, allowedRoles: ['AUDITOR'] as RoleKind[] },
+      meta: { requiresAuth: true },
     },
     {
       path: '/batch',
       name: 'batch',
       component: BatchView,
-      meta: {
-        requiresAuth: true,
-        allowedRoles: ['OPERATOR', 'SCRIPT_ADMIN', 'APPROVER'] as RoleKind[],
-      },
+      meta: { requiresAuth: true },
     },
     {
       path: '/model-config',
       name: 'model-config',
       component: ModelConfigView,
-      meta: { requiresAuth: true, allowedRoles: ['SCRIPT_ADMIN'] as RoleKind[] },
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/admin/users',
+      name: 'admin-users',
+      component: AdminUsersView,
+      meta: { requiresAuth: true, allowedRoles: ['ADMIN'] as RoleKind[] },
     },
   ],
 });

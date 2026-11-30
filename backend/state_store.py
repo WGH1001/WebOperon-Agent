@@ -11,11 +11,11 @@ from pathlib import Path
 import threading
 from typing import Any, Mapping, Sequence
 
-from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, func, select
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, func, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-from backend.models import ApprovalRecordStatus, BackendTaskStatus
+from backend.models import LEGACY_ROLE_MAP, ApprovalRecordStatus, BackendTaskStatus
 from core.audit_chain_store import AuditChainStore
 from core.audit_frame_store import AuditFrameStore
 from core.audit_models import (
@@ -312,7 +312,37 @@ class BackendStateStore:
 
         ensure_schema_exists(self._engine, "backend")
         _StateBase.metadata.create_all(self._engine)
+        self._migrate_legacy_roles()
         self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False, future=True)
+
+    def _migrate_legacy_roles(self) -> None:
+        with self._lock, self._engine.begin() as conn:
+            for old_role, new_role in LEGACY_ROLE_MAP.items():
+                conn.execute(
+                    update(BackendTaskModel)
+                    .where(BackendTaskModel.initiator_role == old_role)
+                    .values(initiator_role=new_role)
+                )
+                conn.execute(
+                    update(BackendApprovalModel)
+                    .where(BackendApprovalModel.initiator_role == old_role)
+                    .values(initiator_role=new_role)
+                )
+                conn.execute(
+                    update(BackendApprovalModel)
+                    .where(BackendApprovalModel.first_approver_role == old_role)
+                    .values(first_approver_role=new_role)
+                )
+                conn.execute(
+                    update(BatchJobModel)
+                    .where(BatchJobModel.created_by_role == old_role)
+                    .values(created_by_role=new_role)
+                )
+                conn.execute(
+                    update(BackendAuthorizationModel)
+                    .where(BackendAuthorizationModel.grantee_role == old_role)
+                    .values(grantee_role=new_role)
+                )
 
     def close(self) -> None:
         if self._owns_engine:
@@ -692,11 +722,19 @@ class BackendStateStore:
             )
         return task
 
-    def list_tasks(self, tenant_id: str, *, status_filter: str | None = None) -> list[BackendTaskModel]:
+    def list_tasks(
+        self,
+        tenant_id: str,
+        *,
+        status_filter: str | None = None,
+        initiator_id: str | None = None,
+    ) -> list[BackendTaskModel]:
         with self._lock, self._session_factory() as db:
             stmt = select(BackendTaskModel).where(BackendTaskModel.tenant_id == tenant_id)
             if status_filter:
                 stmt = stmt.where(BackendTaskModel.status == status_filter)
+            if initiator_id is not None:
+                stmt = stmt.where(BackendTaskModel.initiator_id == initiator_id.strip())
             stmt = stmt.order_by(BackendTaskModel.created_at_iso.desc())
             return list(db.scalars(stmt).all())
 
@@ -1788,7 +1826,7 @@ class TenantAuditGateway:
                     inferred = "RUNNING"
             elif entry.event_kind == AuditEventKind.L3_APPROVAL_REQUESTED:
                 inferred = "PENDING_HUMAN_APPROVAL"
-            elif entry.event_kind == AuditEventKind.L3_APPROVAL_DECISION:
+            elif entry.event_kind in (AuditEventKind.L3_APPROVAL_DECISION, AuditEventKind.SELF_APPROVAL):
                 if pay.get("decision") == "REJECT" or pay.get("approval_stage") in ("SINGLE", "SECOND"):
                     inferred = "RUNNING"
             elif entry.event_kind == AuditEventKind.SECURITY_ALERT and pay.get("reason") == "TERMINATED_SECURITY":
@@ -1842,8 +1880,10 @@ class TenantAuditGateway:
         to_dt: datetime | None = None,
         task_id: str | None = None,
         event_kind: str | None = None,
+        allowed_task_ids: set[str] | None = None,
+        exclude_security_alerts: bool = False,
     ) -> tuple[tuple[AuditChainEntry, ...], int | None, bool]:
-        """按租户与 created_at_ts 窗口只读分页查询审计时间轴（default-deny + 全局链布尔校验）。"""
+        """按租户与 created_at_ts 窗口只读分页查询审计时间轴（支持个人任务归属过滤 + 全局链布尔校验）。"""
         clean_tid = str(tenant_id or "").strip()
         if not clean_tid:
             raise AuditTenantMissingError("审计读链强制要求非空 tenant_id（fail-closed）")
@@ -1854,6 +1894,17 @@ class TenantAuditGateway:
         has_time_filter = (from_utc is not None) or (to_utc is not None)
         eff_task_id = task_id.strip() if task_id and task_id.strip() else None
         eff_event_kind = event_kind.strip() if event_kind and event_kind.strip() else None
+
+        # W13.4：own 模式下显式探测「不属于本人发起」的任务（含他租户任务）时，沿用 W12 跨租户探测口径——
+        # 返回 200 空且不写 SECURITY_ALERT，但必须留一条「无标识」warning（绝不输出被探测的 task_id / tenant_id）。
+        if allowed_task_ids is not None and eff_task_id is not None and eff_task_id not in allowed_task_ids:
+            _LOGGER.warning("audit timeline owner-scoped probe suppressed")
+        if exclude_security_alerts and eff_event_kind == AuditEventKind.SECURITY_ALERT.value:
+            chain_valid = bool(self.chain_store.verify_chain().valid)
+            return (), None, chain_valid
+        if allowed_task_ids is not None and not allowed_task_ids:
+            chain_valid = bool(self.chain_store.verify_chain().valid)
+            return (), None, chain_valid
 
         chunk_size = max(eff_limit * 2, 100)
         cursor_seq = int(before_seq) if before_seq is not None else None
@@ -1872,6 +1923,10 @@ class TenantAuditGateway:
                 break
 
             for entry in chunk:
+                if exclude_security_alerts and entry.event_kind == AuditEventKind.SECURITY_ALERT:
+                    continue
+                if allowed_task_ids is not None and entry.task_id not in allowed_task_ids:
+                    continue
                 if has_time_filter:
                     if entry.created_at_ts is None:
                         continue

@@ -94,7 +94,7 @@ def test_w13_3_02_demo_login_enabled_flow_scrypt_whitelist_tenant_pin_and_log_sa
         assert client.post("/api/v1/auth/demo-login", json={"username": "op1", "tenant_id": "tenant_b"}).status_code == 422
 
         # 4) 在 tenant_b 同名建 op1（不同密码），确认 demo-login 仅绑定 demo_login_tenant_id
-        ctx.auth_store.create_user(tenant_id="tenant_b", username="op1", password=other_pw, role="OPERATOR")
+        ctx.auth_store.create_user(tenant_id="tenant_b", username="op1", password=other_pw, role="USER")
         assert client.post("/api/v1/auth/demo-login", json={"username": "op1"}).status_code == 401
 
         # 5) 使用 seed_dev_accounts 幂等建号
@@ -126,7 +126,7 @@ def test_w13_3_02_demo_login_enabled_flow_scrypt_whitelist_tenant_pin_and_log_sa
         r_me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok_data['access_token']}"})
         assert r_me.status_code == 200
         assert r_me.json()["tenant_id"] == "tenant_a"
-        assert r_me.json()["role"] == "OPERATOR"
+        assert r_me.json()["role"] == "USER"
 
         demo_logs = [rec.getMessage() for rec in caplog.records if "DEMO_LOGIN" in rec.getMessage()]
         assert len(demo_logs) == 1
@@ -196,7 +196,7 @@ def test_w13_3_03_settings_fail_closed_secret_str_and_seed_idempotent_reset(
     monkeypatch.setenv("DEMO_LOGIN_PASSWORD", pw1)
     assert seed_dev_accounts.main([]) == 0
     out1 = capsys.readouterr().out
-    assert "created tenant_a op1 OPERATOR" in out1
+    assert "created tenant_a op1 USER" in out1
     assert pw1 not in out1
 
     # 第二次无 --reset：全部 exists，不覆盖原密码

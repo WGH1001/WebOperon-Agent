@@ -62,22 +62,26 @@ def _create_app(tmp_path: Path):
 
 
 def _seed_tenant_users(ctx: BackendContext, tenant_id: str, prefix: str = "") -> dict[str, tuple[str, str]]:
+    """W13.4 两角色模型：保留旧角色名作为「逻辑槽位」键，实际落库为 USER/ADMIN。
+
+    原审计员槽位（AUDITOR）改为 ADMIN——新矩阵下全租户审计/台账只读由 ADMIN 承担。
+    """
     ctx.auth_store.ensure_tenant(tenant_id, name=f"租户-{tenant_id}")
     creds: dict[str, tuple[str, str]] = {}
-    for role, uname in (
-        ("OPERATOR", f"{prefix}op"),
-        ("APPROVER", f"{prefix}apr"),
-        ("SCRIPT_ADMIN", f"{prefix}admin"),
-        ("AUDITOR", f"{prefix}aud"),
+    for role_key, actual_role, uname in (
+        ("OPERATOR", "USER", f"{prefix}op"),
+        ("APPROVER", "USER", f"{prefix}apr"),
+        ("SCRIPT_ADMIN", "ADMIN", f"{prefix}admin"),
+        ("AUDITOR", "ADMIN", f"{prefix}aud"),
     ):
         pw = f"Pass_{uname}_2026!"
         ctx.auth_store.create_user(
             tenant_id=tenant_id,
             username=uname,
             password=pw,
-            role=role,  # type: ignore[arg-type]
+            role=actual_role,
         )
-        creds[role] = (uname, pw)
+        creds[role_key] = (uname, pw)
     return creds
 
 
@@ -332,7 +336,7 @@ def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, ca
         tok_b = _login(client, "tenant_b", *users_b["AUDITOR"])
 
         # A 分页拉取时间轴：应只见 A 的 4 条（含 frame_a1 FRAME_RECLAIMED），绝不见 B 的任何条目
-        p1 = client.get("/api/v1/audit/timeline?limit=2", headers=_auth_header(tok_a))
+        p1 = client.get("/api/v1/audit/timeline?limit=2&scope=all", headers=_auth_header(tok_a))
         assert p1.status_code == 200, p1.text
         d1 = p1.json()
         assert set(d1["chain_verification"].keys()) == {"valid"}
@@ -343,7 +347,7 @@ def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, ca
         assert d1["next_before_seq"] == d1["entries"][-1]["seq"]
 
         p2 = client.get(
-            f"/api/v1/audit/timeline?limit=2&before_seq={d1['next_before_seq']}",
+            f"/api/v1/audit/timeline?limit=2&before_seq={d1['next_before_seq']}&scope=all",
             headers=_auth_header(tok_a),
         )
         assert p2.status_code == 200, p2.text
@@ -359,7 +363,7 @@ def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, ca
 
         # 跨租户按 task_id 查询 B 任务 -> 必须为空（fail-closed）、不写 SECURITY_ALERT、只写无标识 warning
         with caplog.at_level(logging.WARNING):
-            cross = client.get("/api/v1/audit/timeline?task_id=task_b1", headers=_auth_header(tok_a))
+            cross = client.get("/api/v1/audit/timeline?task_id=task_b1&scope=all", headers=_auth_header(tok_a))
         assert cross.status_code == 200
         assert cross.json()["entries"] == []
         assert not any(e.event_kind == AuditEventKind.SECURITY_ALERT for e in ctx.chain_store.list_entries())
@@ -398,7 +402,7 @@ def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, ca
         assert "TENANT_ISOLATION_VIOLATION" in alerts_after[-1].payload_json
 
         # B 只见 B 的 3 条
-        resp_b = client.get("/api/v1/audit/timeline", headers=_auth_header(tok_b))
+        resp_b = client.get("/api/v1/audit/timeline?scope=all", headers=_auth_header(tok_b))
         assert resp_b.status_code == 200
         entries_b = resp_b.json()["entries"]
         assert len(entries_b) == 3
@@ -407,7 +411,7 @@ def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, ca
         # analytics/summary 租户隔离 + replay_task_count 精确口径
         q_from = quote(t_in.isoformat())
         q_to = quote(t_to.isoformat())
-        sum_a = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}", headers=_auth_header(tok_a))
+        sum_a = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok_a))
         assert sum_a.status_code == 200, sum_a.text
         sa = sum_a.json()
         assert sa["total_tasks"] == 1
@@ -416,7 +420,7 @@ def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, ca
         assert sa["vision_calls"] == 2
         assert sa["replay_task_count"] == 2  # tr_a_exact_from + tr_a_in
 
-        sum_b = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}", headers=_auth_header(tok_b))
+        sum_b = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok_b))
         assert sum_b.status_code == 200
         sb = sum_b.json()
         assert sb["total_tasks"] == 1
@@ -439,7 +443,7 @@ def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, ca
         conn.execute(text("UPDATE audit_chain_entries SET entry_hash = :bad WHERE seq = 1"), {"bad": "f" * 64})
     with TestClient(app2) as client2:
         tok2 = _login(client2, "tenant_a", *users2["AUDITOR"])
-        broken_resp = client2.get("/api/v1/audit/timeline", headers=_auth_header(tok2))
+        broken_resp = client2.get("/api/v1/audit/timeline?scope=all", headers=_auth_header(tok2))
         assert broken_resp.status_code == 200
         cv = broken_resp.json()["chain_verification"]
         assert cv == {"valid": False}
@@ -495,7 +499,7 @@ def test_w12_decimal_1000_tasks_ax_tree_and_script_inventory(tmp_path: Path) -> 
         q_from = quote(datetime(2026, 11, 20, 0, 0, 0, tzinfo=UTC).isoformat())
         q_to = quote(datetime(2026, 11, 22, 0, 0, 0, tzinfo=UTC).isoformat())
 
-        resp = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}", headers=_auth_header(tok))
+        resp = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok))
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["timezone"] == "UTC"
@@ -508,10 +512,19 @@ def test_w12_decimal_1000_tasks_ax_tree_and_script_inventory(tmp_path: Path) -> 
         assert data["script_count"] == 2
         assert data["proposal_count"] == 1
 
+        # W13.4 数据归属隔离：USER 默认 scope=own 只统计本人发起任务（本用例任务均属 u_a）
+        tok_user = _login(client, "tenant_a", *users_a["OPERATOR"])
+        own_resp = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}", headers=_auth_header(tok_user))
+        assert own_resp.status_code == 200
+        assert own_resp.json()["total_tasks"] == 0
+        # USER 显式请求全租户视图 -> 403
+        all_denied = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok_user))
+        assert all_denied.status_code == 403
+
         # 空未来时间窗：任务数为 0，script_count/proposal_count 仍为当前存量
         fut_from = quote(datetime(2027, 1, 1, 0, 0, 0, tzinfo=UTC).isoformat())
         fut_to = quote(datetime(2027, 1, 2, 0, 0, 0, tzinfo=UTC).isoformat())
-        empty_resp = client.get(f"/api/v1/analytics/summary?from={fut_from}&to={fut_to}", headers=_auth_header(tok))
+        empty_resp = client.get(f"/api/v1/analytics/summary?from={fut_from}&to={fut_to}&scope=all", headers=_auth_header(tok))
         assert empty_resp.status_code == 200
         ed = empty_resp.json()
         assert ed["total_tasks"] == 0
@@ -521,7 +534,7 @@ def test_w12_decimal_1000_tasks_ax_tree_and_script_inventory(tmp_path: Path) -> 
 
         # 按天成本序列
         series_resp = client.get(
-            f"/api/v1/analytics/cost-series?from={q_from}&to={q_to}&granularity=day",
+            f"/api/v1/analytics/cost-series?from={q_from}&to={q_to}&granularity=day&scope=all",
             headers=_auth_header(tok),
         )
         assert series_resp.status_code == 200, series_resp.text
@@ -538,7 +551,7 @@ def test_w12_decimal_1000_tasks_ax_tree_and_script_inventory(tmp_path: Path) -> 
         assert sum(Decimal(p["cost_rmb"]) for p in sd["points"]) == Decimal("0.1000")
 
         bad_gran = client.get(
-            f"/api/v1/analytics/cost-series?from={q_from}&to={q_to}&granularity=hour",
+            f"/api/v1/analytics/cost-series?from={q_from}&to={q_to}&granularity=hour&scope=all",
             headers=_auth_header(tok),
         )
         assert bad_gran.status_code == 400
@@ -655,7 +668,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         tok = _login(client, "tenant_a", *users_a["AUDITOR"])
 
         # 无时间过滤：历史 NULL 记录也应返回，且 created_at 字符串原样保留、created_at_ts 为 None
-        no_filter = client.get("/api/v1/audit/timeline", headers=_auth_header(tok))
+        no_filter = client.get("/api/v1/audit/timeline?scope=all", headers=_auth_header(tok))
         assert no_filter.status_code == 200
         nf_entries = no_filter.json()["entries"]
         assert [e["seq"] for e in nf_entries] == [3, 2, 1]
@@ -665,7 +678,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         # 传时间窗（2026-11-20 UTC 全天）：仅命中 seq=2（17:30Z），历史 NULL（即使 created_at 含 +08:00 跨日）被排除
         q_from = quote("2026-11-20T00:00:00+00:00")
         q_to = quote("2026-11-21T00:00:00+00:00")
-        win = client.get(f"/api/v1/audit/timeline?from={q_from}&to={q_to}", headers=_auth_header(tok))
+        win = client.get(f"/api/v1/audit/timeline?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok))
         assert win.status_code == 200
         win_entries = win.json()["entries"]
         assert [e["seq"] for e in win_entries] == [2]
@@ -675,7 +688,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         s_from = quote("2026-11-20T00:00:00+00:00")
         s_to = quote("2026-11-22T00:00:00+00:00")
         series = client.get(
-            f"/api/v1/analytics/cost-series?from={s_from}&to={s_to}&granularity=day",
+            f"/api/v1/analytics/cost-series?from={s_from}&to={s_to}&granularity=day&scope=all",
             headers=_auth_header(tok),
         )
         assert series.status_code == 200
@@ -748,7 +761,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
 
         s_to_all = quote("2026-11-24T00:00:00+00:00")
         series_all = client.get(
-            f"/api/v1/analytics/cost-series?from={s_from}&to={s_to_all}&granularity=day",
+            f"/api/v1/analytics/cost-series?from={s_from}&to={s_to_all}&granularity=day&scope=all",
             headers=_auth_header(tok),
         )
         assert series_all.status_code == 200
@@ -952,15 +965,20 @@ def test_w12_rbac_vault_summary_tier_policy_and_static_boundaries(tmp_path: Path
         for p in w12_paths:
             assert client.get(p).status_code == 401
 
-        # OPERATOR / APPROVER / SCRIPT_ADMIN 均无 PERM_AUDIT_READ -> 403
-        for role in ("OPERATOR", "APPROVER", "SCRIPT_ADMIN"):
+        # W13.4 两角色矩阵：USER 与 ADMIN 均持有 audit:read/task:read，5 个只读端点对已登录账号一律 200
+        for role in ("OPERATOR", "APPROVER", "SCRIPT_ADMIN", "AUDITOR"):
             tok = _login(client, "tenant_a", *users_a[role])
             for p in w12_paths:
-                assert client.get(p, headers=_auth_header(tok)).status_code == 403
+                assert client.get(p, headers=_auth_header(tok)).status_code == 200, f"role={role} path={p}"
 
-        # AUDITOR 可读全部 5 个端点（无 PERM_VAULT_MANAGE，/vault/credentials 仍 403）
+        # vault:manage 仍仅 ADMIN：USER（原 OPERATOR/APPROVER 槽位）访问 /vault/credentials 403
+        for role in ("OPERATOR", "APPROVER"):
+            tok_user = _login(client, "tenant_a", *users_a[role])
+            assert client.get("/api/v1/vault/credentials", headers=_auth_header(tok_user)).status_code == 403
+
+        # ADMIN（原 AUDITOR 槽位）可读全部 5 个端点且拥有 vault:manage
         tok_aud = _login(client, "tenant_a", *users_a["AUDITOR"])
-        assert client.get("/api/v1/vault/credentials", headers=_auth_header(tok_aud)).status_code == 403
+        assert client.get("/api/v1/vault/credentials", headers=_auth_header(tok_aud)).status_code == 200
         for p in w12_paths:
             assert client.get(p, headers=_auth_header(tok_aud)).status_code == 200
 

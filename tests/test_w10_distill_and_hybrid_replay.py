@@ -159,20 +159,21 @@ def _build_test_settings(tmp_path: Path, **env_overrides: str) -> AppSettings:
 
 
 def _seed_tenant_users(ctx: BackendContext, tenant_id: str, prefix: str = "") -> dict[str, tuple[object, str]]:
+    """W13.4 两角色模型：op/apr/aud 均为 USER，仅 admin 为 ADMIN（账号仍按用户名键存取）。"""
     creds: dict[str, tuple[object, str]] = {}
     for role, uname in (
-        ("OPERATOR", f"{prefix}op1"),
-        ("APPROVER", f"{prefix}apr1"),
-        ("APPROVER", f"{prefix}apr2"),
-        ("SCRIPT_ADMIN", f"{prefix}admin"),
-        ("AUDITOR", f"{prefix}aud"),
+        ("USER", f"{prefix}op1"),
+        ("USER", f"{prefix}apr1"),
+        ("USER", f"{prefix}apr2"),
+        ("ADMIN", f"{prefix}admin"),
+        ("USER", f"{prefix}aud"),
     ):
         pw = f"Pass_{uname}_2026!"
         user = ctx.auth_store.create_user(
             tenant_id=tenant_id,
             username=uname,
             password=pw,
-            role=role,  # type: ignore[arg-type]
+            role=role,
         )
         creds[uname] = (user, pw)
     return creds
@@ -754,7 +755,8 @@ def test_w10_2_zero_token_replay_real_captcha_ws_drag_recalc_and_l3_gate(tmp_pat
             tok_op = _login(client, "tenant-r", "op1", creds["op1"][1])
             tok_apr = _login(client, "tenant-r", "apr1", creds["apr1"][1])
             tok_adm = _login(client, "tenant-r", "admin", creds["admin"][1])
-            tok_aud = _login(client, "tenant-r", "aud", creds["aud"][1])
+            # W13.4：/audit/tasks/{id} 仅任务发起人或 ADMIN 可读，审计读取改用 ADMIN 账号
+            tok_aud = _login(client, "tenant-r", "admin", creds["admin"][1])
 
             # 1) 在 require_captcha=True 靶场跑通首单自主执行并完成 WS 真实滑块，随后蒸馏并发布 v1
             with open(src_xlsx, "rb") as fh:
@@ -1225,7 +1227,8 @@ def test_w10_4_deterministic_mismatch_auth_guard_heal_and_vnext_dedup(tmp_path: 
             tok_op = _login(client, "tenant-h", "op1", creds["op1"][1])
             tok_apr = _login(client, "tenant-h", "apr1", creds["apr1"][1])
             tok_adm = _login(client, "tenant-h", "admin", creds["admin"][1])
-            tok_aud = _login(client, "tenant-h", "aud", creds["aud"][1])
+            # W13.4：/audit/tasks/{id} 仅任务发起人或 ADMIN 可读，审计读取改用 ADMIN 账号
+            tok_aud = _login(client, "tenant-h", "admin", creds["admin"][1])
 
             # 1) 先跑一单完整 LLM 任务并蒸馏+发布 v1（改按钮定位名使回放命中 NODE_NOT_FOUND）
             with open(xlsx_path, "rb") as fh:
@@ -1452,7 +1455,8 @@ def test_w10_5_post_step_decimal_and_url_assertions_with_mid_heal_l3_resume(tmp_
             tok_op = _login(client, "tenant-p5", "op1", creds["op1"][1])
             tok_apr = _login(client, "tenant-p5", "apr1", creds["apr1"][1])
             tok_adm = _login(client, "tenant-p5", "admin", creds["admin"][1])
-            tok_aud = _login(client, "tenant-p5", "aud", creds["aud"][1])
+            # W13.4：/audit/tasks/{id} 仅任务发起人或 ADMIN 可读，审计读取改用 ADMIN 账号
+            tok_aud = _login(client, "tenant-p5", "admin", creds["admin"][1])
 
             # 先单元校验 _check_post_step_assertion 对 DECIMAL_MISMATCH 与 ASSERTION_FAILED 的确定性判定
             class _FakeRes:
@@ -1592,17 +1596,27 @@ def test_w10_6_script_governance_rbac_tenant_isolation_sweep_and_rollback(tmp_pa
             )
         )
 
-        # RBAC：OPERATOR/APPROVER/AUDITOR 禁蒸馏/审批/驳回/回滚；可只读 GET /scripts
-        for tok_non_admin in (tok_a_op, tok_a_apr, tok_a_aud):
-            assert client.get("/api/v1/scripts", headers={"Authorization": f"Bearer {tok_non_admin}"}).status_code == 200
-            assert client.post("/api/v1/scripts/distill", json={"task_id": "task_gov_1", "script_id": "gov_s"}, headers={"Authorization": f"Bearer {tok_non_admin}"}).status_code == 403
-            assert client.post("/api/v1/scripts/gov_s/versions/1/approve", json={}, headers={"Authorization": f"Bearer {tok_non_admin}"}).status_code == 403
-            assert client.post("/api/v1/scripts/gov_s/versions/1/reject", json={}, headers={"Authorization": f"Bearer {tok_non_admin}"}).status_code == 403
-            assert client.post("/api/v1/scripts/gov_s/rollback", json={"to_version": 1}, headers={"Authorization": f"Bearer {tok_non_admin}"}).status_code == 403
+        # RBAC（W13.4 两角色）：USER 拥有 script:manage，但蒸馏绑定源任务归属；
+        # 非发起人 USER 蒸馏他人任务 -> 403；同租户只读 GET /scripts 仍 200（默认 scope=own）
+        for tok_non_owner in (tok_a_apr, tok_a_aud):
+            assert client.get("/api/v1/scripts", headers={"Authorization": f"Bearer {tok_non_owner}"}).status_code == 200
+            assert client.post("/api/v1/scripts/distill", json={"task_id": "task_gov_1", "script_id": "gov_s"}, headers={"Authorization": f"Bearer {tok_non_owner}"}).status_code == 403
 
-        # SCRIPT_ADMIN 蒸馏并发布 v1
+        # ADMIN 蒸馏并发布 v1（剧本归属自动落到源任务发起人 a_op1）
         assert client.post("/api/v1/scripts/distill", json={"task_id": "task_gov_1", "script_id": "gov_s"}, headers={"Authorization": f"Bearer {tok_a_adm}"}).status_code == 201
         assert client.post("/api/v1/scripts/gov_s/versions/1/approve", json={"comment": "pub v1"}, headers={"Authorization": f"Bearer {tok_a_adm}"}).status_code == 200
+
+        # 剧本治理动作按归属校验：发起人 USER 可读自己的剧本；非 owner USER 一律 403
+        assert client.get("/api/v1/scripts/gov_s", headers={"Authorization": f"Bearer {tok_a_op}"}).status_code == 200
+        for tok_non_owner in (tok_a_apr, tok_a_aud):
+            for method, url, payload in (
+                ("get", "/api/v1/scripts/gov_s", None),
+                ("post", "/api/v1/scripts/gov_s/versions/1/approve", {}),
+                ("post", "/api/v1/scripts/gov_s/versions/1/reject", {}),
+                ("post", "/api/v1/scripts/gov_s/rollback", {"to_version": 1}),
+            ):
+                resp = getattr(client, method)(url, **({} if payload is None else {"json": payload}), headers={"Authorization": f"Bearer {tok_non_owner}"})
+                assert resp.status_code == 403, f"{method.upper()} {url} expected 403, got {resp.status_code}"
 
         # 造 v2 与 v3（分别为另一个 DRAFT/PROPOSAL_PENDING），发布 v2 后 v1->SUPERSEDED，其余 PROPOSAL_PENDING->REJECTED
         v1 = ctx.script_store.load_version_verified("tenant-gov-a", "gov_s", 1)
@@ -1627,16 +1641,24 @@ def test_w10_6_script_governance_rbac_tenant_isolation_sweep_and_rollback(tmp_pa
         assert rb.status_code == 200 and rb.json()["status"] == "PUBLISHED"
         assert ctx.script_store.load_version_verified("tenant-gov-a", "gov_s", d3.version).status == "ROLLED_BACK"
 
-        # 跨租户探测全返 403 并写 SECURITY_ALERT
-        assert client.get("/api/v1/scripts/gov_s", headers={"Authorization": f"Bearer {tok_b_adm}"}).status_code == 403
-        assert client.get("/api/v1/scripts/gov_s/versions/1", headers={"Authorization": f"Bearer {tok_b_adm}"}).status_code == 403
-        assert client.post("/api/v1/scripts/distill", json={"task_id": "task_gov_1", "script_id": "steal_s"}, headers={"Authorization": f"Bearer {tok_b_adm}"}).status_code == 403
-        assert client.post("/api/v1/scripts/gov_s/versions/1/approve", json={}, headers={"Authorization": f"Bearer {tok_b_adm}"}).status_code == 403
-        assert client.post("/api/v1/scripts/gov_s/rollback", json={"to_version": 1}, headers={"Authorization": f"Bearer {tok_b_adm}"}).status_code == 403
-        assert any(
-            e.event_kind == AuditEventKind.SECURITY_ALERT and json.loads(e.payload_json).get("reason") == "TENANT_ISOLATION_VIOLATION"
-            for e in ctx.chain_store.list_entries()
-        )
+        # 跨租户探测全返 403 并写 SECURITY_ALERT：任务读取与各剧本端点都必须各自写 TENANT_ISOLATION_VIOLATION
+        # （剧本端点经 _map_script_error：租户越权分支必须先于通用 PermissionError 分支，否则告警会丢失）
+        assert client.get("/api/v1/tasks/task_gov_1", headers={"Authorization": f"Bearer {tok_b_adm}"}).status_code == 403
+        for method, url, payload in (
+            ("get", "/api/v1/scripts/gov_s", None),
+            ("get", "/api/v1/scripts/gov_s/versions/1", None),
+            ("post", "/api/v1/scripts/distill", {"task_id": "task_gov_1", "script_id": "steal_s"}),
+            ("post", "/api/v1/scripts/gov_s/versions/1/approve", {}),
+            ("post", "/api/v1/scripts/gov_s/versions/1/reject", {}),
+            ("post", "/api/v1/scripts/gov_s/rollback", {"to_version": 1}),
+        ):
+            resp = getattr(client, method)(url, **({} if payload is None else {"json": payload}), headers={"Authorization": f"Bearer {tok_b_adm}"})
+            assert resp.status_code == 403, f"{method.upper()} {url} expected 403, got {resp.status_code}"
+        alerts = [json.loads(e.payload_json) for e in ctx.chain_store.list_entries() if e.event_kind == AuditEventKind.SECURITY_ALERT]
+        # 跨租户访问写 TENANT_ISOLATION_VIOLATION（1 条任务 + 6 条剧本端点，逐条入链不合并）；同租户归属越权写 OWNER_ISOLATION_VIOLATION
+        tenant_alerts = [a for a in alerts if a.get("reason") == "TENANT_ISOLATION_VIOLATION"]
+        assert len(tenant_alerts) >= 7, alerts
+        assert any(a.get("reason") == "OWNER_ISOLATION_VIOLATION" and a.get("resource_id") == "gov_s" for a in alerts), alerts
 
 
 def test_w10_7_tamper_sha256_reconciliation_and_audit_chain_11_enums(tmp_path: Path) -> None:
@@ -1775,13 +1797,19 @@ def test_w10_8_backward_compat_scripts_api_no_plaintext_and_hygiene(tmp_path: Pa
         saved = ctx.script_store.save_draft(draft)
         assert client.post(f"/api/v1/scripts/s_c8/versions/{saved.version}/approve", json={}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
 
-        lst = client.get("/api/v1/scripts", headers={"Authorization": f"Bearer {tok_op}"})
+        # W13.4：该剧本经 save_draft 直落无归属，按新矩阵仅 ADMIN（scope=all）可见；
+        # 普通 USER 默认 scope=own 不得看到无归属历史剧本。
+        lst_op = client.get("/api/v1/scripts", headers={"Authorization": f"Bearer {tok_op}"})
+        assert lst_op.status_code == 200
+        assert lst_op.json() == []
+        lst = client.get("/api/v1/scripts?scope=all", headers={"Authorization": f"Bearer {tok_adm}"})
         assert lst.status_code == 200
         rows = lst.json()
         assert len(rows) == 1
         item = rows[0]
-        for key in ("script_id", "tenant_id", "name", "profile_id", "published_version", "latest_version", "pending_proposal_version", "required_params", "updated_at_iso"):
+        for key in ("script_id", "tenant_id", "name", "profile_id", "created_by_user_id", "published_version", "latest_version", "pending_proposal_version", "required_params", "updated_at_iso"):
             assert key in item
+        assert item["created_by_user_id"] is None
         assert item["published_version"] == 1
         assert "super_secret_pw_c8" not in lst.text
         assert "c8_user" not in lst.text

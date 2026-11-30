@@ -26,7 +26,7 @@ function seedRole(role: RoleKind, userId = `u_${role.toLowerCase()}`) {
   return auth;
 }
 
-describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () => {
+describe('W13 ModelConfigView, BatchView, 2-role tab RBAC & Compliance export', () => {
   beforeEach(() => {
     window.sessionStorage.clear();
     setActivePinia(createPinia());
@@ -37,52 +37,41 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
     vi.useRealTimers();
   });
 
-  it('enforces 6-tab TopNavShell & router RBAC matrix across all 4 roles', async () => {
-    // OPERATOR: sees cockpit, distill, batch; NOT cost, compliance, model-config
-    seedRole('OPERATOR');
+  it('enforces the 2-role TopNavShell & router matrix: 6 business tabs for all, admin-users only for ADMIN', async () => {
+    const businessTabs = ['cockpit', 'distill', 'cost', 'compliance', 'batch', 'model-config'];
+
+    // USER：六个业务页签全部可见，无管理页签；cost/compliance/batch/model-config 均可直达
+    seedRole('USER');
     await router.push('/batch');
-    const opNav = mount(TopNavShell, { global: { plugins: [router] } });
-    expect(opNav.find('[data-testid="tab-batch"]').exists()).toBe(true);
-    expect(opNav.find('[data-testid="tab-cost"]').exists()).toBe(false);
-    expect(opNav.find('[data-testid="tab-compliance"]').exists()).toBe(false);
-    expect(opNav.find('[data-testid="tab-model-config"]').exists()).toBe(false);
+    const userNav = mount(TopNavShell, { global: { plugins: [router] } });
+    for (const tab of businessTabs) {
+      expect(userNav.find(`[data-testid="tab-${tab}"]`).exists(), `USER should see tab-${tab}`).toBe(true);
+    }
+    expect(userNav.find('[data-testid="tab-admin-users"]').exists()).toBe(false);
     await router.push('/model-config');
-    expect(router.currentRoute.value.name).toBe('cockpit');
-
-    // APPROVER: sees batch, NOT model-config
-    setActivePinia(createPinia());
-    seedRole('APPROVER');
-    await router.push('/batch');
-    const aprNav = mount(TopNavShell, { global: { plugins: [router] } });
-    expect(aprNav.find('[data-testid="tab-batch"]').exists()).toBe(true);
-    expect(aprNav.find('[data-testid="tab-model-config"]').exists()).toBe(false);
-
-    // AUDITOR: sees cost & compliance, NOT batch or model-config
-    setActivePinia(createPinia());
-    seedRole('AUDITOR');
-    await router.push('/compliance');
-    const audNav = mount(TopNavShell, { global: { plugins: [router] } });
-    expect(audNav.find('[data-testid="tab-cost"]').exists()).toBe(true);
-    expect(audNav.find('[data-testid="tab-compliance"]').exists()).toBe(true);
-    expect(audNav.find('[data-testid="tab-batch"]').exists()).toBe(false);
-    expect(audNav.find('[data-testid="tab-model-config"]').exists()).toBe(false);
-    await router.push('/batch');
-    expect(router.currentRoute.value.name).toBe('cockpit');
-
-    // SCRIPT_ADMIN: sees batch & model-config, NOT cost or compliance
-    setActivePinia(createPinia());
-    seedRole('SCRIPT_ADMIN');
-    await router.push('/model-config');
-    const admNav = mount(TopNavShell, { global: { plugins: [router] } });
-    expect(admNav.find('[data-testid="tab-batch"]').exists()).toBe(true);
-    expect(admNav.find('[data-testid="tab-model-config"]').exists()).toBe(true);
-    expect(admNav.find('[data-testid="tab-cost"]').exists()).toBe(false);
-    expect(admNav.find('[data-testid="tab-compliance"]').exists()).toBe(false);
     expect(router.currentRoute.value.name).toBe('model-config');
+    await router.push('/cost');
+    expect(router.currentRoute.value.name).toBe('cost');
+    await router.push('/admin/users');
+    expect(router.currentRoute.value.name).toBe('cockpit');
+
+    // ADMIN：六个业务页签 + 「管理 · 用户与策略」，且可直达 /admin/users
+    setActivePinia(createPinia());
+    seedRole('ADMIN');
+    await router.push('/model-config');
+    const adminNav = mount(TopNavShell, { global: { plugins: [router] } });
+    for (const tab of businessTabs) {
+      expect(adminNav.find(`[data-testid="tab-${tab}"]`).exists(), `ADMIN should see tab-${tab}`).toBe(true);
+    }
+    expect(adminNav.find('[data-testid="tab-admin-users"]').exists()).toBe(true);
+    expect(adminNav.find('[data-testid="tab-admin-users"]').text()).toContain('管理 · 用户与策略');
+    expect(router.currentRoute.value.name).toBe('model-config');
+    await router.push('/admin/users');
+    expect(router.currentRoute.value.name).toBe('admin-users');
   });
 
-  it('renders ModelConfigView three-state vision notices, key mask, catalog templates & probe 5-field receipt', async () => {
-    seedRole('SCRIPT_ADMIN');
+  it('renders ModelConfigView three-state vision notices, key mask, catalog templates & probe 5-field receipt for ADMIN', async () => {
+    seedRole('ADMIN');
     await router.push('/model-config');
 
     vi.spyOn(batchModelsApi, 'fetchModelCatalog').mockResolvedValue({
@@ -194,11 +183,96 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
     await wrap.find('[data-testid="vision-model-input"]').setValue('custom-text-model');
     expect(wrap.find('[data-testid="vision-byok-incomplete-error"]').exists()).toBe(false);
     expect((wrap.find('[data-testid="save-model-config-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+    // ADMIN 无只读提示
+    expect(wrap.find('[data-testid="model-config-readonly-hint"]').exists()).toBe(false);
+  });
+
+  it('renders ModelConfigView read-only for USER: page loads but all four action buttons are disabled', async () => {
+    seedRole('USER');
+    await router.push('/model-config');
+
+    vi.spyOn(batchModelsApi, 'fetchModelCatalog').mockResolvedValue({
+      strict_inner_model_only: false,
+      platform_models: [],
+      tenant_custom_models: [],
+      default_tier: 'balanced',
+      tier_defaults: [],
+    });
+    vi.spyOn(batchModelsApi, 'fetchTenantModelConfig').mockResolvedValue({
+      stored: {
+        tenant_id: 'tenant_a',
+        configured: true,
+        enabled: true,
+        preferred_channel_env: null,
+        text_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+        vision_model: null,
+        model_source: 'CATALOG',
+        require_byok_vision: false,
+        custom_base_url: null,
+        has_custom_api_key: false,
+        api_key_masked: null,
+        default_tier: 'balanced',
+        default_max_steps: 25,
+        default_max_vision_calls: 6,
+        default_max_cost_rmb: '1.5000',
+        tenant_price_in_per_1k: null,
+        tenant_price_out_per_1k: null,
+        updated_by: 'admin1',
+        updated_at_iso: '2026-11-29T00:00:00+00:00',
+      },
+      effective: {
+        channel_env: 'demo',
+        text_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+        vision_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+        model_source: 'CATALOG',
+        custom_base_url: null,
+        require_byok_vision: false,
+        vision_route_source: 'CATALOG',
+        vision_fallback_channel: 'demo/vision',
+        vision_fallback_endpoint_host: 'api.siliconflow.cn',
+        byok_vision_ready: false,
+        default_tier: 'balanced',
+        default_max_steps: 25,
+        default_max_vision_calls: 6,
+        default_max_cost_rmb: '1.5000',
+        strict_inner_model_only: false,
+        field_sources: {},
+      },
+    });
+    const probeSpy = vi.spyOn(batchModelsApi, 'probeTenantModelConfig');
+    const updateSpy = vi.spyOn(batchModelsApi, 'updateTenantModelConfig');
+    const deleteSpy = vi.spyOn(batchModelsApi, 'deleteTenantModelConfig');
+
+    const wrap = mount(ModelConfigView, { global: { plugins: [router] } });
+    await flushPromises();
+
+    // USER 可看页面内容（生效快照表渲染），但四个写操作按钮全部 disabled 且显示只读提示
+    expect(wrap.find('[data-testid="model-config-readonly-hint"]').text()).toContain('仅 ADMIN 可操作');
+    expect(wrap.find('[data-testid="effective-config-table"]').exists()).toBe(true);
+    for (const btnId of [
+      'probe-text-btn',
+      'probe-vision-btn',
+      'save-model-config-btn',
+      'reset-model-config-btn',
+    ]) {
+      const btn = wrap.find(`[data-testid="${btnId}"]`);
+      expect(btn.exists(), `${btnId} should render`).toBe(true);
+      expect((btn.element as HTMLButtonElement).disabled, `${btnId} should be disabled`).toBe(true);
+    }
+
+    // 即便强行触发点击也不会调用写端点
+    await wrap.find('[data-testid="probe-text-btn"]').trigger('click');
+    await wrap.find('[data-testid="save-model-config-btn"]').trigger('click');
+    await wrap.find('[data-testid="reset-model-config-btn"]').trigger('click');
+    await flushPromises();
+    expect(probeSpy).not.toHaveBeenCalled();
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(deleteSpy).not.toHaveBeenCalled();
   });
 
   it('supports two-stage BatchView preview, parked snapshot replay, bounded polling & ComplianceView selective exports', async () => {
     vi.useFakeTimers();
-    seedRole('OPERATOR', 'op_creator');
+    seedRole('USER', 'op_creator');
     await router.push('/batch');
 
     vi.spyOn(batchModelsApi, 'fetchBatchProfiles').mockResolvedValue([
@@ -233,7 +307,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
       batch_id: 'batch_w13_ui',
       tenant_id: 'tenant_a',
       created_by: 'op_creator',
-      created_by_role: 'OPERATOR',
+      created_by_role: 'USER',
       title: '测试批次',
       execution_mode: 'script' as const,
       schedule_mode: 'immediate' as const,
@@ -304,6 +378,8 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
       items: [{ ...runningDetail.items[0], status: 'COMPLETED' as const, suspended_kind: '' as const }],
     };
 
+    // USER / ADMIN 均可签批批次鲜活 L3，initPage 会拉取待批列表（本用例仅验证重放与轮询）
+    vi.spyOn(batchModelsApi, 'fetchPendingApprovalsForBatch').mockResolvedValue([]);
     vi.spyOn(batchModelsApi, 'fetchBatches').mockResolvedValue({ total: 1, items: [runningDetail] });
     const detailSpy = vi
       .spyOn(batchModelsApi, 'fetchBatchDetail')
@@ -416,7 +492,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
 
     // ComplianceView hides export buttons for synthetic model_config: and script-gov: task_ids
     setActivePinia(createPinia());
-    seedRole('AUDITOR');
+    seedRole('USER');
     await router.push('/compliance');
     vi.spyOn(analyticsApi, 'fetchVaultSummary').mockResolvedValue({ tenant_id: 'tenant_a', total_count: 0, credentials: [] });
     vi.spyOn(analyticsApi, 'fetchAllowlistProfiles').mockResolvedValue([]);
@@ -433,7 +509,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
           task_id: 'task_real_001',
           step_index: 1,
           event_kind: 'TASK_COMPLETED',
-          actor_role: 'OPERATOR',
+          actor_role: 'USER',
           actor_id: 'op1',
           target_url: '',
           created_at: '2026-11-29T00:00:00+00:00',
@@ -448,7 +524,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
           task_id: 'model_config:tenant_a',
           step_index: 0,
           event_kind: 'SECURITY_ALERT',
-          actor_role: 'SCRIPT_ADMIN',
+          actor_role: 'ADMIN',
           actor_id: 'adm1',
           target_url: '',
           created_at: '2026-11-29T00:00:00+00:00',
@@ -463,7 +539,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
           task_id: 'script-gov:sc_1',
           step_index: 1,
           event_kind: 'ACTION_EXECUTED',
-          actor_role: 'SCRIPT_ADMIN',
+          actor_role: 'ADMIN',
           actor_id: 'adm1',
           target_url: '',
           created_at: '2026-11-29T00:00:00+00:00',
@@ -494,7 +570,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
   });
 
   it('hides replay button on PENDING_FRESH_L3_APPROVAL and disables replay/resume on cancelled batch', async () => {
-    seedRole('OPERATOR', 'op_creator');
+    seedRole('USER', 'op_creator');
     await router.push('/batch');
 
     vi.spyOn(batchModelsApi, 'fetchBatchProfiles').mockResolvedValue([]);
@@ -513,7 +589,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
       max_retries: 2,
       error_retryable: false,
       error_code: 'PENDING_FRESH_L3_APPROVAL',
-      error_message: '等待 APPROVER 签批',
+      error_message: '等待他人签批',
       receipt_summary: {},
       platform_cost_rmb: '0.0000',
       tenant_cost_rmb: null,
@@ -527,7 +603,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
       batch_id: 'batch_guard_ui',
       tenant_id: 'tenant_a',
       created_by: 'op_creator',
-      created_by_role: 'OPERATOR',
+      created_by_role: 'USER',
       title: '重放保护测试批',
       execution_mode: 'instruction' as const,
       schedule_mode: 'immediate' as const,
@@ -575,6 +651,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
       items: [{ ...baseItem, error_code: 'L3_PARKED' }],
     };
 
+    vi.spyOn(batchModelsApi, 'fetchPendingApprovalsForBatch').mockResolvedValue([]);
     vi.spyOn(batchModelsApi, 'fetchBatches').mockResolvedValue({ total: 1, items: [liveBatch] });
     const detailSpy = vi
       .spyOn(batchModelsApi, 'fetchBatchDetail')
@@ -597,7 +674,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
   });
 
   it('refreshes pendingApprovals and revokes live approval hint after cancelling batch', async () => {
-    seedRole('APPROVER', 'apr_reviewer');
+    seedRole('USER', 'apr_reviewer');
     await router.push('/batch');
 
     vi.spyOn(batchModelsApi, 'fetchBatchProfiles').mockResolvedValue([]);
@@ -616,7 +693,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
       max_retries: 2,
       error_retryable: false,
       error_code: 'PENDING_FRESH_L3_APPROVAL',
-      error_message: '等待 APPROVER 签批',
+      error_message: '等待他人签批',
       receipt_summary: {},
       platform_cost_rmb: '0.0000',
       tenant_cost_rmb: null,
@@ -630,7 +707,7 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
       batch_id: 'batch_cancel_live',
       tenant_id: 'tenant_a',
       created_by: 'op_creator',
-      created_by_role: 'OPERATOR',
+      created_by_role: 'USER',
       title: '级联作废测试批',
       execution_mode: 'instruction' as const,
       schedule_mode: 'immediate' as const,
@@ -715,8 +792,8 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
     await flushPromises();
     expect(wrapApr.find('[data-testid="approve-live-item-btn-1"]').exists()).toBe(true);
 
-    // 模拟 SCRIPT_ADMIN 执行取消并刷新审批列表
-    seedRole('SCRIPT_ADMIN', 'admin_w13_1');
+    // 模拟 ADMIN 执行取消并刷新审批列表
+    seedRole('ADMIN', 'admin_w13_1');
     const cancelSpy = vi.spyOn(batchModelsApi, 'cancelBatchJob').mockImplementation(async () => {
       batchCancelled = true;
       return afterCancelBatch;
@@ -729,8 +806,8 @@ describe('W13 ModelConfigView, BatchView, 6-tab RBAC & Compliance export', () =>
     expect(cancelSpy).toHaveBeenCalledWith('batch_cancel_live');
     expect(wrapAdmin.text()).toContain('已同步作废并释放浏览器席位');
 
-    // 再切回 APPROVER 刷新详情，pendingApprovals 已被清空，签批按钮不再可见
-    seedRole('APPROVER', 'apr_reviewer');
+    // 再切回 USER 刷新详情，pendingApprovals 已被清空，签批按钮不再可见
+    seedRole('USER', 'apr_reviewer');
     await flushPromises();
     const wrapAprAfter = mount(BatchView, { global: { plugins: [router] } });
     await flushPromises();

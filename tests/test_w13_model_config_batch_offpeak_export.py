@@ -75,23 +75,27 @@ def _make_settings(tmp_path: Path, **extra_env: str) -> AppSettings:
 
 
 def _seed_tenant_users(app: Any, tenant_id: str, prefix: str = "") -> dict[str, tuple[str, str]]:
+    """W13.4 两角色模型：保留旧角色名作为「逻辑槽位」键，实际落库为 USER/ADMIN。
+
+    原审计员槽位（AUDITOR）改为 ADMIN——新矩阵下全量导出与完整链详情由 ADMIN 承担。
+    """
     ctx = app.state.backend_ctx
     ctx.auth_store.ensure_tenant(tenant_id, name=f"租户-{tenant_id}")
     out: dict[str, tuple[str, str]] = {}
-    for role, uname in (
-        ("OPERATOR", f"{prefix}op"),
-        ("APPROVER", f"{prefix}apr"),
-        ("SCRIPT_ADMIN", f"{prefix}admin"),
-        ("AUDITOR", f"{prefix}aud"),
+    for role_key, actual_role, uname in (
+        ("OPERATOR", "USER", f"{prefix}op"),
+        ("APPROVER", "USER", f"{prefix}apr"),
+        ("SCRIPT_ADMIN", "ADMIN", f"{prefix}admin"),
+        ("AUDITOR", "ADMIN", f"{prefix}aud"),
     ):
         pw = f"Pass_{uname}_2026!"
         ctx.auth_store.create_user(
             tenant_id=tenant_id,
             username=uname,
             password=pw,
-            role=role,  # type: ignore[arg-type]
+            role=actual_role,
         )
-        out[role] = (uname, pw)
+        out[role_key] = (uname, pw)
     return out
 
 
@@ -257,8 +261,20 @@ def _make_zip_bomb_xlsx_bytes() -> bytes:
     return buf.getvalue()
 
 
-def _seed_published_script(app: Any, tenant_id: str, script_id: str, *, version: int = 1) -> DistilledScriptVersion:
+def _seed_published_script(
+    app: Any,
+    tenant_id: str,
+    script_id: str,
+    *,
+    version: int = 1,
+    owner_username: str = "op",
+) -> DistilledScriptVersion:
+    """落盘并发布剧本；W13.4 起剧本带归属，默认归属该租户 op（USER），便于 USER 复用剧本建批次。"""
     ctx = app.state.backend_ctx
+    owner_user_id = next(
+        (u.user_id for u in ctx.auth_store.list_users(tenant_id) if u.username == owner_username),
+        None,
+    )
     now_iso = "2026-11-28T00:00:00+00:00"
     steps = (
         DistilledStep(
@@ -298,6 +314,7 @@ def _seed_published_script(app: Any, tenant_id: str, script_id: str, *, version:
         tenant_id=tenant_id,
         name=f"剧本-{script_id}",
         profile_id="builtin_range",
+        created_by_user_id=owner_user_id,
         version=version,
         status="DRAFT",
         parent_version=None,
@@ -344,7 +361,14 @@ def _make_run_state(
     )
 
 
-def _make_stub_l3_packet(task_id: str, approval_id: str, authority: Any = None) -> L3ApprovalPacket:
+def _make_stub_l3_packet(
+    task_id: str,
+    approval_id: str,
+    authority: Any = None,
+    *,
+    initiator_id: str = "u_op",
+    initiator_role: str = "USER",
+) -> L3ApprovalPacket:
     im = Image.new("RGB", (240, 120), (255, 255, 255))
     buf = io.BytesIO()
     im.save(buf, format="PNG")
@@ -386,8 +410,8 @@ def _make_stub_l3_packet(task_id: str, approval_id: str, authority: Any = None) 
         challenge = authority.issue_challenge(
             task_id=task_id,
             profile_id="builtin_range",
-            initiator_id="u_op",
-            initiator_role="OPERATOR",
+            initiator_id=initiator_id,
+            initiator_role=initiator_role,
             action=pending_action,
             target_element_id=9,
             target_label="确认提交",
@@ -401,8 +425,8 @@ def _make_stub_l3_packet(task_id: str, approval_id: str, authority: Any = None) 
             approval_id=approval_id,
             task_id=task_id,
             profile_id="builtin_range",
-            initiator_id="u_op",
-            initiator_role="OPERATOR",
+            initiator_id=initiator_id,
+            initiator_role=initiator_role,
             action_fingerprint="fp_w13_submit",
             target_element_id=9,
             target_label="确认提交",
@@ -447,11 +471,22 @@ def test_w13_01_csv_encoding_xlsx_guards_and_two_stage_preview(tmp_path: Path) -
     with TestClient(app) as client:
         tok_op = _login(client, "tenant_a", *users["OPERATOR"])
         tok_admin = _login(client, "tenant_a", *users["SCRIPT_ADMIN"])
+        # W13.4 两角色矩阵：ADMIN 亦拥有建批次/预览权限；越权 403 改由「非剧本 owner 的 USER」验证
+        ctx = app.state.backend_ctx
+        ctx.auth_store.create_user(tenant_id="tenant_a", username="op2", password="Pass_op2_2026!", role="USER")
+        tok_op2 = _login(client, "tenant_a", "op2", "Pass_op2_2026!")
 
-        # 1) SCRIPT_ADMIN 无创建与预览权限 -> 403
-        r_forbid = client.post(
+        # 1) ADMIN 预览 200；非剧本 owner 的 USER 预览 -> 403（剧本归属隔离）
+        r_admin_preview = client.post(
             "/api/v1/batches/preview",
             headers=_auth_hdr(tok_admin),
+            data={"execution_mode": "script", "script_id": "sc_decl"},
+            files={"file": ("ok.csv", "company_name,amount_yuan\nA,10.00\n".encode("utf-8-sig"), "text/csv")},
+        )
+        assert r_admin_preview.status_code == 200, r_admin_preview.text
+        r_forbid = client.post(
+            "/api/v1/batches/preview",
+            headers=_auth_hdr(tok_op2),
             data={"execution_mode": "script", "script_id": "sc_decl"},
             files={"file": ("ok.csv", "company_name,amount_yuan\nA,10.00\n".encode("utf-8-sig"), "text/csv")},
         )
@@ -601,14 +636,14 @@ def test_w13_01_csv_encoding_xlsx_guards_and_two_stage_preview(tmp_path: Path) -
         )
         assert r_formula.status_code == 400
 
-        # 9) POST /api/v1/batches 禁止 SCRIPT_ADMIN 创建
-        r_admin_create = client.post(
+        # 9) POST /api/v1/batches：ADMIN 具备建批次权限，但非剧本 owner 的 USER -> 403
+        r_other_create = client.post(
             "/api/v1/batches",
-            headers=_auth_hdr(tok_admin),
+            headers=_auth_hdr(tok_op2),
             data={"execution_mode": "script", "profile_id": "builtin_range", "script_id": "sc_decl"},
             files={"file": ("utf.csv", utf8_bytes, "text/csv")},
         )
-        assert r_admin_create.status_code == 403
+        assert r_other_create.status_code == 403
 
 
 def test_w13_02_dual_mode_concurrency_version_pinning_and_placeholder_isolation(tmp_path: Path) -> None:
@@ -833,7 +868,12 @@ def test_w13_03_l3_parking_snapshot_replay_takeover_cancel_restart_ttl(tmp_path:
         tid = kwargs["task_id"]
         inst = kwargs["instruction"]
         if "HIT_L3" in inst:
-            pkt = _make_stub_l3_packet(tid, f"apr_{tid}", authority=ctx.executor.approval_authority)
+            pkt = _make_stub_l3_packet(
+                tid,
+                f"apr_{tid}",
+                authority=ctx.executor.approval_authority,
+                initiator_id=str(kwargs.get("actor_id") or "u_op"),
+            )
             return _make_run_state(
                 task_id=tid,
                 status="PENDING_HUMAN_APPROVAL",
@@ -932,7 +972,7 @@ def test_w13_03_l3_parking_snapshot_replay_takeover_cancel_restart_ttl(tmp_path:
         tok_b_op = _login(client, "tenant_b", *users_b["OPERATOR"])
 
         # 另一位本租户 OPERATOR 测试跨用户属主隔离
-        ctx.auth_store.create_user(tenant_id="tenant_a", username="op2", password="Pass_op2_2026!", role="OPERATOR")
+        ctx.auth_store.create_user(tenant_id="tenant_a", username="op2", password="Pass_op2_2026!", role="USER")
         tok_op2 = _login(client, "tenant_a", "op2", "Pass_op2_2026!")
 
         csv_l3 = "req\nHIT_L3 申请一\nNORMAL 申请二\n".encode("utf-8")
@@ -970,8 +1010,9 @@ def test_w13_03_l3_parking_snapshot_replay_takeover_cancel_restart_ttl(tmp_path:
         assert it2["status"] == "COMPLETED"
         done_task_id_row2 = it2["task_id"]
 
-        # parked-snapshot 只读脱敏投影：创建者 / SCRIPT_ADMIN / APPROVER 可读，零 Key/hmac_digest/dom_hash/reconciliation_digest
-        for tok in (tok_op, tok_admin, tok_apr):
+        # parked-snapshot 只读脱敏投影：批次创建者 / ADMIN（原 SCRIPT_ADMIN 槽位）可读，
+        # 零 Key/hmac_digest/dom_hash/reconciliation_digest
+        for tok in (tok_op, tok_admin, tok_aud):
             r_snap = client.get(f"/api/v1/batches/{bid}/items/1/parked-snapshot", headers=_auth_hdr(tok))
             assert r_snap.status_code == 200, r_snap.text
             snap_txt = r_snap.text
@@ -981,14 +1022,14 @@ def test_w13_03_l3_parking_snapshot_replay_takeover_cancel_restart_ttl(tmp_path:
             assert "reconciliation_digest" not in snap_txt
             assert r_snap.json()["original_approval_status"] == "EXPIRED_OR_STALE"
 
-        # 权限越权：AUDITOR / 其他 OPERATOR -> 403；跨租户 -> 403 + SECURITY_ALERT
-        assert client.get(f"/api/v1/batches/{bid}/items/1/parked-snapshot", headers=_auth_hdr(tok_aud)).status_code == 403
+        # 权限越权（W13.4）：非创建者 USER / 其他 USER / 跨租户 -> 403
+        assert client.get(f"/api/v1/batches/{bid}/items/1/parked-snapshot", headers=_auth_hdr(tok_apr)).status_code == 403
         assert client.get(f"/api/v1/batches/{bid}/items/1/parked-snapshot", headers=_auth_hdr(tok_op2)).status_code == 403
         assert client.get(f"/api/v1/batches/{bid}/items/1/parked-snapshot", headers=_auth_hdr(tok_b_op)).status_code == 403
-        # 既有 /api/v1/approvals/{id} 仍仅 APPROVER 可读
-        assert client.get(f"/api/v1/approvals/{old_apr_id}", headers=_auth_hdr(tok_op)).status_code == 403
-        assert client.get(f"/api/v1/approvals/{old_apr_id}", headers=_auth_hdr(tok_admin)).status_code == 403
-        assert client.get(f"/api/v1/approvals/{old_apr_id}", headers=_auth_hdr(tok_apr)).status_code == 200
+        # 已完结（EXPIRED_OR_STALE）审批单仅发起人或 ADMIN 可读；同租户 USER 可读取但非 owner 403
+        assert client.get(f"/api/v1/approvals/{old_apr_id}", headers=_auth_hdr(tok_op)).status_code == 200
+        assert client.get(f"/api/v1/approvals/{old_apr_id}", headers=_auth_hdr(tok_admin)).status_code == 200
+        assert client.get(f"/api/v1/approvals/{old_apr_id}", headers=_auth_hdr(tok_apr)).status_code == 403
 
         # 重放签批：创建者 replay 后产生新 task_id 与新鲜活 PENDING 审批单；鲜活审批待签时严禁二次重放
         r_rep = client.post(f"/api/v1/batches/{bid}/items/1/replay", headers=_auth_hdr(tok_op))
@@ -1389,7 +1430,7 @@ def test_w13_06_compliance_report_export_security_pdf_zip_and_synthetic_ids(tmp_
         tok_aud = _login(client, "tenant_a", *users_a["AUDITOR"])
         tok_b_aud = _login(client, "tenant_b", *users_b["AUDITOR"])
 
-        ctx.auth_store.create_user(tenant_id="tenant_a", username="op2", password="Pass_op2_2026!", role="OPERATOR")
+        ctx.auth_store.create_user(tenant_id="tenant_a", username="op2", password="Pass_op2_2026!", role="USER")
         tok_op2 = _login(client, "tenant_a", "op2", "Pass_op2_2026!")
 
         async def _fake_exec_for_export(session: Any, **kwargs: Any) -> AgentRunState:
@@ -1535,7 +1576,12 @@ def test_w13_07_replay_double_submit_guard_cancelled_guard_and_offpeak_config_in
 
     async def _park_only_run(session: Any, **kwargs: Any) -> AgentRunState:
         tid = kwargs["task_id"]
-        pkt = _make_stub_l3_packet(tid, f"apr_{tid}", authority=ctx.executor.approval_authority)
+        pkt = _make_stub_l3_packet(
+            tid,
+            f"apr_{tid}",
+            authority=ctx.executor.approval_authority,
+            initiator_id=str(kwargs.get("actor_id") or "u_op"),
+        )
         return _make_run_state(
             task_id=tid,
             status="PENDING_HUMAN_APPROVAL",

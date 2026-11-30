@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 import re
 import secrets
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from backend.auth_store import AuthStore
 from backend.models import (
@@ -23,6 +23,7 @@ from backend.models import (
     ParkedSnapshotComparisonItem,
     ParkedSnapshotResponse,
 )
+from backend.rbac import assert_owner_or_admin, resolve_query_scope
 from backend.state_store import (
     BatchItemModel,
     BatchJobModel,
@@ -675,6 +676,10 @@ class BatchManager:
             owner = self.state_store.get_resource_tenant("credential", clean_cred)
             if owner != user.tenant_id:
                 raise TenantIsolationViolationError(f"无权使用非本租户凭证 {clean_cred!r}")
+        if script_id and script_id.strip():
+            with suppress(KeyError):
+                script_owner = self.task_manager.script_store.get_script_owner(user.tenant_id, script_id.strip())
+                assert_owner_or_admin(user, script_owner, resource_label="剧本", resource_id=script_id)
 
         self.task_manager.browser_pool.allowlist_guard.get_profile(profile_id)
         clean_start_url = (start_url or "").strip()
@@ -845,40 +850,29 @@ class BatchManager:
     def _assert_can_view_batch(self, job: BatchJobModel, user: AuthenticatedUser) -> None:
         if job.tenant_id != user.tenant_id:
             raise TenantIsolationViolationError(f"跨租户越权访问批量任务 {job.batch_id!r}")
-        if user.role in ("SCRIPT_ADMIN", "APPROVER"):
-            return
-        if user.role == "OPERATOR" and job.created_by == user.user_id:
-            return
-        raise PermissionError("仅批次创建者或 SCRIPT_ADMIN / APPROVER 可查看该批量任务")
+        # W13.4：统一走归属校验，拒绝前写 SECURITY_ALERT（OWNER_ISOLATION_VIOLATION）
+        assert_owner_or_admin(user, job.created_by, resource_label="批量任务", resource_id=job.batch_id)
 
     def _assert_can_manage_batch(self, job: BatchJobModel, user: AuthenticatedUser) -> None:
         if job.tenant_id != user.tenant_id:
             raise TenantIsolationViolationError(f"跨租户越权操作批量任务 {job.batch_id!r}")
-        if user.role == "SCRIPT_ADMIN":
-            return
-        if user.role == "OPERATOR" and job.created_by == user.user_id:
-            return
-        raise PermissionError("仅批次创建者本人或 SCRIPT_ADMIN 可执行该批量控制操作")
+        assert_owner_or_admin(user, job.created_by, resource_label="批量任务控制", resource_id=job.batch_id)
 
     def _assert_can_export_batch(self, job: BatchJobModel, user: AuthenticatedUser) -> None:
         if job.tenant_id != user.tenant_id:
             raise TenantIsolationViolationError(f"跨租户越权导出批量审计报告 {job.batch_id!r}")
-        if user.role in ("AUDITOR", "SCRIPT_ADMIN"):
-            return
-        if job.created_by == user.user_id:
-            return
-        raise PermissionError("仅 AUDITOR、SCRIPT_ADMIN 或批次创建者本人可导出该批量审计报告")
+        assert_owner_or_admin(user, job.created_by, resource_label="批量审计报告导出", resource_id=job.batch_id)
 
     def list_batches_for_user(
         self,
         *,
         user: AuthenticatedUser,
+        scope: Literal["own", "all"] = "own",
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[BatchJobSummaryResponse], int]:
-        if user.role not in ("OPERATOR", "SCRIPT_ADMIN", "APPROVER"):
-            raise PermissionError("当前角色无权查看批量任务")
-        created_filter = user.user_id if user.role == "OPERATOR" else None
+        eff_scope = resolve_query_scope(user, scope)
+        created_filter = user.user_id if eff_scope == "own" else None
         rows, total = self.state_store.list_batch_jobs(
             user.tenant_id,
             created_by=created_filter,
@@ -962,7 +956,7 @@ class BatchManager:
             task_id=item.task_id,
             parked_approval_id=apr.approval_id,
             original_approval_status=apr.status,  # type: ignore[arg-type]
-            status_note="原 L3 审批单已停靠作废（EXPIRED_OR_STALE），旧签章不可复用；重放后将生成鲜活快照待 APPROVER 签批",
+            status_note="原 L3 审批单已停靠作废（EXPIRED_OR_STALE），旧签章不可复用；重放后将生成鲜活快照待人工签批",
             target_label=_clean_snap(apr.target_label),
             page_url=_clean_snap(apr.page_url),
             all_matched=bool(rec.get("all_matched", False)),
@@ -1397,7 +1391,7 @@ class BatchManager:
                 suspended_kind="L3_PARKED",
                 parked_approval_id=item.parked_approval_id,
                 error_code="PENDING_FRESH_L3_APPROVAL",
-                error_message="重放已生成鲜活 L3 审批挑战，等待 APPROVER 签批",
+                error_message="重放已生成鲜活 L3 审批挑战，等待人工签批",
                 error_retryable=False,
                 platform_cost_rmb=plat_cost,
                 tenant_cost_rmb=ten_cost,

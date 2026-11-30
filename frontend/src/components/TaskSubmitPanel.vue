@@ -213,6 +213,24 @@ const isCancellable = computed(() => {
     st === 'PENDING_HUMAN_APPROVAL'
   );
 });
+
+// W13.4：USER 只能操作本人发起的任务，ADMIN 可操作全租户任务（后端 owner 校验兜底）
+// 归属信息缺省时对 USER 一律 fail-closed（不显示操作入口），避免前端放行无归属的历史任务
+const canOperateActiveTask = computed(() => {
+  const task = cockpit.activeTask;
+  if (!task || !auth.canCreateTask) return false;
+  if (auth.role === 'ADMIN') return true;
+  const currentUserId = auth.user?.user_id ?? '';
+  return Boolean(task.initiator_id && currentUserId && task.initiator_id === currentUserId);
+});
+
+const queueTitle = computed(() =>
+  cockpit.effectiveTaskScope === 'all' ? '本租户全部任务' : '我的任务',
+);
+
+function switchScope(next: 'own' | 'all'): void {
+  void cockpit.setTaskScope(next);
+}
 </script>
 
 <template>
@@ -223,7 +241,7 @@ const isCancellable = computed(() => {
     </div>
 
     <div v-if="!auth.canCreateTask" class="sub-panel readonly-notice" data-testid="create-task-role-guard">
-      当前角色（{{ auth.role }}）无权下发或取消任务，仅可观测任务队列与实时画面。
+      当前角色仅可查看（{{ auth.role }}）：无权下发或取消任务，仅可观测任务队列与实时画面。
     </div>
 
     <form v-else class="submit-form" @submit.prevent="handleCreateTask">
@@ -398,7 +416,7 @@ const isCancellable = computed(() => {
 
     <!-- 缺参挂起原地澄清 -->
     <section
-      v-if="cockpit.activeTask?.status === 'NEEDS_CLARIFICATION' && auth.canCreateTask"
+      v-if="cockpit.activeTask?.status === 'NEEDS_CLARIFICATION' && canOperateActiveTask"
       class="sub-panel clarify-box"
       data-testid="clarification-panel"
     >
@@ -433,7 +451,10 @@ const isCancellable = computed(() => {
     </section>
 
     <!-- 当前任务快捷运维动作 -->
-    <div v-if="cockpit.activeTask && auth.canCreateTask" class="task-ops">
+    <div v-if="cockpit.activeTask && auth.canCreateTask && !canOperateActiveTask" class="sub-panel readonly-notice" data-testid="task-owner-guard">
+      当前任务由其他用户发起，仅可查看。
+    </div>
+    <div v-if="cockpit.activeTask && canOperateActiveTask" class="task-ops">
       <button
         v-if="isCancellable"
         type="button"
@@ -456,7 +477,29 @@ const isCancellable = computed(() => {
 
     <!-- 同租户任务列表 -->
     <section class="task-queue">
-      <div class="field-label">本租户任务队列（{{ cockpit.tasks.length }}）</div>
+      <div class="queue-head">
+        <div class="field-label">{{ queueTitle }}（{{ cockpit.tasks.length }}）</div>
+        <div v-if="auth.role === 'ADMIN'" class="scope-switch" role="group" aria-label="任务视图范围" data-testid="task-scope-switch">
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': cockpit.taskScope === 'own' }"
+            data-testid="task-scope-own"
+            @click="switchScope('own')"
+          >
+            我的
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': cockpit.taskScope === 'all' }"
+            data-testid="task-scope-all"
+            @click="switchScope('all')"
+          >
+            全部
+          </button>
+        </div>
+      </div>
       <div v-if="cockpit.tasks.length === 0" class="empty-tip">暂无任务记录</div>
       <button
         v-for="item in cockpit.tasks"
@@ -481,6 +524,23 @@ const isCancellable = computed(() => {
 </template>
 
 <style scoped>
+.queue-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.scope-switch {
+  display: flex;
+  gap: 4px;
+}
+
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
 .left-pane {
   display: flex;
   flex-direction: column;

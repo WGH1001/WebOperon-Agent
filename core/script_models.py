@@ -279,6 +279,7 @@ class DistilledScriptVersion:
     content_sha256: str
     created_at_iso: str
     updated_at_iso: str
+    created_by_user_id: str | None = None
 
     def recompute_canonical_sha256(self) -> str:
         return compute_script_content_sha256(
@@ -313,10 +314,13 @@ class DistilledScriptVersion:
             "content_sha256": self.content_sha256,
             "created_at_iso": self.created_at_iso,
             "updated_at_iso": self.updated_at_iso,
+            "created_by_user_id": self.created_by_user_id,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DistilledScriptVersion":
+        raw_owner = data.get("created_by_user_id")
+        clean_owner = str(raw_owner).strip() if raw_owner not in (None, "") else None
         return cls(
             script_id=str(data["script_id"]),
             tenant_id=str(data["tenant_id"]),
@@ -342,6 +346,7 @@ class DistilledScriptVersion:
             content_sha256=str(data.get("content_sha256") or ""),
             created_at_iso=str(data.get("created_at_iso") or ""),
             updated_at_iso=str(data.get("updated_at_iso") or ""),
+            created_by_user_id=clean_owner,
         )
 
 

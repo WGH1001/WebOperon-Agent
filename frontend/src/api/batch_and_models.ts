@@ -14,6 +14,7 @@ import type {
   DistilledScriptSummary,
   ExportFormat,
   ParkedSnapshotResponse,
+  QueryScope,
   TenantModelCatalogResponse,
   TenantModelConfigResponse,
   TenantModelConfigUpdateRequest,
@@ -181,8 +182,13 @@ export function createBatchJob(formData: FormData): Promise<BatchJobDetail> {
   });
 }
 
-export function fetchBatches(limit = 50, offset = 0): Promise<BatchListResponse> {
-  return requestAuthedJson<BatchListResponse>(`/api/v1/batches?limit=${limit}&offset=${offset}`);
+/** W13.4：ADMIN 可传 scope=all 查看全租户批次；缺省为本人 own */
+export function fetchBatches(limit = 50, offset = 0, scope?: QueryScope): Promise<BatchListResponse> {
+  const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (scope) {
+    qs.set('scope', scope);
+  }
+  return requestAuthedJson<BatchListResponse>(`/api/v1/batches?${qs.toString()}`);
 }
 
 export function fetchBatchDetail(batchId: string, limit = 100, offset = 0): Promise<BatchJobDetail> {

@@ -12,7 +12,7 @@ from pathlib import Path
 import secrets
 import string
 import threading
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidTag
@@ -30,6 +30,19 @@ from core.domain_allowlist import DomainAllowlistGuard, DomainNotAllowedError
 from core.settings import AppSettings
 
 _CENT = Decimal("0.01")
+
+
+def is_vault_role_allowed(actor_role: str, allowed_roles: Iterable[str]) -> bool:
+    """支持两角色与历史四角色兼容映射：OPERATOR -> USER、SCRIPT_ADMIN -> ADMIN。"""
+    clean_actor = str(actor_role or "").strip()
+    role_set = {str(r).strip() for r in allowed_roles if str(r).strip()}
+    if clean_actor in role_set:
+        return True
+    if clean_actor == "USER" and "OPERATOR" in role_set:
+        return True
+    if clean_actor == "ADMIN" and "SCRIPT_ADMIN" in role_set:
+        return True
+    return False
 
 
 class VaultConfigurationError(ValueError):
@@ -461,7 +474,7 @@ class CredentialVault:
             db.commit()
             return self._to_auth_spec(row)
 
-    def revoke_authorization(self, authorization_id: str, *, actor_role: str = "SCRIPT_ADMIN") -> None:
+    def revoke_authorization(self, authorization_id: str, *, actor_role: str = "ADMIN") -> None:
         with self._lock, self._session_factory() as db:
             row = db.get(AuthorizationRecordModel, authorization_id)
             if row is None:
@@ -491,8 +504,8 @@ class CredentialVault:
         username: str,
         password: str,
         extra_fields: Mapping[str, str] | None = None,
-        allowed_roles: Sequence[str] = ("OPERATOR",),
-        actor_role: str = "SCRIPT_ADMIN",
+        allowed_roles: Sequence[str] = ("USER", "ADMIN"),
+        actor_role: str = "ADMIN",
         task_id: str = "admin-store",
     ) -> VaultCredentialSummary:
         if not username or not password:
@@ -564,7 +577,7 @@ class CredentialVault:
         username: str | None = None,
         password: str | None = None,
         extra_fields: Mapping[str, str] | None = None,
-        actor_role: str = "SCRIPT_ADMIN",
+        actor_role: str = "ADMIN",
         task_id: str = "admin-rotate",
     ) -> VaultCredentialSummary:
         updates: dict[str, str] = {}
@@ -629,7 +642,7 @@ class CredentialVault:
         new_master_key: str | bytes,
         *,
         new_key_id: str,
-        actor_role: str = "SCRIPT_ADMIN",
+        actor_role: str = "ADMIN",
         task_id: str = "admin-rewrap",
     ) -> int:
         """主密钥轮换：在单事务内解密全部字段并用新主密钥与新 nonce 重加密落盘。"""
@@ -767,7 +780,7 @@ class CredentialVault:
                 raise _deny(f"Authorization {auth.authorization_id!r} outside validity window")
 
             allowed_roles = set(json.loads(cred.allowed_roles_json))
-            if actor_role not in allowed_roles:
+            if not is_vault_role_allowed(actor_role, allowed_roles):
                 raise _deny(f"Role {actor_role!r} is not permitted for credential {credential_id!r}")
 
             try:

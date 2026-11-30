@@ -13,14 +13,26 @@ export interface SurfaceRect {
 }
 
 /**
- * 物理接管控制前端门禁：与 W08 LiveStreamHub 双重校验完全一致，
- * 仅同租户 OPERATOR 且任务处于 WAITING_HUMAN_TAKEOVER 才允许采集并发送鼠键。
+ * 物理接管控制前端门禁：与 W13.4 LiveStreamHub 双重校验完全一致，
+ * USER 仅可接管本人发起的任务，ADMIN 可接管同租户全部任务；且任务必须处于 WAITING_HUMAN_TAKEOVER。
+ * 归属信息（ownerUserId / currentUserId）任一缺省时对 USER fail-closed 返回 false（后端仍强制归属）。
  */
 export function canSendTakeoverControl(
   role: RoleKind | null | undefined,
   status: BackendTaskStatus | null | undefined,
+  ownerUserId?: string | null,
+  currentUserId?: string | null,
 ): boolean {
-  return role === 'OPERATOR' && status === 'WAITING_HUMAN_TAKEOVER';
+  if (status !== 'WAITING_HUMAN_TAKEOVER') {
+    return false;
+  }
+  if (role === 'ADMIN') {
+    return true;
+  }
+  if (role !== 'USER') {
+    return false;
+  }
+  return Boolean(ownerUserId && currentUserId && ownerUserId === currentUserId);
 }
 
 export function clampCoord(value: number, maxInclusive: number): number {

@@ -27,6 +27,7 @@ from backend.live_stream import LiveStreamHub
 from backend.models import (
     AllowlistCheckRequest,
     ApprovalDecisionRequest,
+    AuthenticatedUser,
     AuthorizationResponse,
     BatchListResponse,
     BatchResumeRequest,
@@ -45,6 +46,7 @@ from backend.models import (
     ExportFormat,
     LoginOptionsResponse,
     LoginRequest,
+    ResetUserPasswordRequest,
     RotateCredentialRequest,
     ScriptDecisionRequest,
     ScriptRollbackRequest,
@@ -65,6 +67,7 @@ from backend.models import (
     TenantPolicyUpdateRequest,
     TierPolicyItemResponse,
     TokenResponse,
+    UpdateUserRequest,
     UserProfileResponse,
 )
 from backend.rbac import (
@@ -74,6 +77,7 @@ from backend.rbac import (
     PERM_APPROVAL_READ,
     PERM_AUDIT_READ,
     PERM_LIVE_VIEW,
+    PERM_MODEL_CONFIG_READ,
     PERM_SCRIPT_MANAGE,
     PERM_SCRIPT_READ,
     PERM_STORAGE_RECLAIM,
@@ -85,10 +89,13 @@ from backend.rbac import (
     PERM_TASK_TAKEOVER,
     PERM_TENANT_MANAGE,
     PERM_VAULT_MANAGE,
+    assert_owner_or_admin,
     assert_permission,
     authenticate_bearer_request,
     authenticate_stream_or_bearer,
     authenticate_websocket_user,
+    resolve_query_scope,
+    set_owner_violation_auditor,
 )
 from backend.report_exporter import (
     AuditFrameTamperedError,
@@ -115,7 +122,7 @@ from core.audit_chain_store import AuditChainStore
 from core.audit_frame_store import AuditFrameStore
 from core.audit_models import AuditEventKind, FrameStatusKind
 from core.browser_pool import AsyncBrowserPool
-from core.credential_vault import CredentialVault, mask_api_key
+from core.credential_vault import CredentialVault, is_vault_role_allowed, mask_api_key
 from core.domain_allowlist import DomainAllowlistGuard, DomainNotAllowedError
 from core.executor_models import FieldExpectation
 from core.llm_gateway import (
@@ -142,10 +149,10 @@ _ALLOWED_UPLOAD_EXTENSIONS = frozenset({".xlsx", ".csv", ".pdf", ".docx", ".txt"
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._\u4e00-\u9fff-]+")
 _LOGGER = logging.getLogger(__name__)
 DEMO_LOGIN_ACCOUNTS: tuple[tuple[str, str, str], ...] = (
-    ("op1", "OPERATOR", "操作员 · 任务下发"),
-    ("apr1", "APPROVER", "审批员 · L3 放行"),
-    ("admin1", "SCRIPT_ADMIN", "脚本管理员 · 模型配置"),
-    ("aud1", "AUDITOR", "审计员 · 只读台账"),
+    ("op1", "USER", "普通用户 · 任务执行"),
+    ("apr1", "USER", "普通用户 · 他人复核"),
+    ("admin1", "ADMIN", "管理员 · 全局管控"),
+    ("aud1", "USER", "普通用户 · 台账核验"),
 )
 _DEMO_LOGIN_USERNAMES = frozenset(name for name, _, _ in DEMO_LOGIN_ACCOUNTS)
 
@@ -467,7 +474,33 @@ def create_backend_app(
     eff_chain_store = chain_store or AuditChainStore(settings=cfg)
     eff_frame_store = frame_store or AuditFrameStore(settings=cfg)
     eff_script_store = script_store or DistilledScriptStore(settings=cfg)
+    eff_script_store.backfill_script_owners_from_tasks(
+        {t.task_id: t.initiator_id for t in state_store.list_all_tasks()}
+    )
     audit_gateway = TenantAuditGateway(eff_chain_store, state_store)
+
+    def _audit_owner_violation(
+        actor: AuthenticatedUser,
+        resource_label: str,
+        owner_user_id: str | None,
+        resource_id: str | None,
+    ) -> None:
+        """W13.4：同租户内归属越权与跨租户越权同级，拒绝前写 SECURITY_ALERT（fail-closed，写失败即 503）。"""
+        audit_gateway.append_tenant_event(
+            tenant_id=actor.tenant_id,
+            task_id=f"owner-violation:{actor.user_id}",
+            actor_role=actor.role,
+            actor_id=actor.user_id,
+            event_kind=AuditEventKind.SECURITY_ALERT,
+            payload={
+                "reason": "OWNER_ISOLATION_VIOLATION",
+                "resource_label": resource_label,
+                "resource_id": resource_id,
+                "owner_user_id": owner_user_id,
+            },
+        )
+
+    set_owner_violation_auditor(_audit_owner_violation)
 
     eff_guard = allowlist_guard or DomainAllowlistGuard()
     eff_vault = vault or CredentialVault(
@@ -479,13 +512,15 @@ def create_backend_app(
     if executor is not None:
         eff_executor = executor
     else:
+        safety_policy = SafetyPolicyStore(cfg.safety_policy_path)
         authority = ApprovalAuthority(
             approval_hmac_secret,
             env_name=cfg.approval_hmac_secret_env,
+            allowed_approver_roles=safety_policy.allowed_approver_roles,
         )
         eff_executor = ActionExecutor(
             approval_authority=authority,
-            safety_gate=SafetyGate(SafetyPolicyStore(cfg.safety_policy_path)),
+            safety_gate=SafetyGate(safety_policy),
             vault=eff_vault,
         )
 
@@ -592,6 +627,15 @@ def create_backend_app(
 
     app = FastAPI(title="行者 · WebOperon Multi-Tenant Backend", version="0.8.0", lifespan=_lifespan)
     app.state.backend_ctx = ctx
+
+    @app.exception_handler(AuditPersistenceError)
+    async def _audit_persistence_failed_handler(_request: Request, exc: AuditPersistenceError) -> JSONResponse:
+        """W13.4：审计写链失败一律 fail-closed 拒绝服务（503），覆盖所有路由（含 except 块内抛出的归属越权审计失败）。"""
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+        )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.cors_allowed_origins),
@@ -734,7 +778,8 @@ def create_backend_app(
             assert_permission(user, PERM_TASK_READ)
         cur_ctx = _get_ctx(request)
         try:
-            cur_ctx.state_store.get_task_for_tenant(req.task_id, tenant_id=user.tenant_id)
+            task_row = cur_ctx.state_store.get_task_for_tenant(req.task_id, tenant_id=user.tenant_id)
+            assert_owner_or_admin(user, task_row.initiator_id, resource_label="任务", resource_id=task_row.task_id)
         except KeyError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
         except TenantIsolationViolationError as exc:
@@ -757,13 +802,14 @@ def create_backend_app(
 
     @app.get("/api/v1/tenant/policy", response_model=TenantPolicyResponse)
     def get_tenant_policy(request: Request, user=Depends(authenticate_bearer_request)) -> TenantPolicyResponse:
-        assert_permission(user, PERM_TENANT_MANAGE)
+        assert_permission(user, PERM_TASK_READ)
         pol = _get_ctx(request).auth_store.get_tenant_policy(user.tenant_id)
         return TenantPolicyResponse(
             tenant_id=pol.tenant_id,
             name=pol.name,
             dual_review_enabled=pol.dual_review_enabled,
             dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
+            strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
             updated_at_iso=pol.updated_at_iso,
         )
 
@@ -780,12 +826,14 @@ def create_backend_app(
             dual_review_enabled=req.dual_review_enabled,
             dual_review_amount_threshold_yuan=req.dual_review_amount_threshold_yuan,  # type: ignore[arg-type]
             clear_threshold=clear_thresh,
+            strict_admin_approval=req.strict_admin_approval,
         )
         return TenantPolicyResponse(
             tenant_id=pol.tenant_id,
             name=pol.name,
             dual_review_enabled=pol.dual_review_enabled,
             dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
+            strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
             updated_at_iso=pol.updated_at_iso,
         )
 
@@ -822,6 +870,62 @@ def create_backend_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        return UserProfileResponse(
+            user_id=row.user_id,
+            username=row.username,
+            tenant_id=row.tenant_id,
+            role=row.role,  # type: ignore[arg-type]
+            display_name=row.display_name,
+            active=row.active,
+        )
+
+    @app.patch("/api/v1/tenant/users/{user_id}", response_model=UserProfileResponse)
+    def update_tenant_user(
+        user_id: str,
+        req: UpdateUserRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> UserProfileResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        try:
+            row = _get_ctx(request).auth_store.update_user(
+                tenant_id=user.tenant_id,
+                user_id=user_id,
+                active=req.active,
+                role=req.role,
+                display_name=req.display_name,
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        return UserProfileResponse(
+            user_id=row.user_id,
+            username=row.username,
+            tenant_id=row.tenant_id,
+            role=row.role,  # type: ignore[arg-type]
+            display_name=row.display_name,
+            active=row.active,
+        )
+
+    @app.post("/api/v1/tenant/users/{user_id}/reset-password", response_model=UserProfileResponse)
+    def reset_tenant_user_password(
+        user_id: str,
+        req: ResetUserPasswordRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> UserProfileResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        try:
+            row = _get_ctx(request).auth_store.reset_user_password_by_id(
+                tenant_id=user.tenant_id,
+                user_id=user_id,
+                password=req.new_password,
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
         return UserProfileResponse(
             user_id=row.user_id,
             username=row.username,
@@ -1090,7 +1194,7 @@ def create_backend_app(
         for cred in all_creds:
             if cur_ctx.state_store.get_resource_tenant("credential", cred.credential_id) != user.tenant_id:
                 continue
-            if user.role not in cred.allowed_roles:
+            if not is_vault_role_allowed(user.role, cred.allowed_roles):
                 continue
             auth = auth_map.get(cred.authorization_id)
             if auth is None or bool(auth.revoked):
@@ -1235,6 +1339,12 @@ def create_backend_app(
         except DomainNotAllowedError as exc:
             shutil.rmtree(upload_root, ignore_errors=True)
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except PermissionError as exc:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except HTTPException:
+            shutil.rmtree(upload_root, ignore_errors=True)
+            raise
         except KeyError as exc:
             shutil.rmtree(upload_root, ignore_errors=True)
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
@@ -1251,10 +1361,17 @@ def create_backend_app(
     def list_tasks(
         request: Request,
         status_filter: str | None = Query(default=None),
+        scope: str = Query(default="own"),
         user=Depends(authenticate_bearer_request),
     ) -> list[dict[str, Any]]:
         assert_permission(user, PERM_TASK_READ)
-        rows = _get_ctx(request).state_store.list_tasks(user.tenant_id, status_filter=status_filter)
+        eff_scope = resolve_query_scope(user, scope)
+        initiator_filter = user.user_id if eff_scope == "own" else None
+        rows = _get_ctx(request).state_store.list_tasks(
+            user.tenant_id,
+            status_filter=status_filter,
+            initiator_id=initiator_filter,
+        )
         return [to_task_summary(r).model_dump() for r in rows]
 
     @app.get("/api/v1/tasks/{task_id}")
@@ -1267,6 +1384,7 @@ def create_backend_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
         except TenantIsolationViolationError as exc:
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        assert_owner_or_admin(user, row.initiator_id, resource_label="任务", resource_id=row.task_id)
         return to_task_summary(row).model_dump()
 
     @app.post("/api/v1/tasks/{task_id}/clarify")
@@ -1288,6 +1406,8 @@ def create_backend_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
         except TenantIsolationViolationError as exc:
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
         except TaskConflictError as exc:
             return JSONResponse(
                 status_code=exc.status_code,
@@ -1315,6 +1435,8 @@ def create_backend_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
         except TenantIsolationViolationError as exc:
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
         except TaskConflictError as exc:
             return JSONResponse(
                 status_code=exc.status_code,
@@ -1342,6 +1464,8 @@ def create_backend_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
         except TenantIsolationViolationError as exc:
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
         except AuditPersistenceError as exc:
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1371,6 +1495,8 @@ def create_backend_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="审批单不存在") from None
         except TenantIsolationViolationError as exc:
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
+        if row.status not in ("PENDING", "AWAITING_SECOND_APPROVER"):
+            assert_owner_or_admin(user, row.initiator_id, resource_label="已完结审批单", resource_id=row.approval_id)
         return to_approval_detail(row).model_dump()
 
     @app.post("/api/v1/approvals/{approval_id}/decision")
@@ -1428,7 +1554,8 @@ def create_backend_app(
         assert_permission(user, PERM_TASK_READ)
         cur_ctx = _get_ctx(request)
         try:
-            cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            task_row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            assert_owner_or_admin(user, task_row.initiator_id, resource_label="任务事件流", resource_id=task_row.task_id)
         except KeyError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
         except TenantIsolationViolationError as exc:
@@ -1482,7 +1609,8 @@ def create_backend_app(
         try:
             user = authenticate_websocket_user(websocket, task_id=task_id, ticket=ticket)
             assert_permission(user, PERM_LIVE_VIEW)
-            cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            task_row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            assert_owner_or_admin(user, task_row.initiator_id, resource_label="任务直播", resource_id=task_row.task_id)
         except AuthenticationError:
             await websocket.close(code=4401)
             return
@@ -1561,6 +1689,8 @@ def create_backend_app(
         assert_permission(user, PERM_AUDIT_READ)
         cur_ctx = _get_ctx(request)
         try:
+            task_row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            assert_owner_or_admin(user, task_row.initiator_id, resource_label="任务审计记录", resource_id=task_row.task_id)
             bundle = cur_ctx.audit_gateway.get_tenant_task_audit_bundle(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
@@ -1571,13 +1701,21 @@ def create_backend_app(
         except TenantIsolationViolationError as exc:
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
 
-        return {
-            "task_id": bundle.task_id,
-            "chain_verification": {
+        # W13.4 口径：本端点已由 assert_owner_or_admin 保证调用者是任务发起人或 ADMIN，
+        # 单任务审计须对发起人保持可解释性（含自身任务的 SECURITY_ALERT / TERMINATED_SECURITY 原因）；
+        # 跨用户的 SECURITY_ALERT 隐藏在 /audit/timeline 的 own 模式下执行。
+        chain_payload = (
+            {
                 "valid": bundle.chain_verification.valid,
                 "first_broken_seq": bundle.chain_verification.first_broken_seq,
                 "reason": bundle.chain_verification.reason,
-            },
+            }
+            if user.role == "ADMIN"
+            else {"valid": bundle.chain_verification.valid}
+        )
+        return {
+            "task_id": bundle.task_id,
+            "chain_verification": chain_payload,
             "entries": [
                 {
                     "seq": e.seq,
@@ -1622,6 +1760,8 @@ def create_backend_app(
         assert_permission(user, PERM_AUDIT_READ)
         cur_ctx = _get_ctx(request)
         try:
+            task_row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            assert_owner_or_admin(user, task_row.initiator_id, resource_label="任务审计帧", resource_id=f"{task_row.task_id}/frames/{frame_id}")
             frame_path, frame_status = cur_ctx.audit_gateway.resolve_frame_path_for_tenant(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
@@ -1650,7 +1790,7 @@ def create_backend_app(
 
     @app.get("/api/v1/audit/chain/verify")
     def verify_audit_chain(request: Request, user=Depends(authenticate_bearer_request)) -> dict[str, Any]:
-        assert_permission(user, PERM_AUDIT_READ)
+        assert_permission(user, PERM_TENANT_MANAGE)
         cur_ctx = _get_ctx(request)
         report = cur_ctx.chain_store.verify_chain()
         tenant_tasks = {t.task_id for t in cur_ctx.state_store.list_tasks(user.tenant_id)}
@@ -1687,7 +1827,7 @@ def create_backend_app(
         task_id: str | None = Query(default=None),
         user=Depends(authenticate_bearer_request),
     ) -> list[dict[str, Any]]:
-        assert_permission(user, PERM_AUDIT_READ)
+        assert_permission(user, PERM_TENANT_MANAGE)
         cur_ctx = _get_ctx(request)
         raw_logs = cur_ctx.vault.list_audit_logs(credential_id=credential_id, task_id=task_id)
         return cur_ctx.state_store.filter_vault_audit_logs_for_tenant(user.tenant_id, raw_logs)
@@ -1722,11 +1862,17 @@ def create_backend_app(
         *,
         task_id: str = "script-gov",
     ) -> Response:
-        if isinstance(exc, KeyError):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        if isinstance(exc, HTTPException):
+            raise exc
+        # 租户越权分支必须先于 PermissionError：TenantIsolationViolationError / ScriptTenantViolationError
+        # 均继承 PermissionError，若被下方通用 403 分支截住，会丢失 TENANT_ISOLATION_VIOLATION 告警入链
         if isinstance(exc, (TenantIsolationViolationError, ScriptTenantViolationError)):
             iso_exc = exc if isinstance(exc, TenantIsolationViolationError) else TenantIsolationViolationError(str(exc))
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, iso_exc, task_id=task_id)
+        if isinstance(exc, PermissionError):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        if isinstance(exc, KeyError):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
         if isinstance(exc, DistillationError):
             return JSONResponse(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1762,11 +1908,18 @@ def create_backend_app(
     def list_scripts(
         request: Request,
         profile_id: str | None = Query(default=None),
+        scope: str = Query(default="own"),
         user=Depends(authenticate_bearer_request),
     ) -> list[dict[str, Any]]:
         assert_permission(user, PERM_SCRIPT_READ)
+        eff_scope = resolve_query_scope(user, scope)
+        owner_filter = user.user_id if eff_scope == "own" else None
         cur_ctx = _get_ctx(request)
-        return cur_ctx.script_store.list_scripts(user.tenant_id, profile_id=profile_id)
+        return cur_ctx.script_store.list_scripts(
+            user.tenant_id,
+            profile_id=profile_id,
+            created_by_user_id=owner_filter,
+        )
 
     @app.post("/api/v1/scripts/distill", response_model=ScriptVersionResponse, status_code=201)
     def distill_script(
@@ -1796,6 +1949,8 @@ def create_backend_app(
         assert_permission(user, PERM_SCRIPT_READ)
         cur_ctx = _get_ctx(request)
         try:
+            owner_uid = cur_ctx.script_store.get_script_owner(user.tenant_id, script_id)
+            assert_owner_or_admin(user, owner_uid, resource_label="剧本", resource_id=script_id)
             vers = cur_ctx.script_store.list_script_versions(user.tenant_id, script_id)
             return [cur_ctx.task_manager._to_script_version_response(v).model_dump() for v in vers]
         except Exception as exc:
@@ -1811,6 +1966,8 @@ def create_backend_app(
         assert_permission(user, PERM_SCRIPT_READ)
         cur_ctx = _get_ctx(request)
         try:
+            owner_uid = cur_ctx.script_store.get_script_owner(user.tenant_id, script_id)
+            assert_owner_or_admin(user, owner_uid, resource_label="剧本", resource_id=script_id)
             ver = cur_ctx.script_store.load_version_verified(user.tenant_id, script_id, version)
             return cur_ctx.task_manager._to_script_version_response(ver)
         except Exception as exc:
@@ -1969,7 +2126,7 @@ def create_backend_app(
         request: Request,
         user=Depends(authenticate_bearer_request),
     ) -> TenantModelCatalogResponse:
-        assert_permission(user, PERM_TENANT_MANAGE)
+        assert_permission(user, PERM_MODEL_CONFIG_READ)
         cur_ctx = _get_ctx(request)
         platform_items = [
             CatalogModelItemResponse(**item)
@@ -2027,7 +2184,7 @@ def create_backend_app(
         request: Request,
         user=Depends(authenticate_bearer_request),
     ) -> TenantModelConfigResponse:
-        assert_permission(user, PERM_TENANT_MANAGE)
+        assert_permission(user, PERM_MODEL_CONFIG_READ)
         cur_ctx = _get_ctx(request)
         return _build_tenant_model_config_response(cur_ctx, user.tenant_id)
 
@@ -2422,6 +2579,10 @@ def create_backend_app(
         it_raw = instruction_template if instruction_template is not None else ("" if "instruction_template" in raw_form else None)
         raw_bytes = await file.read()
         try:
+            if script_id.strip():
+                with suppress(KeyError):
+                    script_owner = cur_ctx.script_store.get_script_owner(user.tenant_id, script_id.strip())
+                    assert_owner_or_admin(user, script_owner, resource_label="剧本", resource_id=script_id.strip())
             preview = cur_ctx.batch_manager.preview_upload(
                 user=user,
                 filename=file.filename or "upload.csv",
@@ -2512,6 +2673,8 @@ def create_backend_app(
             )
         except DomainNotAllowedError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
 
@@ -2520,12 +2683,14 @@ def create_backend_app(
         request: Request,
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
+        scope: str = Query(default="own"),
         user=Depends(authenticate_bearer_request),
     ) -> BatchListResponse:
         cur_ctx = _get_ctx(request)
         try:
             items, total = cur_ctx.batch_manager.list_batches_for_user(
                 user=user,
+                scope=scope,  # type: ignore[arg-type]
                 limit=limit,
                 offset=offset,
             )

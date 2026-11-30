@@ -429,7 +429,8 @@ def test_authn_jwt_fail_closed_scrypt_and_scoped_stream_ticket(tmp_path: Path, m
         assert ctx.auth_store.prune_expired_tickets() >= 1
 
 
-def test_four_role_rbac_matrix_and_vault_zero_plaintext_echo(tmp_path: Path) -> None:
+def test_two_role_rbac_matrix_and_vault_zero_plaintext_echo(tmp_path: Path) -> None:
+    """W13.4 两角色矩阵：USER 具备任务全生命周期 + 审批 + 只读模型/审计；ADMIN 在此之上拥有租户/ Vault / 白名单预检 / 回收。"""
     settings = _build_test_settings(tmp_path)
     app = create_backend_app(
         settings=settings,
@@ -444,15 +445,22 @@ def test_four_role_rbac_matrix_and_vault_zero_plaintext_echo(tmp_path: Path) -> 
         tok_op = _login(client, "tenant-rbac", "op1", creds["op1"][1])
         tok_apr = _login(client, "tenant-rbac", "apr1", creds["apr1"][1])
         tok_adm = _login(client, "tenant-rbac", "admin", creds["admin"][1])
-        tok_aud = _login(client, "tenant-rbac", "aud", creds["aud"][1])
+        assert ctx.auth_store.get_user(creds["op1"][0].user_id).role == "USER"  # type: ignore[union-attr]
+        assert ctx.auth_store.get_user(creds["admin"][0].user_id).role == "ADMIN"  # type: ignore[union-attr]
 
-        # SCRIPT_ADMIN 注册授权与凭据 + 查询 + 轮换，全链路零明文回显
+        # ADMIN 注册授权与凭据 + 查询 + 轮换，全链路零明文回显（请求体角色仅允许两角色）
         a_resp = client.post(
             "/api/v1/vault/authorizations",
-            json={"authorization_id": "AUTH-RBAC-1", "grantor_name": "总监", "grantee_role": "OPERATOR", "allowlist_profile_id": "builtin_range", "max_single_amount_yuan": "10000.00"},
+            json={"authorization_id": "AUTH-RBAC-1", "grantor_name": "总监", "grantee_role": "USER", "allowlist_profile_id": "builtin_range", "max_single_amount_yuan": "10000.00"},
             headers={"Authorization": f"Bearer {tok_adm}"},
         )
         assert a_resp.status_code == 201
+        # 旧四角色请求体一律 422，不再被接受
+        assert client.post(
+            "/api/v1/vault/authorizations",
+            json={"authorization_id": "AUTH-RBAC-LEGACY", "grantor_name": "总监", "grantee_role": "OPERATOR", "allowlist_profile_id": "builtin_range"},
+            headers={"Authorization": f"Bearer {tok_adm}"},
+        ).status_code == 422
         c_resp = client.post(
             "/api/v1/vault/credentials",
             json={"credential_id": "cred_rbac_1", "display_name": "测试凭据", "allowlist_profile_id": "builtin_range", "authorization_id": "AUTH-RBAC-1", "login_url_pattern": "/login", "username": "secret_user_abc", "password": "SuperSecretVaultPassword!99"},
@@ -479,59 +487,59 @@ def test_four_role_rbac_matrix_and_vault_zero_plaintext_echo(tmp_path: Path) -> 
             task_id="task-rbac-1",
             tenant_id="tenant-rbac",
             initiator_id=creds["op1"][0].user_id,
-            initiator_role="OPERATOR",
+            initiator_role="USER",
             profile_id="builtin_range",
             credential_id="cred_rbac_1",
             tier="balanced",
             instruction="rbac",
         )
 
-        # AUDITOR 严格只读：可看任务/审计/签 SSE 票据，禁任务/审批/接管/配置/WS 票据
-        assert client.get("/api/v1/tasks", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 200
-        assert client.get("/api/v1/audit/chain/verify", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 200
-        assert client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 200
-        assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "sse"}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 200
-        assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
-        assert client.post("/api/v1/tasks", data={"instruction": "test", "profile_id": "builtin_range"}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
-        assert client.patch("/api/v1/tenant/policy", json={"dual_review_enabled": True}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
-        assert client.post("/api/v1/audit/storage/reclaim", json={}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
-        assert client.post("/api/v1/approvals/fake/decision", json={"decision": "APPROVE"}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
-        assert client.post(f"/api/v1/tasks/{t_rbac.task_id}/takeover/complete", json={}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
-        assert client.get("/api/v1/vault/credentials", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+        # 第二个 USER（原 AUDITOR 账号）：与任务发起人不同的普通用户
+        tok_aud = _login(client, "tenant-rbac", "aud", creds["aud"][1])
 
-        # OPERATOR：可签 SSE/WS 票据、看白名单，禁审批/改策略/看审计/看 Vault
+        # USER：任务全生命周期 + 审批可读可签 + 只读模型目录/租户策略/白名单；禁改策略/管 Vault/预检/回收/看全租户审计
+        assert client.get("/api/v1/tasks", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
         assert client.get("/api/v1/allowlist/profiles", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
         assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "sse"}, headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
         assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
+        assert client.get("/api/v1/approvals/pending", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
+        assert client.get("/api/v1/tenant/policy", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
+        assert client.get("/api/v1/tenant/model-catalog", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
+        assert client.get("/api/v1/tenant/model-config", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
+        assert client.get(f"/api/v1/audit/tasks/{t_rbac.task_id}", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 200
         assert client.get("/api/v1/vault/credentials", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
         assert client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
-        assert client.get(f"/api/v1/audit/tasks/{t_rbac.task_id}", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
         assert client.get("/api/v1/audit/chain/verify", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
-        assert client.get("/api/v1/tenant/policy", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
         assert client.patch("/api/v1/tenant/policy", json={"dual_review_enabled": True}, headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
-        assert client.get("/api/v1/approvals/pending", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
-        assert client.post("/api/v1/approvals/fake/decision", json={"decision": "APPROVE"}, headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
+        assert client.post("/api/v1/audit/storage/reclaim", json={}, headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
+        assert client.post("/api/v1/allowlist/check", json={"profile_id": "builtin_range", "url": "http://127.0.0.1:8000/login"}, headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
+        assert client.get("/api/v1/tenant/users", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
+        # 非本人任务（按 ID）对其他 USER 不可见/不可操作（归属隔离，非角色隔离）
+        assert client.get(f"/api/v1/tasks/{t_rbac.task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+        assert client.post(f"/api/v1/tasks/{t_rbac.task_id}/clarify", json={"answers": "ok"}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+        assert client.post(f"/api/v1/tasks/{t_rbac.task_id}/takeover/complete", json={}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+        assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "sse"}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+        assert client.get(f"/api/v1/audit/tasks/{t_rbac.task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+        # 非法审批单：不存在的 ID 仍是 404，而不再是角色 403
+        assert client.post("/api/v1/approvals/fake/decision", json={"decision": "APPROVE"}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 404
 
-        # SCRIPT_ADMIN：可管租户/预检白名单/回收/签 SSE，无权代签 L3/起任务/签 WS 票据
+        # ADMIN：拥有 USER 全部能力 + 租户/用户管理 + Vault + 白名单预检 + 回放/全租户审计
         assert client.get("/api/v1/tenant/policy", headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
         assert client.get("/api/v1/tenant/users", headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
+        assert client.get("/api/v1/vault/credentials", headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
+        assert client.get("/api/v1/audit/chain/verify", headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
+        assert client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
         assert client.post("/api/v1/allowlist/check", json={"profile_id": "builtin_range", "url": "http://127.0.0.1:8000/login"}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
         assert client.post("/api/v1/audit/storage/reclaim", json={}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
         assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "sse"}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
-        assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 403
-        assert client.post("/api/v1/tasks", data={"instruction": "test", "profile_id": "builtin_range"}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 403
-        assert client.post("/api/v1/approvals/fake/decision", json={"decision": "APPROVE"}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 403
-
-        # APPROVER：可查待批与签 SSE/WS 票据，禁起任务/接管/澄清/改策略/看 Vault 与审计
-        assert client.get("/api/v1/approvals/pending", headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 200
-        assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "sse"}, headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 200
-        assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 200
-        assert client.get("/api/v1/vault/credentials", headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 403
-        assert client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 403
-        assert client.post("/api/v1/tasks", data={"instruction": "test", "profile_id": "builtin_range"}, headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 403
-        assert client.post(f"/api/v1/tasks/{t_rbac.task_id}/clarify", json={"answers": "ok"}, headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 403
-        assert client.post(f"/api/v1/tasks/{t_rbac.task_id}/takeover/complete", json={}, headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 403
-        assert client.patch("/api/v1/tenant/policy", json={"dual_review_enabled": True}, headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 403
+        assert client.post("/api/v1/auth/stream-ticket", json={"task_id": t_rbac.task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
+        # ADMIN 可看全租户任务，USER 请求 scope=all 被 403
+        own_tasks = client.get("/api/v1/tasks", headers={"Authorization": f"Bearer {tok_adm}"}).json()
+        assert all(t["initiator_id"] == creds["admin"][0].user_id for t in own_tasks)
+        all_tasks = client.get("/api/v1/tasks?scope=all", headers={"Authorization": f"Bearer {tok_adm}"}).json()
+        assert any(t["task_id"] == t_rbac.task_id for t in all_tasks)
+        assert client.get("/api/v1/tasks?scope=all", headers={"Authorization": f"Bearer {tok_op}"}).status_code == 403
+        assert client.get("/api/v1/tasks?scope=bogus", headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 400
 
 
 def test_cross_tenant_hard_isolation_and_vault_audit_default_deny(tmp_path: Path) -> None:
@@ -611,9 +619,13 @@ def test_cross_tenant_hard_isolation_and_vault_audit_default_deny(tmp_path: Path
         ]
         assert len(sec_alerts) >= 4
 
-        # /api/v1/audit/vault default-deny：仅看自身归属，无主/通配符*/他租户全隐藏
-        logs_a = client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_a_aud}"}).json()
-        logs_b = client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_b_aud}"}).json()
+        # /api/v1/audit/vault default-deny：W13.4 起仅 ADMIN 可读（USER 403），仍仅看自身租户归属，
+        # 无主/通配符*/他租户全隐藏
+        assert client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_a_aud}"}).status_code == 403
+        tok_a_adm = _login(client, "tenant-a", "a_admin", creds_a["a_admin"][1])
+        tok_b_adm = _login(client, "tenant-b", "b_admin", creds_b["b_admin"][1])
+        logs_a = client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_a_adm}"}).json()
+        logs_b = client.get("/api/v1/audit/vault", headers={"Authorization": f"Bearer {tok_b_adm}"}).json()
         assert [x["credential_id"] for x in logs_a] == ["cred_a1"]
         assert [x["credential_id"] for x in logs_b] == ["cred_b1"]
 
@@ -633,6 +645,9 @@ def test_tenant_audit_gateway_fail_closed_and_frame_reclaimed_exemption(tmp_path
         creds_b = _seed_tenant_users(ctx, "tenant-b", prefix="b_")
         tok_a_aud = _login(client, "tenant-a", "a_aud", creds_a["a_aud"][1])
         tok_b_aud = _login(client, "tenant-b", "b_aud", creds_b["b_aud"][1])
+        # W13.4：该用例的任务归属是合成 initiator_id（非真实账号），审计读取改用 ADMIN
+        tok_a_adm = _login(client, "tenant-a", "a_admin", creds_a["a_admin"][1])
+        tok_b_adm = _login(client, "tenant-b", "b_admin", creds_b["b_admin"][1])
 
         # 缺失 tenant_id 写入 fail-closed
         with pytest.raises(AuditTenantMissingError):
@@ -660,13 +675,15 @@ def test_tenant_audit_gateway_fail_closed_and_frame_reclaimed_exemption(tmp_path
         rep = ctx.frame_store.reclaim_storage(chain_store=ctx.chain_store, retention_days=30)
         assert rep.deleted_files == 2
 
-        bundle_resp = client.get(f"/api/v1/audit/tasks/{t_a.task_id}", headers={"Authorization": f"Bearer {tok_a_aud}"})
+        assert client.get(f"/api/v1/audit/tasks/{t_a.task_id}", headers={"Authorization": f"Bearer {tok_a_aud}"}).status_code == 403
+        bundle_resp = client.get(f"/api/v1/audit/tasks/{t_a.task_id}", headers={"Authorization": f"Bearer {tok_a_adm}"})
         assert bundle_resp.status_code == 200
         body = bundle_resp.json()
         kinds = [e["event_kind"] for e in body["entries"]]
         assert "FRAME_RECLAIMED" in kinds
         assert body["frame_statuses"][0]["status"] == FrameStatusKind.RECLAIMED_BY_POLICY.value
         assert client.get(f"/api/v1/audit/tasks/{t_a.task_id}", headers={"Authorization": f"Bearer {tok_b_aud}"}).status_code == 403
+        assert client.get(f"/api/v1/audit/tasks/{t_a.task_id}", headers={"Authorization": f"Bearer {tok_b_adm}"}).status_code == 403
 
         # 严格三分支校验 resolve_frame_tenant（严禁 task.tenant_id 兜底）
         assert ctx.state_store.resolve_frame_tenant(art_a.frame_id, t_a.task_id, expected_tenant_id="tenant-a") == "tenant-a"
@@ -755,7 +772,7 @@ def test_l3_single_and_dual_review_separation_threshold_and_reject_heal(tmp_path
             apr_id = resp.json()["task"]["pending_approval_id"]
             assert apr_id
 
-            # 发起人 != APPROVER 不可关闭校验
+            # W13.4：金额阈值触发双人复核（dual_review_required=True）时，发起人自批被 403 SELF_APPROVAL_FORBIDDEN 拒绝
             op_user = creds["op1"][0]
             assert client.portal is not None
 
@@ -766,8 +783,12 @@ def test_l3_single_and_dual_review_separation_threshold_and_reject_heal(tmp_path
                     decision="APPROVE",
                 )
 
-            with pytest.raises(PermissionError):
+            with pytest.raises(TaskConflictError) as self_exc:
                 client.portal.call(_self_approve)
+            assert self_exc.value.error_code == "SELF_APPROVAL_FORBIDDEN"
+            assert self_exc.value.status_code == 403
+            # 审批单未被自批污染，仍停在 PENDING 等待他人一审
+            assert ctx.state_store.get_approval_for_tenant(apr_id, tenant_id="tenant-dual").status == "PENDING"
 
             # 一审通过 -> 停在 AWAITING_SECOND_APPROVER，未正式提交，并推送 SSE l3_approval_progressed
             d1 = client.post(f"/api/v1/approvals/{apr_id}/decision", json={"decision": "APPROVE", "comment": "一审同意"}, headers={"Authorization": f"Bearer {tok_apr1}"})
@@ -806,9 +827,14 @@ def test_l3_single_and_dual_review_separation_threshold_and_reject_heal(tmp_path
             assert len(completed_res) == 1
             assert completed_res[0].task.receipt_summary["receipt_no"].startswith("WO-RCPT-")
 
-            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).json()
+            # 审计读取：非发起人的普通 USER 现在受归属隔离（403），由任务发起人本人读取完整链
+            assert client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_op}"}).json()
             stages = [json.loads(e["payload_json"]).get("approval_stage") for e in bundle["entries"] if e["event_kind"] == "L3_APPROVAL_DECISION"]
             assert stages == ["FIRST", "SECOND", "FIRST", "SECOND"]
+            # 全部审批 payload 都带自批标记字段（双人复核下恒为 False，模式为 PEER）
+            dec_payloads = [json.loads(e["payload_json"]) for e in bundle["entries"] if e["event_kind"] in ("L3_APPROVAL_DECISION", "SELF_APPROVAL")]
+            assert dec_payloads and all(p.get("self_approval") is False and p.get("approval_mode") == "PEER" for p in dec_payloads)
             _ = op_user
 
 
@@ -857,7 +883,9 @@ def test_l3_challenge_expired_semantic_relocalization_reissue(tmp_path: Path, mo
             assert exp_body["error_code"] == "L3_CHALLENGE_EXPIRED"
             new_apr_id = exp_body["new_approval_id"]
             assert new_apr_id != old_apr_id
-            assert client.get(f"/api/v1/approvals/{old_apr_id}", headers={"Authorization": f"Bearer {tok_apr1}"}).json()["status"] == "EXPIRED_OR_STALE"
+            # 已完结审批单按归属隔离：非发起人的普通 USER 不可读，ADMIN 可读
+            assert client.get(f"/api/v1/approvals/{old_apr_id}", headers={"Authorization": f"Bearer {tok_apr1}"}).status_code == 403
+            assert client.get(f"/api/v1/approvals/{old_apr_id}", headers={"Authorization": f"Bearer {tok_adm}"}).json()["status"] == "EXPIRED_OR_STALE"
 
             # 校验重签推送新 SSE l3_approval_required（含 new_approval_id / reissued_from）
             sse_exp = ctx.sse_bus.history_since(task_id, tenant_id="tenant-exp")
@@ -892,8 +920,15 @@ def test_l3_challenge_expired_semantic_relocalization_reissue(tmp_path: Path, mo
             r2 = client.post(f"/api/v1/approvals/{final_apr_id}/decision", json={"decision": "APPROVE"}, headers={"Authorization": f"Bearer {tok_apr2}"})
             assert r2.status_code == 200 and r2.json()["task"]["status"] == "COMPLETED"
 
-            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).json()
+            # 单任务审计对任务发起人保持可解释性：发起人本人与 ADMIN 均可读到自身任务的 SECURITY_ALERT；
+            # 非发起人的普通 USER 受归属隔离（403）
+            assert client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+            owner_bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_op}"}).json()
+            assert set(owner_bundle["chain_verification"].keys()) == {"valid"}
+            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_adm}"}).json()
+            assert set(bundle["chain_verification"].keys()) == {"valid", "first_broken_seq", "reason"}
             assert any(e["event_kind"] == "SECURITY_ALERT" and json.loads(e["payload_json"]).get("reason") == "CHALLENGE_EXPIRED" for e in bundle["entries"])
+            assert [e["seq"] for e in owner_bundle["entries"]] == [e["seq"] for e in bundle["entries"]]
             assert any(e["event_kind"] == "L3_APPROVAL_REQUESTED" and json.loads(e["payload_json"]).get("reissued_from") == old_apr_id for e in bundle["entries"])
 
 
@@ -1055,6 +1090,7 @@ def test_suspended_task_max_hold_releases_browser_pool_and_notifies_ws_sse(tmp_p
             ctx.task_manager.register_tenant_authorization(tenant_id="tenant-hold", authorization_id="AUTH-H1", grantor_name="G", allowlist_profile_id="builtin_range", valid_from=now - timedelta(days=1), valid_until=now + timedelta(days=10), now=now)
             ctx.task_manager.register_tenant_credential(tenant_id="tenant-hold", credential_id="cred_range_a", display_name="靶场H", allowlist_profile_id="builtin_range", authorization_id="AUTH-H1", login_url_pattern="/login", username=RANGE_DEFAULT_USERNAME, password=RANGE_DEFAULT_PASSWORD, now=now)
             tok_op = _login(client, "tenant-hold", "op1", creds["op1"][1])
+            tok_adm = _login(client, "tenant-hold", "admin", creds["admin"][1])
             tok_aud = _login(client, "tenant-hold", "aud", creds["aud"][1])
 
             resp = client.post("/api/v1/tasks", data={"instruction": "登录靶场触发滑块挂起", "profile_id": "builtin_range", "start_url": f"{srv.base_url}/login", "credential_id": "cred_range_a"}, headers={"Authorization": f"Bearer {tok_op}"})
@@ -1093,8 +1129,11 @@ def test_suspended_task_max_hold_releases_browser_pool_and_notifies_ws_sse(tmp_p
             sse_hold = ctx.sse_bus.history_since(task_id, tenant_id="tenant-hold")
             assert any(evt.event_type == "task_status" and evt.data.get("status") == "NEEDS_RERUN" for evt in sse_hold)
             assert any(evt.event_type == "task_failed" and evt.data.get("reason") == "SUSPEND_TIMEOUT_REQUIRES_RERUN" for evt in sse_hold)
-            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).json()
+            # W13.4 归属隔离：非发起人的普通 USER 读他人任务审计 403；发起人本人与 ADMIN 可读
+            assert client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_op}"}).json()
             assert any(e["event_kind"] == "TASK_FAILED" and json.loads(e["payload_json"]).get("reason") == "SUSPEND_TIMEOUT_REQUIRES_RERUN" for e in bundle["entries"])
+            assert client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 200
 
             # 验证 PENDING_HUMAN_APPROVAL 超时 + 新任务 start_task 前置自动抢占释放单槽池且作废未结审批单
             resp2 = client.post("/api/v1/tasks", data={"instruction": "新任务", "profile_id": "builtin_range", "start_url": f"{srv.base_url}/login", "credential_id": "cred_range_a"}, headers={"Authorization": f"Bearer {tok_op}"})
@@ -1414,26 +1453,50 @@ def test_websocket_takeover_gate_and_pure_passthrough_no_computation_audit(tmp_p
             assert resp.json()["task"]["status"] == "WAITING_HUMAN_TAKEOVER"
 
             ws_tk_op = client.post("/api/v1/auth/stream-ticket", json={"task_id": task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_op}"}).json()["ticket"]
-            ws_tk_apr = client.post("/api/v1/auth/stream-ticket", json={"task_id": task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_apr}"}).json()["ticket"]
 
-            # 0) AUDITOR 连 WS 被硬拦截（4403）
+            # 0) W13.4 归属隔离：非发起人的普通 USER（含原 AUDITOR 账号）在票据层即被 403 拦截，
+            #    直接以 Bearer 连 WS 仍被硬拦截（4403）——比旧「角色不是 OPERATOR」更严格
             assert client.post("/api/v1/auth/stream-ticket", json={"task_id": task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+            assert client.post("/api/v1/auth/stream-ticket", json={"task_id": task_id, "channel": "ws"}, headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 403
             with pytest.raises(WebSocketDisconnect) as aud_ws_exc:
                 with client.websocket_connect(f"/api/v1/ws/tasks/{task_id}/live", headers={"Authorization": f"Bearer {tok_aud}"}):
                     pass
             assert aud_ws_exc.value.code == 4403
 
-            # 1) APPROVER 发控制被拒
-            with client.websocket_connect(f"/api/v1/ws/tasks/{task_id}/live?ticket={ws_tk_apr}") as ws_a:
-                _ = ws_a.receive_json()
-                ws_a.send_json({"type": "human_input", "input_kind": "click", "x": 100, "y": 100})
-                rej = None
-                for _ in range(5):
-                    m = ws_a.receive_json()
-                    if m.get("type") == "control_rejected":
-                        rej = m
-                        break
-                assert rej is not None and rej["reason"] == "ROLE_NOT_OPERATOR"
+            # 1) WS 层归属纵深校验：握手时归属正常（票据与握手层校验均通过），但在下发控制指令前
+            #    发起人已变更 -> LiveStreamHub 在任务锁内重查归属并拒绝，写 SECURITY_ALERT
+            #    （WS_CONTROL_REJECTED / TAKEOVER_OWNER_MISMATCH）
+            with ctx.state_store._session_factory() as db:
+                t_row = db.get(BackendTaskModel, task_id)
+                assert t_row is not None
+                original_initiator = t_row.initiator_id
+            try:
+                with client.websocket_connect(f"/api/v1/ws/tasks/{task_id}/live?ticket={ws_tk_op}") as ws_a:
+                    _ = ws_a.receive_json()
+                    with ctx.state_store._session_factory() as db:
+                        t_row = db.get(BackendTaskModel, task_id)
+                        assert t_row is not None
+                        t_row.initiator_id = "usr_someone_else_after_handshake"
+                        db.commit()
+                    ws_a.send_json({"type": "human_input", "input_kind": "click", "x": 100, "y": 100})
+                    rej = None
+                    for _ in range(5):
+                        m = ws_a.receive_json()
+                        if m.get("type") == "control_rejected":
+                            rej = m
+                            break
+                    assert rej is not None and rej["reason"] == "TAKEOVER_OWNER_MISMATCH"
+            finally:
+                with ctx.state_store._session_factory() as db:
+                    t_row = db.get(BackendTaskModel, task_id)
+                    assert t_row is not None
+                    t_row.initiator_id = original_initiator
+                    db.commit()
+            assert any(
+                e.event_kind == AuditEventKind.SECURITY_ALERT
+                and json.loads(e.payload_json).get("sub_reason") == "TAKEOVER_OWNER_MISMATCH"
+                for e in ctx.chain_store.list_entries(task_id=task_id)
+            )
 
             # 2) OPERATOR 发非法反机器人自动计算参数被拒；合规逐点真实 drag 拖曳滑块 + key_down + type_text 透传并脱敏入链
             sess = ctx.task_manager.get_session(task_id)
@@ -1518,7 +1581,10 @@ def test_websocket_takeover_gate_and_pure_passthrough_no_computation_audit(tmp_p
                         break
                 assert rej_l3 is not None and rej_l3["reason"] == "TASK_NOT_IN_TAKEOVER_STATE"
 
-            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).json()
+            # 审计读取改用 ADMIN：SECURITY_ALERT 全量仅 ADMIN 可见；接管审计 actor_role 现为两角色 USER
+            tok_adm = _login(client, "tenant-wsg", "admin", creds["admin"][1])
+            assert client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_adm}"}).json()
             assert "SensitiveKeyboardText123" not in json.dumps(bundle, ensure_ascii=False)
             ht_inputs = [
                 json.loads(e["payload_json"])
@@ -1529,7 +1595,7 @@ def test_websocket_takeover_gate_and_pure_passthrough_no_computation_audit(tmp_p
             for item in ht_inputs:
                 assert item.get("tenant_id") == "tenant-wsg"
                 assert item.get("actor_id")
-                assert item.get("actor_role") == "OPERATOR"
+                assert item.get("actor_role") == "USER"
                 assert item.get("connection_id")
                 assert "client_ip" in item
                 if item.get("input_kind") in ("type_text", "key_down", "key_up"):
@@ -1582,7 +1648,9 @@ def test_circuit_broken_and_terminated_security_audit_and_slot_release(tmp_path:
             t_cb = r1.json()["task"]
             assert t_cb["status"] == "CIRCUIT_BROKEN"
             assert ctx.browser_pool.pool_status()["active_sessions"] == 0
-            b1 = client.get(f"/api/v1/audit/tasks/{t_cb['task_id']}", headers={"Authorization": f"Bearer {tok_aud}"}).json()
+            # W13.4：任务发起人本人读取自己的任务审计；非发起人 USER 受归属隔离
+            assert client.get(f"/api/v1/audit/tasks/{t_cb['task_id']}", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+            b1 = client.get(f"/api/v1/audit/tasks/{t_cb['task_id']}", headers={"Authorization": f"Bearer {tok_op}"}).json()
             assert t_cb["circuit_break_reason"] != "NONE"
             assert any(
                 e["event_kind"] == "TASK_FAILED"
@@ -1596,7 +1664,8 @@ def test_circuit_broken_and_terminated_security_audit_and_slot_release(tmp_path:
             t_sec = r2.json()["task"]
             assert t_sec["status"] == "TERMINATED_SECURITY"
             assert ctx.browser_pool.pool_status()["active_sessions"] == 0
-            b2 = client.get(f"/api/v1/audit/tasks/{t_sec['task_id']}", headers={"Authorization": f"Bearer {tok_aud}"}).json()
+            # 安全终止原因对发起人本人可见（可解释性），否则任务详情与审计对不上
+            b2 = client.get(f"/api/v1/audit/tasks/{t_sec['task_id']}", headers={"Authorization": f"Bearer {tok_op}"}).json()
             assert any(e["event_kind"] == "SECURITY_ALERT" and json.loads(e["payload_json"]).get("reason") == "TERMINATED_SECURITY" for e in b2["entries"])
 
 
@@ -1617,7 +1686,7 @@ def test_e2e_range_chromium_full_backend_lifecycle_via_rest_ws_sse(tmp_path: Pat
             tok_apr = _login(client, "tenant-e2e", "apr1", creds["apr1"][1])
             tok_aud = _login(client, "tenant-e2e", "aud", creds["aud"][1])
 
-            assert client.post("/api/v1/vault/authorizations", json={"authorization_id": "AUTH-E2E", "grantor_name": "财务总监", "grantee_role": "OPERATOR", "allowlist_profile_id": "builtin_range", "max_single_amount_yuan": "50000.00"}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 201
+            assert client.post("/api/v1/vault/authorizations", json={"authorization_id": "AUTH-E2E", "grantor_name": "财务总监", "grantee_role": "USER", "allowlist_profile_id": "builtin_range", "max_single_amount_yuan": "50000.00"}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 201
             assert client.post("/api/v1/vault/credentials", json={"credential_id": "cred_range_a", "display_name": "靶场E2E", "allowlist_profile_id": "builtin_range", "authorization_id": "AUTH-E2E", "login_url_pattern": "/login", "username": RANGE_DEFAULT_USERNAME, "password": RANGE_DEFAULT_PASSWORD}, headers={"Authorization": f"Bearer {tok_adm}"}).status_code == 201
 
             with open(xlsx_path, "rb") as fh:
@@ -1689,24 +1758,27 @@ def test_e2e_range_chromium_full_backend_lifecycle_via_rest_ws_sse(tmp_path: Pat
             assert dec.json()["task"]["receipt_summary"]["receipt_no"].startswith("WO-RCPT-")
             assert ctx.browser_pool.pool_status()["active_sessions"] == 0
 
-            # AUDITOR 核验取证包、链校验、下载审计帧，并验证篡改盘上帧返 409
-            verify_res = client.get("/api/v1/audit/chain/verify", headers={"Authorization": f"Bearer {tok_aud}"})
+            # W13.4：取证核验、链校验、下载审计帧由 ADMIN 执行（链校验仅 ADMIN）；
+            # 审批人（非发起人的普通 USER）虽完成了放行，仍受归属隔离读不了他人任务审计
+            assert client.get("/api/v1/audit/chain/verify", headers={"Authorization": f"Bearer {tok_aud}"}).status_code == 403
+            assert client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_apr}"}).status_code == 403
+            verify_res = client.get("/api/v1/audit/chain/verify", headers={"Authorization": f"Bearer {tok_adm}"})
             assert verify_res.status_code == 200 and verify_res.json()["valid"] is True
-            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_aud}"}).json()
+            bundle = client.get(f"/api/v1/audit/tasks/{task_id}", headers={"Authorization": f"Bearer {tok_adm}"}).json()
             completed_entries = [e for e in bundle["entries"] if e["event_kind"] == "TASK_COMPLETED"]
             assert len(completed_entries) == 1 and completed_entries[0]["target_url"] != ""
             assert len(bundle["frame_statuses"]) >= 1
             fid = bundle["frame_statuses"][0]["frame_id"]
             rel_p = bundle["frame_statuses"][0]["frame_rel_path"]
 
-            frame_ok = client.get(f"/api/v1/audit/tasks/{task_id}/frames/{fid}", headers={"Authorization": f"Bearer {tok_aud}"})
+            frame_ok = client.get(f"/api/v1/audit/tasks/{task_id}/frames/{fid}", headers={"Authorization": f"Bearer {tok_adm}"})
             assert frame_ok.status_code == 200 and frame_ok.content[:4] == b"RIFF"
 
             fpath = ctx.frame_store.resolve_frame_path(rel_p)
             raw = bytearray(fpath.read_bytes())
             raw[-1] ^= 0xFF
             fpath.write_bytes(bytes(raw))
-            frame_tampered = client.get(f"/api/v1/audit/tasks/{task_id}/frames/{fid}", headers={"Authorization": f"Bearer {tok_aud}"})
+            frame_tampered = client.get(f"/api/v1/audit/tasks/{task_id}/frames/{fid}", headers={"Authorization": f"Bearer {tok_adm}"})
             assert frame_tampered.status_code == 409
             assert frame_tampered.json()["detail"]["error_code"] == "AUDIT_FRAME_TAMPERED"
 

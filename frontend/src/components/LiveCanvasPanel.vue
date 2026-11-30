@@ -150,7 +150,7 @@ function handleSendText(): void {
       </template>
       <template v-else>
         <span>
-          画布只读观测锁定（仅同租户 OPERATOR 且任务处于 WAITING_HUMAN_TAKEOVER 时解锁；当前身份 {{ auth.role }}）
+          画布只读观测锁定（USER 仅可接管本人发起、ADMIN 可接管全部，且任务须处于 WAITING_HUMAN_TAKEOVER 时解锁；当前身份 {{ auth.role }}）
         </span>
       </template>
     </div>

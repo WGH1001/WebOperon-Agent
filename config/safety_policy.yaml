@@ -1,8 +1,9 @@
-# 行者 · WebOperon 运营侧确定性安全闸门策略配置（W05）
-# 注意：本文件由运维/轨迹管理员（SCRIPT_ADMIN）在服务端受控维护，被测页面 DOM 零修改权。
+# 行者 · WebOperon 运营侧确定性安全闸门策略配置（W05/W13.4）
+# 注意：本文件由管理员（ADMIN）在服务端受控维护，被测页面 DOM 零修改权。
 
 allowed_approver_roles:
-  - "APPROVER"
+  - "USER"
+  - "ADMIN"
 
 # L3 不可逆高危动词词库（命中任一即强制物理挂起 PENDING_HUMAN_APPROVAL）
 high_risk_verbs:

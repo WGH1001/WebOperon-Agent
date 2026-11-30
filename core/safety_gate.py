@@ -209,6 +209,23 @@ def _ensure_utc(dt: datetime | None) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+_LEGACY_GRANTEE_ROLE_MAP: dict[str, str] = {
+    "OPERATOR": "USER",
+    "APPROVER": "USER",
+    "AUDITOR": "USER",
+    "SCRIPT_ADMIN": "ADMIN",
+}
+
+
+def _grantee_role_matches(grantee_role: str, actor_role: str) -> bool:
+    """授权 grantee_role 与执行角色比对；仅允许历史四角色授权单向映射到 USER/ADMIN 两角色。"""
+    if grantee_role == actor_role:
+        return True
+    if actor_role in ("USER", "ADMIN"):
+        return _LEGACY_GRANTEE_ROLE_MAP.get(grantee_role) == actor_role
+    return False
+
+
 def _decode_hmac_secret(raw: str | bytes | None, env_name: str) -> bytes:
     if raw is None:
         env_val = os.environ.get(env_name, "").strip()
@@ -372,6 +389,7 @@ class ApprovalAuthority:
         self._lock = threading.Lock()
         self._challenges: dict[str, ApprovalChallenge] = {}
         self._consumed_ids: set[str] = set()
+        self._signed_policies: dict[tuple[str, str], tuple[bool, bool]] = {}
 
     @staticmethod
     def generate_hmac_secret() -> str:
@@ -515,19 +533,23 @@ class ApprovalAuthority:
         *,
         approver_id: str,
         approver_role: str,
+        allow_self_approval: bool = False,
+        allow_same_role: bool = False,
     ) -> None:
         if approver_role not in self._allowed_approver_roles:
             raise InvalidApprovalSignatureError(
                 f"Role {approver_role!r} is not authorized to sign L3 approval "
                 f"(allowed: {sorted(self._allowed_approver_roles)})"
             )
-        if approver_role == challenge.initiator_role:
+        if approver_id == challenge.initiator_id:
+            if not allow_self_approval:
+                raise InvalidApprovalSignatureError(
+                    f"Self-approval blocked: approver_id {approver_id!r} equals initiator_id"
+                )
+            return
+        if not allow_same_role and approver_role == challenge.initiator_role:
             raise InvalidApprovalSignatureError(
                 f"Approver role {approver_role!r} must be separated from initiator role {challenge.initiator_role!r}"
-            )
-        if approver_id == challenge.initiator_id:
-            raise InvalidApprovalSignatureError(
-                f"Self-approval blocked: approver_id {approver_id!r} equals initiator_id"
             )
 
     def sign_approval(
@@ -538,6 +560,8 @@ class ApprovalAuthority:
         approver_role: str,
         decision: ApprovalDecisionKind = "APPROVE",
         comment: str = "",
+        allow_self_approval: bool = False,
+        allow_same_role: bool = False,
         now: datetime | None = None,
     ) -> ApprovalSignature:
         clean_id = approver_id.strip()
@@ -565,7 +589,13 @@ class ApprovalAuthority:
         if not hmac.compare_digest(expected_ch_hmac, challenge.hmac_digest):
             raise InvalidApprovalSignatureError("ApprovalChallenge HMAC integrity check failed")
 
-        self._validate_approver_separation(challenge, approver_id=clean_id, approver_role=clean_role)
+        self._validate_approver_separation(
+            challenge,
+            approver_id=clean_id,
+            approver_role=clean_role,
+            allow_self_approval=allow_self_approval,
+            allow_same_role=allow_same_role,
+        )
         signed_iso = _ensure_utc(now).isoformat()
         sig_hex = self._compute_signature_hmac(
             approval_id=challenge.approval_id,
@@ -576,6 +606,11 @@ class ApprovalAuthority:
             comment=comment,
             signed_at_iso=signed_iso,
         )
+        with self._lock:
+            self._signed_policies[(challenge.approval_id, sig_hex)] = (
+                bool(allow_self_approval),
+                bool(allow_same_role),
+            )
         return ApprovalSignature(
             approval_id=challenge.approval_id,
             approver_id=clean_id,
@@ -597,6 +632,8 @@ class ApprovalAuthority:
         current_url: str,
         current_dom_hash: str,
         current_reconciliation_digest: str,
+        allow_self_approval: bool | None = None,
+        allow_same_role: bool | None = None,
         now: datetime | None = None,
     ) -> ApprovalSignature:
         now_dt = _ensure_utc(now)
@@ -643,19 +680,29 @@ class ApprovalAuthority:
             if not hmac.compare_digest(expected_sig_hmac, signature.signature_hex):
                 raise InvalidApprovalSignatureError("ApprovalSignature cryptographic verification failed")
 
+            rec_self, rec_same = self._signed_policies.get(
+                (challenge.approval_id, signature.signature_hex),
+                (False, False),
+            )
+            eff_self = rec_self if allow_self_approval is None else bool(allow_self_approval)
+            eff_same = rec_same if allow_same_role is None else bool(allow_same_role)
             self._validate_approver_separation(
                 challenge,
                 approver_id=signature.approver_id,
                 approver_role=signature.approver_role,
+                allow_self_approval=eff_self,
+                allow_same_role=eff_same,
             )
 
             expires_dt = _ensure_utc(datetime.fromisoformat(challenge.expires_at_iso))
             if now_dt > expires_dt:
                 self._consumed_ids.add(challenge.approval_id)
+                self._signed_policies.pop((challenge.approval_id, signature.signature_hex), None)
                 raise InvalidApprovalSignatureError(f"Approval token {challenge.approval_id!r} expired")
 
             if signature.decision == "REJECT":
                 self._consumed_ids.add(challenge.approval_id)
+                self._signed_policies.pop((challenge.approval_id, signature.signature_hex), None)
                 return signature
 
             if current_task_id != challenge.task_id or current_profile_id != challenge.profile_id:
@@ -679,6 +726,7 @@ class ApprovalAuthority:
                 )
 
             self._consumed_ids.add(challenge.approval_id)
+            self._signed_policies.pop((challenge.approval_id, signature.signature_hex), None)
             return signature
 
 
@@ -753,7 +801,7 @@ class SafetyGate:
             raise SafetyGateBlockedError(
                 f"Authorization profile {authorization.allowlist_profile_id!r} != session profile {profile_id!r}"
             )
-        if authorization.grantee_role != actor_role:
+        if not _grantee_role_matches(authorization.grantee_role, actor_role):
             raise SafetyGateBlockedError(
                 f"Actor role {actor_role!r} not permitted by authorization grantee_role {authorization.grantee_role!r}"
             )

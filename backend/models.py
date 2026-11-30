@@ -12,8 +12,24 @@ from core.executor_models import ApprovalDecisionKind
 from core.planner_models import VisionMode
 from core.settings import TierMode
 
-RoleKind = Literal["OPERATOR", "APPROVER", "SCRIPT_ADMIN", "AUDITOR"]
-ALL_ROLES: tuple[RoleKind, ...] = ("OPERATOR", "APPROVER", "SCRIPT_ADMIN", "AUDITOR")
+RoleKind = Literal["USER", "ADMIN"]
+ALL_ROLES: tuple[RoleKind, ...] = ("USER", "ADMIN")
+LEGACY_ROLE_MAP: dict[str, RoleKind] = {
+    "OPERATOR": "USER",
+    "APPROVER": "USER",
+    "AUDITOR": "USER",
+    "SCRIPT_ADMIN": "ADMIN",
+}
+
+
+def normalize_role(raw: str) -> RoleKind:
+    """将两角色或历史四角色值规范化为 USER / ADMIN；未知角色抛出 ValueError。"""
+    clean = str(raw or "").strip()
+    if clean in ("USER", "ADMIN"):
+        return clean  # type: ignore[return-value]
+    if clean in LEGACY_ROLE_MAP:
+        return LEGACY_ROLE_MAP[clean]
+    raise ValueError(f"不支持的角色值: {raw!r}")
 
 BackendTaskStatus = Literal[
     "QUEUED",
@@ -163,6 +179,7 @@ class TenantPolicyResponse(BaseModel):
     name: str
     dual_review_enabled: bool
     dual_review_amount_threshold_yuan: str | None = None
+    strict_admin_approval: bool = False
     updated_at_iso: str
 
 
@@ -171,6 +188,7 @@ class TenantPolicyUpdateRequest(BaseModel):
 
     dual_review_enabled: bool | None = None
     dual_review_amount_threshold_yuan: str | int | Decimal | None = None
+    strict_admin_approval: bool | None = None
 
     @field_validator("dual_review_amount_threshold_yuan", mode="before")
     @classmethod
@@ -187,6 +205,20 @@ class CreateUserRequest(BaseModel):
     display_name: str = Field(default="", max_length=128)
 
 
+class UpdateUserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active: bool | None = None
+    role: RoleKind | None = None
+    display_name: str | None = Field(default=None, max_length=128)
+
+
+class ResetUserPasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_password: str = Field(min_length=8, max_length=256)
+
+
 class AllowlistCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -200,7 +232,7 @@ class CreateAuthorizationRequest(BaseModel):
 
     authorization_id: str = Field(min_length=3, max_length=64)
     grantor_name: str = Field(min_length=1, max_length=128)
-    grantee_role: RoleKind = "OPERATOR"
+    grantee_role: RoleKind = "USER"
     allowlist_profile_id: str = Field(min_length=1, max_length=64)
     allowed_actions: list[str] = Field(default_factory=lambda: ["login", "declare"])
     max_single_amount_yuan: str | int | Decimal | None = None
@@ -240,7 +272,7 @@ class CreateCredentialRequest(BaseModel):
     username: str = Field(min_length=1, max_length=256)
     password: str = Field(min_length=1, max_length=256)
     extra_fields: dict[str, str] = Field(default_factory=dict)
-    allowed_roles: list[RoleKind] = Field(default_factory=lambda: ["OPERATOR"])
+    allowed_roles: list[RoleKind] = Field(default_factory=lambda: ["USER", "ADMIN"])
 
 
 class RotateCredentialRequest(BaseModel):
@@ -453,6 +485,7 @@ class ScriptSummaryResponse(BaseModel):
     tenant_id: str
     name: str
     profile_id: str
+    created_by_user_id: str | None = None
     latest_version: int
     published_version: int | None = None
     pending_proposal_version: int | None = None
@@ -467,6 +500,7 @@ class ScriptVersionResponse(BaseModel):
     status: Literal["DRAFT", "PUBLISHED", "PROPOSAL_PENDING", "REJECTED", "SUPERSEDED", "ROLLED_BACK"]
     name: str
     profile_id: str
+    created_by_user_id: str | None = None
     source_task_id: str
     last_seen_task_id: str = ""
     parent_version: int | None = None

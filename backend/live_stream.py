@@ -272,15 +272,15 @@ class LiveStreamHub:
             task = self.state_store.get_task_for_tenant(task_id, tenant_id=client.user.tenant_id)
             target_url = session.current_url if session and session.is_alive() else ""
 
-            if client.user.role != "OPERATOR":
+            if client.user.role != "ADMIN" and task.initiator_id != client.user.user_id:
                 return self._reject_control(
                     tenant_id=task.tenant_id,
                     task_id=task_id,
                     user=client.user,
                     connection_id=client.connection_id,
                     client_ip=client.client_ip,
-                    reason="ROLE_NOT_OPERATOR",
-                    detail=f"角色 {client.user.role} 严禁发送人工接管控制指令",
+                    reason="TAKEOVER_OWNER_MISMATCH",
+                    detail=f"角色 {client.user.role} 无权向他人任务发送人工接管控制指令",
                     target_url=target_url,
                 )
 

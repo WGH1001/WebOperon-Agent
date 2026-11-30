@@ -16,6 +16,14 @@ const isSameInitiator = computed(() => {
   return detail.value.initiator_id === auth.user.user_id;
 });
 
+const strictAdminApproval = computed(() => Boolean(cockpit.tenantPolicy?.strict_admin_approval));
+
+// 自批被禁止：租户严格审批模式，或该审批单启用双人复核
+const selfApprovalBlocked = computed(() => {
+  if (!isSameInitiator.value || !detail.value) return false;
+  return strictAdminApproval.value || Boolean(detail.value.dual_review_required);
+});
+
 const roiDataUrl = computed(() => {
   const b64 = detail.value?.roi_image_base64 ?? '';
   if (!b64) return '';
@@ -30,7 +38,7 @@ const comparisons = computed(() => detail.value?.reconciliation?.comparisons ?? 
 const canClickApprove = computed(() => {
   if (!auth.canDecideApproval || !detail.value) return false;
   if (cockpit.approvalLockedStale || cockpit.approvalSubmitting) return false;
-  if (isSameInitiator.value) return false;
+  if (selfApprovalBlocked.value) return false;
   if (detail.value.status !== 'PENDING') return false;
   return true;
 });
@@ -38,6 +46,7 @@ const canClickApprove = computed(() => {
 const canClickReject = computed(() => {
   if (!auth.canDecideApproval || !detail.value) return false;
   if (cockpit.approvalLockedStale || cockpit.approvalSubmitting) return false;
+  if (selfApprovalBlocked.value) return false;
   if (detail.value.status !== 'PENDING') return false;
   return true;
 });
@@ -166,11 +175,31 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
       </div>
 
       <div v-if="!auth.canDecideApproval" class="sub-panel role-hint" data-testid="approval-role-guard">
-        仅 APPROVER 审批官可执行放行/驳回签章（当前角色：{{ auth.role }}）。
+        当前角色仅可查看，无权执行放行/驳回签章（当前角色：{{ auth.role }}）。
       </div>
 
-      <div v-else-if="isSameInitiator" class="error-box" data-testid="same-initiator-guard">
-        安全红线拦截：发起人与 L3 放行审批官不可为同一人（initiator_id={{ detail.initiator_id }}）。
+      <div
+        v-else-if="isSameInitiator && strictAdminApproval"
+        class="error-box"
+        data-testid="same-initiator-guard"
+      >
+        当前租户要求他人审批：已开启严格审批模式，发起人不可放行本人发起的 L3 动作（initiator_id={{ detail.initiator_id }}）。
+      </div>
+
+      <div
+        v-else-if="isSameInitiator && detail.dual_review_required"
+        class="error-box"
+        data-testid="same-initiator-guard"
+      >
+        当前任务启用双人复核，禁止发起人自批，必须由另一名用户完成审批（initiator_id={{ detail.initiator_id }}）。
+      </div>
+
+      <div
+        v-else-if="isSameInitiator"
+        class="warn-box"
+        data-testid="self-approval-warning"
+      >
+        你正在放行自己发起的不可逆操作，本次操作会写入审计链（SELF_APPROVAL）。请再次核对 ROI 截图与 Decimal 对账表。
       </div>
 
       <div v-if="auth.canDecideApproval" class="decision-actions">
@@ -240,6 +269,16 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
   border: 1px solid var(--danger-border);
   color: var(--danger-text);
   font-size: 12px;
+}
+
+.warn-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-amber);
+  color: var(--warn-text);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .pending-list {

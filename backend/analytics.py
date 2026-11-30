@@ -23,7 +23,12 @@ from backend.models import (
     VaultCredentialSummaryItemResponse,
     VaultSummaryResponse,
 )
-from backend.rbac import PERM_AUDIT_READ, assert_permission, authenticate_bearer_request
+from backend.rbac import (
+    PERM_AUDIT_READ,
+    assert_permission,
+    authenticate_bearer_request,
+    resolve_query_scope,
+)
 from core.audit_models import AuditEventKind
 from core.settings import TierMode
 from core.tier_controller import TierPolicyStore
@@ -161,8 +166,9 @@ def _filter_tenant_tasks_in_window(
     *,
     from_dt: datetime,
     to_dt: datetime,
+    initiator_id: str | None = None,
 ) -> list[tuple[Any, datetime]]:
-    rows = ctx.state_store.list_tasks(tenant_id)
+    rows = ctx.state_store.list_tasks(tenant_id, initiator_id=initiator_id)
     matched: list[tuple[Any, datetime]] = []
     for row in rows:
         created_utc = _parse_row_utc(getattr(row, "created_at_iso", ""))
@@ -197,12 +203,21 @@ def register_analytics_routes(app: FastAPI) -> None:
         request: Request,
         from_iso: str | None = Query(default=None, alias="from"),
         to_iso: str | None = Query(default=None, alias="to"),
+        scope: str = Query(default="own"),
         user=Depends(authenticate_bearer_request),
     ) -> AnalyticsSummaryResponse:
         assert_permission(user, PERM_AUDIT_READ)
+        eff_scope = resolve_query_scope(user, scope)
+        initiator_filter = user.user_id if eff_scope == "own" else None
         ctx = _get_ctx(request)
         from_dt, to_dt = _resolve_required_window(from_iso, to_iso)
-        matched = _filter_tenant_tasks_in_window(ctx, user.tenant_id, from_dt=from_dt, to_dt=to_dt)
+        matched = _filter_tenant_tasks_in_window(
+            ctx,
+            user.tenant_id,
+            from_dt=from_dt,
+            to_dt=to_dt,
+            initiator_id=initiator_filter,
+        )
         matched_rows = [row for row, _ in matched]
         ledgers_by_task_id = ctx.state_store.list_task_cost_ledgers_map(
             user.tenant_id,
@@ -235,12 +250,21 @@ def register_analytics_routes(app: FastAPI) -> None:
             tenant_cost_source,
         ) = _aggregate_cost_metrics(matched_rows, ledgers_by_task_id)
 
+        allowed_replay_ids: set[str] | None = None
+        if eff_scope == "own":
+            allowed_replay_ids = {
+                r.task_id for r in ctx.state_store.list_tasks(user.tenant_id, initiator_id=user.user_id)
+            }
         replay_task_count = ctx.script_store.count_replay_source_traces(
             user.tenant_id,
             from_dt=from_dt,
             to_dt=to_dt,
+            allowed_task_ids=allowed_replay_ids,
         )
-        scripts = ctx.script_store.list_scripts(user.tenant_id)
+        scripts = ctx.script_store.list_scripts(
+            user.tenant_id,
+            created_by_user_id=initiator_filter,
+        )
         script_count = len(scripts)
         proposal_count = sum(1 for item in scripts if item.get("pending_proposal_version") is not None)
 
@@ -272,9 +296,12 @@ def register_analytics_routes(app: FastAPI) -> None:
         from_iso: str | None = Query(default=None, alias="from"),
         to_iso: str | None = Query(default=None, alias="to"),
         granularity: str = Query(default="day"),
+        scope: str = Query(default="own"),
         user=Depends(authenticate_bearer_request),
     ) -> CostSeriesResponse:
         assert_permission(user, PERM_AUDIT_READ)
+        eff_scope = resolve_query_scope(user, scope)
+        initiator_filter = user.user_id if eff_scope == "own" else None
         if granularity != "day":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -282,7 +309,13 @@ def register_analytics_routes(app: FastAPI) -> None:
             )
         ctx = _get_ctx(request)
         from_dt, to_dt = _resolve_required_window(from_iso, to_iso)
-        matched = _filter_tenant_tasks_in_window(ctx, user.tenant_id, from_dt=from_dt, to_dt=to_dt)
+        matched = _filter_tenant_tasks_in_window(
+            ctx,
+            user.tenant_id,
+            from_dt=from_dt,
+            to_dt=to_dt,
+            initiator_id=initiator_filter,
+        )
         ledgers_by_task_id = ctx.state_store.list_task_cost_ledgers_map(
             user.tenant_id,
             [row.task_id for row, _ in matched],
@@ -361,9 +394,11 @@ def register_analytics_routes(app: FastAPI) -> None:
         to_iso: str | None = Query(default=None, alias="to"),
         task_id: str | None = Query(default=None),
         event_kind: str | None = Query(default=None),
+        scope: str = Query(default="own"),
         user=Depends(authenticate_bearer_request),
     ) -> AuditTimelineResponse:
         assert_permission(user, PERM_AUDIT_READ)
+        eff_scope = resolve_query_scope(user, scope)
         ctx = _get_ctx(request)
         from_dt, to_dt = _resolve_optional_window(from_iso, to_iso)
 
@@ -378,6 +413,11 @@ def register_analytics_routes(app: FastAPI) -> None:
                 ) from None
 
         clean_task_id = task_id.strip() if task_id and task_id.strip() else None
+        allowed_task_ids: set[str] | None = None
+        if eff_scope == "own":
+            allowed_task_ids = {
+                t.task_id for t in ctx.state_store.list_tasks(user.tenant_id, initiator_id=user.user_id)
+            }
         entries, next_before_seq, chain_valid = ctx.audit_gateway.list_tenant_audit_entries(
             tenant_id=user.tenant_id,
             limit=limit,
@@ -386,6 +426,8 @@ def register_analytics_routes(app: FastAPI) -> None:
             to_dt=to_dt,
             task_id=clean_task_id,
             event_kind=clean_event_kind,
+            allowed_task_ids=allowed_task_ids,
+            exclude_security_alerts=(eff_scope == "own"),
         )
 
         return AuditTimelineResponse(

@@ -6,15 +6,16 @@ import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
 import ComplianceView from '../src/views/ComplianceView.vue';
 
-function seedAuditor() {
+// W13.4：两角色收敛后，合规审计台对 USER / ADMIN 均开放只读；此处以 USER 种子验证
+function seedUser() {
   const auth = useAuthStore();
-  auth.token = 'jwt_auditor';
+  auth.token = 'jwt_user';
   auth.user = {
-    user_id: 'aud_1',
-    username: 'aud1',
+    user_id: 'usr_1',
+    username: 'user1',
     tenant_id: 'tenant_a',
-    role: 'AUDITOR',
-    display_name: '审计员',
+    role: 'USER',
+    display_name: '普通用户 · 台账核验',
     active: true,
   };
 }
@@ -26,7 +27,7 @@ describe('W12 ComplianceView · read-only Vault summary, timeline fallback, chai
   });
 
   it('renders masked Vault summary without write actions, timeline with created_at_ts fallback, and chain validity', async () => {
-    seedAuditor();
+    seedUser();
     await router.push('/compliance');
 
     vi.spyOn(analyticsApi, 'fetchVaultSummary').mockResolvedValue({
@@ -39,7 +40,7 @@ describe('W12 ComplianceView · read-only Vault summary, timeline fallback, chai
           allowlist_profile_id: 'builtin_range',
           authorization_id: 'auth_1',
           login_url_pattern: 'http://127.0.0.1:18900/login',
-          allowed_roles: ['OPERATOR'],
+          allowed_roles: ['USER', 'ADMIN'],
           authorization_status: 'ACTIVE',
         },
         {
@@ -48,7 +49,7 @@ describe('W12 ComplianceView · read-only Vault summary, timeline fallback, chai
           allowlist_profile_id: 'builtin_range',
           authorization_id: 'auth_2',
           login_url_pattern: 'http://127.0.0.1:18900/login',
-          allowed_roles: ['OPERATOR'],
+          allowed_roles: ['USER', 'ADMIN'],
           authorization_status: 'EXPIRED',
         },
       ],
@@ -121,6 +122,12 @@ describe('W12 ComplianceView · read-only Vault summary, timeline fallback, chai
     expect(wrap.find('[data-testid="entry-time-1"]').text()).toBe('2026-11-20T01:00:00+08:00');
     expect(wrap.find('[data-testid="entry-fallback-1"]').exists()).toBe(true);
     expect(wrap.find('[data-testid="audit-next-page-btn"]').exists()).toBe(true);
+
+    // USER 不渲染 ADMIN 专用的审计 scope 切换器；审计下拉新增 SELF_APPROVAL 事件类型
+    expect(wrap.find('[data-testid="audit-scope-switch"]').exists()).toBe(false);
+    expect(wrap.find('[data-testid="audit-scope-own"]').exists()).toBe(false);
+    const kindOptions = wrap.findAll('[data-testid="audit-kind-filter"] option').map((o) => o.element.value);
+    expect(kindOptions).toContain('SELF_APPROVAL');
 
     await wrap.find('[data-testid="view-frame-btn-11"]').trigger('click');
     await flushPromises();

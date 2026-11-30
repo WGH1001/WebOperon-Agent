@@ -30,6 +30,16 @@ const summary = ref<AnalyticsSummary | null>(null);
 const costSeries = ref<CostSeriesResponse | null>(null);
 const tierPolicy = ref<TierPolicyResponse | null>(null);
 
+// W13.4：ADMIN 可切换 own / all；USER 恒为 own（后端对 scope=all 返回 403）
+const isAdmin = computed(() => auth.role === 'ADMIN');
+const costScope = ref<'own' | 'all'>('own');
+const effectiveCostScope = computed<'own' | 'all'>(() => (isAdmin.value ? costScope.value : 'own'));
+
+function switchCostScope(next: 'own' | 'all'): void {
+  costScope.value = isAdmin.value ? next : 'own';
+  void loadCostBoard();
+}
+
 const axTreeSharePct = computed(() => {
   if (!summary.value) {
     return '0.0%';
@@ -111,7 +121,7 @@ async function loadCostBoard(): Promise<void> {
   try {
     const now = new Date();
     const from = new Date(now.getTime() - daysWindow.value * 24 * 60 * 60 * 1000);
-    const range = { from: from.toISOString(), to: now.toISOString() };
+    const range = { from: from.toISOString(), to: now.toISOString(), scope: effectiveCostScope.value };
     const [sumRes, seriesRes, policyRes] = await Promise.all([
       fetchAnalyticsSummary(range),
       fetchCostSeries(range),
@@ -151,6 +161,32 @@ onMounted(() => {
           </p>
         </div>
         <div class="controls-row">
+          <div
+            v-if="isAdmin"
+            class="scope-switch"
+            role="group"
+            aria-label="成本视图范围"
+            data-testid="cost-scope-switch"
+          >
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="{ 'btn-primary': effectiveCostScope === 'own' }"
+              data-testid="cost-scope-own"
+              @click="switchCostScope('own')"
+            >
+              我的
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="{ 'btn-primary': effectiveCostScope === 'all' }"
+              data-testid="cost-scope-all"
+              @click="switchCostScope('all')"
+            >
+              全部
+            </button>
+          </div>
           <select
             v-model="daysWindow"
             class="select-control window-select"
@@ -402,6 +438,16 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.scope-switch {
+  display: flex;
+  gap: 4px;
+}
+
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
 .controls-row {
   display: flex;
   align-items: center;

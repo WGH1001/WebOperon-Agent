@@ -28,7 +28,7 @@ function seedAuth(role: RoleKind) {
   return auth;
 }
 
-describe('W12 API helpers, Decimal safety, 4-tab nav visibility & router RBAC', () => {
+describe('W12 API helpers, Decimal safety, 7-tab nav visibility (6 business + admin) & router RBAC', () => {
   beforeEach(() => {
     window.sessionStorage.clear();
     setActivePinia(createPinia());
@@ -46,7 +46,7 @@ describe('W12 API helpers, Decimal safety, 4-tab nav visibility & router RBAC', 
   });
 
   it('sends Bearer authorization on analytics/audit/vault GET requests and clears session on 401', async () => {
-    const auth = seedAuth('AUDITOR');
+    const auth = seedAuth('USER');
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response(JSON.stringify({ total_tasks: 1, total_cost_rmb: '0.0001' }), { status: 200 }),
     );
@@ -65,40 +65,65 @@ describe('W12 API helpers, Decimal safety, 4-tab nav visibility & router RBAC', 
     await expect(fetchVaultSummary()).rejects.toThrow('expired');
     expect(auth.isAuthenticated).toBe(false);
 
-    seedAuth('AUDITOR');
+    seedAuth('USER');
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ entries: [], chain_verification: { valid: true } }), { status: 200 }),
     );
-    const tl = await fetchAuditTimeline({ limit: 25, before_seq: 99 });
+    const tl = await fetchAuditTimeline({ limit: 25, before_seq: 99, scope: 'own' });
     expect(tl.chain_verification.valid).toBe(true);
     expect((fetchMock.mock.calls[2] as [string])[0]).toContain('limit=25');
     expect((fetchMock.mock.calls[2] as [string])[0]).toContain('before_seq=99');
+    // W13.4：审计时间线支持 scope 查询参数
+    expect((fetchMock.mock.calls[2] as [string])[0]).toContain('scope=own');
   });
 
-  it('shows Cost and Compliance tabs ONLY to AUDITOR and enforces router guard', async () => {
-    for (const nonAud of ['OPERATOR', 'APPROVER', 'SCRIPT_ADMIN'] as const) {
+  it('shows 6 business tabs to both USER and ADMIN, tab-admin-users only to ADMIN, and redirects USER from /admin/users', async () => {
+    const businessTabs = [
+      'tab-cockpit',
+      'tab-distill',
+      'tab-cost',
+      'tab-compliance',
+      'tab-batch',
+      'tab-model-config',
+    ];
+
+    for (const role of ['USER', 'ADMIN'] as const) {
       setActivePinia(createPinia());
-      seedAuth(nonAud);
+      seedAuth(role);
       await router.push('/cockpit');
       await router.isReady();
       const wrap = mount(TopNavShell, { global: { plugins: [router] } });
-      expect(wrap.find('[data-testid="tab-cockpit"]').exists()).toBe(true);
-      expect(wrap.find('[data-testid="tab-distill"]').exists()).toBe(true);
-      expect(wrap.find('[data-testid="tab-cost"]').exists()).toBe(false);
-      expect(wrap.find('[data-testid="tab-compliance"]').exists()).toBe(false);
+      for (const tab of businessTabs) {
+        expect(wrap.find(`[data-testid="${tab}"]`).exists(), `${role} should see ${tab}`).toBe(true);
+      }
+      expect(wrap.find('[data-testid="user-role-badge"]').text()).toContain(role);
 
-      await router.push('/cost');
-      expect(router.currentRoute.value.name).toBe('cockpit');
-      await router.push('/compliance');
-      expect(router.currentRoute.value.name).toBe('cockpit');
+      // cost / compliance / batch / model-config 已移除 meta.allowedRoles：任何登录用户可进
+      for (const path of ['/cost', '/compliance', '/batch', '/model-config']) {
+        await router.push(path);
+        expect(router.currentRoute.value.name, `${role} should reach ${path}`).toBe(
+          path.slice(1),
+        );
+      }
     }
 
+    // ADMIN 额外可见「管理 · 用户与策略」页签，并可进入 /admin/users
     setActivePinia(createPinia());
-    seedAuth('AUDITOR');
-    await router.push('/cost');
-    const audWrap = mount(TopNavShell, { global: { plugins: [router] } });
-    expect(audWrap.find('[data-testid="tab-cost"]').exists()).toBe(true);
-    expect(audWrap.find('[data-testid="tab-compliance"]').exists()).toBe(true);
-    expect(router.currentRoute.value.name).toBe('cost');
+    seedAuth('ADMIN');
+    await router.push('/cockpit');
+    const adminWrap = mount(TopNavShell, { global: { plugins: [router] } });
+    expect(adminWrap.find('[data-testid="tab-admin-users"]').exists()).toBe(true);
+    expect(adminWrap.find('[data-testid="tab-admin-users"]').text()).toContain('管理 · 用户与策略');
+    await router.push('/admin/users');
+    expect(router.currentRoute.value.name).toBe('admin-users');
+
+    // USER 看不到该页签，且直接访问 /admin/users 会被路由守卫重定向到 cockpit
+    setActivePinia(createPinia());
+    seedAuth('USER');
+    await router.push('/cockpit');
+    const userWrap = mount(TopNavShell, { global: { plugins: [router] } });
+    expect(userWrap.find('[data-testid="tab-admin-users"]').exists()).toBe(false);
+    await router.push('/admin/users');
+    expect(router.currentRoute.value.name).toBe('cockpit');
   });
 });

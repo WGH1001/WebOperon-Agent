@@ -50,18 +50,19 @@ describe('W13.3 LoginView demo quick-login', () => {
     expect(wrap.html().toLowerCase()).not.toContain('demopassword');
   });
 
-  it('renders 4 demo cards when enabled and posts strictly {username} without password', async () => {
+  it('renders 4 demo cards (2 USER + 1 ADMIN) when enabled and posts strictly {username} without password', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(
         jsonResponse(200, {
           demo_login_enabled: true,
           tenant_id: 'tenant_a',
+          // W13.4 两角色：后端固定 op1=USER, apr1=USER, admin1=ADMIN, aud1=USER
           accounts: [
-            { username: 'op1', role: 'OPERATOR', label: '操作员 · 任务下发' },
-            { username: 'apr1', role: 'APPROVER', label: '审批员 · L3 放行' },
-            { username: 'admin1', role: 'SCRIPT_ADMIN', label: '脚本管理员 · 模型配置' },
-            { username: 'aud1', role: 'AUDITOR', label: '审计员 · 只读台账' },
+            { username: 'op1', role: 'USER', label: '普通用户 · 任务执行' },
+            { username: 'apr1', role: 'USER', label: '普通用户 · 他人复核' },
+            { username: 'admin1', role: 'ADMIN', label: '管理员 · 全局管控' },
+            { username: 'aud1', role: 'USER', label: '普通用户 · 台账核验' },
           ],
         }),
       )
@@ -74,8 +75,8 @@ describe('W13.3 LoginView demo quick-login', () => {
             user_id: 'usr_demo_op1',
             username: 'op1',
             tenant_id: 'tenant_a',
-            role: 'OPERATOR',
-            display_name: '操作员 · 任务下发',
+            role: 'USER',
+            display_name: '普通用户 · 任务执行',
             active: true,
           },
         }),
@@ -89,6 +90,9 @@ describe('W13.3 LoginView demo quick-login', () => {
     expect(wrap.find('[data-testid="demo-login-admin1"]').exists()).toBe(true);
     expect(wrap.find('[data-testid="demo-login-aud1"]').exists()).toBe(true);
     expect(wrap.find('[data-testid="demo-login-section"]').html()).not.toContain('password');
+    expect(wrap.find('[data-testid="demo-login-section"]').text()).toContain('管理员 · 全局管控');
+    expect(wrap.find('[data-testid="demo-login-section"]').text()).not.toContain('AUDITOR');
+    expect(wrap.find('[data-testid="demo-login-section"]').text()).not.toContain('OPERATOR');
 
     await wrap.find('[data-testid="demo-login-op1"]').trigger('click');
     await flushPromises();
@@ -116,7 +120,7 @@ describe('W13.3 LoginView demo quick-login', () => {
           jsonResponse(200, {
             demo_login_enabled: true,
             tenant_id: 'tenant_a',
-            accounts: [{ username: 'op1', role: 'OPERATOR', label: '操作员 · 任务下发' }],
+            accounts: [{ username: 'op1', role: 'USER', label: '普通用户 · 任务执行' }],
           }),
         )
         .mockResolvedValueOnce(jsonResponse(errCase.status, { detail: errCase.detail }));
@@ -140,7 +144,7 @@ describe('W13.3 LoginView demo quick-login', () => {
           demo_login_enabled: true,
           tenant_id: 'tenant_a',
           accounts: [
-            { username: 'admin1', role: 'SCRIPT_ADMIN', label: '脚本管理员 · 模型配置' },
+            { username: 'admin1', role: 'ADMIN', label: '管理员 · 全局管控' },
           ],
         }),
       )
@@ -153,8 +157,8 @@ describe('W13.3 LoginView demo quick-login', () => {
             user_id: 'usr_demo_admin1',
             username: 'admin1',
             tenant_id: 'tenant_a',
-            role: 'SCRIPT_ADMIN',
-            display_name: '脚本管理员 · 模型配置',
+            role: 'ADMIN',
+            display_name: '管理员 · 全局管控',
             active: true,
           },
         }),

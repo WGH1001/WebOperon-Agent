@@ -53,22 +53,23 @@ def _make_settings(tmp_path: Path, **extra_env: str) -> AppSettings:
 
 
 def _seed_tenant_users(app: Any, tenant_id: str, prefix: str = "") -> dict[str, tuple[str, str]]:
+    """W13.4 两角色模型：op/apr/aud 均为 USER，仅 admin 为 ADMIN（账号按旧角色槽位键返回）。"""
     ctx = app.state.backend_ctx
     out: dict[str, tuple[str, str]] = {}
-    for role, uname in (
-        ("OPERATOR", f"{prefix}op"),
-        ("APPROVER", f"{prefix}apr"),
-        ("SCRIPT_ADMIN", f"{prefix}admin"),
-        ("AUDITOR", f"{prefix}aud"),
+    for role_key, actual_role, uname in (
+        ("OPERATOR", "USER", f"{prefix}op"),
+        ("APPROVER", "USER", f"{prefix}apr"),
+        ("SCRIPT_ADMIN", "ADMIN", f"{prefix}admin"),
+        ("AUDITOR", "USER", f"{prefix}aud"),
     ):
         pw = f"Pass_{uname}_2026!"
         ctx.auth_store.create_user(
             tenant_id=tenant_id,
             username=uname,
             password=pw,
-            role=role,  # type: ignore[arg-type]
+            role=actual_role,
         )
-        out[role] = (uname, pw)
+        out[role_key] = (uname, pw)
     return out
 
 
@@ -187,7 +188,7 @@ def _make_l3_packet(task_id: str, authority: Any) -> L3ApprovalPacket:
         task_id=task_id,
         profile_id="builtin_range",
         initiator_id="u_op",
-        initiator_role="OPERATOR",
+        initiator_role="USER",
         action=pending_action,
         target_element_id=9,
         target_label="确认提交",
@@ -384,7 +385,7 @@ def test_w13_1_01_cancel_revokes_live_l3_single_and_script_admin_and_cross_tenan
         batch_entries = ctx.chain_store.list_entries(task_id=f"batch:{b_a.batch_id}")
         assert any(fresh_apr_id in e.payload_json and live_tid in e.payload_json for e in batch_entries)
 
-        # 批次 B：SCRIPT_ADMIN（无 PERM_TASK_CANCEL）取消含鲜活 L3 行的批次
+        # 批次 B：ADMIN（W13.4 拥有全租户批次管理权）取消含鲜活 L3 行的批次
         b_b = ctx.batch_manager.create_batch(
             user=op_user,
             filename="b.csv",
@@ -420,7 +421,7 @@ def test_w13_1_02_dual_review_second_stage_and_row_over_100(tmp_path: Path) -> N
     app, pool = _build_app(tmp_path)
     ctx = app.state.backend_ctx
     users_a = _seed_tenant_users(app, "tenant_a")
-    ctx.auth_store.create_user(tenant_id="tenant_a", username="apr2", password="Pass_apr2_2026!", role="APPROVER")
+    ctx.auth_store.create_user(tenant_id="tenant_a", username="apr2", password="Pass_apr2_2026!", role="USER")
     ctx.auth_store.update_tenant_policy("tenant_a", dual_review_enabled=True)
     resume_counter = {"count": 0}
     _install_stubs(ctx, resume_counter)

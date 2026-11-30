@@ -6,15 +6,16 @@ import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
 import CostView from '../src/views/CostView.vue';
 
-function seedAuditor() {
+// W13.4：成本看板对 USER / ADMIN 均开放；USER 恒按 own 统计且看不到 scope 切换器
+function seedUser() {
   const auth = useAuthStore();
-  auth.token = 'jwt_auditor';
+  auth.token = 'jwt_user';
   auth.user = {
-    user_id: 'aud_1',
-    username: 'aud1',
+    user_id: 'usr_1',
+    username: 'user1',
     tenant_id: 'tenant_a',
-    role: 'AUDITOR',
-    display_name: '审计员',
+    role: 'USER',
+    display_name: '普通用户 · 成本核验',
     active: true,
   };
 }
@@ -26,7 +27,7 @@ describe('W12 CostView · Decimal string costs, dual-mode ratios & backend tier 
   });
 
   it('renders Decimal costs as exact strings, integer AXTree ratio, and backend tier policy', async () => {
-    seedAuditor();
+    seedUser();
     await router.push('/cost');
 
     vi.spyOn(analyticsApi, 'fetchAnalyticsSummary').mockResolvedValue({
@@ -110,10 +111,14 @@ describe('W12 CostView · Decimal string costs, dual-mode ratios & backend tier 
     expect(wrap.find('[data-testid="cost-series-table"]').text()).toContain('¥0.0400');
     expect(wrap.find('[data-testid="tier-policy-table"]').text()).toContain('¥0.2500');
     expect(wrap.find('[data-testid="tier-policy-table"]').text()).toContain('roi_only');
+
+    // USER 不渲染 ADMIN 专用 scope 切换器；汇总按 scope=own 查询
+    expect(wrap.find('[data-testid="cost-scope-switch"]').exists()).toBe(false);
+    expect(vi.mocked(analyticsApi.fetchAnalyticsSummary).mock.calls[0][0]?.scope).toBe('own');
   });
 
   it('handles empty points and API failure cleanly', async () => {
-    seedAuditor();
+    seedUser();
     await router.push('/cost');
     vi.spyOn(analyticsApi, 'fetchAnalyticsSummary').mockRejectedValueOnce(new Error('聚合接口不可用'));
     vi.spyOn(analyticsApi, 'fetchCostSeries').mockResolvedValue({

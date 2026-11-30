@@ -50,13 +50,17 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isAuthenticated = computed(() => Boolean(token.value && user.value));
   const role = computed<RoleKind | null>(() => user.value?.role ?? null);
-  const canCreateTask = computed(() => role.value === 'OPERATOR');
-  const canTakeover = computed(() => role.value === 'OPERATOR');
-  const canCancelTask = computed(() => role.value === 'OPERATOR');
-  const canDecideApproval = computed(() => role.value === 'APPROVER');
-  const isReadOnlyRole = computed(
-    () => role.value === 'SCRIPT_ADMIN' || role.value === 'AUDITOR',
-  );
+  const isAdmin = computed(() => role.value === 'ADMIN');
+  const isSignedInRole = computed(() => role.value === 'USER' || role.value === 'ADMIN');
+  const canCreateTask = computed(() => isSignedInRole.value);
+  const canTakeover = computed(() => isSignedInRole.value);
+  const canCancelTask = computed(() => isSignedInRole.value);
+  const canDecideApproval = computed(() => isSignedInRole.value);
+  const canManageScripts = computed(() => isSignedInRole.value);
+  const canManageTenant = computed(() => isAdmin.value);
+  const canManageVault = computed(() => isAdmin.value);
+  const canManageModelConfig = computed(() => isAdmin.value);
+  const isReadOnlyRole = computed(() => !isSignedInRole.value);
 
   function clearSession(): void {
     token.value = null;
@@ -136,10 +140,15 @@ export const useAuthStore = defineStore('auth', () => {
     loginOptions,
     isAuthenticated,
     role,
+    isAdmin,
     canCreateTask,
     canTakeover,
     canCancelTask,
     canDecideApproval,
+    canManageScripts,
+    canManageTenant,
+    canManageVault,
+    canManageModelConfig,
     isReadOnlyRole,
     client,
     login,

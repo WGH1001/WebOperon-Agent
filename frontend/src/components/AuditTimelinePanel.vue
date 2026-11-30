@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { fetchAuditFrameBlobUrl, fetchAuditTimeline } from '../api/analytics';
 import {
   downloadTaskAuditReport,
   isExportableAuditTaskId,
   triggerBlobDownload,
 } from '../api/batch_and_models';
+import { useAuthStore } from '../stores/auth';
 import type { AuditTimelineEntry, ExportFormat } from '../types/api';
+
+const auth = useAuthStore();
 
 const EVENT_KIND_OPTIONS = [
   'TASK_STARTED',
@@ -15,12 +18,23 @@ const EVENT_KIND_OPTIONS = [
   'FRAME_CAPTURED',
   'L3_APPROVAL_REQUESTED',
   'L3_APPROVAL_DECISION',
+  'SELF_APPROVAL',
   'HUMAN_TAKEOVER',
   'SECURITY_ALERT',
   'FRAME_RECLAIMED',
   'TASK_COMPLETED',
   'TASK_FAILED',
 ];
+
+// W13.4：ADMIN 可切换 own / all；USER 恒为 own，且看不到 SECURITY_ALERT 全量
+const isAdmin = computed(() => auth.role === 'ADMIN');
+const timelineScope = ref<'own' | 'all'>('own');
+const effectiveTimelineScope = computed<'own' | 'all'>(() => (isAdmin.value ? timelineScope.value : 'own'));
+
+function switchTimelineScope(next: 'own' | 'all'): void {
+  timelineScope.value = isAdmin.value ? next : 'own';
+  void loadTimeline();
+}
 
 const loading = ref(false);
 const errorMsg = ref('');
@@ -80,6 +94,7 @@ async function loadTimeline(beforeSeq: number | null = null): Promise<void> {
       to: range.to,
       task_id: taskIdFilter.value.trim() || undefined,
       event_kind: eventKindFilter.value || undefined,
+      scope: effectiveTimelineScope.value,
     });
     entries.value = res.entries;
     nextBeforeSeq.value = res.next_before_seq;
@@ -156,6 +171,29 @@ onBeforeUnmount(() => {
     </div>
 
     <form class="filter-bar" @submit.prevent="loadTimeline(null)">
+      <div v-if="isAdmin" class="filter-item">
+        <label class="field-label">视图范围</label>
+        <div class="scope-switch" role="group" aria-label="审计视图范围" data-testid="audit-scope-switch">
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': effectiveTimelineScope === 'own' }"
+            data-testid="audit-scope-own"
+            @click="switchTimelineScope('own')"
+          >
+            我的
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': effectiveTimelineScope === 'all' }"
+            data-testid="audit-scope-all"
+            @click="switchTimelineScope('all')"
+          >
+            全部
+          </button>
+        </div>
+      </div>
       <div class="filter-item">
         <label class="field-label" for="audit-range-select">UTC 时间范围</label>
         <select
@@ -383,9 +421,19 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
 }
 
+.scope-switch {
+  display: flex;
+  gap: 4px;
+}
+
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
 .filter-bar {
   display: grid;
-  grid-template-columns: 200px 1fr 220px auto;
+  grid-template-columns: auto 200px 1fr 220px auto;
   gap: 10px;
   align-items: end;
   margin-bottom: 12px;

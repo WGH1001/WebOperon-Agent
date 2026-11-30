@@ -12,8 +12,10 @@ import type {
   DragSamplePoint,
   LiveFramePayload,
   LiveViewMode,
+  QueryScope,
   SSEEventItem,
   TaskSummary,
+  TenantPolicy,
   TierMode,
 } from '../types/api';
 import { canSendTakeoverControl } from '../utils/takeoverInput';
@@ -65,13 +67,42 @@ export const useCockpitStore = defineStore('cockpit', () => {
   const streamNotice = ref<string>('');
   const controlAlert = ref<string>('');
   const rerunDraft = ref<RerunDraft | null>(null);
+  // W13.4：ADMIN 可切换 own/all 视图；USER 恒为 own
+  const taskScope = ref<QueryScope>('own');
+  const tenantPolicy = ref<TenantPolicy | null>(null);
 
   let sseClient: TaskSSEClient | null = null;
   let wsClient: TaskLiveWSClient | null = null;
 
   const isTakeoverUnlocked = computed(() =>
-    canSendTakeoverControl(auth.role, activeTask.value?.status),
+    canSendTakeoverControl(
+      auth.role,
+      activeTask.value?.status,
+      activeTask.value?.initiator_id ?? null,
+      auth.user?.user_id ?? null,
+    ),
   );
+
+  const effectiveTaskScope = computed<QueryScope>(() =>
+    auth.role === 'ADMIN' ? taskScope.value : 'own',
+  );
+
+  async function loadTenantPolicy(): Promise<void> {
+    if (typeof auth.client.getTenantPolicy !== 'function') {
+      tenantPolicy.value = null;
+      return;
+    }
+    try {
+      tenantPolicy.value = await auth.client.getTenantPolicy();
+    } catch {
+      tenantPolicy.value = null;
+    }
+  }
+
+  async function setTaskScope(next: QueryScope): Promise<void> {
+    taskScope.value = auth.role === 'ADMIN' ? next : 'own';
+    await refreshTasks();
+  }
 
   function cleanupStreams(): void {
     if (sseClient) {
@@ -101,6 +132,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
       }),
       refreshTasks(),
       refreshPendingApprovals(),
+      loadTenantPolicy(),
     ];
     if (typeof auth.client.listScripts === 'function') {
       calls.push(
@@ -123,13 +155,14 @@ export const useCockpitStore = defineStore('cockpit', () => {
     if (!activeTaskId.value && tasks.value.length > 0) {
       await selectTask(tasks.value[0].task_id);
     }
-    if (auth.role === 'APPROVER' && !activeApprovalId.value && pendingApprovals.value.length > 0) {
+    if (auth.canDecideApproval && !activeApprovalId.value && pendingApprovals.value.length > 0) {
       await selectApproval(pendingApprovals.value[0].approval_id);
     }
   }
 
   async function refreshTasks(): Promise<void> {
-    const list = await auth.client.listTasks();
+    const scope = effectiveTaskScope.value;
+    const list = scope === 'all' ? await auth.client.listTasks(undefined, 'all') : await auth.client.listTasks();
     tasks.value = list;
     if (activeTaskId.value) {
       const matched = list.find((t) => t.task_id === activeTaskId.value);
@@ -407,7 +440,12 @@ export const useCockpitStore = defineStore('cockpit', () => {
     streamNotice,
     controlAlert,
     rerunDraft,
+    taskScope,
+    effectiveTaskScope,
+    tenantPolicy,
     isTakeoverUnlocked,
+    loadTenantPolicy,
+    setTaskScope,
     loadInitialWorkspace,
     refreshTasks,
     refreshActiveTask,

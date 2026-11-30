@@ -333,7 +333,7 @@ class TrajectoryDistiller:
                 if parsed_vault is not None:
                     if rec.phase == "BUSINESS" and not allow_business_vault_fields:
                         raise DistillationError(
-                            f"步骤 {rec.step_index} 在 BUSINESS 阶段使用 Vault 字段 {parsed_vault[1]!r}，需由 SCRIPT_ADMIN 显式开启 allow_business_vault_fields",
+                            f"步骤 {rec.step_index} 在 BUSINESS 阶段使用 Vault 字段 {parsed_vault[1]!r}，需由 ADMIN 显式开启 allow_business_vault_fields",
                             error_code="BUSINESS_VAULT_DISALLOWED",
                         )
                     val_tpl = f"{{{{vault_field.{parsed_vault[1]}}}}}"
@@ -345,7 +345,7 @@ class TrajectoryDistiller:
                     vf_name = _VAULT_FIELD_SLOT_RE.match(raw_v).group(1)  # type: ignore[union-attr]
                     if rec.phase == "BUSINESS" and not allow_business_vault_fields:
                         raise DistillationError(
-                            f"步骤 {rec.step_index} 在 BUSINESS 阶段使用 Vault 字段 {vf_name!r}，需由 SCRIPT_ADMIN 显式开启 allow_business_vault_fields",
+                            f"步骤 {rec.step_index} 在 BUSINESS 阶段使用 Vault 字段 {vf_name!r}，需由 ADMIN 显式开启 allow_business_vault_fields",
                             error_code="BUSINESS_VAULT_DISALLOWED",
                         )
                     val_tpl = f"{{{{vault_field.{vf_name}}}}}"

@@ -29,8 +29,9 @@ describe('RBAC UI gating and in-memory telemetry storage', () => {
     setActivePinia(createPinia());
   });
 
-  it('enforces exact 4-role capabilities across Screen 1 and Screen 3', () => {
-    const authOp = seedAuth('OPERATOR', 'op_1');
+  it('enforces the 2-role capability matrix (USER / ADMIN) across Screen 1 and Screen 3', () => {
+    // USER：可下发任务、可见放行/驳回按钮；但租户/Vault/模型配置管理能力为 false
+    const authUser = seedAuth('USER', 'usr_1');
     const cockpit = useCockpitStore();
     cockpit.activeApprovalId = 'apr_1';
     cockpit.activeApprovalDetail = {
@@ -38,7 +39,7 @@ describe('RBAC UI gating and in-memory telemetry storage', () => {
       task_id: 'task_1',
       tenant_id: 'tenant_a',
       profile_id: 'builtin_range',
-      initiator_id: 'op_1',
+      initiator_id: 'other_user',
       status: 'PENDING',
       dual_review_required: false,
       approval_stage: 'AWAITING_FIRST',
@@ -53,37 +54,57 @@ describe('RBAC UI gating and in-memory telemetry storage', () => {
       challenge: {},
     };
 
-    const opSubmitWrap = mount(TaskSubmitPanel);
-    expect(opSubmitWrap.find('[data-testid="submit-task-btn"]').exists()).toBe(true);
-    const opApprovalWrap = mount(L3ApprovalPanel);
-    expect(opApprovalWrap.find('[data-testid="approve-btn"]').exists()).toBe(false);
-    expect(opApprovalWrap.find('[data-testid="approval-role-guard"]').exists()).toBe(true);
-    expect(authOp.canDecideApproval).toBe(false);
+    const userSubmitWrap = mount(TaskSubmitPanel);
+    expect(userSubmitWrap.find('[data-testid="submit-task-btn"]').exists()).toBe(true);
+    expect(userSubmitWrap.find('[data-testid="create-task-role-guard"]').exists()).toBe(false);
+    expect(userSubmitWrap.find('[data-testid="task-scope-switch"]').exists()).toBe(false);
+    const userApprovalWrap = mount(L3ApprovalPanel);
+    expect(userApprovalWrap.find('[data-testid="approve-btn"]').exists()).toBe(true);
+    expect(userApprovalWrap.find('[data-testid="reject-btn"]').exists()).toBe(true);
+    expect(userApprovalWrap.find('[data-testid="approval-role-guard"]').exists()).toBe(false);
+    expect(userApprovalWrap.find('[data-testid="same-initiator-guard"]').exists()).toBe(false);
+    expect(userApprovalWrap.find('[data-testid="self-approval-warning"]').exists()).toBe(false);
 
+    // USER 能力矩阵：六项业务能力为 true，三项管理能力为 false
+    expect(authUser.canCreateTask).toBe(true);
+    expect(authUser.canTakeover).toBe(true);
+    expect(authUser.canCancelTask).toBe(true);
+    expect(authUser.canDecideApproval).toBe(true);
+    expect(authUser.canManageScripts).toBe(true);
+    expect(authUser.canManageTenant).toBe(false);
+    expect(authUser.canManageVault).toBe(false);
+    expect(authUser.canManageModelConfig).toBe(false);
+    expect(authUser.isReadOnlyRole).toBe(false);
+    expect(authUser.isAdmin).toBe(false);
+
+    // ADMIN：同样可下发任务与签批，且租户/Vault/模型配置管理能力为 true
     setActivePinia(createPinia());
-    seedAuth('APPROVER', 'apr_user');
-    const cockpitApr = useCockpitStore();
-    cockpitApr.activeApprovalId = 'apr_1';
-    cockpitApr.activeApprovalDetail = cockpit.activeApprovalDetail;
-    const aprSubmitWrap = mount(TaskSubmitPanel);
-    expect(aprSubmitWrap.find('[data-testid="submit-task-btn"]').exists()).toBe(false);
-    expect(aprSubmitWrap.find('[data-testid="create-task-role-guard"]').exists()).toBe(true);
-    const aprApprovalWrap = mount(L3ApprovalPanel);
-    expect(aprApprovalWrap.find('[data-testid="approve-btn"]').exists()).toBe(true);
+    const authAdmin = seedAuth('ADMIN', 'admin_user');
+    const cockpitAdmin = useCockpitStore();
+    cockpitAdmin.activeApprovalId = 'apr_1';
+    cockpitAdmin.activeApprovalDetail = cockpit.activeApprovalDetail;
+    const adminSubmitWrap = mount(TaskSubmitPanel);
+    expect(adminSubmitWrap.find('[data-testid="submit-task-btn"]').exists()).toBe(true);
+    expect(adminSubmitWrap.find('[data-testid="create-task-role-guard"]').exists()).toBe(false);
+    const adminApprovalWrap = mount(L3ApprovalPanel);
+    expect(adminApprovalWrap.find('[data-testid="approve-btn"]').exists()).toBe(true);
+    expect(adminApprovalWrap.find('[data-testid="reject-btn"]').exists()).toBe(true);
+    expect(adminApprovalWrap.find('[data-testid="approval-role-guard"]').exists()).toBe(false);
 
-    for (const roRole of ['SCRIPT_ADMIN', 'AUDITOR'] as const) {
-      setActivePinia(createPinia());
-      seedAuth(roRole, 'ro_user');
-      const c = useCockpitStore();
-      c.activeApprovalId = 'apr_1';
-      c.activeApprovalDetail = cockpit.activeApprovalDetail;
-      expect(mount(TaskSubmitPanel).find('[data-testid="submit-task-btn"]').exists()).toBe(false);
-      expect(mount(L3ApprovalPanel).find('[data-testid="approve-btn"]').exists()).toBe(false);
-    }
+    expect(authAdmin.isAdmin).toBe(true);
+    expect(authAdmin.canCreateTask).toBe(true);
+    expect(authAdmin.canTakeover).toBe(true);
+    expect(authAdmin.canCancelTask).toBe(true);
+    expect(authAdmin.canDecideApproval).toBe(true);
+    expect(authAdmin.canManageScripts).toBe(true);
+    expect(authAdmin.canManageTenant).toBe(true);
+    expect(authAdmin.canManageVault).toBe(true);
+    expect(authAdmin.canManageModelConfig).toBe(true);
+    expect(authAdmin.isReadOnlyRole).toBe(false);
   });
 
   it('never writes axtree_compact or live frame pixels to localStorage/sessionStorage', () => {
-    seedAuth('AUDITOR', 'aud_1');
+    seedAuth('USER', 'usr_1');
     const cockpit = useCockpitStore();
     cockpit.viewMode = 'axtree';
     cockpit.latestFrame = {

@@ -5,19 +5,113 @@ import TaskSubmitPanel from '../src/components/TaskSubmitPanel.vue';
 import { useAuthStore } from '../src/stores/auth';
 import { useCockpitStore } from '../src/stores/cockpit';
 
-describe('Screen 1 · Task submit, TierMode validation, clarification & NEEDS_RERUN confirmation', () => {
+describe('Screen 1 · Task submit, TierMode validation, clarification, NEEDS_RERUN confirmation & 2-role owner guard', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     const auth = useAuthStore();
     auth.token = 'jwt_op';
+    // W13.4：种子角色为 USER；activeTask.initiator_id 与 op_1 一致时才可操作（他人任务只读）
     auth.user = {
       user_id: 'op_1',
       username: 'op1',
       tenant_id: 'tenant_a',
-      role: 'OPERATOR',
+      role: 'USER',
       display_name: '操作员',
       active: true,
     };
+  });
+
+  it('lets USER create tasks (no create-task-role-guard) and hides the ADMIN-only scope switch', () => {
+    const wrapper = mount(TaskSubmitPanel);
+    expect(useAuthStore().canCreateTask).toBe(true);
+    expect(wrapper.find('[data-testid="create-task-role-guard"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="submit-task-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="task-scope-switch"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="task-owner-guard"]').exists()).toBe(false);
+  });
+
+  it('shows task-owner-guard and hides operate/cancel controls when the active task belongs to another user', async () => {
+    const cockpit = useCockpitStore();
+    cockpit.activeTaskId = 'task_other';
+    cockpit.activeTask = {
+      task_id: 'task_other',
+      tenant_id: 'tenant_a',
+      initiator_id: 'someone_else',
+      initiator_role: 'USER',
+      profile_id: 'builtin_range',
+      credential_id: 'cred_1',
+      tier: 'balanced',
+      instruction: '他人发起的任务',
+      status: 'NEEDS_CLARIFICATION',
+      circuit_break_reason: '',
+      steps_used: 1,
+      vision_calls_used: 0,
+      total_cost_rmb: '0.0000',
+      receipt_summary: {},
+      error_message: '',
+      security_reason: '',
+      pending_approval_id: null,
+      clarification_questions: ['请输入申报月份'],
+      created_at_iso: '2026-11-26T00:00:00Z',
+      updated_at_iso: '2026-11-26T00:00:00Z',
+    };
+
+    const wrapper = mount(TaskSubmitPanel);
+    expect(wrapper.find('[data-testid="task-owner-guard"]').text()).toContain('当前任务由其他用户发起，仅可查看');
+    // 他人任务：澄清面板与取消按钮均不渲染，仍可创建自己的新任务
+    expect(wrapper.find('[data-testid="clarification-panel"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="cancel-task-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="create-task-role-guard"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="submit-task-btn"]').exists()).toBe(true);
+  });
+
+  it('lets ADMIN operate another user\'s task and exposes the task scope switch', async () => {
+    setActivePinia(createPinia());
+    const auth = useAuthStore();
+    auth.token = 'jwt_admin';
+    auth.user = {
+      user_id: 'admin_1',
+      username: 'admin1',
+      tenant_id: 'tenant_a',
+      role: 'ADMIN',
+      display_name: '管理员',
+      active: true,
+    };
+    const cockpit = useCockpitStore();
+    cockpit.activeTaskId = 'task_other_admin';
+    cockpit.activeTask = {
+      task_id: 'task_other_admin',
+      tenant_id: 'tenant_a',
+      initiator_id: 'someone_else',
+      initiator_role: 'USER',
+      profile_id: 'builtin_range',
+      credential_id: 'cred_1',
+      tier: 'balanced',
+      instruction: '他人发起的任务',
+      status: 'PENDING',
+      circuit_break_reason: '',
+      steps_used: 1,
+      vision_calls_used: 0,
+      total_cost_rmb: '0.0000',
+      receipt_summary: {},
+      error_message: '',
+      security_reason: '',
+      pending_approval_id: null,
+      clarification_questions: [],
+      created_at_iso: '2026-11-26T00:00:00Z',
+      updated_at_iso: '2026-11-26T00:00:00Z',
+    };
+
+    const setScopeSpy = vi.spyOn(cockpit, 'setTaskScope').mockResolvedValue(undefined);
+    const wrapper = mount(TaskSubmitPanel);
+    expect(wrapper.find('[data-testid="task-owner-guard"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="cancel-task-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="task-scope-switch"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="task-scope-own"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="task-scope-all"]').exists()).toBe(true);
+
+    await wrapper.find('[data-testid="task-scope-all"]').trigger('click');
+    expect(setScopeSpy).toHaveBeenCalledWith('all');
   });
 
   it('defaults tier to balanced, renders fast/balanced/precision, and syncs credential allowlist profile', async () => {
@@ -57,7 +151,7 @@ describe('Screen 1 · Task submit, TierMode validation, clarification & NEEDS_RE
         task_id: 'task_new',
         tenant_id: 'tenant_a',
         initiator_id: 'op_1',
-        initiator_role: 'OPERATOR',
+        initiator_role: 'USER',
         profile_id: 'bidguard_demo',
         credential_id: 'cred_bid',
         tier: 'balanced',
@@ -104,7 +198,7 @@ describe('Screen 1 · Task submit, TierMode validation, clarification & NEEDS_RE
       task_id: 'task_rerun',
       tenant_id: 'tenant_a',
       initiator_id: 'op_1',
-      initiator_role: 'OPERATOR',
+      initiator_role: 'USER',
       profile_id: 'builtin_range',
       credential_id: 'cred_1',
       tier: 'precision',
@@ -268,7 +362,7 @@ describe('Screen 1 · Task submit, TierMode validation, clarification & NEEDS_RE
       task_id: 'task_replay',
       tenant_id: 'tenant_a',
       initiator_id: 'op_1',
-      initiator_role: 'OPERATOR',
+      initiator_role: 'USER',
       profile_id: 'builtin_range',
       credential_id: null,
       tier: 'balanced',
@@ -338,7 +432,7 @@ describe('Screen 1 · Task submit, TierMode validation, clarification & NEEDS_RE
       task_id: 'task_llm',
       tenant_id: 'tenant_a',
       initiator_id: 'op_1',
-      initiator_role: 'OPERATOR',
+      initiator_role: 'USER',
       profile_id: 'builtin_range',
       credential_id: null,
       tier: 'balanced',
@@ -379,7 +473,7 @@ describe('Screen 1 · Task submit, TierMode validation, clarification & NEEDS_RE
               task_id: 'task_fd',
               tenant_id: 'tenant_a',
               initiator_id: 'op_1',
-              initiator_role: 'OPERATOR',
+              initiator_role: 'USER',
               profile_id: 'builtin_range',
               credential_id: null,
               tier: 'balanced',

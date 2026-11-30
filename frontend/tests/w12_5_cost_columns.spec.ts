@@ -6,15 +6,16 @@ import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
 import CostView from '../src/views/CostView.vue';
 
-function seedAuditor() {
+// W13.4：两角色均可查看成本看板，此处用 USER 种子验证双列成本拆分语义
+function seedUser() {
   const auth = useAuthStore();
-  auth.token = 'jwt_auditor';
+  auth.token = 'jwt_user';
   auth.user = {
-    user_id: 'aud_1',
-    username: 'aud1',
+    user_id: 'usr_1',
+    username: 'user1',
     tenant_id: 'tenant_a',
-    role: 'AUDITOR',
-    display_name: '审计员',
+    role: 'USER',
+    display_name: '普通用户 · 成本核验',
     active: true,
   };
 }
@@ -47,7 +48,7 @@ describe('W12.5 CostView two-column cost split & three-state semantics', () => {
   });
 
   it('renders platform vs tenant two columns, unmetered/unknown rows matching badges, and disclaimer', async () => {
-    seedAuditor();
+    seedUser();
     await router.push('/cost');
     mockPolicy();
 
@@ -137,7 +138,7 @@ describe('W12.5 CostView two-column cost split & three-state semantics', () => {
   });
 
   it('renders MEASURED summary with SELF_REPORTED badge without mixing platform cost', async () => {
-    seedAuditor();
+    seedUser();
     await router.push('/cost');
     mockPolicy();
 
@@ -176,5 +177,7 @@ describe('W12.5 CostView two-column cost split & three-state semantics', () => {
     expect(wrap.find('[data-testid="cost-total-rmb"]').text()).toBe('¥0.0000');
     expect(wrap.find('[data-testid="cost-tenant-rmb"]').text()).toBe('¥1.2345');
     expect(wrap.find('[data-testid="cost-tenant-source"]').text()).toContain('SELF_REPORTED');
+    // USER 不渲染 ADMIN 专用 scope 切换器
+    expect(wrap.find('[data-testid="cost-scope-switch"]').exists()).toBe(false);
   });
 });

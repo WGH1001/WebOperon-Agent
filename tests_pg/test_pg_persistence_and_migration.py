@@ -288,7 +288,8 @@ def test_04_pg_vault_bytea_encryption_nonce_uniqueness_and_aad(pg_test_url: str)
             "cred-pg-1",
             field_name="password",
             target_url="http://127.0.0.1:18900/login",
-            actor_role="OPERATOR",
+            # W13.4：历史 OPERATOR 授权的凭证对两角色 USER 单向等价放行
+            actor_role="USER",
             task_id="t-pg",
             allowlist_guard=guard,
             now=now,

@@ -61,23 +61,27 @@ def _make_settings(tmp_path: Path, **extra_env: str) -> AppSettings:
 
 
 def _seed_users(app: Any, tenant_id: str, prefix: str = "") -> dict[str, tuple[str, str]]:
+    """W13.4 两角色模型：保留旧角色名作为「逻辑槽位」键，实际落库为 USER/ADMIN。
+
+    原审计员槽位（AUDITOR）改为 ADMIN——新矩阵下全租户成本看板由 ADMIN 承担。
+    """
     ctx = app.state.backend_ctx
     ctx.auth_store.ensure_tenant(tenant_id, name=f"租户-{tenant_id}")
     out: dict[str, tuple[str, str]] = {}
-    for role, uname in (
-        ("OPERATOR", f"{prefix}op"),
-        ("APPROVER", f"{prefix}apr"),
-        ("SCRIPT_ADMIN", f"{prefix}admin"),
-        ("AUDITOR", f"{prefix}aud"),
+    for role_key, actual_role, uname in (
+        ("OPERATOR", "USER", f"{prefix}op"),
+        ("APPROVER", "USER", f"{prefix}apr"),
+        ("SCRIPT_ADMIN", "ADMIN", f"{prefix}admin"),
+        ("AUDITOR", "ADMIN", f"{prefix}aud"),
     ):
         pw = f"Pass_{uname}_2026!"
         ctx.auth_store.create_user(
             tenant_id=tenant_id,
             username=uname,
             password=pw,
-            role=role,  # type: ignore[arg-type]
+            role=actual_role,
         )
-        out[role] = (uname, pw)
+        out[role_key] = (uname, pw)
     return out
 
 
@@ -498,8 +502,12 @@ def test_03_byok_free_models_probe_models_fallback_ssrf_ratelimit_and_key_redact
             adm_tok = _login(client, "t_byok", *users["SCRIPT_ADMIN"])
             op_tok = _login(client, "t_byok", *users["OPERATOR"])
 
-            # 非 SCRIPT_ADMIN 禁止访问
-            assert client.get("/api/v1/tenant/model-config", headers=_headers(op_tok)).status_code == 403
+            # W13.4：USER 拥有 model_config:read（GET 200），写配置与 probe 仍仅 ADMIN
+            assert client.get("/api/v1/tenant/model-config", headers=_headers(op_tok)).status_code == 200
+            assert client.get("/api/v1/tenant/model-catalog", headers=_headers(op_tok)).status_code == 200
+            assert client.put("/api/v1/tenant/model-config", headers=_headers(op_tok), json={"text_model": "x"}).status_code == 403
+            assert client.delete("/api/v1/tenant/model-config", headers=_headers(op_tok)).status_code == 403
+            assert client.post("/api/v1/tenant/model-config/probe", headers=_headers(op_tok), json={}).status_code == 403
             # extra="forbid" & float 价格禁止
             assert (
                 client.put(
@@ -1155,7 +1163,7 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
         sum_a = client.get(
             "/api/v1/analytics/summary",
             headers=_headers(aud_a),
-            params={"from": win_from, "to": win_to},
+            params={"from": win_from, "to": win_to, "scope": "all"},
         ).json()
         assert sum_a["platform_cost_rmb"] == "0.0500"
         assert sum_a["tenant_cost_rmb"] is None
@@ -1167,7 +1175,7 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
         ser_a = client.get(
             "/api/v1/analytics/cost-series",
             headers=_headers(aud_a),
-            params={"from": win_from, "to": win_to},
+            params={"from": win_from, "to": win_to, "scope": "all"},
         ).json()["points"]
         by_day = {p["bucket_start"][:10]: p for p in ser_a}
         p_unk = by_day[day_unknown.strftime("%Y-%m-%d")]
@@ -1214,6 +1222,7 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
             params={
                 "from": (day_measured - timedelta(hours=1)).isoformat(),
                 "to": (day_measured + timedelta(hours=1)).isoformat(),
+                "scope": "all",
             },
         ).json()
         assert sum_a_mea["platform_cost_rmb"] == "0.0000"
@@ -1225,7 +1234,7 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
         sum_b = client.get(
             "/api/v1/analytics/summary",
             headers=_headers(aud_b),
-            params={"from": win_from, "to": win_to},
+            params={"from": win_from, "to": win_to, "scope": "all"},
         ).json()
         assert Decimal(sum_b["platform_cost_rmb"]) > Decimal("0.0000")
         assert sum_b["tenant_cost_rmb"] is None

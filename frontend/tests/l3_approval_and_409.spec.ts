@@ -50,7 +50,7 @@ const dummyTask: TaskSummary = {
   task_id: 'task_l3_1',
   tenant_id: 'tenant_a',
   initiator_id: 'op_1',
-  initiator_role: 'OPERATOR',
+  initiator_role: 'USER',
   profile_id: 'builtin_range',
   credential_id: 'cred_1',
   tier: 'balanced',
@@ -69,20 +69,20 @@ const dummyTask: TaskSummary = {
   updated_at_iso: '2026-11-26T00:00:00Z',
 };
 
-describe('Screen 3 · L3 reconciliation, self-sign block, and 409 re-photograph recovery', () => {
+describe('Screen 3 · L3 reconciliation, 2-role self-sign branches, and 409 re-photograph recovery', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
   });
 
-  it('blocks self-approval when approver user_id equals initiator_id', () => {
+  it('blocks self-approval when approver user_id equals initiator_id (dual_review_required branch)', () => {
     const auth = useAuthStore();
     auth.token = 'jwt';
     auth.user = {
       user_id: 'same_user_id',
       username: 'apr1',
       tenant_id: 'tenant_a',
-      role: 'APPROVER',
-      display_name: '审批官1',
+      role: 'USER',
+      display_name: '普通用户 · 他人复核',
       active: true,
     };
 
@@ -91,10 +91,114 @@ describe('Screen 3 · L3 reconciliation, self-sign block, and 409 re-photograph 
     cockpit.activeApprovalDetail = makeDetail('apr_old_01', 'same_user_id');
 
     const wrapper = mount(L3ApprovalPanel);
+    // makeDetail 默认 dual_review_required=true：同一发起人 → 走双人复核分支的 same-initiator-guard
     expect(wrapper.find('[data-testid="same-initiator-guard"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="same-initiator-guard"]').text()).toContain('双人复核');
+    expect(wrapper.find('[data-testid="self-approval-warning"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="approval-role-guard"]').exists()).toBe(false);
+    // USER 对两种角色都可签批，按钮仍渲染，但被自批门禁禁用
+    expect(wrapper.find('[data-testid="approve-btn"]').exists()).toBe(true);
     expect(
       (wrapper.find('[data-testid="approve-btn"]').element as HTMLButtonElement).disabled,
     ).toBe(true);
+    expect(
+      (wrapper.find('[data-testid="reject-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(auth.canDecideApproval).toBe(true);
+  });
+
+  it('blocks self-approval via tenant strict_admin_approval even when dual review is off', () => {
+    const auth = useAuthStore();
+    auth.token = 'jwt';
+    auth.user = {
+      user_id: 'strict_same_user',
+      username: 'apr1',
+      tenant_id: 'tenant_a',
+      role: 'USER',
+      display_name: '普通用户 · 他人复核',
+      active: true,
+    };
+
+    const cockpit = useCockpitStore();
+    cockpit.tenantPolicy = {
+      tenant_id: 'tenant_a',
+      name: 'tenant_a',
+      dual_review_enabled: false,
+      dual_review_amount_threshold_yuan: null,
+      strict_admin_approval: true,
+      updated_at_iso: '2026-11-26T00:00:00Z',
+    };
+    cockpit.activeApprovalId = 'apr_strict';
+    cockpit.activeApprovalDetail = { ...makeDetail('apr_strict', 'strict_same_user'), dual_review_required: false };
+
+    const wrapper = mount(L3ApprovalPanel);
+    expect(wrapper.find('[data-testid="same-initiator-guard"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="same-initiator-guard"]').text()).toContain('严格审批模式');
+    expect(wrapper.find('[data-testid="self-approval-warning"]').exists()).toBe(false);
+    expect(
+      (wrapper.find('[data-testid="approve-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it('shows self-approval warning with clickable buttons when same initiator but no strict/dual policy', () => {
+    const auth = useAuthStore();
+    auth.token = 'jwt';
+    auth.user = {
+      user_id: 'lenient_same_user',
+      username: 'apr1',
+      tenant_id: 'tenant_a',
+      role: 'USER',
+      display_name: '普通用户 · 他人复核',
+      active: true,
+    };
+
+    const cockpit = useCockpitStore();
+    cockpit.tenantPolicy = {
+      tenant_id: 'tenant_a',
+      name: 'tenant_a',
+      dual_review_enabled: false,
+      dual_review_amount_threshold_yuan: null,
+      strict_admin_approval: false,
+      updated_at_iso: '2026-11-26T00:00:00Z',
+    };
+    cockpit.activeApprovalId = 'apr_lenient';
+    cockpit.activeApprovalDetail = { ...makeDetail('apr_lenient', 'lenient_same_user'), dual_review_required: false };
+
+    const wrapper = mount(L3ApprovalPanel);
+    expect(wrapper.find('[data-testid="self-approval-warning"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="self-approval-warning"]').text()).toContain('SELF_APPROVAL');
+    expect(wrapper.find('[data-testid="same-initiator-guard"]').exists()).toBe(false);
+    expect(
+      (wrapper.find('[data-testid="approve-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(
+      (wrapper.find('[data-testid="reject-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it('renders no self-approval guard for a different initiator and keeps buttons clickable for USER', () => {
+    const auth = useAuthStore();
+    auth.token = 'jwt';
+    auth.user = {
+      user_id: 'other_approver',
+      username: 'apr1',
+      tenant_id: 'tenant_a',
+      role: 'USER',
+      display_name: '普通用户 · 他人复核',
+      active: true,
+    };
+
+    const cockpit = useCockpitStore();
+    cockpit.activeApprovalId = 'apr_other';
+    cockpit.activeApprovalDetail = makeDetail('apr_other', 'op_1');
+
+    const wrapper = mount(L3ApprovalPanel);
+    expect(wrapper.find('[data-testid="same-initiator-guard"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="self-approval-warning"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="approval-role-guard"]').exists()).toBe(false);
+    expect(
+      (wrapper.find('[data-testid="approve-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(false);
   });
 
   it('preserves exact Decimal string precision and reloads new_approval_id cleanly on 409 L3_DOM_DRIFT_REISSUED', async () => {
@@ -104,8 +208,8 @@ describe('Screen 3 · L3 reconciliation, self-sign block, and 409 re-photograph 
       user_id: 'apr_user_1',
       username: 'apr1',
       tenant_id: 'tenant_a',
-      role: 'APPROVER',
-      display_name: '审批官1',
+      role: 'USER',
+      display_name: '普通用户 · 他人复核',
       active: true,
     };
 
@@ -153,8 +257,8 @@ describe('Screen 3 · L3 reconciliation, self-sign block, and 409 re-photograph 
       user_id: 'apr_user_1',
       username: 'apr1',
       tenant_id: 'tenant_a',
-      role: 'APPROVER',
-      display_name: '审批官1',
+      role: 'USER',
+      display_name: '普通用户 · 他人复核',
       active: true,
     };
 

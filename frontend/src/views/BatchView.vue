@@ -47,9 +47,22 @@ const auth = useAuthStore();
 const cockpit = useCockpitStore();
 const router = useRouter();
 
-const isOperator = computed(() => auth.user?.role === 'OPERATOR');
-const isScriptAdmin = computed(() => auth.user?.role === 'SCRIPT_ADMIN');
-const isApprover = computed(() => auth.user?.role === 'APPROVER');
+// W13.4 两角色：USER 与 ADMIN 均可创建批次、签批 L3；ADMIN 额外可管理全租户批次
+const isSignedInRole = computed(() => auth.role === 'USER' || auth.role === 'ADMIN');
+const isAdmin = computed(() => auth.role === 'ADMIN');
+const canCreateBatch = computed(() => isSignedInRole.value);
+const canDecideLiveApproval = computed(() => isSignedInRole.value);
+
+// ADMIN 可切换 own / all；USER 恒为 own（后端对 scope=all 返回 403）
+const batchScope = ref<'own' | 'all'>('own');
+const effectiveBatchScope = computed<'own' | 'all'>(() => (isAdmin.value ? batchScope.value : 'own'));
+
+function switchBatchScope(next: 'own' | 'all'): void {
+  batchScope.value = isAdmin.value ? next : 'own';
+  selectedBatch.value = null;
+  stopPolling();
+  void initPage();
+}
 
 const loadingList = ref(false);
 const loadingDetail = ref(false);
@@ -118,7 +131,7 @@ function startPollingIfNeeded(detail: BatchJobDetail | null): void {
 }
 
 const canSubmitBatch = computed(() => {
-  if (!isOperator.value || creating.value || !selectedFile.value || !previewResult.value) {
+  if (!canCreateBatch.value || creating.value || !selectedFile.value || !previewResult.value) {
     return false;
   }
   if (!previewResult.value.valid || previewResult.value.missing_params.length > 0 || previewResult.value.errors.length > 0) {
@@ -132,10 +145,11 @@ const canManageSelectedBatch = computed(() => {
   if (!job || !auth.user) {
     return false;
   }
-  if (isScriptAdmin.value) {
+  // ADMIN 可管理全租户批次；USER 仅可管理本人创建的批次（后端 _assert_can_manage_batch 兜底）
+  if (isAdmin.value) {
     return true;
   }
-  return isOperator.value && job.created_by === auth.user.user_id;
+  return isSignedInRole.value && job.created_by === auth.user.user_id;
 });
 
 const isBatchCancelled = computed(() =>
@@ -263,7 +277,7 @@ async function handleCreateBatch(): Promise<void> {
 }
 
 async function loadBatchesOnly(): Promise<void> {
-  const listRes = await fetchBatches();
+  const listRes = await fetchBatches(50, 0, effectiveBatchScope.value);
   batches.value = listRes.items;
 }
 
@@ -272,7 +286,7 @@ async function refreshSelectedBatch(batchId: string): Promise<void> {
   try {
     const [detail, aprs] = await Promise.all([
       fetchBatchDetail(batchId),
-      isApprover.value ? fetchPendingApprovalsForBatch() : Promise.resolve([]),
+      canDecideLiveApproval.value ? fetchPendingApprovalsForBatch() : Promise.resolve([]),
     ]);
     selectedBatch.value = detail;
     pendingApprovals.value = aprs;
@@ -418,7 +432,7 @@ async function initPage(): Promise<void> {
   errorMsg.value = '';
   try {
     const tasks: Promise<unknown>[] = [loadBatchesOnly()];
-    if (isOperator.value) {
+    if (canCreateBatch.value) {
       tasks.push(
         fetchBatchProfiles().then((list) => {
           profiles.value = list;
@@ -437,7 +451,7 @@ async function initPage(): Promise<void> {
         }),
       );
     }
-    if (isApprover.value) {
+    if (canDecideLiveApproval.value) {
       tasks.push(
         fetchPendingApprovalsForBatch().then((aprs) => {
           pendingApprovals.value = aprs;
@@ -495,9 +509,9 @@ onBeforeUnmount(() => {
         <span>{{ successMsg }}</span>
       </div>
 
-      <!-- OPERATOR 创建与两段式列映射预览区 -->
-      <section v-if="isOperator" class="panel-card" data-testid="batch-creator-panel">
-        <h2 class="panel-title">新建批量任务（仅 OPERATOR 可创建）</h2>
+      <!-- 创建与两段式列映射预览区（USER / ADMIN 均可创建） -->
+      <section v-if="canCreateBatch" class="panel-card" data-testid="batch-creator-panel">
+        <h2 class="panel-title">新建批量任务</h2>
         <div class="form-grid">
           <div class="field-row">
             <label class="field-label" for="batch-title">任务标题</label>
@@ -701,7 +715,37 @@ onBeforeUnmount(() => {
       <!-- 批次列表与行详情工作台 -->
       <div class="batch-split">
         <section class="panel-card">
-          <h2 class="panel-title">批量任务列表（{{ batches.length }}）</h2>
+          <div class="list-head">
+            <h2 class="panel-title">
+              {{ effectiveBatchScope === 'all' ? '全租户批量任务' : '我的批量任务' }}（{{ batches.length }}）
+            </h2>
+            <div
+              v-if="isAdmin"
+              class="scope-switch"
+              role="group"
+              aria-label="批量任务视图范围"
+              data-testid="batch-scope-switch"
+            >
+              <button
+                type="button"
+                class="btn btn-xs"
+                :class="{ 'btn-primary': effectiveBatchScope === 'own' }"
+                data-testid="batch-scope-own"
+                @click="switchBatchScope('own')"
+              >
+                我的
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :class="{ 'btn-primary': effectiveBatchScope === 'all' }"
+                data-testid="batch-scope-all"
+                @click="switchBatchScope('all')"
+              >
+                全部
+              </button>
+            </div>
+          </div>
           <div v-if="loadingList && batches.length === 0" class="state-box">正在加载批量任务...</div>
           <div v-else-if="batches.length === 0" class="state-box" data-testid="batch-list-empty">
             暂无批量任务记录
@@ -864,7 +908,7 @@ onBeforeUnmount(() => {
                     重新执行并复核
                   </button>
                   <button
-                    v-if="isApprover && item.task_id && pendingApprovalByTaskId.has(item.task_id)"
+                    v-if="canDecideLiveApproval && item.task_id && pendingApprovalByTaskId.has(item.task_id)"
                     type="button"
                     class="btn btn-sm btn-primary"
                     :data-testid="`approve-live-item-btn-${item.row_index}`"
@@ -873,7 +917,7 @@ onBeforeUnmount(() => {
                     鲜活 L3 签批
                   </button>
                   <span
-                    v-else-if="isApprover && item.suspended_kind === 'L3_PARKED'"
+                    v-else-if="canDecideLiveApproval && item.suspended_kind === 'L3_PARKED'"
                     class="muted-text"
                     :data-testid="`parked-need-replay-hint-${item.row_index}`"
                   >
@@ -933,7 +977,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- APPROVER 鲜活 L3 签批弹窗 -->
+      <!-- 鲜活 L3 签批弹窗（USER / ADMIN 均可签批；自批受租户严格模式与双人复核约束） -->
       <div v-if="liveApprovalModal" class="modal-mask" data-testid="live-approval-modal">
         <div class="modal-card panel-card">
           <div class="detail-head">
@@ -1022,6 +1066,23 @@ onBeforeUnmount(() => {
   grid-template-columns: 0.9fr 1.5fr;
   gap: 14px;
   margin-top: 14px;
+}
+
+.list-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.scope-switch {
+  display: flex;
+  gap: 4px;
+}
+
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
 }
 
 @media (max-width: 1120px) {

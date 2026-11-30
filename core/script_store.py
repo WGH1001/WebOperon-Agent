@@ -114,7 +114,14 @@ class ScriptStoreBackend(Protocol):
         ordered_items: list[tuple[tuple[str, str, int], ScriptVersionStatus]],
         latest_ts: dict[tuple[str, str, int], str],
     ) -> int: ...
-    def count_replay_source_traces(self, tenant_id: str, from_dt: datetime, to_dt: datetime) -> int: ...
+    def count_replay_source_traces(
+        self,
+        tenant_id: str,
+        from_dt: datetime,
+        to_dt: datetime,
+        allowed_task_ids: set[str] | None = None,
+    ) -> int: ...
+    def backfill_script_owners_from_tasks(self, task_owner_map: Mapping[str, str]) -> int: ...
 
 
 class SQLiteScriptBackend:
@@ -171,6 +178,7 @@ class SQLiteScriptBackend:
                     content_sha256 TEXT NOT NULL,
                     file_sha256 TEXT NOT NULL,
                     file_rel_path TEXT NOT NULL,
+                    created_by_user_id TEXT,
                     created_at_iso TEXT NOT NULL,
                     updated_at_iso TEXT NOT NULL,
                     UNIQUE(tenant_id, script_id, version)
@@ -185,6 +193,12 @@ class SQLiteScriptBackend:
                     WHERE status = 'PROPOSAL_PENDING';
                 """
             )
+            cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(script_versions)").fetchall()
+            }
+            if "created_by_user_id" not in cols:
+                self.conn.execute("ALTER TABLE script_versions ADD COLUMN created_by_user_id TEXT")
             self.conn.commit()
 
     def close(self) -> None:
@@ -264,8 +278,8 @@ class SQLiteScriptBackend:
                 tenant_id, script_id, name, profile_id, version, status, parent_version,
                 source_task_id, last_seen_task_id, occurrence_count,
                 allow_business_vault_fields, content_sha256, file_sha256, file_rel_path,
-                created_at_iso, updated_at_iso
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_by_user_id, created_at_iso, updated_at_iso
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 script.tenant_id,
@@ -282,10 +296,27 @@ class SQLiteScriptBackend:
                 script.content_sha256,
                 file_sha256,
                 rel_path,
+                script.created_by_user_id,
                 script.created_at_iso,
                 script.updated_at_iso,
             ),
         )
+
+    def _resolve_inherited_owner_locked(self, tenant_id: str, script_id: str, candidate: str | None) -> str | None:
+        if candidate and candidate.strip():
+            return candidate.strip()
+        row = self.conn.execute(
+            """
+            SELECT created_by_user_id FROM script_versions
+            WHERE tenant_id = ? AND script_id = ?
+              AND created_by_user_id IS NOT NULL AND TRIM(created_by_user_id) != ''
+            ORDER BY version ASC LIMIT 1
+            """,
+            (tenant_id, script_id),
+        ).fetchone()
+        if row is not None and row["created_by_user_id"]:
+            return str(row["created_by_user_id"]).strip()
+        return None
 
     def save_draft(
         self,
@@ -348,12 +379,16 @@ class SQLiteScriptBackend:
                     (now_iso, existing["id"]),
                 )
                 next_ver = self._allocate_next_version_locked(proposal.tenant_id, proposal.script_id)
+                owner_id = self._resolve_inherited_owner_locked(
+                    proposal.tenant_id, proposal.script_id, proposal.created_by_user_id
+                )
                 new_prop = DistilledScriptVersion(
                     **{
                         **proposal.__dict__,
                         "version": next_ver,
                         "status": "PROPOSAL_PENDING",
                         "occurrence_count": inherited_count,
+                        "created_by_user_id": owner_id,
                     }
                 )
                 rel, file_sha = write_immutable_fn(new_prop)
@@ -365,12 +400,16 @@ class SQLiteScriptBackend:
                 return new_prop, superseded, False
 
             next_ver = self._allocate_next_version_locked(proposal.tenant_id, proposal.script_id)
+            owner_id = self._resolve_inherited_owner_locked(
+                proposal.tenant_id, proposal.script_id, proposal.created_by_user_id
+            )
             new_prop = DistilledScriptVersion(
                 **{
                     **proposal.__dict__,
                     "version": next_ver,
                     "status": "PROPOSAL_PENDING",
                     "occurrence_count": 1,
+                    "created_by_user_id": owner_id,
                 }
             )
             rel, file_sha = write_immutable_fn(new_prop)
@@ -562,13 +601,19 @@ class SQLiteScriptBackend:
                 self.conn.commit()
         return fixed
 
-    def count_replay_source_traces(self, tenant_id: str, from_dt: datetime, to_dt: datetime) -> int:
+    def count_replay_source_traces(
+        self,
+        tenant_id: str,
+        from_dt: datetime,
+        to_dt: datetime,
+        allowed_task_ids: set[str] | None = None,
+    ) -> int:
         from_utc = _parse_utc_dt(from_dt)
         to_utc = _parse_utc_dt(to_dt)
         with self.lock:
             rows = self.conn.execute(
                 """
-                SELECT created_at_iso FROM task_source_traces
+                SELECT task_id, created_at_iso FROM task_source_traces
                 WHERE tenant_id = ?
                   AND origin_script_id IS NOT NULL
                   AND TRIM(origin_script_id) != ''
@@ -577,6 +622,8 @@ class SQLiteScriptBackend:
             ).fetchall()
         count = 0
         for row in rows:
+            if allowed_task_ids is not None and str(row["task_id"]) not in allowed_task_ids:
+                continue
             try:
                 dt = _parse_utc_dt(row["created_at_iso"])
             except Exception:
@@ -584,6 +631,30 @@ class SQLiteScriptBackend:
             if from_utc <= dt < to_utc:
                 count += 1
         return count
+
+    def backfill_script_owners_from_tasks(self, task_owner_map: Mapping[str, str]) -> int:
+        if not task_owner_map:
+            return 0
+        updated = 0
+        with self.lock:
+            rows = self.conn.execute(
+                """
+                SELECT id, source_task_id FROM script_versions
+                WHERE created_by_user_id IS NULL OR TRIM(created_by_user_id) = ''
+                """
+            ).fetchall()
+            for r in rows:
+                owner = str(task_owner_map.get(str(r["source_task_id"])) or "").strip()
+                if not owner:
+                    continue
+                self.conn.execute(
+                    "UPDATE script_versions SET created_by_user_id = ? WHERE id = ?",
+                    (owner, int(r["id"])),
+                )
+                updated += 1
+            if updated > 0:
+                self.conn.commit()
+        return updated
 
 
 class PostgresScriptBackend:
@@ -647,11 +718,17 @@ class PostgresScriptBackend:
                         content_sha256 TEXT NOT NULL,
                         file_sha256 TEXT NOT NULL,
                         file_rel_path TEXT NOT NULL,
+                        created_by_user_id TEXT,
                         created_at_iso TIMESTAMPTZ NOT NULL,
                         updated_at_iso TIMESTAMPTZ NOT NULL,
                         UNIQUE(tenant_id, script_id, version)
                     )
                     """
+                )
+            )
+            conn.execute(
+                text(
+                    "ALTER TABLE scripts.script_versions ADD COLUMN IF NOT EXISTS created_by_user_id TEXT"
                 )
             )
             conn.execute(
@@ -764,12 +841,12 @@ class PostgresScriptBackend:
                     tenant_id, script_id, name, profile_id, version, status, parent_version,
                     source_task_id, last_seen_task_id, occurrence_count,
                     allow_business_vault_fields, content_sha256, file_sha256, file_rel_path,
-                    created_at_iso, updated_at_iso
+                    created_by_user_id, created_at_iso, updated_at_iso
                 ) VALUES (
                     :tenant_id, :script_id, :name, :profile_id, :version, :status, :parent_version,
                     :source_task_id, :last_seen_task_id, :occurrence_count,
                     :allow_business_vault_fields, :content_sha256, :file_sha256, :file_rel_path,
-                    :created_at_iso, :updated_at_iso
+                    :created_by_user_id, :created_at_iso, :updated_at_iso
                 )
                 """
             ),
@@ -788,10 +865,31 @@ class PostgresScriptBackend:
                 "content_sha256": script.content_sha256,
                 "file_sha256": file_sha256,
                 "file_rel_path": rel_path,
+                "created_by_user_id": script.created_by_user_id,
                 "created_at_iso": _parse_utc_dt(script.created_at_iso),
                 "updated_at_iso": _parse_utc_dt(script.updated_at_iso),
             },
         )
+
+    def _resolve_inherited_owner_conn(
+        self, conn: Any, tenant_id: str, script_id: str, candidate: str | None
+    ) -> str | None:
+        if candidate and candidate.strip():
+            return candidate.strip()
+        row = conn.execute(
+            text(
+                """
+                SELECT created_by_user_id FROM scripts.script_versions
+                WHERE tenant_id = :tid AND script_id = :sid
+                  AND created_by_user_id IS NOT NULL AND BTRIM(created_by_user_id) != ''
+                ORDER BY version ASC LIMIT 1
+                """
+            ),
+            {"tid": tenant_id, "sid": script_id},
+        ).mappings().fetchone()
+        if row is not None and row["created_by_user_id"]:
+            return str(row["created_by_user_id"]).strip()
+        return None
 
     def save_draft(
         self,
@@ -864,12 +962,16 @@ class PostgresScriptBackend:
                     {"ts": now_dt, "row_id": existing["id"]},
                 )
                 next_ver = self._allocate_next_version_conn(conn, proposal.tenant_id, proposal.script_id)
+                owner_id = self._resolve_inherited_owner_conn(
+                    conn, proposal.tenant_id, proposal.script_id, proposal.created_by_user_id
+                )
                 new_prop = DistilledScriptVersion(
                     **{
                         **proposal.__dict__,
                         "version": next_ver,
                         "status": "PROPOSAL_PENDING",
                         "occurrence_count": inherited_count,
+                        "created_by_user_id": owner_id,
                     }
                 )
                 rel, file_sha = write_immutable_fn(new_prop)
@@ -880,12 +982,16 @@ class PostgresScriptBackend:
                 return new_prop, superseded, False
 
             next_ver = self._allocate_next_version_conn(conn, proposal.tenant_id, proposal.script_id)
+            owner_id = self._resolve_inherited_owner_conn(
+                conn, proposal.tenant_id, proposal.script_id, proposal.created_by_user_id
+            )
             new_prop = DistilledScriptVersion(
                 **{
                     **proposal.__dict__,
                     "version": next_ver,
                     "status": "PROPOSAL_PENDING",
                     "occurrence_count": 1,
+                    "created_by_user_id": owner_id,
                 }
             )
             rel, file_sha = write_immutable_fn(new_prop)
@@ -1127,14 +1233,20 @@ class PostgresScriptBackend:
                 fixed += 1
         return fixed
 
-    def count_replay_source_traces(self, tenant_id: str, from_dt: datetime, to_dt: datetime) -> int:
+    def count_replay_source_traces(
+        self,
+        tenant_id: str,
+        from_dt: datetime,
+        to_dt: datetime,
+        allowed_task_ids: set[str] | None = None,
+    ) -> int:
         from_utc = _parse_utc_dt(from_dt)
         to_utc = _parse_utc_dt(to_dt)
         with self.lock, self.engine.connect() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 text(
                     """
-                    SELECT COUNT(*) AS cnt FROM scripts.task_source_traces
+                    SELECT task_id FROM scripts.task_source_traces
                     WHERE tenant_id = :tid
                       AND origin_script_id IS NOT NULL
                       AND BTRIM(origin_script_id) != ''
@@ -1143,8 +1255,34 @@ class PostgresScriptBackend:
                     """
                 ),
                 {"tid": tenant_id, "from_dt": from_utc, "to_dt": to_utc},
-            ).mappings().fetchone()
-        return int(row["cnt"]) if row is not None else 0
+            ).mappings().fetchall()
+        if allowed_task_ids is None:
+            return len(rows)
+        return sum(1 for r in rows if str(r["task_id"]) in allowed_task_ids)
+
+    def backfill_script_owners_from_tasks(self, task_owner_map: Mapping[str, str]) -> int:
+        if not task_owner_map:
+            return 0
+        updated = 0
+        with self.lock, self.engine.begin() as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT id, source_task_id FROM scripts.script_versions
+                    WHERE created_by_user_id IS NULL OR BTRIM(created_by_user_id) = ''
+                    """
+                )
+            ).mappings().fetchall()
+            for r in rows:
+                owner = str(task_owner_map.get(str(r["source_task_id"])) or "").strip()
+                if not owner:
+                    continue
+                conn.execute(
+                    text("UPDATE scripts.script_versions SET created_by_user_id = :owner WHERE id = :row_id"),
+                    {"owner": owner, "row_id": int(r["id"])},
+                )
+                updated += 1
+        return updated
 
 
 class DistilledScriptStore:
@@ -1294,6 +1432,8 @@ class DistilledScriptStore:
                 f"剧本内容规范哈希校验失败: {row['script_id']} v{row['version']}"
             )
 
+        raw_owner = row.get("created_by_user_id")
+        eff_owner = str(raw_owner).strip() if raw_owner not in (None, "") else parsed.created_by_user_id
         return DistilledScriptVersion(
             script_id=parsed.script_id,
             tenant_id=parsed.tenant_id,
@@ -1315,6 +1455,7 @@ class DistilledScriptStore:
             content_sha256=parsed.content_sha256,
             created_at_iso=parsed.created_at_iso,
             updated_at_iso=_iso_str(row["updated_at_iso"]),
+            created_by_user_id=eff_owner,
         )
 
     def save_draft(self, draft: DistilledScriptVersion) -> DistilledScriptVersion:
@@ -1424,16 +1565,37 @@ class DistilledScriptStore:
         prev_ver, swept = self._backend.apply_rollback_transition(tenant_id, script_id, to_version, now_dt)
         return self.load_version_verified(tenant_id, script_id, to_version), prev_ver, swept
 
+    def backfill_script_owners_from_tasks(self, task_owner_map: Mapping[str, str]) -> int:
+        """按 source_task_id -> initiator_id 幂等回填缺失 created_by_user_id 的历史剧本行。"""
+        return self._backend.backfill_script_owners_from_tasks(task_owner_map)
+
+    def get_script_owner(self, tenant_id: str, script_id: str) -> str | None:
+        """返回剧本归属 user_id；无归属历史剧本返回 None（仅 ADMIN 可见）；不存在或跨租户抛相应异常。"""
+        rows = self._backend.list_script_versions_rows(script_id)
+        if not rows:
+            raise KeyError(f"剧本 {script_id!r} 不存在")
+        own = [r for r in rows if r["tenant_id"] == tenant_id]
+        if not own:
+            raise ScriptTenantViolationError(f"跨租户读取剧本 {script_id!r}")
+        for r in own:
+            raw = r.get("created_by_user_id")
+            if raw not in (None, "") and str(raw).strip():
+                return str(raw).strip()
+        return None
+
     def list_scripts(
         self,
         tenant_id: str,
         *,
         profile_id: str | None = None,
+        created_by_user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         rows = self._backend.list_script_rows(tenant_id, profile_id)
         grouped: dict[str, dict[str, Any]] = {}
         for r in rows:
             sid = str(r["script_id"])
+            raw_owner = r.get("created_by_user_id")
+            row_owner = str(raw_owner).strip() if raw_owner not in (None, "") and str(raw_owner).strip() else None
             entry = grouped.get(sid)
             if entry is None:
                 entry = {
@@ -1441,6 +1603,7 @@ class DistilledScriptStore:
                     "tenant_id": str(r["tenant_id"]),
                     "name": str(r["name"]),
                     "profile_id": str(r["profile_id"]),
+                    "created_by_user_id": row_owner,
                     "published_version": None,
                     "latest_version": 0,
                     "pending_proposal_version": None,
@@ -1451,6 +1614,8 @@ class DistilledScriptStore:
                     "updated_at_iso": _iso_str(r["updated_at_iso"]),
                 }
                 grouped[sid] = entry
+            elif entry["created_by_user_id"] is None and row_owner is not None:
+                entry["created_by_user_id"] = row_owner
             ver = int(r["version"])
             entry["latest_version"] = max(entry["latest_version"], ver)
             entry["updated_at_iso"] = _iso_str(r["updated_at_iso"])
@@ -1467,7 +1632,10 @@ class DistilledScriptStore:
                 entry["pending_proposal_version"] = ver
                 entry["pending_occurrence_count"] = int(r["occurrence_count"])
 
-        return list(grouped.values())
+        all_items = list(grouped.values())
+        if created_by_user_id is not None:
+            return [it for it in all_items if it.get("created_by_user_id") == created_by_user_id]
+        return all_items
 
     def list_script_versions(self, tenant_id: str, script_id: str) -> list[DistilledScriptVersion]:
         rows = self._backend.list_script_versions_rows(script_id)
@@ -1553,6 +1721,12 @@ class DistilledScriptStore:
         *,
         from_dt: datetime,
         to_dt: datetime,
+        allowed_task_ids: set[str] | None = None,
     ) -> int:
-        """只读统计指定租户在 [from_dt, to_dt) UTC 窗口内 origin_script_id 非空的回放任务源轨迹数。"""
-        return self._backend.count_replay_source_traces(tenant_id, from_dt, to_dt)
+        """只读统计指定租户（及可选归属任务集）在 [from_dt, to_dt) UTC 窗口内 origin_script_id 非空的回放任务源轨迹数。"""
+        return self._backend.count_replay_source_traces(
+            tenant_id,
+            from_dt,
+            to_dt,
+            allowed_task_ids=allowed_task_ids,
+        )

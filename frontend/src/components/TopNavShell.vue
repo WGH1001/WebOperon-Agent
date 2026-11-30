@@ -14,10 +14,8 @@ const route = useRoute();
 const router = useRouter();
 
 const roleLabelMap: Record<string, string> = {
-  OPERATOR: 'OPERATOR · 任务操作员',
-  APPROVER: 'APPROVER · L3 放行审批官',
-  SCRIPT_ADMIN: 'SCRIPT_ADMIN · 凭证与策略管理员',
-  AUDITOR: 'AUDITOR · 合规只读审计员',
+  USER: 'USER · 普通用户',
+  ADMIN: 'ADMIN · 系统管理员',
 };
 
 const roleBadgeText = computed(() => {
@@ -26,11 +24,7 @@ const roleBadgeText = computed(() => {
 });
 
 const currentRole = computed(() => auth.user?.role ?? null);
-const canViewAuditorTabs = computed(() => currentRole.value === 'AUDITOR');
-const canViewBatchTab = computed(() =>
-  currentRole.value !== null && ['OPERATOR', 'SCRIPT_ADMIN', 'APPROVER'].includes(currentRole.value),
-);
-const canViewModelConfigTab = computed(() => currentRole.value === 'SCRIPT_ADMIN');
+const isAdmin = computed(() => currentRole.value === 'ADMIN');
 const currentRouteName = computed(() => String(route?.name ?? 'cockpit'));
 
 function navigateTab(path: string): void {
@@ -68,7 +62,6 @@ function navigateTab(path: string): void {
           ② 轨迹蒸馏台
         </button>
         <button
-          v-if="canViewAuditorTabs"
           type="button"
           class="tab-btn"
           :class="{ 'tab-active': currentRouteName === 'cost' }"
@@ -78,7 +71,6 @@ function navigateTab(path: string): void {
           ③ 成本看板
         </button>
         <button
-          v-if="canViewAuditorTabs"
           type="button"
           class="tab-btn"
           :class="{ 'tab-active': currentRouteName === 'compliance' }"
@@ -88,7 +80,6 @@ function navigateTab(path: string): void {
           ④ 合规审计台
         </button>
         <button
-          v-if="canViewBatchTab"
           type="button"
           class="tab-btn"
           :class="{ 'tab-active': currentRouteName === 'batch' }"
@@ -98,7 +89,6 @@ function navigateTab(path: string): void {
           ⑤ 批量任务
         </button>
         <button
-          v-if="canViewModelConfigTab"
           type="button"
           class="tab-btn"
           :class="{ 'tab-active': currentRouteName === 'model-config' }"
@@ -106,6 +96,16 @@ function navigateTab(path: string): void {
           @click="navigateTab('/model-config')"
         >
           ⑥ 模型配置
+        </button>
+        <button
+          v-if="isAdmin"
+          type="button"
+          class="tab-btn tab-admin"
+          :class="{ 'tab-active': currentRouteName === 'admin-users' }"
+          data-testid="tab-admin-users"
+          @click="navigateTab('/admin/users')"
+        >
+          管理 · 用户与策略
         </button>
       </nav>
     </div>
@@ -191,6 +191,11 @@ function navigateTab(path: string): void {
 .tab-btn:hover {
   border-color: var(--accent-border);
   color: var(--accent-text);
+}
+
+.tab-admin {
+  margin-left: 6px;
+  border-style: dashed;
 }
 
 .tab-active {

@@ -517,7 +517,7 @@ class ActionExecutor:
         session: BrowserSession,
         action: BrowserAction,
         *,
-        actor_role: str = "OPERATOR",
+        actor_role: str = "USER",
         actor_id: str = "op-default",
         task_id: str | None = None,
         snapshot_before: AXSnapshot | None = None,
@@ -903,7 +903,7 @@ class ActionExecutor:
         authorization: AuthorizationSpec | None = None,
         now: datetime | None = None,
     ) -> ExecutionResult:
-        """核验独立 APPROVER 签发的一次性放行签名与实时 DOM 完整性后，执行单次靶向 L3 点击。"""
+        """核验放行签章与实时 DOM 完整性后，执行单次靶向 L3 点击。"""
         if not session.is_alive():
             raise BrowserSessionClosedError(f"BrowserSession {session.session_id!r} is closed")
 

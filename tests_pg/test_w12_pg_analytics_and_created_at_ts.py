@@ -256,11 +256,12 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
     ctx.script_store.save_draft(_make_script("tenant_b", "sc_pg_b", version=1, status="DRAFT", source_task_id="tb"))
 
     with TestClient(app) as client:
-        tok = _login(client, "tenant_a", *users_a["AUDITOR"])
+        # W13.4：全租户统计/时间轴由 ADMIN + scope=all 读取（USER 默认 own 且无全量权限）
+        tok = _login(client, "tenant_a", *users_a["SCRIPT_ADMIN"])
         q_from = quote(win_from.isoformat())
         q_to = quote(win_to.isoformat())
 
-        resp = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}", headers=_auth_header(tok))
+        resp = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok))
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["total_tasks"] == 1000
@@ -273,7 +274,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         assert data["proposal_count"] == 1
 
         series = client.get(
-            f"/api/v1/analytics/cost-series?from={q_from}&to={q_to}&granularity=day",
+            f"/api/v1/analytics/cost-series?from={q_from}&to={q_to}&granularity=day&scope=all",
             headers=_auth_header(tok),
         )
         assert series.status_code == 200
@@ -335,7 +336,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         )
         q_to_all = quote(datetime(2026, 11, 24, 0, 0, 0, tzinfo=UTC).isoformat())
         series_all = client.get(
-            f"/api/v1/analytics/cost-series?from={q_from}&to={q_to_all}&granularity=day",
+            f"/api/v1/analytics/cost-series?from={q_from}&to={q_to_all}&granularity=day&scope=all",
             headers=_auth_header(tok),
         )
         assert series_all.status_code == 200
@@ -484,9 +485,10 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
     assert ctx.chain_store.verify_chain().valid is True
 
     with TestClient(app) as client:
-        tok = _login(client, "tenant_a", *users_a["AUDITOR"])
+        # W13.4：全租户统计/时间轴由 ADMIN + scope=all 读取（USER 默认 own 且无全量权限）
+        tok = _login(client, "tenant_a", *users_a["SCRIPT_ADMIN"])
 
-        no_filter = client.get("/api/v1/audit/timeline", headers=_auth_header(tok))
+        no_filter = client.get("/api/v1/audit/timeline?scope=all", headers=_auth_header(tok))
         assert no_filter.status_code == 200
         entries_nf = no_filter.json()["entries"]
         assert [e["seq"] for e in entries_nf] == [3, 2, 1]
@@ -495,13 +497,13 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
 
         q_from = quote("2026-11-20T00:00:00+00:00")
         q_to = quote("2026-11-21T00:00:00+00:00")
-        win = client.get(f"/api/v1/audit/timeline?from={q_from}&to={q_to}", headers=_auth_header(tok))
+        win = client.get(f"/api/v1/audit/timeline?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok))
         assert win.status_code == 200
         assert [e["seq"] for e in win.json()["entries"]] == [2]
 
         s_to = quote("2026-11-22T00:00:00+00:00")
         series = client.get(
-            f"/api/v1/analytics/cost-series?from={q_from}&to={s_to}&granularity=day",
+            f"/api/v1/analytics/cost-series?from={q_from}&to={s_to}&granularity=day&scope=all",
             headers=_auth_header(tok),
         )
         assert series.status_code == 200
@@ -561,7 +563,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         )
         s_to_all = quote("2026-11-24T00:00:00+00:00")
         series_all = client.get(
-            f"/api/v1/analytics/cost-series?from={q_from}&to={s_to_all}&granularity=day",
+            f"/api/v1/analytics/cost-series?from={q_from}&to={s_to_all}&granularity=day&scope=all",
             headers=_auth_header(tok),
         )
         assert series_all.status_code == 200
@@ -745,7 +747,9 @@ def test_w12_pg_tenant_isolation_vault_summary_and_read_side_effects(
     )
 
     with TestClient(app) as client:
-        tok_a = _login(client, "tenant_a", *users_a["AUDITOR"])
+        # W13.4：本用例验证的是「租户隔离 + Vault 摘要 default-deny」，读取者用 ADMIN，
+        # 以免先被同租户归属隔离（USER own 模式）截住而偏离原语义；归属隔离由 W13.4 专项测试覆盖
+        tok_a = _login(client, "tenant_a", *users_a["SCRIPT_ADMIN"])
 
         # 时间轴只见 A，chain_verification 仅 {valid: bool}
         tl = client.get("/api/v1/audit/timeline", headers=_auth_header(tok_a))
@@ -755,7 +759,8 @@ def test_w12_pg_tenant_isolation_vault_summary_and_read_side_effects(
         assert all(e["task_id"] == "pg_task_a" for e in tl_json["entries"])
         assert not any(e["frame_id"] == "pg_frame_b" for e in tl_json["entries"])
 
-        # 时间轴跨租户探测 -> 200 空、不写 SECURITY_ALERT、caplog 无标识 warning
+        # 时间轴跨租户/越权探测 -> 200 空、不写 SECURITY_ALERT、caplog 留一条无标识 warning
+        # （W13.4：own 模式在归属过滤处更早拦截，warning 文案为 owner-scoped；两条路径均不得输出被探测标识）
         with caplog.at_level(logging.WARNING):
             cross = client.get("/api/v1/audit/timeline?task_id=pg_task_b", headers=_auth_header(tok_a))
         assert cross.status_code == 200
@@ -764,7 +769,8 @@ def test_w12_pg_tenant_isolation_vault_summary_and_read_side_effects(
         warn_msgs = [
             r.getMessage()
             for r in caplog.records
-            if r.levelno == logging.WARNING and "timeline cross-tenant frame suppressed" in r.getMessage()
+            if r.levelno == logging.WARNING
+            and ("timeline cross-tenant frame suppressed" in r.getMessage() or "audit timeline owner-scoped probe suppressed" in r.getMessage())
         ]
         assert len(warn_msgs) >= 1
         for msg in warn_msgs:

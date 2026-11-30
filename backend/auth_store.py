@@ -14,10 +14,10 @@ import secrets
 import threading
 from typing import Any, Literal
 
-from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, delete, select
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, delete, select, text, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-from backend.models import AuthenticatedUser, RoleKind, StreamChannelKind
+from backend.models import LEGACY_ROLE_MAP, AuthenticatedUser, RoleKind, StreamChannelKind, normalize_role
 from core.credential_vault import decrypt_aes_gcm_text, encrypt_aes_gcm_text, mask_api_key
 from core.db_engine import (
     PgNumericDecimalStr,
@@ -53,6 +53,7 @@ class TenantModel(_AuthBase):
     dual_review_amount_threshold_yuan: Mapped[str | None] = mapped_column(
         PgNumericDecimalStr(scale=2), nullable=True
     )
+    strict_admin_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
@@ -244,7 +245,35 @@ class AuthStore:
         )
         ensure_schema_exists(self._engine, "backend")
         _AuthBase.metadata.create_all(self._engine)
+        self._ensure_schema_and_migrate_roles()
         self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False, future=True)
+
+    def _ensure_schema_and_migrate_roles(self) -> None:
+        with self._lock:
+            with self._engine.begin() as conn:
+                if self._engine.dialect.name == "sqlite":
+                    cols = {
+                        str(r[1])
+                        for r in conn.execute(text("PRAGMA table_info(tenants)")).fetchall()
+                    }
+                    if "strict_admin_approval" not in cols:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE tenants ADD COLUMN strict_admin_approval BOOLEAN NOT NULL DEFAULT 0"
+                            )
+                        )
+                else:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS strict_admin_approval BOOLEAN NOT NULL DEFAULT FALSE"
+                        )
+                    )
+                for old_role, new_role in LEGACY_ROLE_MAP.items():
+                    conn.execute(
+                        update(UserModel)
+                        .where(UserModel.role == old_role)
+                        .values(role=new_role)
+                    )
 
     @staticmethod
     def generate_jwt_secret() -> str:
@@ -265,6 +294,7 @@ class AuthStore:
         name: str = "",
         dual_review_enabled: bool = False,
         dual_review_amount_threshold_yuan: Decimal | None = None,
+        strict_admin_approval: bool = False,
         now: datetime | None = None,
     ) -> TenantModel:
         now_iso = _ensure_utc(now).isoformat()
@@ -281,6 +311,7 @@ class AuthStore:
                     name=(name or tenant_id).strip(),
                     dual_review_enabled=dual_review_enabled,
                     dual_review_amount_threshold_yuan=thresh_str,
+                    strict_admin_approval=bool(strict_admin_approval),
                     created_at_iso=now_iso,
                     updated_at_iso=now_iso,
                 )
@@ -303,6 +334,7 @@ class AuthStore:
         dual_review_enabled: bool | None = None,
         dual_review_amount_threshold_yuan: Decimal | None = None,
         clear_threshold: bool = False,
+        strict_admin_approval: bool | None = None,
         now: datetime | None = None,
     ) -> TenantModel:
         now_iso = _ensure_utc(now).isoformat()
@@ -318,6 +350,8 @@ class AuthStore:
                 row.dual_review_amount_threshold_yuan = (
                     f"{dual_review_amount_threshold_yuan.quantize(_CENT, rounding=ROUND_HALF_UP):.2f}"
                 )
+            if strict_admin_approval is not None:
+                row.strict_admin_approval = bool(strict_admin_approval)
             row.updated_at_iso = now_iso
             db.commit()
             db.refresh(row)
@@ -329,7 +363,7 @@ class AuthStore:
         tenant_id: str,
         username: str,
         password: str,
-        role: RoleKind,
+        role: str,
         display_name: str = "",
         user_id: str | None = None,
         now: datetime | None = None,
@@ -337,6 +371,7 @@ class AuthStore:
         now_iso = _ensure_utc(now).isoformat()
         clean_tid = tenant_id.strip()
         clean_uname = username.strip()
+        eff_role = normalize_role(role)
         uid = user_id or f"usr_{secrets.token_hex(8)}"
         pw_hash = hash_password_scrypt(password)
         with self._lock, self._session_factory() as db:
@@ -347,6 +382,7 @@ class AuthStore:
                         name=clean_tid,
                         dual_review_enabled=False,
                         dual_review_amount_threshold_yuan=None,
+                        strict_admin_approval=False,
                         created_at_iso=now_iso,
                         updated_at_iso=now_iso,
                     )
@@ -364,7 +400,7 @@ class AuthStore:
                 tenant_id=clean_tid,
                 username=clean_uname,
                 password_hash=pw_hash,
-                role=role,
+                role=eff_role,
                 display_name=(display_name or clean_uname).strip(),
                 active=True,
                 created_at_iso=now_iso,
@@ -373,6 +409,68 @@ class AuthStore:
             db.commit()
             db.refresh(user)
             return user
+
+    def update_user(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        active: bool | None = None,
+        role: RoleKind | None = None,
+        display_name: str | None = None,
+    ) -> UserModel:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModel, clean_uid)
+            if row is None or row.tenant_id != clean_tid:
+                raise KeyError(f"User {clean_uid!r} not found in tenant {clean_tid!r}")
+            target_active = bool(active) if active is not None else bool(row.active)
+            target_role = normalize_role(role) if role is not None else normalize_role(row.role)
+            if normalize_role(row.role) == "ADMIN" and bool(row.active):
+                if (not target_active) or (target_role != "ADMIN"):
+                    other_admins = list(
+                        db.scalars(
+                            select(UserModel).where(
+                                UserModel.tenant_id == clean_tid,
+                                UserModel.user_id != clean_uid,
+                                UserModel.active.is_(True),
+                                UserModel.role.in_(("ADMIN", "SCRIPT_ADMIN")),
+                            )
+                        ).all()
+                    )
+                    if not other_admins:
+                        raise ValueError("不可停用或降级租户内最后一个管理员账号")
+            if active is not None:
+                row.active = bool(active)
+            if role is not None:
+                row.role = target_role
+            if display_name is not None:
+                row.display_name = display_name.strip() or row.username
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def reset_user_password_by_id(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        password: str,
+    ) -> UserModel:
+        if not password or len(password) < 8:
+            raise ValueError("密码不能为空且长度至少 8 位")
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        pw_hash = hash_password_scrypt(password)
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModel, clean_uid)
+            if row is None or row.tenant_id != clean_tid:
+                raise KeyError(f"User {clean_uid!r} not found in tenant {clean_tid!r}")
+            row.password_hash = pw_hash
+            db.commit()
+            db.refresh(row)
+            return row
 
     def reset_user_password(
         self,
@@ -438,7 +536,7 @@ class AuthStore:
             "sub": user.user_id,
             "username": user.username,
             "tenant_id": user.tenant_id,
-            "role": user.role,
+            "role": normalize_role(user.role),
             "iat": int(now_dt.timestamp()),
             "exp": int(exp_dt.timestamp()),
             "jti": f"jti_{secrets.token_hex(12)}",
@@ -476,19 +574,24 @@ class AuthStore:
 
         user_id = str(payload.get("sub") or "")
         tenant_id = str(payload.get("tenant_id") or "")
-        role = str(payload.get("role") or "")
+        raw_role = str(payload.get("role") or "")
         jti = str(payload.get("jti") or "")
         user_row = self.get_user(user_id)
         if user_row is None or not user_row.active:
             raise AuthenticationError("用户不存在或已停用")
-        if user_row.tenant_id != tenant_id or user_row.role != role:
+        try:
+            eff_claim_role = normalize_role(raw_role)
+            eff_db_role = normalize_role(user_row.role)
+        except ValueError:
+            raise AuthenticationError("Token 角色无效") from None
+        if user_row.tenant_id != tenant_id or eff_db_role != eff_claim_role:
             raise AuthenticationError("Token 租户或角色与账本不匹配")
 
         return AuthenticatedUser(
             user_id=user_row.user_id,
             username=user_row.username,
             tenant_id=user_row.tenant_id,
-            role=user_row.role,  # type: ignore[arg-type]
+            role=eff_db_role,
             display_name=user_row.display_name,
             jti=jti,
             active=True,
@@ -569,11 +672,16 @@ class AuthStore:
             rec.use_count += 1
             db.commit()
 
+            try:
+                eff_db_role = normalize_role(user_row.role)
+            except ValueError:
+                raise AuthenticationError("流票据绑定角色无效") from None
+
             return AuthenticatedUser(
                 user_id=user_row.user_id,
                 username=user_row.username,
                 tenant_id=user_row.tenant_id,
-                role=user_row.role,  # type: ignore[arg-type]
+                role=eff_db_role,
                 display_name=user_row.display_name,
                 jti=f"ticket:{ticket_hash[:12]}",
                 active=True,

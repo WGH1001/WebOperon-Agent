@@ -3,15 +3,31 @@ import type {
   ApprovalDecisionResponse,
   ApprovalDetail,
   ApprovalSummary,
+  CreateUserRequest,
   CredentialOption,
   DistilledScriptSummary,
   LoginOptionsResponse,
+  QueryScope,
   StreamTicketResponse,
   TaskSummary,
+  TenantPolicy,
+  TenantPolicyUpdateRequest,
   TierMode,
   TokenResponse,
+  UpdateUserRequest,
   UserProfile,
 } from '../types/api';
+
+function buildQuery(params: Record<string, string | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v) {
+      qs.set(k, v);
+    }
+  }
+  const text = qs.toString();
+  return text ? `?${text}` : '';
+}
 
 export class ApiError extends Error {
   status: number;
@@ -144,14 +160,53 @@ export class ApiClient {
     return this.requestJson<CredentialOption[]>(`/api/v1/tasks/credential-options${query}`);
   }
 
-  listTasks(statusFilter?: string): Promise<TaskSummary[]> {
-    const query = statusFilter ? `?status_filter=${encodeURIComponent(statusFilter)}` : '';
+  listTasks(statusFilter?: string, scope?: QueryScope): Promise<TaskSummary[]> {
+    const query = buildQuery({ status_filter: statusFilter, scope });
     return this.requestJson<TaskSummary[]>(`/api/v1/tasks${query}`);
   }
 
-  listScripts(profileId?: string): Promise<DistilledScriptSummary[]> {
-    const query = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+  listScripts(profileId?: string, scope?: QueryScope): Promise<DistilledScriptSummary[]> {
+    const query = buildQuery({ profile_id: profileId, scope });
     return this.requestJson<DistilledScriptSummary[]>(`/api/v1/scripts${query}`);
+  }
+
+  getTenantPolicy(): Promise<TenantPolicy> {
+    return this.requestJson<TenantPolicy>('/api/v1/tenant/policy');
+  }
+
+  updateTenantPolicy(payload: TenantPolicyUpdateRequest): Promise<TenantPolicy> {
+    return this.requestJson<TenantPolicy>('/api/v1/tenant/policy', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listTenantUsers(): Promise<UserProfile[]> {
+    return this.requestJson<UserProfile[]>('/api/v1/tenant/users');
+  }
+
+  createTenantUser(payload: CreateUserRequest): Promise<UserProfile> {
+    return this.requestJson<UserProfile>('/api/v1/tenant/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateTenantUser(userId: string, payload: UpdateUserRequest): Promise<UserProfile> {
+    return this.requestJson<UserProfile>(`/api/v1/tenant/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  resetTenantUserPassword(userId: string, newPassword: string): Promise<UserProfile> {
+    return this.requestJson<UserProfile>(
+      `/api/v1/tenant/users/${encodeURIComponent(userId)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ new_password: newPassword }),
+      },
+    );
   }
 
   getTask(taskId: string): Promise<TaskSummary> {
@@ -204,7 +259,7 @@ export class ApiClient {
     return res.task;
   }
 
-  async cancelTask(taskId: string, reason = '操作员主动取消任务'): Promise<TaskSummary> {
+  async cancelTask(taskId: string, reason = '用户主动取消任务'): Promise<TaskSummary> {
     const res = await this.requestJson<{ task: TaskSummary }>(
       `/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`,
       {

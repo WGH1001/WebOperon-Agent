@@ -7,6 +7,7 @@ import type {
   CostSeriesResponse,
   DistilledScriptSummary,
   DistilledScriptVersionDetail,
+  QueryScope,
   TenantCostStatus,
   TierPolicyResponse,
   VaultSummaryResponse,
@@ -15,6 +16,8 @@ import type {
 export interface AnalyticsRangeParams {
   from?: string;
   to?: string;
+  /** W13.4：ADMIN 可传 'all' 查看全租户；缺省为本人 own */
+  scope?: QueryScope;
 }
 
 export interface AuditTimelineQueryParams {
@@ -24,6 +27,7 @@ export interface AuditTimelineQueryParams {
   to?: string;
   task_id?: string;
   event_kind?: string;
+  scope?: QueryScope;
 }
 
 /**
@@ -124,6 +128,9 @@ function buildRangeQuery(params?: AnalyticsRangeParams, extra?: Record<string, s
   if (params?.to) {
     qs.set('to', params.to);
   }
+  if (params?.scope) {
+    qs.set('scope', params.scope);
+  }
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
       if (v) {
@@ -135,9 +142,16 @@ function buildRangeQuery(params?: AnalyticsRangeParams, extra?: Record<string, s
   return encoded ? `?${encoded}` : '';
 }
 
-export function fetchScripts(profileId?: string): Promise<DistilledScriptSummary[]> {
-  const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
-  return requestAnalyticsJson<DistilledScriptSummary[]>(`/api/v1/scripts${qs}`);
+export function fetchScripts(profileId?: string, scope?: QueryScope): Promise<DistilledScriptSummary[]> {
+  const qs = new URLSearchParams();
+  if (profileId) {
+    qs.set('profile_id', profileId);
+  }
+  if (scope) {
+    qs.set('scope', scope);
+  }
+  const encoded = qs.toString();
+  return requestAnalyticsJson<DistilledScriptSummary[]>(`/api/v1/scripts${encoded ? `?${encoded}` : ''}`);
 }
 
 export function fetchScriptVersions(scriptId: string): Promise<DistilledScriptVersionDetail[]> {
@@ -230,6 +244,9 @@ export function fetchAuditTimeline(params?: AuditTimelineQueryParams): Promise<A
   }
   if (params?.event_kind) {
     qs.set('event_kind', params.event_kind);
+  }
+  if (params?.scope) {
+    qs.set('scope', params.scope);
   }
   const encoded = qs.toString();
   return requestAnalyticsJson<AuditTimelineResponse>(

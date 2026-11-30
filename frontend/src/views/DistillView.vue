@@ -33,8 +33,18 @@ const versions = ref<DistilledScriptVersionDetail[]>([]);
 const analyticsSummary = ref<AnalyticsSummary | null>(null);
 const governanceComment = ref('');
 
-const canManageScripts = computed(() => auth.user?.role === 'SCRIPT_ADMIN');
-const isAuditor = computed(() => auth.user?.role === 'AUDITOR');
+// W13.4 两角色：USER 与 ADMIN 均可治理自己范围内的剧本；ADMIN 额外可切全租户视图
+const canManageScripts = computed(() => auth.canManageScripts);
+const isAdmin = computed(() => auth.role === 'ADMIN');
+
+const scriptScope = ref<'own' | 'all'>('own');
+const effectiveScriptScope = computed<'own' | 'all'>(() => (isAdmin.value ? scriptScope.value : 'own'));
+
+function switchScriptScope(next: 'own' | 'all'): void {
+  scriptScope.value = isAdmin.value ? next : 'own';
+  selectedScriptId.value = '';
+  void loadWorkspace();
+}
 
 const publishedCount = computed(
   () => scripts.value.filter((s) => s.published_version !== null).length,
@@ -84,13 +94,9 @@ async function loadWorkspace(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
-    const scriptList = await fetchScripts();
+    const scriptList = await fetchScripts(undefined, effectiveScriptScope.value);
     scripts.value = scriptList;
-    if (isAuditor.value) {
-      analyticsSummary.value = await fetchAnalyticsSummary();
-    } else {
-      analyticsSummary.value = null;
-    }
+    analyticsSummary.value = await fetchAnalyticsSummary({ scope: effectiveScriptScope.value });
     const targetId =
       selectedScriptId.value && scriptList.some((s) => s.script_id === selectedScriptId.value)
         ? selectedScriptId.value
@@ -192,13 +198,32 @@ onMounted(() => {
           </p>
         </div>
         <div class="header-actions">
-          <span
-            v-if="!canManageScripts"
-            class="badge badge-sky"
-            data-testid="distill-readonly-hint"
+          <div
+            v-if="isAdmin"
+            class="scope-switch"
+            role="group"
+            aria-label="剧本视图范围"
+            data-testid="distill-scope-switch"
           >
-            只读观察（发布 / 驳回 / 回滚仅限 SCRIPT_ADMIN）
-          </span>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="{ 'btn-primary': effectiveScriptScope === 'own' }"
+              data-testid="distill-scope-own"
+              @click="switchScriptScope('own')"
+            >
+              我的
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="{ 'btn-primary': effectiveScriptScope === 'all' }"
+              data-testid="distill-scope-all"
+              @click="switchScriptScope('all')"
+            >
+              全部
+            </button>
+          </div>
           <button
             type="button"
             class="btn"
@@ -242,10 +267,10 @@ onMounted(() => {
             <span class="badge badge-violet">UTC</span>
           </div>
           <div class="kpi-value" data-testid="distill-kpi-replay">
-            {{ isAuditor && analyticsSummary ? analyticsSummary.replay_task_count : '-' }}
+            {{ analyticsSummary ? analyticsSummary.replay_task_count : '-' }}
           </div>
           <div class="kpi-sub">
-            {{ isAuditor ? '来源：/api/v1/analytics/summary' : '统计汇总仅 AUDITOR 可查看' }}
+            来源：/api/v1/analytics/summary（{{ effectiveScriptScope === 'all' ? '全租户' : '本人任务' }}）
           </div>
         </div>
       </section>
@@ -403,6 +428,16 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.scope-switch {
+  display: flex;
+  gap: 4px;
+}
+
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
 .header-actions {
   display: flex;
   align-items: center;

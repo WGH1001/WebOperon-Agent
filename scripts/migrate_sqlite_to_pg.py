@@ -21,6 +21,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from backend.auth_store import _AuthBase  # noqa: E402
+from backend.models import LEGACY_ROLE_MAP, normalize_role  # noqa: E402
 from backend.state_store import _StateBase  # noqa: E402
 from core.audit_chain_store import AuditChainStore, Base as _AuditBase, ensure_append_only_triggers  # noqa: E402
 from core.credential_vault import CredentialVault, _Base as _VaultBase  # noqa: E402
@@ -100,6 +101,16 @@ def _sqlite_table_rows(db_path: Path, table: str, order_by: str = "") -> list[di
         conn.close()
 
 
+def _norm_migrated_role(raw: Any) -> str:
+    clean = str(raw or "").strip()
+    if not clean:
+        return "USER"
+    try:
+        return normalize_role(clean)
+    except ValueError:
+        return clean
+
+
 def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
     for schema_name, base in (
         ("backend", _AuthBase),
@@ -109,6 +120,12 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
     ):
         ensure_schema_exists(engine, schema_name)
         base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS strict_admin_approval BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
     ensure_append_only_triggers(engine)
     pg_script_backend = PostgresScriptBackend(database_url=database_url)
     pg_script_backend.close()
@@ -206,17 +223,30 @@ def migrate_sqlite_to_pg(
 
         stats: list[TableMigrationStat] = []
 
-        # 1. backend (8 tables)
+        backend_db = found_dbs.get("backend")
+        backend_task_rows = _sqlite_table_rows(backend_db, "backend_tasks") if backend_db else []
+        task_owner_map: dict[str, str] = {
+            str(r["task_id"]): str(r["initiator_id"]).strip()
+            for r in backend_task_rows
+            if r.get("task_id") and r.get("initiator_id")
+        }
+
+        # 1. backend (tables)
         backend_specs: list[tuple[str, Sequence[str], Sequence[str], Any]] = [
             (
                 "tenants",
-                ("tenant_id", "name", "dual_review_enabled", "dual_review_amount_threshold_yuan", "created_at_iso", "updated_at_iso"),
+                (
+                    "tenant_id", "name", "dual_review_enabled",
+                    "dual_review_amount_threshold_yuan", "strict_admin_approval",
+                    "created_at_iso", "updated_at_iso",
+                ),
                 ("tenant_id",),
                 lambda r: {
                     "tenant_id": r["tenant_id"],
                     "name": r["name"],
                     "dual_review_enabled": bool(r["dual_review_enabled"]),
                     "dual_review_amount_threshold_yuan": _parse_decimal(r["dual_review_amount_threshold_yuan"]),
+                    "strict_admin_approval": bool(r.get("strict_admin_approval", False)),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                     "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),
                 },
@@ -230,7 +260,7 @@ def migrate_sqlite_to_pg(
                     "tenant_id": r["tenant_id"],
                     "username": r["username"],
                     "password_hash": r["password_hash"],
-                    "role": r["role"],
+                    "role": _norm_migrated_role(r["role"]),
                     "display_name": r["display_name"],
                     "active": bool(r["active"]),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
@@ -265,6 +295,7 @@ def migrate_sqlite_to_pg(
                 ("task_id",),
                 lambda r: {
                     **r,
+                    "initiator_role": _norm_migrated_role(r["initiator_role"]),
                     "steps_used": int(r["steps_used"]),
                     "vision_calls_used": int(r["vision_calls_used"]),
                     "total_cost_rmb": _parse_decimal(r["total_cost_rmb"]),
@@ -286,6 +317,10 @@ def migrate_sqlite_to_pg(
                 ("approval_id",),
                 lambda r: {
                     **r,
+                    "initiator_role": _norm_migrated_role(r["initiator_role"]),
+                    "first_approver_role": (
+                        _norm_migrated_role(r["first_approver_role"]) if r.get("first_approver_role") else None
+                    ),
                     "dual_review_required": bool(r["dual_review_required"]),
                     "first_signed_at_iso": _parse_dt_utc(r["first_signed_at_iso"]),
                     "second_signed_at_iso": _parse_dt_utc(r["second_signed_at_iso"]),
@@ -325,6 +360,7 @@ def migrate_sqlite_to_pg(
                 ("authorization_id",),
                 lambda r: {
                     **r,
+                    "grantee_role": _norm_migrated_role(r["grantee_role"]),
                     "max_single_amount_yuan": _parse_decimal(r["max_single_amount_yuan"]),
                     "valid_from_iso": _parse_dt_utc(r["valid_from_iso"]),
                     "valid_until_iso": _parse_dt_utc(r["valid_until_iso"]),
@@ -403,6 +439,7 @@ def migrate_sqlite_to_pg(
                 ("batch_id",),
                 lambda r: {
                     **r,
+                    "created_by_role": _norm_migrated_role(r["created_by_role"]),
                     "script_version": int(r["script_version"]) if r.get("script_version") is not None else None,
                     "total_rows": int(r.get("total_rows") or 0),
                     "pending_rows": int(r.get("pending_rows") or 0),
@@ -445,7 +482,6 @@ def migrate_sqlite_to_pg(
             ),
         ]
 
-        backend_db = found_dbs.get("backend")
         for tbl, cols, conf, mapper in backend_specs:
             src_rows = [mapper(r) for r in _sqlite_table_rows(backend_db, tbl)] if backend_db else []
             if dry_run:
@@ -599,7 +635,7 @@ def migrate_sqlite_to_pg(
                     "id", "tenant_id", "script_id", "name", "profile_id", "version", "status", "parent_version",
                     "source_task_id", "last_seen_task_id", "occurrence_count",
                     "allow_business_vault_fields", "content_sha256", "file_sha256", "file_rel_path",
-                    "created_at_iso", "updated_at_iso",
+                    "created_by_user_id", "created_at_iso", "updated_at_iso",
                 ),
                 ("id",),
                 lambda r: {
@@ -608,6 +644,11 @@ def migrate_sqlite_to_pg(
                     "version": int(r["version"]),
                     "occurrence_count": int(r["occurrence_count"]),
                     "allow_business_vault_fields": bool(r["allow_business_vault_fields"]),
+                    "created_by_user_id": (
+                        str(r["created_by_user_id"]).strip()
+                        if r.get("created_by_user_id") not in (None, "")
+                        else task_owner_map.get(str(r.get("source_task_id") or ""))
+                    ),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                     "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),
                 },
@@ -625,6 +666,26 @@ def migrate_sqlite_to_pg(
                         _sync_identity_sequence(conn, "scripts.script_versions")
                     pg_after = _pg_count(conn, f"scripts.{tbl}")
                 stats.append(TableMigrationStat("scripts", tbl, len(src_rows), pg_after, ins, scripts_db is None))
+        if not dry_run:
+            with engine.begin() as conn:
+                for old_r, new_r in LEGACY_ROLE_MAP.items():
+                    conn.execute(text("UPDATE backend.users SET role = :n WHERE role = :o"), {"n": new_r, "o": old_r})
+                    conn.execute(text("UPDATE backend.backend_tasks SET initiator_role = :n WHERE initiator_role = :o"), {"n": new_r, "o": old_r})
+                    conn.execute(text("UPDATE backend.backend_approvals SET initiator_role = :n WHERE initiator_role = :o"), {"n": new_r, "o": old_r})
+                    conn.execute(text("UPDATE backend.backend_approvals SET first_approver_role = :n WHERE first_approver_role = :o"), {"n": new_r, "o": old_r})
+                    conn.execute(text("UPDATE backend.batch_jobs SET created_by_role = :n WHERE created_by_role = :o"), {"n": new_r, "o": old_r})
+                    conn.execute(text("UPDATE backend.backend_authorizations SET grantee_role = :n WHERE grantee_role = :o"), {"n": new_r, "o": old_r})
+                conn.execute(
+                    text(
+                        """
+                        UPDATE scripts.script_versions sv
+                        SET created_by_user_id = bt.initiator_id
+                        FROM backend.backend_tasks bt
+                        WHERE sv.source_task_id = bt.task_id
+                          AND (sv.created_by_user_id IS NULL OR BTRIM(sv.created_by_user_id) = '')
+                        """
+                    )
+                )
     finally:
         engine.dispose()
 

@@ -17,6 +17,7 @@ import zipfile
 
 from backend.auth_store import AuthStore
 from backend.models import AuthenticatedUser, ExportFormat
+from backend.rbac import assert_owner_or_admin
 from backend.state_store import (
     BackendApprovalModel,
     BackendStateStore,
@@ -250,12 +251,16 @@ class AuditReportExporter:
     ) -> None:
         if task_row.tenant_id != user.tenant_id:
             raise TenantIsolationViolationError(f"跨租户越权导出任务审计报告 {task_row.task_id!r}")
-        if user.role in ("AUDITOR", "SCRIPT_ADMIN"):
+        if user.role == "ADMIN":
+            return
+        if task_row.initiator_id == user.user_id:
             return
         batch_job = self.state_store.find_batch_job_for_task(task_row.task_id, tenant_id=user.tenant_id)
         if batch_job is not None and batch_job.created_by == user.user_id:
             return
-        raise PermissionError("仅 AUDITOR、SCRIPT_ADMIN 或所属批次创建者可导出该任务审计报告")
+        # W13.4：越权导出与归属越权同级，拒绝前写 SECURITY_ALERT 再 403
+        assert_owner_or_admin(user, task_row.initiator_id, resource_label="任务审计报告导出", resource_id=task_row.task_id)
+        raise PermissionError("仅 ADMIN 或任务/所属批次创建者本人可导出该任务审计报告")
 
     def _assert_batch_export_authorized(
         self,
@@ -265,11 +270,10 @@ class AuditReportExporter:
     ) -> None:
         if job.tenant_id != user.tenant_id:
             raise TenantIsolationViolationError(f"跨租户越权导出批量审计报告 {job.batch_id!r}")
-        if user.role in ("AUDITOR", "SCRIPT_ADMIN"):
+        if user.role == "ADMIN" or job.created_by == user.user_id:
             return
-        if job.created_by == user.user_id:
-            return
-        raise PermissionError("仅 AUDITOR、SCRIPT_ADMIN 或批次创建者可导出该批量审计报告")
+        assert_owner_or_admin(user, job.created_by, resource_label="批量审计报告导出", resource_id=job.batch_id)
+        raise PermissionError("仅 ADMIN 或批次创建者本人可导出该批量审计报告")
 
     @staticmethod
     def _project_chain_verification(
@@ -279,13 +283,13 @@ class AuditReportExporter:
         first_broken_seq: int | None,
         reason: str,
     ) -> dict[str, Any]:
-        if user.role == "AUDITOR":
+        if user.role == "ADMIN":
             return {
                 "valid": bool(valid),
                 "first_broken_seq": first_broken_seq,
                 "reason": reason,
             }
-        # 非 AUDITOR 仅暴露 {valid: bool}，严禁透传断链 seq 或 reason
+        # 非 ADMIN 仅暴露 {valid: bool}，严禁透传断链 seq 或 reason
         return {"valid": bool(valid)}
 
     def _build_zip_bytes(self, entries: Sequence[tuple[str, bytes]]) -> bytes:
@@ -556,7 +560,7 @@ class AuditReportExporter:
             for fr in frame_rows_manifest
         ) or "<tr><td colspan='5'>无脱敏帧记录</td></tr>"
 
-        if user.role == "AUDITOR":
+        if user.role == "ADMIN":
             chain_html = (
                 f"<p class='mono'>valid={chain_proj['valid']} | "
                 f"first_broken_seq={_esc(chain_proj['first_broken_seq'], forbidden)} | "
@@ -864,7 +868,7 @@ class AuditReportExporter:
             for fr in all_frame_manifests
         ) or "<tr><td colspan='5'>无脱敏帧记录</td></tr>"
 
-        if user.role == "AUDITOR":
+        if user.role == "ADMIN":
             chain_html = (
                 f"<p class='mono'>valid={chain_proj['valid']} | "
                 f"first_broken_seq={_esc(chain_proj['first_broken_seq'], forbidden)} | "

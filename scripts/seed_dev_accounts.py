@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""W13.3 · 本地开发与演示环境四角色种子账号幂等初始化脚本（支持 --reset；零密码输出）。"""
+"""W13.3 / W13.4 · 本地开发与演示环境两角色四账号种子初始化脚本（支持 --reset；零密码输出）。"""
 from __future__ import annotations
 
 import argparse

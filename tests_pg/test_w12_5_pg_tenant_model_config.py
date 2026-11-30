@@ -244,8 +244,10 @@ def test_02_pg_model_config_crud_aes_audit_and_three_state_analytics(
 
         sum_res = client.get(
             "/api/v1/analytics/summary",
-            headers={"Authorization": f"Bearer {aud_tok}"},
+            # W13.4：全租户三态成本由 ADMIN + scope=all 读取；USER 默认 own（见下方负向断言）
+            headers={"Authorization": f"Bearer {adm_tok}"},
             params={
+                "scope": "all",
                 "from": (d_m - timedelta(hours=1)).isoformat(),
                 "to": (d_k + timedelta(hours=1)).isoformat(),
             },
@@ -262,8 +264,8 @@ def test_02_pg_model_config_crud_aes_audit_and_three_state_analytics(
         # 审计链有效且可按时间轴查出配置变更事件
         tl = client.get(
             "/api/v1/audit/timeline",
-            headers={"Authorization": f"Bearer {aud_tok}"},
-            params={"task_id": "model_config:t_pg_a"},
+            headers={"Authorization": f"Bearer {adm_tok}"},
+            params={"task_id": "model_config:t_pg_a", "scope": "all"},
         )
         assert tl.status_code == 200
         assert tl.json()["chain_verification"]["valid"] is True

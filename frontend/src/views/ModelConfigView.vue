@@ -55,6 +55,9 @@ const form = reactive({
 const hasSavedKey = computed(() => Boolean(configData.value?.stored.has_custom_api_key));
 const apiKeyMasked = computed(() => configData.value?.stored.api_key_masked ?? null);
 
+// W13.4 两角色：USER 只读租户默认模型配置（GET 已开放），仅 ADMIN 可写 / 探活（W13.5 再开个人配置）
+const canManageModelConfig = computed(() => auth.canManageModelConfig);
+
 const draftHasByokEndpoint = computed(() => {
   if (form.model_source !== 'BYOK') {
     return false;
@@ -93,6 +96,9 @@ const visionFallbackEndpointHost = computed(() => {
 });
 
 const canSave = computed(() => {
+  if (!canManageModelConfig.value) {
+    return false;
+  }
   if (saving.value) {
     return false;
   }
@@ -155,6 +161,9 @@ function applyCatalogTemplate(item: CatalogModelItem): void {
 }
 
 async function handleProbe(channelKind: 'text' | 'vision'): Promise<void> {
+  if (!canManageModelConfig.value) {
+    return;
+  }
   probing.value = true;
   errorMsg.value = '';
   successMsg.value = '';
@@ -220,6 +229,9 @@ async function handleSave(): Promise<void> {
 }
 
 async function handleReset(): Promise<void> {
+  if (!canManageModelConfig.value) {
+    return;
+  }
   saving.value = true;
   errorMsg.value = '';
   successMsg.value = '';
@@ -256,8 +268,11 @@ onMounted(() => {
         <div>
           <h1 class="view-title">租户模型与 BYOK 网关配置台</h1>
           <p class="view-subtitle">
-            仅 SCRIPT_ADMIN 可管：支持平台目录模板与 BYOK 自定义 OpenAI 兼容端点、视觉数据流向披露及 /probe 连通性验证
+            全局默认模型与 BYOK 网关配置：支持平台目录模板与 BYOK 自定义 OpenAI 兼容端点、视觉数据流向披露及 /probe 连通性验证
           </p>
+        </div>
+        <div v-if="!canManageModelConfig" class="readonly-notice" data-testid="model-config-readonly-hint">
+          当前账号仅可查看租户全局默认模型配置，修改与探活仅 ADMIN 可操作。
         </div>
         <div class="header-badges">
           <span
@@ -499,7 +514,7 @@ onMounted(() => {
             <button
               type="button"
               class="btn"
-              :disabled="probing"
+              :disabled="probing || !canManageModelConfig"
               data-testid="probe-text-btn"
               @click="handleProbe('text')"
             >
@@ -508,7 +523,7 @@ onMounted(() => {
             <button
               type="button"
               class="btn"
-              :disabled="probing"
+              :disabled="probing || !canManageModelConfig"
               data-testid="probe-vision-btn"
               @click="handleProbe('vision')"
             >
@@ -526,7 +541,7 @@ onMounted(() => {
             <button
               type="button"
               class="btn btn-danger"
-              :disabled="saving"
+              :disabled="saving || !canManageModelConfig"
               data-testid="reset-model-config-btn"
               @click="handleReset"
             >

@@ -31,23 +31,24 @@ def _make_settings(tmp_path: Path) -> AppSettings:
 
 
 def _seed_users(ctx: BackendContext, tenant_id: str, prefix: str = "") -> dict[str, str]:
+    """W13.4 两角色模型下建四个账号（op/apr/aud 均为 USER，admin 为 ADMIN），密码按用户名键返回。"""
     ctx.auth_store.ensure_tenant(tenant_id, name=f"租户-{tenant_id}")
     passwords: dict[str, str] = {}
     for role, uname in (
-        ("OPERATOR", f"{prefix}op1"),
-        ("APPROVER", f"{prefix}apr1"),
-        ("SCRIPT_ADMIN", f"{prefix}admin"),
-        ("AUDITOR", f"{prefix}aud"),
+        ("USER", f"{prefix}op1"),
+        ("USER", f"{prefix}apr1"),
+        ("ADMIN", f"{prefix}admin"),
+        ("USER", f"{prefix}aud"),
     ):
         pw = f"Pass_{uname}_2026!"
         ctx.auth_store.create_user(
             tenant_id=tenant_id,
             username=uname,
             password=pw,
-            role=role,  # type: ignore[arg-type]
+            role=role,
             display_name=f"{tenant_id}-{role}",
         )
-        passwords[role] = pw
+        passwords[uname] = pw
     return passwords
 
 
@@ -116,7 +117,7 @@ def test_credential_options_returns_strict_minimal_fields_without_secrets(tmp_pa
             actor_role="SCRIPT_ADMIN",
         )
 
-        token_op = _login(client, "tenant_a", "op1", pw_a["OPERATOR"])
+        token_op = _login(client, "tenant_a", "op1", pw_a["op1"])
         resp = client.get(
             "/api/v1/tasks/credential-options",
             headers={"Authorization": f"Bearer {token_op}"},
@@ -175,8 +176,8 @@ def test_credential_options_cross_tenant_isolation(tmp_path: Path) -> None:
                 actor_role="SCRIPT_ADMIN",
             )
 
-        tok_a = _login(client, "tenant_a", "a_op1", pw_a["OPERATOR"])
-        tok_b = _login(client, "tenant_b", "b_op1", pw_b["OPERATOR"])
+        tok_a = _login(client, "tenant_a", "a_op1", pw_a["a_op1"])
+        tok_b = _login(client, "tenant_b", "b_op1", pw_b["b_op1"])
 
         res_a = client.get("/api/v1/tasks/credential-options", headers={"Authorization": f"Bearer {tok_a}"})
         res_b = client.get("/api/v1/tasks/credential-options", headers={"Authorization": f"Bearer {tok_b}"})
@@ -245,7 +246,7 @@ def test_credential_options_excludes_revoked_and_expired_authorizations(tmp_path
         ctx.state_store.mark_authorization_revoked("auth_revoked", tenant_id="tenant_a")
         ctx.vault.revoke_authorization("auth_revoked", actor_role="SCRIPT_ADMIN")
 
-        tok_op = _login(client, "tenant_a", "op1", pw_a["OPERATOR"])
+        tok_op = _login(client, "tenant_a", "op1", pw_a["op1"])
         resp = client.get("/api/v1/tasks/credential-options", headers={"Authorization": f"Bearer {tok_op}"})
         assert resp.status_code == 200
         assert [x["credential_id"] for x in resp.json()] == ["cred_valid"]
@@ -256,22 +257,66 @@ def test_credential_options_rbac_gating_and_unauthenticated(tmp_path: Path) -> N
     with TestClient(app) as client:
         ctx: BackendContext = app.state.backend_ctx
         pw_a = _seed_users(ctx, "tenant_a")
+        now = datetime.now(UTC)
 
         unauth = client.get("/api/v1/tasks/credential-options")
         assert unauth.status_code == 401
 
-        for role, uname in (
-            ("APPROVER", "apr1"),
-            ("AUDITOR", "aud"),
-            ("SCRIPT_ADMIN", "admin"),
-        ):
-            tok = _login(client, "tenant_a", uname, pw_a[role])
-            res = client.get("/api/v1/tasks/credential-options", headers={"Authorization": f"Bearer {tok}"})
-            assert res.status_code == 403, f"role={role} expected 403, got {res.status_code}"
+        # W13.4 两角色矩阵：USER 与 ADMIN 均持有 task:create，端点本身对同租户已登录账号一律 200；
+        # 真正的角色闸门下沉到凭证 allowed_roles 过滤（见下）。
+        ctx.task_manager.register_tenant_authorization(
+            tenant_id="tenant_a",
+            authorization_id="auth_legacy_op",
+            grantor_name="历史授权人",
+            grantee_role="OPERATOR",
+            allowlist_profile_id="builtin_range",
+            valid_from=now - timedelta(hours=1),
+            valid_until=now + timedelta(days=5),
+            now=now,
+        )
+        # 历史 OPERATOR 凭证：W13.4 兼容承诺——对 USER 执行者仍可见
+        ctx.task_manager.register_tenant_credential(
+            tenant_id="tenant_a",
+            credential_id="cred_legacy_operator",
+            display_name="历史OPERATOR凭证",
+            allowlist_profile_id="builtin_range",
+            authorization_id="auth_legacy_op",
+            login_url_pattern="http://127.0.0.1/*",
+            username="legacy_op_user",
+            password="Legacy_Op_Pass_123!",
+            allowed_roles=["OPERATOR"],
+            actor_role="SCRIPT_ADMIN",
+        )
+        # 仅管理员凭证：USER 不可见，ADMIN 可见（历史 SCRIPT_ADMIN 授权对 ADMIN 等价放行）
+        ctx.task_manager.register_tenant_credential(
+            tenant_id="tenant_a",
+            credential_id="cred_admin_only",
+            display_name="仅ADMIN可见凭证",
+            allowlist_profile_id="builtin_range",
+            authorization_id="auth_legacy_op",
+            login_url_pattern="http://127.0.0.1/*",
+            username="admin_only_user",
+            password="Admin_Only_Pass_123!",
+            allowed_roles=["SCRIPT_ADMIN"],
+            actor_role="SCRIPT_ADMIN",
+        )
 
-        tok_op = _login(client, "tenant_a", "op1", pw_a["OPERATOR"])
+        for uname in ("apr1", "aud"):
+            tok = _login(client, "tenant_a", uname, pw_a[uname])
+            res = client.get("/api/v1/tasks/credential-options", headers={"Authorization": f"Bearer {tok}"})
+            assert res.status_code == 200, f"user={uname} expected 200, got {res.status_code}"
+            assert [x["credential_id"] for x in res.json()] == ["cred_legacy_operator"], uname
+
+        tok_op = _login(client, "tenant_a", "op1", pw_a["op1"])
         res_op = client.get("/api/v1/tasks/credential-options", headers={"Authorization": f"Bearer {tok_op}"})
         assert res_op.status_code == 200
+        assert [x["credential_id"] for x in res_op.json()] == ["cred_legacy_operator"]
+
+        # 历史映射是单向的：ADMIN 等价于历史 SCRIPT_ADMIN，不自动继承 OPERATOR 凭证
+        tok_admin = _login(client, "tenant_a", "admin", pw_a["admin"])
+        res_admin = client.get("/api/v1/tasks/credential-options", headers={"Authorization": f"Bearer {tok_admin}"})
+        assert res_admin.status_code == 200
+        assert [x["credential_id"] for x in res_admin.json()] == ["cred_admin_only"]
 
 
 def test_credential_options_profile_filter_and_route_precedence(tmp_path: Path) -> None:
@@ -308,7 +353,7 @@ def test_credential_options_profile_filter_and_route_precedence(tmp_path: Path) 
                 actor_role="SCRIPT_ADMIN",
             )
 
-        tok_op = _login(client, "tenant_a", "op1", pw_a["OPERATOR"])
+        tok_op = _login(client, "tenant_a", "op1", pw_a["op1"])
         res_all = client.get("/api/v1/tasks/credential-options", headers={"Authorization": f"Bearer {tok_op}"})
         assert res_all.status_code == 200
         assert {x["credential_id"] for x in res_all.json()} == {"cred_rng", "cred_bid"}
@@ -374,7 +419,7 @@ def test_w09_frontend_onboarding_to_ticket_contract_smoke(tmp_path: Path) -> Non
 
         login_resp = client.post(
             "/api/v1/auth/login",
-            json={"tenant_id": "tenant_a", "username": "op1", "password": pw_a["OPERATOR"]},
+            json={"tenant_id": "tenant_a", "username": "op1", "password": pw_a["op1"]},
         )
         assert login_resp.status_code == 200
         tok = login_resp.json()["access_token"]
@@ -382,7 +427,7 @@ def test_w09_frontend_onboarding_to_ticket_contract_smoke(tmp_path: Path) -> Non
 
         me_resp = client.get("/api/v1/auth/me", headers=headers)
         assert me_resp.status_code == 200
-        assert me_resp.json()["role"] == "OPERATOR"
+        assert me_resp.json()["role"] == "USER"
 
         opts_resp = client.get("/api/v1/tasks/credential-options", headers=headers)
         assert opts_resp.status_code == 200

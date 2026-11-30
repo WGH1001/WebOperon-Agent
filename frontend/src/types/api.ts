@@ -1,4 +1,34 @@
-export type RoleKind = 'OPERATOR' | 'APPROVER' | 'SCRIPT_ADMIN' | 'AUDITOR';
+export type RoleKind = 'USER' | 'ADMIN';
+
+export type QueryScope = 'own' | 'all';
+
+export interface TenantPolicy {
+  tenant_id: string;
+  name: string;
+  dual_review_enabled: boolean;
+  dual_review_amount_threshold_yuan: string | null;
+  strict_admin_approval: boolean;
+  updated_at_iso: string;
+}
+
+export interface TenantPolicyUpdateRequest {
+  dual_review_enabled?: boolean;
+  dual_review_amount_threshold_yuan?: string | null;
+  strict_admin_approval?: boolean;
+}
+
+export interface CreateUserRequest {
+  username: string;
+  password: string;
+  role: RoleKind;
+  display_name?: string;
+}
+
+export interface UpdateUserRequest {
+  active?: boolean;
+  role?: RoleKind;
+  display_name?: string;
+}
 
 export type TierMode = 'fast' | 'balanced' | 'precision';
 
@@ -215,6 +245,7 @@ export interface DistilledScriptSummary {
   required_params: DistilledScriptRequiredParam[];
   amount_columns?: string[];
   quantity_columns?: string[];
+  created_by_user_id?: string | null;
   updated_at_iso: string;
 }
 
