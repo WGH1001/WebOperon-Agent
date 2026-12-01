@@ -235,6 +235,7 @@ class AsyncBrowserPool:
         self.allowlist_guard = allowlist_guard
         self._driver_factory = driver_factory or _PlaywrightDriver
         self._clock = clock or time.monotonic
+        self._guard_resolver: Callable[[str, str], DomainAllowlistGuard] | None = None
         self._driver: BrowserDriverProtocol | None = None
         self._sem = asyncio.Semaphore(settings.browser_pool_max_sessions)
         self._sessions: dict[str, BrowserSession] = {}
@@ -253,6 +254,13 @@ class AsyncBrowserPool:
         self._reaper_task = asyncio.create_task(self._reap_loop(), name="browser-pool-reaper")
         return self
 
+    def set_guard_resolver(
+        self,
+        resolver: Callable[[str, str], DomainAllowlistGuard] | None,
+    ) -> None:
+        """W16：按 (task_id, profile_id) 解析会话白名单 guard；不改变 acquire 两参签名。"""
+        self._guard_resolver = resolver
+
     async def _reap_loop(self) -> None:
         while not self._closing:
             await asyncio.sleep(self.settings.browser_reap_interval_sec)
@@ -269,8 +277,14 @@ class AsyncBrowserPool:
     ) -> BrowserSession:
         if not self._started or self._driver is None:
             await self.start()
-        # 先验证 profile 合法性，未授权 Profile 不占用池席位
-        self.allowlist_guard.get_profile(profile_id)
+        # W16：内置模板走全局 guard，租户模板走 TaskManager 注入的会话快照 guard。
+        effective_guard = (
+            self._guard_resolver(task_id, profile_id)
+            if self._guard_resolver is not None
+            else self.allowlist_guard
+        )
+        # 先验证 profile 合法性，未授权 Profile 不占用池席位（miss 一律 fail-closed）
+        effective_guard.get_profile(profile_id)
 
         if len(self._sessions) >= self.settings.browser_pool_max_sessions:
             await self.reap_stale_sessions()
@@ -284,7 +298,7 @@ class AsyncBrowserPool:
 
         try:
             assert self._driver is not None
-            context, page = await self._driver.new_context(profile_id, self.allowlist_guard)
+            context, page = await self._driver.new_context(profile_id, effective_guard)
             sid = f"bs_{secrets.token_hex(6)}"
             sess = BrowserSession(
                 session_id=sid,
@@ -292,7 +306,7 @@ class AsyncBrowserPool:
                 profile_id=profile_id,
                 context=context,
                 page=page,
-                allowlist_guard=self.allowlist_guard,
+                allowlist_guard=effective_guard,
                 clock=self._clock,
             )
             self._sessions[sid] = sess

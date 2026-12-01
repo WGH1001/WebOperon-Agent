@@ -1,6 +1,7 @@
 import { useAuthStore } from '../stores/auth';
 import { ApiError } from './client';
 import type {
+  AllowlistHostRule,
   AllowlistProfile,
   AnalyticsSummary,
   AuditTimelineResponse,
@@ -98,7 +99,8 @@ async function requestAnalyticsJson<T>(path: string, init: RequestInit = {}): Pr
   }
 
   const resp = await fetch(path, { ...init, headers });
-  if (resp.status === 401) {
+  // 白名单写操作的口令再验证失败返回 401，但不应清除当前 ADMIN 会话（仅提示再验证失败）。
+  if (resp.status === 401 && !path.startsWith('/api/v1/tenant/allowlist/')) {
     auth.clearSession();
   }
 
@@ -261,6 +263,76 @@ export function fetchVaultSummary(profileId?: string): Promise<VaultSummaryRespo
 
 export function fetchAllowlistProfiles(): Promise<AllowlistProfile[]> {
   return requestAnalyticsJson<AllowlistProfile[]>('/api/v1/allowlist/profiles');
+}
+
+export interface TenantAllowlistProfileWritePayload {
+  current_password: string;
+  profile_id: string;
+  name: string;
+  track: 'live_demo' | 'customer_prod';
+  valid_days: number;
+  allowed_hosts: AllowlistHostRule[];
+  auth_redirect_hosts: AllowlistHostRule[];
+  path_prefixes: string[];
+  authorization_id?: string | null;
+  grantee_role?: 'USER' | 'ADMIN';
+}
+
+export function createTenantAllowlistProfile(
+  payload: TenantAllowlistProfileWritePayload,
+): Promise<AllowlistProfile> {
+  return requestAnalyticsJson<AllowlistProfile>('/api/v1/tenant/allowlist/profiles', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateTenantAllowlistProfile(
+  profileId: string,
+  payload: TenantAllowlistProfileWritePayload,
+): Promise<AllowlistProfile> {
+  return requestAnalyticsJson<AllowlistProfile>(
+    `/api/v1/tenant/allowlist/profiles/${encodeURIComponent(profileId)}`,
+    { method: 'PUT', body: JSON.stringify(payload) },
+  );
+}
+
+export function disableTenantAllowlistProfile(
+  profileId: string,
+  currentPassword: string,
+): Promise<AllowlistProfile> {
+  return requestAnalyticsJson<AllowlistProfile>(
+    `/api/v1/tenant/allowlist/profiles/${encodeURIComponent(profileId)}/disable`,
+    { method: 'POST', body: JSON.stringify({ current_password: currentPassword }) },
+  );
+}
+
+export function enableTenantAllowlistProfile(
+  profileId: string,
+  currentPassword: string,
+): Promise<AllowlistProfile> {
+  return requestAnalyticsJson<AllowlistProfile>(
+    `/api/v1/tenant/allowlist/profiles/${encodeURIComponent(profileId)}/enable`,
+    { method: 'POST', body: JSON.stringify({ current_password: currentPassword }) },
+  );
+}
+
+export interface AllowlistCheckResult {
+  allowed: boolean;
+  profile_id: string;
+  matched_scope: string;
+  reason: string;
+}
+
+export function checkAllowlistUrl(
+  profileId: string,
+  url: string,
+  context: 'navigation' | 'auth_redirect' | 'api_call' = 'navigation',
+): Promise<AllowlistCheckResult> {
+  return requestAnalyticsJson<AllowlistCheckResult>('/api/v1/allowlist/check', {
+    method: 'POST',
+    body: JSON.stringify({ profile_id: profileId, url, context }),
+  });
 }
 
 export async function fetchAuditFrameBlobUrl(taskId: string, frameId: string): Promise<string> {

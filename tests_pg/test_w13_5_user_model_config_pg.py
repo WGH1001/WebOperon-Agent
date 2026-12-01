@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""W13.5 · PostgreSQL 16 实库验收：20 表、allow_user_byok 幂等补列、个人配置隔离与 SQLite->PG 迁移。"""
+"""W13.5 · PostgreSQL 16 实库验收：21 表、allow_user_byok 幂等补列、个人配置隔离与 SQLite->PG 迁移。"""
 from __future__ import annotations
 
 from datetime import UTC, datetime

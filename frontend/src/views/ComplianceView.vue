@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import { useRouter } from 'vue-router';
+import AllowlistManagementPanel from '../components/AllowlistManagementPanel.vue';
 import AuditTimelinePanel from '../components/AuditTimelinePanel.vue';
 import TopNavShell from '../components/TopNavShell.vue';
 import VaultSummaryPanel from '../components/VaultSummaryPanel.vue';
@@ -9,6 +11,7 @@ import { useCockpitStore } from '../stores/cockpit';
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
 const router = useRouter();
+const isAdmin = computed(() => auth.role === 'ADMIN');
 
 async function handleLogout(): Promise<void> {
   cockpit.resetWorkspace();
@@ -29,11 +32,12 @@ async function handleLogout(): Promise<void> {
           </p>
         </div>
         <span class="badge badge-sky" data-testid="compliance-mode-badge">
-          严格只读 · 零 Vault 写操作入口
+          Vault 严格只读 · 白名单仅 ADMIN 可维护
         </span>
       </div>
 
-      <VaultSummaryPanel />
+      <AllowlistManagementPanel v-if="isAdmin" />
+      <VaultSummaryPanel :show-allowlist="!isAdmin" />
       <AuditTimelinePanel />
     </main>
   </div>

@@ -92,6 +92,13 @@ export interface CredentialOption {
   status: 'active';
 }
 
+export interface AllowlistHostRule {
+  pattern: string;
+  ports?: number[];
+  allow_any_port?: boolean;
+  schemes?: string[];
+}
+
 export interface AllowlistProfile {
   profile_id: string;
   name: string;
@@ -100,6 +107,11 @@ export interface AllowlistProfile {
   authorization_id: string;
   valid_until: string;
   path_prefixes: string[];
+  source?: 'builtin' | 'tenant';
+  editable?: boolean;
+  tenant_id?: string | null;
+  allowed_hosts?: AllowlistHostRule[];
+  auth_redirect_hosts?: AllowlistHostRule[];
 }
 
 export interface TaskSummary {

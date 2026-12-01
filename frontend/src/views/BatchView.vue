@@ -489,10 +489,14 @@ async function initPage(): Promise<void> {
     const tasks: Promise<unknown>[] = [loadBatchesOnly()];
     if (canCreateBatch.value) {
       tasks.push(
-        fetchBatchProfiles().then((list) => {
-          profiles.value = list;
-          if (!form.profile_id && list[0]) {
-            form.profile_id = list[0].profile_id;
+        fetchBatchProfiles().then((allProfiles) => {
+          const enabledProfiles = allProfiles.filter((p) => p.enabled !== false);
+          profiles.value = enabledProfiles;
+          if (
+            (!form.profile_id || !enabledProfiles.some((p) => p.profile_id === form.profile_id)) &&
+            enabledProfiles[0]
+          ) {
+            form.profile_id = enabledProfiles[0].profile_id;
           }
         }),
         fetchBatchCredentials().then((list) => {

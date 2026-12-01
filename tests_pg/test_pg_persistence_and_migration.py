@@ -163,7 +163,7 @@ def test_01_pg_four_schemas_create_all_idempotent_and_column_types(pg_test_url: 
             assert expected_w12_5_tables.issubset(tables)
             assert expected_w13_tables.issubset(tables)
             assert expected_w13_5_tables.issubset(tables)
-            assert len(tables) == 20
+            assert len(tables) == 21
 
             col_types = {
                 (r[0], r[1], r[2]): r[3]

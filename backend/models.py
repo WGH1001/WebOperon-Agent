@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from core.executor_models import ApprovalDecisionKind
 from core.planner_models import VisionMode
@@ -227,6 +227,83 @@ class AllowlistCheckRequest(BaseModel):
     profile_id: str = Field(min_length=1, max_length=64)
     url: str = Field(min_length=1, max_length=1024)
     context: Literal["navigation", "auth_redirect", "api_call"] = "navigation"
+
+
+class AllowlistHostRule(BaseModel):
+    """W16 · 租户白名单主机规则（与 DomainAllowlistGuard 的 HostRule 对齐）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pattern: str = Field(min_length=1, max_length=253)
+    ports: list[int] = Field(default_factory=list, max_length=20)
+    allow_any_port: bool = False
+    schemes: list[Literal["http", "https"]] = Field(
+        default_factory=lambda: ["http", "https"],
+        min_length=1,
+        max_length=2,
+    )
+
+    @field_validator("pattern")
+    @classmethod
+    def _validate_pattern(cls, val: str) -> str:
+        clean = str(val or "").strip().lower().rstrip(".")
+        if not clean:
+            raise ValueError("host pattern 不能为空")
+        if any(ch.isspace() or ord(ch) < 32 for ch in clean) or "\\" in clean:
+            raise ValueError("host pattern 禁止空白、控制字符或反斜杠")
+        if any(ch in clean for ch in "@/?#:"):
+            raise ValueError("host pattern 禁止 userinfo、路径、查询串或端口；端口请写入 ports")
+        if clean.startswith("*."):
+            suffix = clean[2:]
+            if not suffix or "*" in suffix:
+                raise ValueError("通配仅允许单个 '*.example.com' 形式")
+        elif "*" in clean:
+            raise ValueError("通配仅允许 '*.example.com' 形式")
+        return clean
+
+    @field_validator("ports")
+    @classmethod
+    def _validate_ports(cls, val: list[int]) -> list[int]:
+        for port in val:
+            if port < 1 or port > 65535:
+                raise ValueError("端口必须在 1–65535")
+        return val
+
+
+class TenantAllowlistProfileCreateRequest(BaseModel):
+    """W16 · 租户白名单模板新建/编辑请求（写操作必须再验证当前口令）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr
+    profile_id: str = Field(pattern=r"^[a-z][a-z0-9_]{2,31}$")
+    name: str = Field(min_length=1, max_length=128)
+    track: Literal["live_demo", "customer_prod"] = "live_demo"
+    valid_days: int = Field(default=30, ge=1, le=365)
+    allowed_hosts: list[AllowlistHostRule] = Field(min_length=1, max_length=20)
+    auth_redirect_hosts: list[AllowlistHostRule] = Field(default_factory=list, max_length=20)
+    path_prefixes: list[str] = Field(default_factory=lambda: ["/"], min_length=1, max_length=10)
+    authorization_id: str | None = Field(default=None, min_length=3, max_length=64)
+    grantee_role: RoleKind = "ADMIN"
+
+    @field_validator("path_prefixes")
+    @classmethod
+    def _validate_path_prefixes(cls, val: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for raw in val:
+            prefix = str(raw or "").strip()
+            if not prefix.startswith("/") or "*" in prefix:
+                raise ValueError("path_prefixes 必须以 / 开头且不得含 *")
+            cleaned.append(prefix)
+        if not cleaned:
+            raise ValueError("path_prefixes 至少一条")
+        return cleaned
+
+
+class TenantAllowlistProfileDisableRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr
 
 
 class CreateAuthorizationRequest(BaseModel):

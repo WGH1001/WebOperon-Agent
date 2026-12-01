@@ -697,10 +697,23 @@ class BatchManager:
                 script_owner = self.task_manager.script_store.get_script_owner(user.tenant_id, script_id.strip())
                 assert_owner_or_admin(user, script_owner, resource_label="剧本", resource_id=script_id)
 
-        self.task_manager.browser_pool.allowlist_guard.get_profile(profile_id)
+        check_guard = self.task_manager.resolve_allowlist_guard(user.tenant_id, profile_id)
+        check_guard.get_profile(profile_id)
+        try:
+            self.task_manager._ensure_allowlist_profile_active(
+                check_guard,
+                profile_id,
+                now=_ensure_utc(now_utc),
+            )
+        except TaskConflictError as exc:
+            raise BatchValidationError(
+                status_code=exc.status_code,
+                error_code=exc.error_code,
+                detail=exc.detail,
+            ) from None
         clean_start_url = (start_url or "").strip()
         if clean_start_url:
-            self.task_manager.browser_pool.allowlist_guard.assert_allowed(
+            check_guard.assert_allowed(
                 clean_start_url,
                 profile_id=profile_id,
                 context="navigation",

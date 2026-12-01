@@ -42,7 +42,7 @@ from core.audit_frame_store import AuditFrameStore
 from core.audit_models import AuditEventKind
 from core.browser_pool import AsyncBrowserPool, BrowserSession, BrowserSessionClosedError
 from core.credential_vault import AuthorizationSpec, CredentialVault
-from core.domain_allowlist import DomainNotAllowedError
+from core.domain_allowlist import AllowlistProfile, DomainAllowlistGuard, DomainNotAllowedError, HostRule
 from core.executor_models import (
     ApprovalChallenge,
     ApprovalDecisionKind,
@@ -578,6 +578,8 @@ class BackendTaskManager:
         self._stopping = False
         self._batch_terminal_callback: Callable[..., Any] | None = None
         self._batch_park_l3_tasks: set[str] = set()
+        self._allowlist_guards_by_task: dict[str, DomainAllowlistGuard] = {}
+        self.browser_pool.set_guard_resolver(self._resolve_task_allowlist_guard)
         self._batch_is_batch_tasks: set[str] = set()
         self._batch_now_local_by_task: dict[str, datetime | None] = {}
 
@@ -813,8 +815,179 @@ class BackendTaskManager:
                                 return True
         return False
 
+    @staticmethod
+    def _host_rules_from_json(raw: str) -> tuple[HostRule, ...]:
+        try:
+            data = json.loads(raw or "[]")
+        except (json.JSONDecodeError, TypeError):
+            return ()
+        rules: list[HostRule] = []
+        for item in data if isinstance(data, list) else ():
+            if not isinstance(item, dict):
+                continue
+            try:
+                rules.append(
+                    HostRule(
+                        pattern=str(item.get("pattern") or "").strip().lower().rstrip("."),
+                        ports=tuple(int(p) for p in (item.get("ports") or ())),
+                        allow_any_port=bool(item.get("allow_any_port", False)),
+                        schemes=tuple(str(s).strip().lower() for s in (item.get("schemes") or ("http", "https"))),
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+        return tuple(rules)
+
+    def _allowlist_profile_from_row(self, row: Any) -> AllowlistProfile:
+        return AllowlistProfile(
+            profile_id=str(row.profile_id),
+            name=str(row.name),
+            track=str(row.track),  # type: ignore[arg-type]
+            enabled=bool(row.enabled),
+            authorization_id=str(row.authorization_id),
+            valid_until=_ensure_utc(datetime.fromisoformat(str(row.valid_until))),
+            allowed_hosts=self._host_rules_from_json(str(row.allowed_hosts_json)),
+            auth_redirect_hosts=self._host_rules_from_json(str(row.auth_redirect_hosts_json)),
+            path_prefixes=tuple(str(x) for x in (json.loads(row.path_prefixes_json or '["/"]') or ("/",))),
+        )
+
+    def _builtin_allowlist_ids(self) -> set[str]:
+        return {p.profile_id for p in self.browser_pool.allowlist_guard.list_profiles()}
+
+    def build_tenant_allowlist_guard(
+        self,
+        tenant_id: str,
+        *,
+        include_disabled: bool = False,
+        now: datetime | None = None,
+    ) -> DomainAllowlistGuard:
+        """合并全局内置模板与本租户模板；内置模板优先，租户模板 ID 不得覆盖内置。"""
+        now_dt = _ensure_utc(now)
+        merged: dict[str, AllowlistProfile] = {
+            p.profile_id: p for p in self.browser_pool.allowlist_guard.list_profiles()
+        }
+        for row in self.state_store.list_allowlist_profiles(tenant_id, include_disabled=True):
+            if row.profile_id in merged:
+                continue
+            profile = self._allowlist_profile_from_row(row)
+            if not include_disabled:
+                if not profile.enabled or _ensure_utc(profile.valid_until) <= now_dt:
+                    continue
+            merged[profile.profile_id] = profile
+        return DomainAllowlistGuard(profiles=tuple(merged.values()))
+
+    def resolve_allowlist_guard(self, tenant_id: str, profile_id: str) -> DomainAllowlistGuard:
+        """唯一解析入口：内置模板走全局 guard，租户模板走本租户快照 guard。"""
+        if profile_id in self._builtin_allowlist_ids():
+            return self.browser_pool.allowlist_guard
+        row = self.state_store.get_allowlist_profile(tenant_id, profile_id)
+        if row is None:
+            raise KeyError(f"Unknown domain allowlist profile: {profile_id!r}")
+        return self.build_tenant_allowlist_guard(tenant_id, include_disabled=True)
+
+    def list_allowlist_profiles_for_tenant(self, tenant_id: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for p in self.browser_pool.allowlist_guard.list_profiles():
+            out.append(
+                {
+                    "profile_id": p.profile_id,
+                    "name": p.name,
+                    "track": p.track,
+                    "enabled": p.enabled,
+                    "authorization_id": p.authorization_id,
+                    "valid_until": p.valid_until.isoformat(),
+                    "path_prefixes": list(p.path_prefixes),
+                    "allowed_hosts": [
+                        {
+                            "pattern": r.pattern,
+                            "ports": list(r.ports),
+                            "allow_any_port": r.allow_any_port,
+                            "schemes": list(r.schemes),
+                        }
+                        for r in p.allowed_hosts
+                    ],
+                    "auth_redirect_hosts": [
+                        {
+                            "pattern": r.pattern,
+                            "ports": list(r.ports),
+                            "allow_any_port": r.allow_any_port,
+                            "schemes": list(r.schemes),
+                        }
+                        for r in p.auth_redirect_hosts
+                    ],
+                    "source": "builtin",
+                    "editable": False,
+                    "tenant_id": None,
+                }
+            )
+        for row in self.state_store.list_allowlist_profiles(tenant_id, include_disabled=True):
+            p = self._allowlist_profile_from_row(row)
+            out.append(
+                {
+                    "profile_id": p.profile_id,
+                    "name": p.name,
+                    "track": p.track,
+                    "enabled": p.enabled,
+                    "authorization_id": p.authorization_id,
+                    "valid_until": p.valid_until.isoformat(),
+                    "path_prefixes": list(p.path_prefixes),
+                    "allowed_hosts": [
+                        {
+                            "pattern": r.pattern,
+                            "ports": list(r.ports),
+                            "allow_any_port": r.allow_any_port,
+                            "schemes": list(r.schemes),
+                        }
+                        for r in p.allowed_hosts
+                    ],
+                    "auth_redirect_hosts": [
+                        {
+                            "pattern": r.pattern,
+                            "ports": list(r.ports),
+                            "allow_any_port": r.allow_any_port,
+                            "schemes": list(r.schemes),
+                        }
+                        for r in p.auth_redirect_hosts
+                    ],
+                    "source": "tenant",
+                    "editable": True,
+                    "tenant_id": row.tenant_id,
+                }
+            )
+        return out
+
+    def _resolve_task_allowlist_guard(self, task_id: str, profile_id: str) -> DomainAllowlistGuard:
+        with self._lock:
+            guard = self._allowlist_guards_by_task.get(task_id)
+        if guard is None:
+            # fail-closed：缓存 miss 时内置模板仍可用；租户模板会因 get_profile KeyError 被拒绝。
+            return self.browser_pool.allowlist_guard
+        return guard
+
+    @staticmethod
+    def _ensure_allowlist_profile_active(
+        guard: DomainAllowlistGuard,
+        profile_id: str,
+        *,
+        now: datetime,
+    ) -> None:
+        profile = guard.get_profile(profile_id)
+        if not profile.enabled:
+            raise TaskConflictError(
+                status_code=403,
+                error_code="ALLOWLIST_PROFILE_UNAVAILABLE",
+                detail=f"白名单模板 {profile_id!r} 已停用，拒绝启动新任务",
+            )
+        if _ensure_utc(profile.valid_until) <= now:
+            raise TaskConflictError(
+                status_code=403,
+                error_code="ALLOWLIST_PROFILE_UNAVAILABLE",
+                detail=f"白名单模板 {profile_id!r} 已过期，拒绝启动新任务",
+            )
+
     async def _release_task_session(self, task_id: str, *, cleanup_state: bool = False) -> None:
         with self._lock:
+            self._allowlist_guards_by_task.pop(task_id, None)
             sess = self._sessions_by_task.pop(task_id, None)
             if cleanup_state:
                 self._run_states_by_task.pop(task_id, None)
@@ -1701,9 +1874,11 @@ class BackendTaskManager:
                     detail=f"剧本 {script_id!r} 钉死版本为 v{expected_script_version}，当前已发布版本为 v{published_script.version}",
                 )
 
-        self.browser_pool.allowlist_guard.get_profile(profile_id)
+        check_guard = self.resolve_allowlist_guard(user.tenant_id, profile_id)
+        check_guard.get_profile(profile_id)
+        self._ensure_allowlist_profile_active(check_guard, profile_id, now=now_dt)
         if start_url:
-            self.browser_pool.allowlist_guard.assert_allowed(
+            check_guard.assert_allowed(
                 start_url,
                 profile_id=profile_id,
                 context="navigation",
@@ -1801,7 +1976,23 @@ class BackendTaskManager:
             forbidden_secrets=forbidden,
         )
 
-        session = await self.browser_pool.acquire(task_id, profile_id)
+        if profile_id in self._builtin_allowlist_ids():
+            session_guard = self.browser_pool.allowlist_guard
+        else:
+            session_guard = self.build_tenant_allowlist_guard(
+                user.tenant_id,
+                include_disabled=False,
+                now=now_dt,
+            )
+            session_guard.get_profile(profile_id)
+        with self._lock:
+            self._allowlist_guards_by_task[task_id] = session_guard
+        try:
+            session = await self.browser_pool.acquire(task_id, profile_id)
+        except BaseException:
+            with self._lock:
+                self._allowlist_guards_by_task.pop(task_id, None)
+            raise
         with self._lock:
             self._sessions_by_task[task_id] = session
             self._authorizations_by_task[task_id] = authorization

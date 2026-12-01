@@ -71,6 +71,30 @@ watch(
   },
 );
 
+const enabledProfiles = computed(() =>
+  cockpit.allowlistProfiles.filter((p) => p.enabled !== false),
+);
+
+watch(
+  enabledProfiles,
+  (profiles) => {
+    if (profiles.length > 0 && !profiles.some((p) => p.profile_id === selectedProfileId.value)) {
+      selectedProfileId.value = profiles[0].profile_id;
+    }
+  },
+  { immediate: true },
+);
+
+watch(selectedProfileId, (profileId) => {
+  if (
+    profileId &&
+    enabledProfiles.value.length > 0 &&
+    !enabledProfiles.value.some((p) => p.profile_id === profileId)
+  ) {
+    selectedProfileId.value = enabledProfiles.value[0].profile_id;
+  }
+});
+
 const matchedProfile = computed(() =>
   cockpit.allowlistProfiles.find((p) => p.profile_id === selectedProfileId.value),
 );
@@ -284,11 +308,11 @@ function switchScope(next: 'own' | 'all'): void {
           data-testid="profile-select"
         >
           <option
-            v-for="prof in cockpit.allowlistProfiles"
+            v-for="prof in enabledProfiles"
             :key="prof.profile_id"
             :value="prof.profile_id"
           >
-            {{ prof.profile_id }} · {{ prof.name }}
+            {{ prof.profile_id }} · {{ prof.name }}{{ prof.source === 'tenant' ? '（租户）' : '（内置）' }}
           </option>
         </select>
         <div v-if="matchedProfile" class="profile-meta mono">

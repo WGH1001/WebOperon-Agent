@@ -3,6 +3,10 @@ import { onMounted, ref } from 'vue';
 import { fetchAllowlistProfiles, fetchVaultSummary } from '../api/analytics';
 import type { AllowlistProfile, VaultAuthorizationStatus, VaultSummaryResponse } from '../types/api';
 
+const props = withDefaults(defineProps<{ showAllowlist?: boolean }>(), {
+  showAllowlist: true,
+});
+
 const loading = ref(false);
 const errorMsg = ref('');
 const vaultSummary = ref<VaultSummaryResponse | null>(null);
@@ -27,12 +31,18 @@ async function loadVaultAndAllowlist(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
-    const [summaryRes, profilesRes] = await Promise.all([
-      fetchVaultSummary(),
-      fetchAllowlistProfiles(),
-    ]);
-    vaultSummary.value = summaryRes;
-    allowlistProfiles.value = profilesRes;
+    if (props.showAllowlist) {
+      const [summaryRes, profilesRes] = await Promise.all([
+        fetchVaultSummary(),
+        fetchAllowlistProfiles(),
+      ]);
+      vaultSummary.value = summaryRes;
+      allowlistProfiles.value = profilesRes;
+    } else {
+      // ADMIN 由 AllowlistManagementPanel 统一展示白名单，避免重复请求与重复表。
+      vaultSummary.value = await fetchVaultSummary();
+      allowlistProfiles.value = [];
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载 Vault 只读摘要与白名单失败';
   } finally {
@@ -125,7 +135,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <div>
+      <div v-if="props.showAllowlist">
         <div class="sub-head">
           <strong>域名白名单配置（{{ allowlistProfiles.length }}）</strong>
           <span class="muted-text">来源：GET /api/v1/allowlist/profiles</span>

@@ -2,8 +2,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Version-v1.0.0-blue?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/Tests-SQLite%20182%20%2F%20PG16%2031-success?style=flat-square&logo=pytest" alt="Tests" />
-  <img src="https://img.shields.io/badge/Frontend-15%20Files%20%2F%2062%20Cases-4FC08D?style=flat-square&logo=vuedotjs" alt="Frontend" />
+  <img src="https://img.shields.io/badge/Tests-SQLite%20186%20%2F%20PG16%2032-success?style=flat-square&logo=pytest" alt="Tests" />
+  <img src="https://img.shields.io/badge/Frontend-16%20Files%20%2F%2068%20Cases-4FC08D?style=flat-square&logo=vuedotjs" alt="Frontend" />
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-0.165-009688?style=flat-square&logo=fastapi" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs" alt="Vue" />
@@ -13,7 +13,7 @@
 
 > **面向无开放 API 的企业外部/内部 Web 系统，提供「任务下发 + 操作直播 + 人工放行」三画面人机协同执行平台。**
 
-**V1.0.0 · SQLite 182 / PG16 31 自动化测试全绿 · Vue 3.5 + FastAPI + PostgreSQL 16 · Docker 五容器部署（Nginx + app + browser-farm + PostgreSQL 16 + Redis 预留）· LLM-First 感知 + 确定性沙盒 + 报错回灌自愈**
+**V1.0.0 · SQLite 186 / PG16 32 自动化测试全绿 · Vue 3.5 + FastAPI + PostgreSQL 16 · Docker 五容器部署（Nginx + app + browser-farm + PostgreSQL 16 + Redis 预留）· LLM-First 感知 + 确定性沙盒 + 报错回灌自愈**
 
 ---
 
@@ -41,7 +41,7 @@
 | 📦 **批量与导出** | Excel/CSV 队列 + 合规审计包 | 多行并发、断点续跑、夜间低谷半价路由、预算熔断；HTML/ZIP/PDF 审计报告与回执导出 |
 | 🔁 **轨迹蒸馏** | 0-Token 混合回放 | 语义剧本（Role + AccessibleName + 状态断言）零 XPath；改版失配原地自愈并聚合 `vNext` 提案 |
 | ⚙️ **模型配置** | 平台目录 + 个人 BYOK | 每个账号可配置自己的 OpenAI 兼容端点与 Key，**仅本账号生效**；快捷填充模板一键回填；`/probe` 限流/SSRF/零回显 |
-| 🐳 **私有化交付** | PG16 + 五容器 + 离线包 | 单库四 Schema 20 表；`linux/amd64` 三卷离线安装包 + `SHA256SUMS`；4C8G 起步 1~2 并发 |
+| 🐳 **私有化交付** | PG16 + 五容器 + 离线包 | 单库四 Schema 21 表；`linux/amd64` 三卷离线安装包 + `SHA256SUMS`；4C8G 起步 1~2 并发 |
 
 ---
 
@@ -65,7 +65,7 @@
 ④ 异步服务层   FastAPI + SSE 实时步流 + WebSocket 直播/接管 + 多租户 RBAC + 归属隔离
 ③ 智能编排层   LLM-First 规划/自愈 + 安全闸门 + Decimal 对账 + 轨迹蒸馏/混合回放 + 批量调度
 ② 执行与感知   Playwright Chromium 池 + CDP AXTree 全框架抽取 + ROI SoM + 脱敏审计帧
-① 数据存储层   PostgreSQL 16 单库四 Schema（backend/audit/vault/scripts，20 表）；SQLite 仅测试回退
+① 数据存储层   PostgreSQL 16 单库四 Schema（backend/audit/vault/scripts，21 表）；SQLite 仅测试回退
 ```
 
 ```text
@@ -74,10 +74,10 @@ WebOperon-Agent/
 ├── backend/         # FastAPI 多租户服务、任务/批次管理、SSE/WS、模型配置
 ├── frontend/        # Vue 3 驾驶舱（任务、直播、审批、蒸馏、成本、合规、批量、模型配置）
 ├── range/           # 内置高仿真离线靶场（登录滑块、非标下拉、Excel 上传、L3 提交与回执）
-├── tests/           # SQLite 离线全量回归（182 项）
-├── tests_pg/        # PostgreSQL 16 实库回归（31 项）
+├── tests/           # SQLite 离线全量回归（186 项）
+├── tests_pg/        # PostgreSQL 16 实库回归（32 项）
 ├── deploy/          # Dockerfile、Nginx、离线安装与打包脚本
-├── docs/cards/      # W01~W15 串行任务卡与验收记录
+├── docs/cards/      # W01~W16 串行任务卡与验收记录
 ├── docker-compose.yml / docker-compose.prod.yml
 └── README.md / AGENTS.md / HANDOVER.md / INTERFACE.md
 ```
@@ -140,16 +140,16 @@ npm run dev
 ```powershell
 # SQLite 全量离线回归（含内置靶场，Windows 需 NO_PROXY 回环）
 $env:NO_PROXY="127.0.0.1,localhost"
-.venv\Scripts\python.exe -m pytest tests/ -q --tb=short      # 182 passed
+.venv\Scripts\python.exe -m pytest tests/ -q --tb=short      # 186 passed
 
 # PostgreSQL 16 实库回归
 $env:WEBOPERON_TEST_DATABASE_URL="postgresql+psycopg://<user>:<password>@127.0.0.1:15433/weboperon_test"
-.venv\Scripts\python.exe -m pytest tests_pg/ -q --tb=short   # 31 passed
+.venv\Scripts\python.exe -m pytest tests_pg/ -q --tb=short   # 32 passed
 
 # 前端
 cd frontend
 npx vue-tsc --noEmit                                          # 0 错误
-npx vitest run                                                # 15 files / 62 passed
+npx vitest run                                                # 16 files / 68 passed
 npx vite build                                                # 生产构建
 ```
 
@@ -166,7 +166,7 @@ npx vite build                                                # 生产构建
 | [INTERFACE.md](INTERFACE.md) | 核心模块接口契约与封板口径 |
 | [docs/RELEASE_NOTES_v1.0.md](docs/RELEASE_NOTES_v1.0.md) | V1.0.0 发布说明、部署升级、已知限制 |
 | [docs/W14-红队与封板验收报告.md](docs/W14-红队与封板验收报告.md) | R1–R10 红队矩阵与封板验收证据 |
-| [docs/cards/00-全量串行任务卡总览与里程碑依赖.md](docs/cards/00-全量串行任务卡总览与里程碑依赖.md) | W01~W15 全量任务卡与里程碑 |
+| [docs/cards/00-全量串行任务卡总览与里程碑依赖.md](docs/cards/00-全量串行任务卡总览与里程碑依赖.md) | W01~W16 全量任务卡与里程碑 |
 
 ---
 
@@ -182,6 +182,7 @@ npx vite build                                                # 生产构建
 
 - **V1.0.0（W14 封板）**：M3 全量卡收口，R1–R10 全过；SQLite `182` / PG16 `31` / 前端 `15 files 62` / 离线包 SHA256 `7/7`。
 - **W15 体验收敛**：默认演示账号收敛为 2 个；模型配置页改为「快捷填充模板」；个人 BYOK 仅本账号生效。
+- **W16 租户白名单管理**：ADMIN 可在合规审计台维护本租户域名白名单模板（内置 YAML 只读）；写操作需当前口令再验证 + Append-Only 审计；任务/批次下拉过滤停用模板；PG 表数 `20 -> 21`。**v1.4 已验收待入库**：停用/启用闭环、审计失败回滚（503 `AUDIT_PERSISTENCE_FAILED`）、跨租户 409 通用文案与 ADMIN 端 Vault 白名单重复请求消除。
 - **待复验**：BidGuard-Agent 人工实弹（登录 → 填写 → L3 → 人工签章 → 回执）与干净 Debian 12 目标机安装演练；两项已在发布说明与验收报告如实登记为「待复验/环境阻塞」，非失败。
 - **单进程单 app**：`backend/rbac.py` 的模块级归属审计回调为单进程设计，生产固定 `--workers 1`。
 - **Redis 容器保留未接入**；浏览器并发按 `BROWSER_POOL_MAX_SESSIONS=1~2`。

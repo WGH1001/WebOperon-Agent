@@ -172,6 +172,28 @@ class BackendAuthorizationModel(_StateBase):
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
 
+class BackendAllowlistProfileModel(_StateBase):
+    """W16 · 租户级域名白名单模板（内置 YAML 模板仍由全局 guard 承载）。"""
+
+    __tablename__ = "backend_allowlist_profiles"
+    __table_args__ = {"schema": "backend"}
+
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    profile_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    track: Mapped[str] = mapped_column(String(32), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    authorization_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    valid_until: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    allowed_hosts_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    auth_redirect_hosts_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    path_prefixes_json: Mapped[str] = mapped_column(Text, nullable=False, default='["/"]')
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+
+
 class TaskCostLedgerModel(_StateBase):
     """任务级两列成本与视觉路由来源增量投影表（归属 _StateBase，与 W11 15 表独立并存）。"""
 
@@ -397,6 +419,30 @@ class BackendStateStore:
             )
             return row.tenant_id if row is not None else None
 
+    def delete_vault_resource_binding(self, *, resource_type: str, resource_id: str, tenant_id: str) -> bool:
+        """审计失败回滚时移除本次自动创建资源的租户绑定（严格校验归属）。"""
+        clean_type = (resource_type or "").strip()
+        clean_rid = (resource_id or "").strip()
+        clean_tid = (tenant_id or "").strip()
+        if not clean_type or not clean_rid or clean_rid == "*" or not clean_tid:
+            return False
+        with self._lock, self._session_factory() as db:
+            row = db.scalar(
+                select(TenantVaultBindingModel).where(
+                    TenantVaultBindingModel.resource_type == clean_type,
+                    TenantVaultBindingModel.resource_id == clean_rid,
+                )
+            )
+            if row is None:
+                return False
+            if row.tenant_id != clean_tid:
+                raise TenantIsolationViolationError(
+                    f"Vault {clean_type}={clean_rid!r} 绑定归属其他租户"
+                )
+            db.delete(row)
+            db.commit()
+            return True
+
     def list_vault_resource_ids_for_tenant(self, tenant_id: str) -> tuple[set[str], set[str]]:
         """只读查询租户名下已绑定的凭证与授权 ID 集合（default-deny）。"""
         clean_tid = tenant_id.strip()
@@ -467,6 +513,143 @@ class BackendStateStore:
                     )
                 existing.revoked = spec.revoked
             db.commit()
+
+    def list_allowlist_profiles(
+        self,
+        tenant_id: str,
+        *,
+        include_disabled: bool = True,
+    ) -> list[BackendAllowlistProfileModel]:
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            return []
+        with self._lock, self._session_factory() as db:
+            rows = list(
+                db.scalars(
+                    select(BackendAllowlistProfileModel)
+                    .where(BackendAllowlistProfileModel.tenant_id == clean_tid)
+                    .order_by(BackendAllowlistProfileModel.created_at_iso, BackendAllowlistProfileModel.profile_id)
+                ).all()
+            )
+        if include_disabled:
+            return rows
+        return [r for r in rows if r.enabled]
+
+    def get_allowlist_profile(self, tenant_id: str, profile_id: str) -> BackendAllowlistProfileModel | None:
+        clean_tid = tenant_id.strip()
+        clean_pid = profile_id.strip()
+        if not clean_tid or not clean_pid:
+            return None
+        with self._lock, self._session_factory() as db:
+            return db.get(BackendAllowlistProfileModel, (clean_tid, clean_pid))
+
+    def delete_allowlist_profile(self, tenant_id: str, profile_id: str) -> bool:
+        """删除本租户模板（仅用于审计失败回滚；不存在时返回 False）。"""
+        clean_tid = tenant_id.strip()
+        clean_pid = profile_id.strip()
+        if not clean_tid or not clean_pid:
+            return False
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendAllowlistProfileModel, (clean_tid, clean_pid))
+            if row is None:
+                return False
+            db.delete(row)
+            db.commit()
+            return True
+
+    def get_allowlist_profile_any_tenant(self, profile_id: str) -> BackendAllowlistProfileModel | None:
+        clean_pid = profile_id.strip()
+        if not clean_pid:
+            return None
+        with self._lock, self._session_factory() as db:
+            return db.scalar(
+                select(BackendAllowlistProfileModel)
+                .where(BackendAllowlistProfileModel.profile_id == clean_pid)
+                .limit(1)
+            )
+
+    def upsert_allowlist_profile(
+        self,
+        *,
+        tenant_id: str,
+        profile_id: str,
+        name: str,
+        track: str,
+        enabled: bool,
+        authorization_id: str,
+        valid_until: datetime,
+        allowed_hosts: Sequence[Mapping[str, Any]],
+        auth_redirect_hosts: Sequence[Mapping[str, Any]],
+        path_prefixes: Sequence[str],
+        actor_user_id: str,
+        now: datetime | None = None,
+    ) -> BackendAllowlistProfileModel:
+        clean_tid = tenant_id.strip()
+        clean_pid = profile_id.strip()
+        if not clean_tid or not clean_pid:
+            raise ValueError("tenant_id 与 profile_id 不能为空")
+        now_iso = _ensure_utc(now).isoformat()
+        valid_until_iso = _ensure_utc(valid_until).isoformat()
+        allowed_json = json.dumps([dict(x) for x in allowed_hosts], ensure_ascii=False)
+        redirect_json = json.dumps([dict(x) for x in auth_redirect_hosts], ensure_ascii=False)
+        path_json = json.dumps([str(x) for x in path_prefixes], ensure_ascii=False)
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendAllowlistProfileModel, (clean_tid, clean_pid))
+            if row is None:
+                row = BackendAllowlistProfileModel(
+                    tenant_id=clean_tid,
+                    profile_id=clean_pid,
+                    name=name.strip(),
+                    track=track.strip(),
+                    enabled=bool(enabled),
+                    authorization_id=authorization_id.strip(),
+                    valid_until=valid_until_iso,
+                    allowed_hosts_json=allowed_json,
+                    auth_redirect_hosts_json=redirect_json,
+                    path_prefixes_json=path_json,
+                    created_by=actor_user_id.strip(),
+                    updated_by=actor_user_id.strip(),
+                    created_at_iso=now_iso,
+                    updated_at_iso=now_iso,
+                )
+                db.add(row)
+            else:
+                row.name = name.strip()
+                row.track = track.strip()
+                row.enabled = bool(enabled)
+                row.authorization_id = authorization_id.strip()
+                row.valid_until = valid_until_iso
+                row.allowed_hosts_json = allowed_json
+                row.auth_redirect_hosts_json = redirect_json
+                row.path_prefixes_json = path_json
+                row.updated_by = actor_user_id.strip()
+                row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def set_allowlist_profile_enabled(
+        self,
+        *,
+        tenant_id: str,
+        profile_id: str,
+        enabled: bool,
+        actor_user_id: str,
+        now: datetime | None = None,
+    ) -> BackendAllowlistProfileModel | None:
+        clean_tid = tenant_id.strip()
+        clean_pid = profile_id.strip()
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(BackendAllowlistProfileModel, (clean_tid, clean_pid))
+            if row is None:
+                return None
+            row.enabled = bool(enabled)
+            row.updated_by = actor_user_id.strip()
+            row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
 
     def mark_authorization_revoked(self, authorization_id: str, *, tenant_id: str) -> None:
         with self._lock, self._session_factory() as db:

@@ -57,6 +57,8 @@ from backend.models import (
     StreamTicketRequest,
     StreamTicketResponse,
     TakeoverCompleteRequest,
+    TenantAllowlistProfileCreateRequest,
+    TenantAllowlistProfileDisableRequest,
     TenantCustomModelItemResponse,
     TenantModelCatalogResponse,
     TenantModelConfigEffectiveResponse,
@@ -305,6 +307,31 @@ def _default_model_probe(
         }
 
 
+_RESERVED_ALLOWLIST_PROFILE_IDS = frozenset({"builtin_range", "bidguard_demo", "customer_enterprise_template"})
+_ALLOWLIST_REAUTH_FAILURE_LIMIT = 5
+
+
+class _ReauthFailureLimiter:
+    """W16 · 白名单写操作口令再验证失败限流（60s 滑动窗口，只记录失败）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, list[float]] = {}
+
+    def exceeded(self, key: str, *, now_mono: float | None = None) -> bool:
+        now = time.monotonic() if now_mono is None else now_mono
+        cutoff = now - 60.0
+        with self._lock:
+            bucket = [ts for ts in self._hits.get(key, []) if ts > cutoff]
+            self._hits[key] = bucket
+            return len(bucket) >= _ALLOWLIST_REAUTH_FAILURE_LIMIT
+
+    def record_failure(self, key: str, *, now_mono: float | None = None) -> None:
+        now = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            self._hits.setdefault(key, []).append(now)
+
+
 class BackendContext:
     """集中持有后端全部运行时实例与共享句柄，便于测试与运维注入。"""
 
@@ -348,6 +375,7 @@ class BackendContext:
         self.report_exporter = report_exporter
         self.llm_gateway = llm_gateway or orchestrator.llm_gateway
         self.probe_rate_limiter = _ProbeRateLimiter()
+        self.allowlist_reauth_limiter = _ReauthFailureLimiter()
         self.model_probe_fn = model_probe_fn or _default_model_probe
 
 
@@ -443,6 +471,179 @@ def _parse_json_str_dict(raw: str) -> dict[str, str]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"script_params 参数格式非法: {exc}",
+        ) from None
+
+
+def _allowlist_admin_task_id(tenant_id: str, profile_id: str) -> str:
+    return f"admin-allowlist:{tenant_id}:{profile_id}"
+
+
+def _allowlist_profile_snapshot(row: Any) -> dict[str, Any]:
+    def _load(raw: str) -> Any:
+        try:
+            return json.loads(raw or "[]")
+        except (json.JSONDecodeError, TypeError):
+            return []
+
+    return {
+        "profile_id": row.profile_id,
+        "name": row.name,
+        "track": row.track,
+        "enabled": bool(row.enabled),
+        "authorization_id": row.authorization_id,
+        "valid_until": str(row.valid_until),
+        "allowed_hosts": _load(row.allowed_hosts_json),
+        "auth_redirect_hosts": _load(row.auth_redirect_hosts_json),
+        "path_prefixes": _load(row.path_prefixes_json),
+    }
+
+
+def _allowlist_profile_response(row: Any) -> dict[str, Any]:
+    snap = _allowlist_profile_snapshot(row)
+    snap["source"] = "tenant"
+    snap["editable"] = True
+    snap["tenant_id"] = row.tenant_id
+    return snap
+
+
+def _audit_allowlist_event(
+    ctx: "BackendContext",
+    user: AuthenticatedUser,
+    event_kind: AuditEventKind,
+    profile_id: str,
+    payload: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> None:
+    ctx.task_manager._append_audit_strict(
+        tenant_id=user.tenant_id,
+        task_id=_allowlist_admin_task_id(user.tenant_id, profile_id),
+        step_index=0,
+        actor_role=user.role,
+        actor_id=user.user_id,
+        event_kind=event_kind,
+        target_url="",
+        payload=payload,
+        forbidden_secrets=(),
+        created_at=now,
+    )
+
+
+def _audit_persistence_failed_response(exc: AuditPersistenceError) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+    )
+
+
+def _restore_allowlist_profile_snapshot(
+    ctx: "BackendContext",
+    *,
+    tenant_id: str,
+    profile_id: str,
+    before: dict[str, Any],
+    actor_user_id: str,
+    now: datetime,
+) -> None:
+    valid_until = datetime.fromisoformat(str(before["valid_until"]))
+    if valid_until.tzinfo is None:
+        valid_until = valid_until.replace(tzinfo=UTC)
+    ctx.state_store.upsert_allowlist_profile(
+        tenant_id=tenant_id,
+        profile_id=profile_id,
+        name=str(before["name"]),
+        track=str(before["track"]),
+        enabled=bool(before["enabled"]),
+        authorization_id=str(before["authorization_id"]),
+        valid_until=valid_until,
+        allowed_hosts=list(before["allowed_hosts"]),
+        auth_redirect_hosts=list(before["auth_redirect_hosts"]),
+        path_prefixes=list(before["path_prefixes"]),
+        actor_user_id=actor_user_id,
+        now=now,
+    )
+
+
+def _revoke_auto_created_allowlist_authorization(
+    ctx: "BackendContext",
+    *,
+    tenant_id: str,
+    authorization_id: str,
+) -> None:
+    try:
+        ctx.state_store.mark_authorization_revoked(authorization_id, tenant_id=tenant_id)
+    except Exception:
+        _LOGGER.exception("Allowlist rollback: failed to revoke authorization projection %s", authorization_id)
+    try:
+        ctx.vault.revoke_authorization(authorization_id, actor_role="ADMIN")
+    except Exception:
+        _LOGGER.exception("Allowlist rollback: failed to revoke Vault authorization %s", authorization_id)
+    try:
+        ctx.state_store.delete_vault_resource_binding(
+            resource_type="authorization",
+            resource_id=authorization_id,
+            tenant_id=tenant_id,
+        )
+    except Exception:
+        _LOGGER.exception("Allowlist rollback: failed to remove authorization binding %s", authorization_id)
+
+
+def _rollback_created_allowlist_profile(
+    ctx: "BackendContext",
+    *,
+    tenant_id: str,
+    profile_id: str,
+    auto_authorization_id: str | None,
+) -> None:
+    try:
+        ctx.state_store.delete_allowlist_profile(tenant_id, profile_id)
+    except Exception:
+        _LOGGER.exception("Allowlist rollback: failed to delete profile %s/%s", tenant_id, profile_id)
+    if auto_authorization_id:
+        _revoke_auto_created_allowlist_authorization(
+            ctx,
+            tenant_id=tenant_id,
+            authorization_id=auto_authorization_id,
+        )
+
+
+def _verify_allowlist_reauth(
+    ctx: "BackendContext",
+    user: AuthenticatedUser,
+    current_password: str,
+    profile_id: str,
+    *,
+    now: datetime | None = None,
+) -> None:
+    key = f"{user.tenant_id}:{user.user_id}"
+    if ctx.allowlist_reauth_limiter.exceeded(key):
+        _audit_allowlist_event(
+            ctx,
+            user,
+            AuditEventKind.SECURITY_ALERT,
+            profile_id,
+            {"reason": "ALLOWLIST_PROFILE_REAUTH_RATE_LIMITED"},
+            now=now,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="白名单写操作口令再验证失败次数过多，请 60 秒后重试",
+        )
+    try:
+        ctx.auth_store.authenticate_user(user.tenant_id, user.username, current_password)
+    except AuthenticationError:
+        ctx.allowlist_reauth_limiter.record_failure(key)
+        _audit_allowlist_event(
+            ctx,
+            user,
+            AuditEventKind.ALLOWLIST_PROFILE_REAUTH_FAILED,
+            profile_id,
+            {"reason": "REAUTH_FAILED"},
+            now=now,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="当前登录口令再验证失败",
         ) from None
 
 
@@ -945,19 +1146,7 @@ def create_backend_app(
     @app.get("/api/v1/allowlist/profiles")
     def list_allowlist_profiles(request: Request, user=Depends(authenticate_bearer_request)) -> list[dict[str, Any]]:
         assert_permission(user, PERM_ALLOWLIST_READ)
-        profiles = _get_ctx(request).browser_pool.allowlist_guard.list_profiles()
-        return [
-            {
-                "profile_id": p.profile_id,
-                "name": p.name,
-                "track": p.track,
-                "enabled": p.enabled,
-                "authorization_id": p.authorization_id,
-                "valid_until": p.valid_until.isoformat(),
-                "path_prefixes": list(p.path_prefixes),
-            }
-            for p in profiles
-        ]
+        return _get_ctx(request).task_manager.list_allowlist_profiles_for_tenant(user.tenant_id)
 
     @app.post("/api/v1/allowlist/check")
     def check_allowlist(
@@ -966,8 +1155,30 @@ def create_backend_app(
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
         assert_permission(user, PERM_ALLOWLIST_CHECK)
-        guard = _get_ctx(request).browser_pool.allowlist_guard
+        ctx = _get_ctx(request)
+        builtin_ids = {p.profile_id for p in ctx.browser_pool.allowlist_guard.list_profiles()}
+        if req.profile_id not in builtin_ids:
+            row = ctx.state_store.get_allowlist_profile(user.tenant_id, req.profile_id)
+            if row is None:
+                other = ctx.state_store.get_allowlist_profile_any_tenant(req.profile_id)
+                if other is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="跨租户白名单模板不可用",
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"未知白名单模板: {req.profile_id}",
+                )
+            valid_until = datetime.fromisoformat(str(row.valid_until))
+            if valid_until.tzinfo is None:
+                valid_until = valid_until.replace(tzinfo=UTC)
+            if not row.enabled:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="白名单模板已停用")
+            if valid_until <= datetime.now(UTC):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="白名单模板已过期")
         try:
+            guard = ctx.task_manager.resolve_allowlist_guard(user.tenant_id, req.profile_id)
             dec = guard.assert_allowed(req.url, profile_id=req.profile_id, context=req.context)
             return {
                 "allowed": dec.allowed,
@@ -984,6 +1195,249 @@ def create_backend_app(
                 "matched_scope": exc.decision.matched_scope,
                 "reason": exc.decision.reason,
             }
+
+    @app.post("/api/v1/tenant/allowlist/profiles", status_code=status.HTTP_201_CREATED)
+    def create_tenant_allowlist_profile(
+        req: TenantAllowlistProfileCreateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        ctx = _get_ctx(request)
+        now = datetime.now(UTC)
+        profile_id = req.profile_id.strip()
+        _verify_allowlist_reauth(ctx, user, req.current_password.get_secret_value(), profile_id, now=now)
+        if profile_id in _RESERVED_ALLOWLIST_PROFILE_IDS or profile_id in {
+            p.profile_id for p in ctx.browser_pool.allowlist_guard.list_profiles()
+        }:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="内置白名单模板 ID 为保留值")
+        if ctx.state_store.get_allowlist_profile(user.tenant_id, profile_id) is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="本租户已存在同名白名单模板")
+        other = ctx.state_store.get_allowlist_profile_any_tenant(profile_id)
+        if other is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="白名单模板 ID 不可用")
+        valid_until = now + timedelta(days=req.valid_days)
+        explicit_auth_id = (req.authorization_id or "").strip()
+        auto_authorization_id: str | None = None
+        if explicit_auth_id:
+            auth = ctx.state_store.get_authorization_for_tenant(explicit_auth_id, tenant_id=user.tenant_id)
+            if auth is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定授权不存在或不属于本租户")
+            if auth.allowlist_profile_id != profile_id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="授权与白名单模板不匹配")
+            authorization_id = explicit_auth_id
+        else:
+            authorization_id = f"AUTH-{profile_id.upper()}-{secrets.token_hex(4)}"
+            try:
+                ctx.task_manager.register_tenant_authorization(
+                    tenant_id=user.tenant_id,
+                    authorization_id=authorization_id,
+                    grantor_name=user.display_name or user.username,
+                    grantee_role=req.grantee_role,
+                    allowlist_profile_id=profile_id,
+                    allowed_actions=("login", "declare"),
+                    max_single_amount_yuan=None,
+                    valid_from=now,
+                    valid_until=valid_until,
+                    now=now,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+            auto_authorization_id = authorization_id
+        row = ctx.state_store.upsert_allowlist_profile(
+            tenant_id=user.tenant_id,
+            profile_id=profile_id,
+            name=req.name,
+            track=req.track,
+            enabled=True,
+            authorization_id=authorization_id,
+            valid_until=valid_until,
+            allowed_hosts=[rule.model_dump() for rule in req.allowed_hosts],
+            auth_redirect_hosts=[rule.model_dump() for rule in req.auth_redirect_hosts],
+            path_prefixes=req.path_prefixes,
+            actor_user_id=user.user_id,
+            now=now,
+        )
+        try:
+            _audit_allowlist_event(
+                ctx,
+                user,
+                AuditEventKind.ALLOWLIST_PROFILE_CREATED,
+                profile_id,
+                {"before": None, "after": _allowlist_profile_snapshot(row)},
+                now=now,
+            )
+        except AuditPersistenceError as exc:
+            _rollback_created_allowlist_profile(
+                ctx,
+                tenant_id=user.tenant_id,
+                profile_id=profile_id,
+                auto_authorization_id=auto_authorization_id,
+            )
+            return _audit_persistence_failed_response(exc)
+        return _allowlist_profile_response(row)
+
+    @app.put("/api/v1/tenant/allowlist/profiles/{profile_id}")
+    def update_tenant_allowlist_profile(
+        profile_id: str,
+        req: TenantAllowlistProfileCreateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        ctx = _get_ctx(request)
+        now = datetime.now(UTC)
+        clean_pid = profile_id.strip()
+        if req.profile_id.strip() != clean_pid:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="请求体 profile_id 与路径不一致")
+        _verify_allowlist_reauth(ctx, user, req.current_password.get_secret_value(), clean_pid, now=now)
+        row = ctx.state_store.get_allowlist_profile(user.tenant_id, clean_pid)
+        if row is None:
+            other = ctx.state_store.get_allowlist_profile_any_tenant(clean_pid)
+            if other is not None:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="跨租户白名单模板不可用")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="白名单模板不存在")
+        explicit_auth_id = (req.authorization_id or "").strip()
+        if explicit_auth_id and explicit_auth_id != row.authorization_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="不允许更换既有模板的授权 ID")
+        before = _allowlist_profile_snapshot(row)
+        updated = ctx.state_store.upsert_allowlist_profile(
+            tenant_id=user.tenant_id,
+            profile_id=clean_pid,
+            name=req.name,
+            track=req.track,
+            enabled=bool(row.enabled),
+            authorization_id=row.authorization_id,
+            valid_until=now + timedelta(days=req.valid_days),
+            allowed_hosts=[rule.model_dump() for rule in req.allowed_hosts],
+            auth_redirect_hosts=[rule.model_dump() for rule in req.auth_redirect_hosts],
+            path_prefixes=req.path_prefixes,
+            actor_user_id=user.user_id,
+            now=now,
+        )
+        try:
+            _audit_allowlist_event(
+                ctx,
+                user,
+                AuditEventKind.ALLOWLIST_PROFILE_UPDATED,
+                clean_pid,
+                {"before": before, "after": _allowlist_profile_snapshot(updated)},
+                now=now,
+            )
+        except AuditPersistenceError as exc:
+            try:
+                _restore_allowlist_profile_snapshot(
+                    ctx,
+                    tenant_id=user.tenant_id,
+                    profile_id=clean_pid,
+                    before=before,
+                    actor_user_id=user.user_id,
+                    now=now,
+                )
+            except Exception:
+                _LOGGER.exception("Allowlist rollback: failed to restore updated profile %s/%s", user.tenant_id, clean_pid)
+            return _audit_persistence_failed_response(exc)
+        return _allowlist_profile_response(updated)
+
+    @app.post("/api/v1/tenant/allowlist/profiles/{profile_id}/disable")
+    def disable_tenant_allowlist_profile(
+        profile_id: str,
+        req: TenantAllowlistProfileDisableRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        ctx = _get_ctx(request)
+        now = datetime.now(UTC)
+        clean_pid = profile_id.strip()
+        _verify_allowlist_reauth(ctx, user, req.current_password.get_secret_value(), clean_pid, now=now)
+        row = ctx.state_store.get_allowlist_profile(user.tenant_id, clean_pid)
+        if row is None:
+            other = ctx.state_store.get_allowlist_profile_any_tenant(clean_pid)
+            if other is not None:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="跨租户白名单模板不可用")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="白名单模板不存在")
+        before = _allowlist_profile_snapshot(row)
+        updated = ctx.state_store.set_allowlist_profile_enabled(
+            tenant_id=user.tenant_id,
+            profile_id=clean_pid,
+            enabled=False,
+            actor_user_id=user.user_id,
+            now=now,
+        )
+        assert updated is not None
+        try:
+            _audit_allowlist_event(
+                ctx,
+                user,
+                AuditEventKind.ALLOWLIST_PROFILE_DISABLED,
+                clean_pid,
+                {"before": before, "after": _allowlist_profile_snapshot(updated)},
+                now=now,
+            )
+        except AuditPersistenceError as exc:
+            try:
+                ctx.state_store.set_allowlist_profile_enabled(
+                    tenant_id=user.tenant_id,
+                    profile_id=clean_pid,
+                    enabled=bool(before["enabled"]),
+                    actor_user_id=user.user_id,
+                    now=now,
+                )
+            except Exception:
+                _LOGGER.exception("Allowlist rollback: failed to restore disabled profile %s/%s", user.tenant_id, clean_pid)
+            return _audit_persistence_failed_response(exc)
+        return _allowlist_profile_response(updated)
+
+    @app.post("/api/v1/tenant/allowlist/profiles/{profile_id}/enable")
+    def enable_tenant_allowlist_profile(
+        profile_id: str,
+        req: TenantAllowlistProfileDisableRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        ctx = _get_ctx(request)
+        now = datetime.now(UTC)
+        clean_pid = profile_id.strip()
+        _verify_allowlist_reauth(ctx, user, req.current_password.get_secret_value(), clean_pid, now=now)
+        row = ctx.state_store.get_allowlist_profile(user.tenant_id, clean_pid)
+        if row is None:
+            other = ctx.state_store.get_allowlist_profile_any_tenant(clean_pid)
+            if other is not None:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="跨租户白名单模板不可用")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="白名单模板不存在")
+        before = _allowlist_profile_snapshot(row)
+        updated = ctx.state_store.set_allowlist_profile_enabled(
+            tenant_id=user.tenant_id,
+            profile_id=clean_pid,
+            enabled=True,
+            actor_user_id=user.user_id,
+            now=now,
+        )
+        assert updated is not None
+        try:
+            _audit_allowlist_event(
+                ctx,
+                user,
+                AuditEventKind.ALLOWLIST_PROFILE_ENABLED,
+                clean_pid,
+                {"before": before, "after": _allowlist_profile_snapshot(updated)},
+                now=now,
+            )
+        except AuditPersistenceError as exc:
+            try:
+                ctx.state_store.set_allowlist_profile_enabled(
+                    tenant_id=user.tenant_id,
+                    profile_id=clean_pid,
+                    enabled=bool(before["enabled"]),
+                    actor_user_id=user.user_id,
+                    now=now,
+                )
+            except Exception:
+                _LOGGER.exception("Allowlist rollback: failed to restore enabled profile %s/%s", user.tenant_id, clean_pid)
+            return _audit_persistence_failed_response(exc)
+        return _allowlist_profile_response(updated)
 
     # ---------- 授权与 Vault 托管（零明文回显） ----------
 
