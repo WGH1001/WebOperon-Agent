@@ -36,6 +36,19 @@ _DEFAULT_MODELS_YAML = _PROJECT_ROOT / "config" / "models.yaml"
 _ENV_EXPAND_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _COST_QUANT = Decimal("0.0001")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+def _get_byok_timeout_sec() -> float:
+    raw = (os.environ.get("LLM_BYOK_TIMEOUT_SEC") or "180").strip()
+    try:
+        val = float(raw)
+        if val > 0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return 180.0
+
+
+# BYOK 目标常为大模型长上下文/结构化输出，默认 60s 偏紧；平台目录路由仍沿用 models.yaml 的 timeout_sec。
+_BYOK_TIMEOUT_SEC = _get_byok_timeout_sec()
 
 # 仅在 chat() 调用 transport 期间短暂注入，严禁进入 RouteSelection / LLMResponse / 日志
 _ACTIVE_API_KEY_OVERRIDE: ContextVar[str | None] = ContextVar(
@@ -776,7 +789,7 @@ class LLMGateway:
                         model_name=vis_model,
                         base_url=byok_norm_url,
                         api_key_env="",
-                        timeout_sec=60.0,
+                        timeout_sec=_get_byok_timeout_sec(),
                         temperature=0.1,
                         price_in_per_1k=Decimal("0.0000"),
                         price_out_per_1k=Decimal("0.0000"),
@@ -804,7 +817,7 @@ class LLMGateway:
                     model_name=vis_model,
                     base_url=byok_norm_url,
                     api_key_env="",
-                    timeout_sec=60.0,
+                    timeout_sec=_get_byok_timeout_sec(),
                     temperature=0.1,
                     price_in_per_1k=Decimal("0.0000"),
                     price_out_per_1k=Decimal("0.0000"),
@@ -861,7 +874,7 @@ class LLMGateway:
                 model_name=txt_model,
                 base_url=byok_norm_url,
                 api_key_env="",
-                timeout_sec=60.0,
+                timeout_sec=_get_byok_timeout_sec(),
                 temperature=0.1,
                 price_in_per_1k=Decimal("0.0000"),
                 price_out_per_1k=Decimal("0.0000"),
@@ -916,10 +929,19 @@ class LLMGateway:
             eff_env = default_env
             env_src = "DEFAULT_FALLBACK"
 
-        txt_route = self.resolve_route("text", tenant_llm_context=tenant_llm_context)
-        text_src: FieldSourceKind = txt_route.route_source
-        if self.settings.strict_inner_model_only and txt_route.model_source == "CATALOG":
-            text_src = "GLOBAL_LOCK"
+        try:
+            txt_route = self.resolve_route("text", tenant_llm_context=tenant_llm_context)
+            text_src: FieldSourceKind = txt_route.route_source
+            if self.settings.strict_inner_model_only and txt_route.model_source == "CATALOG":
+                text_src = "GLOBAL_LOCK"
+        except CustomBaseUrlValidationError:
+            txt_route = self._resolve_catalog_route(
+                env_name=eff_env,
+                effective_channel="text",
+                model_ref=None,
+                route_source="DEFAULT_FALLBACK",
+            )
+            text_src = "GLOBAL_LOCK" if self.settings.strict_inner_model_only else "DEFAULT_FALLBACK"
 
         # 视觉平台回落通道信息始终来自当前平台通道目录（纯 host，零 Key）
         fallback_vis_route = self._resolve_catalog_route(
@@ -934,14 +956,21 @@ class LLMGateway:
         req_byok_vis = bool(tenant_llm_context.require_byok_vision) if tenant_llm_context else False
         byok_vis_ready, _, _ = self._has_complete_byok_vision(tenant_llm_context)
         if byok_vis_ready:
-            eff_vis_route = self.resolve_route("vision", tenant_llm_context=tenant_llm_context)
-            vis_model_val = eff_vis_route.model_name
-            vis_route_source: VisionRouteSourceKind = "BYOK"
-            vis_field_src: FieldSourceKind = (
-                tenant_llm_context.source_for("vision_model") if tenant_llm_context else "TENANT_CUSTOM"
-            )
-            eff_model_source: ModelSourceKind = "BYOK" if txt_route.model_source == "BYOK" else "BYOK"
-            eff_base_url: str | None = eff_vis_route.base_url
+            try:
+                eff_vis_route = self.resolve_route("vision", tenant_llm_context=tenant_llm_context)
+                vis_model_val = eff_vis_route.model_name
+                vis_route_source: VisionRouteSourceKind = "BYOK"
+                vis_field_src: FieldSourceKind = (
+                    tenant_llm_context.source_for("vision_model") if tenant_llm_context else "TENANT_CUSTOM"
+                )
+                eff_model_source: ModelSourceKind = "BYOK" if txt_route.model_source == "BYOK" else "BYOK"
+                eff_base_url: str | None = eff_vis_route.base_url
+            except CustomBaseUrlValidationError:
+                vis_model_val = fallback_vis_route.model_name
+                vis_route_source = "CATALOG"
+                vis_field_src = "GLOBAL_LOCK" if self.settings.strict_inner_model_only else "DEFAULT_FALLBACK"
+                eff_model_source = txt_route.model_source
+                eff_base_url = txt_route.base_url if txt_route.model_source == "BYOK" else None
         elif req_byok_vis:
             vis_model_val = (tenant_llm_context.vision_model or "").strip() if tenant_llm_context else ""
             vis_route_source = "NONE"
@@ -953,12 +982,19 @@ class LLMGateway:
             eff_model_source = txt_route.model_source
             eff_base_url = txt_route.base_url if txt_route.model_source == "BYOK" else None
         else:
-            eff_vis_route = self.resolve_route("vision", tenant_llm_context=tenant_llm_context)
-            vis_model_val = eff_vis_route.model_name
-            vis_route_source = "CATALOG"
-            vis_field_src = "GLOBAL_LOCK" if self.settings.strict_inner_model_only else eff_vis_route.route_source
-            eff_model_source = txt_route.model_source
-            eff_base_url = txt_route.base_url if txt_route.model_source == "BYOK" else None
+            try:
+                eff_vis_route = self.resolve_route("vision", tenant_llm_context=tenant_llm_context)
+                vis_model_val = eff_vis_route.model_name
+                vis_route_source = "CATALOG"
+                vis_field_src = "GLOBAL_LOCK" if self.settings.strict_inner_model_only else eff_vis_route.route_source
+                eff_model_source = txt_route.model_source
+                eff_base_url = txt_route.base_url if txt_route.model_source == "BYOK" else None
+            except CustomBaseUrlValidationError:
+                vis_model_val = fallback_vis_route.model_name
+                vis_route_source = "CATALOG"
+                vis_field_src = "GLOBAL_LOCK" if self.settings.strict_inner_model_only else "DEFAULT_FALLBACK"
+                eff_model_source = txt_route.model_source
+                eff_base_url = txt_route.base_url if txt_route.model_source == "BYOK" else None
 
         if tenant_llm_context and tenant_llm_context.enabled and default_tier_override is not None:
             eff_tier: TierMode = default_tier_override

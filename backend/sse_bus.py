@@ -43,7 +43,8 @@ class SSEEvent:
     data: dict[str, Any]
 
     def format_sse_frame(self) -> str:
-        payload_str = json.dumps(self.data, ensure_ascii=False, separators=(",", ":"))
+        frame_data = {"timestamp_iso": self.timestamp_iso, **self.data}
+        payload_str = json.dumps(frame_data, ensure_ascii=False, separators=(",", ":"))
         return f"id: {self.id}\nevent: {self.event_type}\ndata: {payload_str}\n\n"
 
 

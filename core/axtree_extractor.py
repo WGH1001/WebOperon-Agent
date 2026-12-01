@@ -180,18 +180,77 @@ _FRAME_EXTRACT_JS = r"""
     return fallback;
   }
 
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  const viewportArea = Math.max(1, vw * vh);
+  const CONTAINER_ROLES = new Set(['listbox', 'menu', 'menubar', 'tablist', 'toolbar', 'tree', 'grid', 'table']);
+  const SKIP_HEURISTIC_TAGS = new Set([
+    'html', 'body', 'head', 'script', 'style', 'meta', 'link', 'noscript',
+    'svg', 'path', 'g', 'rect', 'circle', 'polygon', 'polyline', 'line', 'br', 'hr'
+  ]);
+
+  function buildCssSelector(el) {
+    if (!el || el.nodeType !== 1) return '';
+    try {
+      const id = el.getAttribute('id');
+      if (id && document.querySelectorAll(`#${CSS.escape(id)}`).length === 1) {
+        return `#${CSS.escape(id)}`;
+      }
+      const tid = el.getAttribute('data-testid');
+      if (tid && document.querySelectorAll(`[data-testid="${CSS.escape(tid)}"]`).length === 1) {
+        return `[data-testid="${CSS.escape(tid)}"]`;
+      }
+      const tag0 = (el.tagName || '').toLowerCase();
+      if (tag0 === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'file') {
+        const nm = el.getAttribute('name');
+        if (nm) {
+          const sel = `input[type="file"][name="${CSS.escape(nm)}"]`;
+          if (document.querySelectorAll(sel).length === 1) return sel;
+        }
+      }
+      const segs = [];
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 6) {
+        const cid = cur.getAttribute('id');
+        if (cid && document.querySelectorAll(`#${CSS.escape(cid)}`).length === 1) {
+          segs.unshift(`#${CSS.escape(cid)}`);
+          break;
+        }
+        const t = cur.tagName.toLowerCase();
+        let nth = 1;
+        let sib = cur.previousElementSibling;
+        while (sib) {
+          if (sib.tagName === cur.tagName) nth += 1;
+          sib = sib.previousElementSibling;
+        }
+        segs.unshift(`${t}:nth-of-type(${nth})`);
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      const full = segs.join(' > ');
+      if (full && document.querySelector(full) === el) return full;
+    } catch (e) {}
+    return '';
+  }
+
+  function hasVisibleInteractiveDescendant(el) {
+    const desc = el.querySelectorAll(INTERACTIVE_SELECTOR);
+    for (const d of desc) {
+      if (d !== el && isVisible(d)) return true;
+    }
+    return false;
+  }
+
   const seen = new Set();
+  const capturedRoleByEl = new Map();
   const nodes = [];
-  const rawEls = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
-  for (const el of rawEls) {
-    if (seen.has(el)) continue;
-    seen.add(el);
-    if (!isVisible(el)) continue;
-    // 若 role="combobox" 且内部含 span/图标但不嵌套其他按钮，仅保留外层控件
-    const role = inferRole(el);
-    const rect = el.getBoundingClientRect();
+
+  function pushNode(el, role, opts) {
+    const o = opts || {};
+    const rect = o.rect || el.getBoundingClientRect();
     const tag = el.tagName.toLowerCase();
-    const name = inferName(el, role);
+    const name = o.name !== undefined ? o.name : inferName(el, role);
     const placeholder = cleanText(el.getAttribute('placeholder'));
     let value = '';
     if (tag === 'input') {
@@ -218,10 +277,13 @@ _FRAME_EXTRACT_JS = r"""
     const selAttr = el.getAttribute('aria-selected');
     const selected = selAttr === 'true' ? true : (selAttr === 'false' ? false : null);
     const actionLevelHint = cleanText(el.getAttribute('data-action-level'));
-    const testid = cleanText(el.getAttribute('data-testid'));
+    const testid = o.testid !== undefined ? o.testid : cleanText(el.getAttribute('data-testid'));
+    const cssSelector = o.cssSelector !== undefined ? o.cssSelector : buildCssSelector(el);
 
     const isGraphicOrCanvas = (tag === 'canvas') || Boolean(el.querySelector('svg,img')) || ['button', 'link', 'upload'].includes(role);
-    const isSemanticVacuum = (!name && !placeholder && isGraphicOrCanvas) || tag === 'canvas';
+    const isSemanticVacuum = o.isSemanticVacuum !== undefined
+      ? o.isSemanticVacuum
+      : ((!name && !placeholder && isGraphicOrCanvas) || tag === 'canvas');
 
     let nearbyText = '';
     if (el.parentElement) {
@@ -240,6 +302,7 @@ _FRAME_EXTRACT_JS = r"""
       selected,
       action_level_hint: actionLevelHint,
       testid,
+      css_selector: cssSelector,
       bbox: {
         x: Math.round(rect.left),
         y: Math.round(rect.top),
@@ -252,10 +315,162 @@ _FRAME_EXTRACT_JS = r"""
     });
   }
 
+  // Pass 1: 标准可交互 DOM / ARIA 控件
+  const rawEls = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
+  for (const el of rawEls) {
+    if (seen.has(el)) continue;
+    if (!isVisible(el)) continue;
+    seen.add(el);
+    const role = inferRole(el);
+    capturedRoleByEl.set(el, role);
+    pushNode(el, role);
+  }
+
+  // Pass 2: 隐藏/零尺寸 <input type="file"> 通用发现（Element Plus / Ant Design / 自定义上传区）
+  const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+  for (const fi of fileInputs) {
+    if (seen.has(fi)) continue;
+    seen.add(fi);
+    let triggerEl = null;
+    let assocLabel = null;
+    const fiId = fi.getAttribute('id');
+    if (fiId) {
+      try {
+        const lbl = document.querySelector(`label[for="${CSS.escape(fiId)}"]`);
+        if (lbl && isVisible(lbl)) {
+          assocLabel = lbl;
+          triggerEl = lbl;
+        }
+      } catch (e) {}
+    }
+    if (!triggerEl) {
+      const pref = fi.closest('.el-upload, .ant-upload, label, [class*="upload"]');
+      if (pref && isVisible(pref)) {
+        const pr = pref.getBoundingClientRect();
+        if (pr.width * pr.height <= viewportArea * 0.55) triggerEl = pref;
+      }
+    }
+    if (!triggerEl) {
+      let anc = fi.parentElement;
+      let steps = 0;
+      while (anc && anc !== document.body && anc !== document.documentElement && steps < 4) {
+        if (isVisible(anc)) {
+          const ar = anc.getBoundingClientRect();
+          if (ar.width >= 12 && ar.height >= 12 && ar.width * ar.height <= viewportArea * 0.55) {
+            triggerEl = anc;
+            break;
+          }
+        }
+        anc = anc.parentElement;
+        steps += 1;
+      }
+    }
+    if (!triggerEl) continue;
+    const tRect = triggerEl.getBoundingClientRect();
+    const labelTxt = assocLabel ? cleanText(assocLabel.innerText || assocLabel.textContent) : '';
+    const fiAria = cleanText(fi.getAttribute('aria-label') || fi.getAttribute('title'));
+    const trigTxt = cleanText(triggerEl.innerText || triggerEl.textContent);
+    const upName = (fiAria || labelTxt || trigTxt).slice(0, 120);
+    const upTestid = cleanText(fi.getAttribute('data-testid') || triggerEl.getAttribute('data-testid'));
+    if (!seen.has(triggerEl)) {
+      seen.add(triggerEl);
+      capturedRoleByEl.set(triggerEl, 'upload');
+    }
+    pushNode(fi, 'upload', {
+      rect: tRect,
+      name: upName,
+      testid: upTestid,
+      cssSelector: buildCssSelector(fi),
+      isSemanticVacuum: !upName,
+    });
+  }
+
+  // Pass 3: 通用非 ARIA 可点击 / 可聚焦 / 可编辑元素（Vue @click / React onClick / cursor:pointer）
+  let heuristicCount = 0;
+  const allEls = Array.from(document.querySelectorAll('*'));
+  for (const el of allEls) {
+    if (heuristicCount >= 80) break;
+    if (seen.has(el)) continue;
+    const tag = (el.tagName || '').toLowerCase();
+    if (SKIP_HEURISTIC_TAGS.has(tag)) continue;
+    if (!isVisible(el)) continue;
+
+    let ancInLeafSeen = false;
+    let curAnc = el.parentElement;
+    while (curAnc && curAnc !== document.body && curAnc !== document.documentElement) {
+      if (seen.has(curAnc)) {
+        const ancRole = capturedRoleByEl.get(curAnc) || '';
+        if (!CONTAINER_ROLES.has(ancRole)) {
+          ancInLeafSeen = true;
+          break;
+        }
+      }
+      curAnc = curAnc.parentElement;
+    }
+    if (ancInLeafSeen) continue;
+
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 12 || rect.height < 12) continue;
+    if (rect.width * rect.height > viewportArea * 0.65) continue;
+
+    const hasOnclick = el.hasAttribute('onclick');
+    const tabAttr = el.getAttribute('tabindex');
+    const hasTabindex = tabAttr !== null && tabAttr.trim() !== '' && tabAttr.trim() !== '-1';
+    const isEditable = cleanText(el.getAttribute('contenteditable')).toLowerCase() === 'true';
+    const st = window.getComputedStyle(el);
+    const hasPointer = Boolean(st && st.cursor === 'pointer');
+    if (!hasOnclick && !hasTabindex && !isEditable && !hasPointer) continue;
+
+    if (hasVisibleInteractiveDescendant(el)) continue;
+
+    if (tag === 'label') {
+      let boundVisibleCtrl = false;
+      if (el.control && seen.has(el.control)) boundVisibleCtrl = true;
+      const fId = el.getAttribute('for');
+      if (!boundVisibleCtrl && fId) {
+        try {
+          const targetCtrl = document.getElementById(fId);
+          if (targetCtrl && seen.has(targetCtrl)) boundVisibleCtrl = true;
+        } catch (e) {}
+      }
+      if (boundVisibleCtrl) continue;
+    }
+
+    if (hasPointer && !hasOnclick && !hasTabindex && !isEditable) {
+      const p = el.parentElement;
+      if (p && p !== document.body && p !== document.documentElement) {
+        const pst = window.getComputedStyle(p);
+        const pr = p.getBoundingClientRect();
+        if (pst && pst.cursor === 'pointer' && pr.width * pr.height <= viewportArea * 0.65 && !hasVisibleInteractiveDescendant(p)) {
+          continue;
+        }
+      }
+    }
+
+    const lbl = cleanText(el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt'));
+    const txt = cleanText(el.innerText || el.textContent);
+    if (!lbl && !txt && !el.querySelector('img,svg')) continue;
+    if (!isEditable && !hasOnclick && !hasTabindex && txt.length > 160) continue;
+
+    const hRole = isEditable ? 'textbox' : 'button';
+    const hName = (lbl || txt).slice(0, 120);
+    seen.add(el);
+    capturedRoleByEl.set(el, hRole);
+    heuristicCount += 1;
+    pushNode(el, hRole, {
+      rect,
+      name: hName,
+      isSemanticVacuum: !hName,
+    });
+  }
+
   return {
     title: cleanText(document.title),
-    viewport_width: window.innerWidth || document.documentElement.clientWidth || 1280,
-    viewport_height: window.innerHeight || document.documentElement.clientHeight || 800,
+    viewport_width: vw,
+    viewport_height: vh,
+    page_text_excerpt: cleanText(document.body ? (document.body.innerText || '') : '').slice(0, 3000),
+    scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+    scroll_height: Math.round(document.documentElement ? document.documentElement.scrollHeight : 0),
     nodes
   };
 }
@@ -405,6 +620,7 @@ class AXTreeExtractor:
                     bbox=item["_clamped_bbox"],
                     parent_bbox=item["_parent_bbox"],
                     is_semantic_vacuum=is_vacuum,
+                    css_selector=str(item.get("css_selector") or ""),
                 )
             )
 
@@ -446,6 +662,9 @@ class AXTreeExtractor:
             captcha_element_ids=tuple(captcha_ids),
             frame_count=max(1, frame_count),
             cdp_node_count=cdp_node_count,
+            page_text_excerpt=str(main_data.get("page_text_excerpt") or ""),
+            scroll_y=int(main_data.get("scroll_y") or 0),
+            scroll_height=int(main_data.get("scroll_height") or 0),
         )
 
 

@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 from typing import Literal, Sequence
@@ -18,9 +19,34 @@ from pypdf import PdfReader
 
 from core.planner_models import AttachmentFormat, AttachmentSummary
 
-MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
-MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+def _parse_max_upload_mb() -> int:
+    raw = (os.environ.get("MAX_UPLOAD_FILE_MB") or "20").strip()
+    try:
+        val = int(raw)
+        if val >= 1:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return 20
+
+
+_MAX_UPLOAD_MB = _parse_max_upload_mb()
+MAX_ATTACHMENT_BYTES = _MAX_UPLOAD_MB * 1024 * 1024
+MAX_ZIP_UNCOMPRESSED_BYTES = max(50 * 1024 * 1024, MAX_ATTACHMENT_BYTES * 2)
 MAX_TABLE_ROWS = 50_000
+
+
+def _effective_max_attachment_bytes() -> int:
+    if (os.environ.get("MAX_UPLOAD_FILE_MB") or "").strip():
+        return _parse_max_upload_mb() * 1024 * 1024
+    return MAX_ATTACHMENT_BYTES
+
+
+def _effective_max_zip_uncompressed_bytes() -> int:
+    if (os.environ.get("MAX_UPLOAD_FILE_MB") or "").strip():
+        max_bytes = _effective_max_attachment_bytes()
+        return max(50 * 1024 * 1024, max_bytes * 2)
+    return MAX_ZIP_UNCOMPRESSED_BYTES
 
 _CENT = Decimal("0.01")
 _CELL_REF_RE = re.compile(r"^([A-Z]+)\d+$")
@@ -95,16 +121,17 @@ def _safe_open_zip(raw_bytes: bytes) -> zipfile.ZipFile:
     except zipfile.BadZipFile:
         raise AttachmentParseError("无效的 OOXML ZIP 容器结构") from None
 
+    max_zip_bytes = _effective_max_zip_uncompressed_bytes()
     total_uncompressed = 0
     for info in zf.infolist():
         if info.file_size < 0 or info.compress_size < 0:
             zf.close()
             raise AttachmentParseError("ZIP 条目大小元数据异常")
         total_uncompressed += info.file_size
-        if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+        if total_uncompressed > max_zip_bytes:
             zf.close()
             raise AttachmentParseError(
-                f"ZIP 解压总大小超过安全上限 {MAX_ZIP_UNCOMPRESSED_BYTES} 字节（疑似 Zip Bomb）"
+                f"ZIP 解压总大小超过安全上限 {max_zip_bytes} 字节（疑似 Zip Bomb）"
             )
     return zf
 
@@ -426,9 +453,10 @@ class AttachmentParser:
         size_bytes = len(raw_bytes)
         if size_bytes == 0:
             raise AttachmentParseError(f"附件文件为空: {p.name}")
-        if size_bytes > MAX_ATTACHMENT_BYTES:
+        max_attachment_bytes = _effective_max_attachment_bytes()
+        if size_bytes > max_attachment_bytes:
             raise AttachmentParseError(
-                f"附件 {p.name} 体积 {size_bytes} 字节超过限制 {MAX_ATTACHMENT_BYTES}"
+                f"附件 {p.name} 体积 {size_bytes} 字节超过限制 {max_attachment_bytes}"
             )
 
         sha256 = hashlib.sha256(raw_bytes).hexdigest()

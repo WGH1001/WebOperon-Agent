@@ -532,3 +532,22 @@
   - 写操作审计事件 `ALLOWLIST_PROFILE_CREATED` / `UPDATED` / `DISABLED` / `ENABLED` / `REAUTH_FAILED`，统一 `task_id=f"admin-allowlist:{tenant_id}:{profile_id}"`，payload 含 before/after 且不含任何口令/密钥；`isExportableAuditTaskId` 自动过滤 `admin-` 前缀。
 - **前端（`frontend/src/`）**：`types/api.ts::AllowlistProfile` 既有字段不变，新增 `source` / `editable` / `tenant_id` / `allowed_hosts` / `auth_redirect_hosts` **全部可选**，新增 `AllowlistHostRule`；新增 `AllowlistManagementPanel.vue`（仅 ADMIN）承担内置只读表、租户表、新建/编辑/停用/启用、共享口令再验证弹层、测试 URL；`ComplianceView` 对 ADMIN 渲染该面板并给 `VaultSummaryPanel` 传 `showAllowlist=false`（避免重复表，且该组件在 `showAllowlist=false` 时不再请求 `/allowlist/profiles`），USER 继续看只读表；`compliance-mode-badge` 保留「只读」字样；`TaskSubmitPanel` / `BatchView` 下拉过滤 `enabled` 且显示内置/租户来源；`AuditTimelinePanel` 的 `EVENT_KIND_OPTIONS` 增加 `CREATED/UPDATED/DISABLED/ENABLED/REAUTH_FAILED` 5 个事件。
 - **验收状态（v1.4）**：SQLite `186 passed` / PG16 `32 passed` / 前端 `16 files / 68 passed` / `vue-tsc` 0 / `vite build` 通过；W14 R1–R10 与 PG 封板零 `skip`/`xfail`；PG 仍为 `21` 表。
+
+## 45. W17 通用网页感知、执行闭环与运行时容错契约（W17）
+
+> 本卡为 V1.0.0 封板后维护迭代；**不改变** L3、`Decimal`、Vault 盲填、Domain Allowlist、验证码零绕过、归属/租户隔离六项冻结安全语义，不增加数据库表或列。
+
+- **感知数据契约（`core/perception_models.py`, `core/axtree_extractor.py`）**：
+  - `AXNode` 向后兼容新增可选默认字段 `css_selector: str = ""`；`AXSnapshot` 新增 `page_text_excerpt: str = ""`、`scroll_y: int = 0`、`scroll_height: int = 0`（既有 `dom_hash` 计算输入字段集合不变）。
+  - `_FRAME_EXTRACT_JS` 增补 Pass 2 隐藏/零尺寸 `<input type="file">` 关联可见祖先容器识别（绑定 `upload` 节点）与 Pass 3 非 ARIA 可点击/可编辑启发式发现（`[onclick]`、`[tabindex]`、`[contenteditable="true"]`、`cursor: pointer`，上限 `80` 节点）。
+- **执行与安全闸门（`core/action_executor.py`, `core/safety_gate.py`, `config/safety_policy.yaml`）**：
+  - `SafetyGate` 导出 `_DEFAULT_LOGIN_URL_PATTERNS = ("/login", "/signin", "/auth/login", "/sso/login")`，`_AUTH_LOGIN_LABELS` 增 `"进入"`，`high_risk_verbs` 增 `"核销"` / `"出账"`；`classify_action` 在既有 AUTH 单次登录豁免（允许 `has_auth_label or btn_type == "submit"`）与运营白名单之后新增 `verified_reversible_ui_click_l2`（要求 DOM 实测命中 `found==True`、`not is_semantic_vacuum`、`not has_amount_field_in_form`、`btn_type not in ("submit", "image")`、未冒用 `l2_safe_click_rules` 规则签名，且属非表单交互角色或表单外或非金额表单 `type="button"` / 非 `button`/`input` 标签）。
+  - `ActionExecutor` 支持 `css_selector` 定位回落、`upload_file` 包装元素内嵌套 `<input type="file">` 与 Playwright `expect_file_chooser` 兜底，以及 `_get_state` 通用登录路径保底进入 `AUTH`。
+- **任务规划与执行闭环（`core/task_planner.py`）**：
+  - `TaskPlanner.create_plan(..., initial_page_context: Mapping[str, Any] | None = None)` 新增可选首屏预览参数，强制经 `<initial_page_preview source="...">` 定界并掩码秘钥（绝不注入 `system` 角色或 `<untrusted_page_observation>`）。
+  - `AgentOrchestrator._build_step_messages` 注入脱敏且映射枚举标签（不回显原始 `DECIMAL_MISMATCH` 词条）的 `recent_steps`（近 12 步）、`scroll_state` 与 `<untrusted_page_observation source="page_text">`；`COMPLETE` 结论经掩码 PII/秘钥后持久化写入 `receipt_summary["summary"]`；登录页/AUTH 阶段及纯文本未填充中间页不再误入 `DECIMAL_MISMATCH` 循环；`resume_after_l3_decision` 仅在取得终局 `receipt_no`、剧本回落模式（`state.plan is None`）或同页告警留驻时立即收口，否则续跑 `_run_execution_loop`。
+- **SSE、审计时间戳与环境变量配置（`backend/sse_bus.py`, `backend/task_manager.py`, `core/llm_gateway.py`, `core/attachment_parser.py`, `frontend/src/components/ExecutionTimeline.vue`）**：
+  - `SSEEvent.format_sse_frame()` 输出 JSON 载荷固定包含 `"timestamp_iso"`；`BackendTaskManager` 异步完成与 L3 放行收口审计/状态时间戳在未注入固定 `now` 时实时采样 `datetime.now(UTC)`。
+  - `LLMGateway.describe_effective_tenant_config()` 在读取态捕获 `CustomBaseUrlValidationError`（如代理 Fake-IP）并回落目录描述，`PUT`/探活/`resolve_route()` 仍严格执行 SSRF 阻断；BYOK 路由超时读取运行期环境变量 `LLM_BYOK_TIMEOUT_SEC`（默认 `180` 秒）；附件与 Zip 解压体积上限读取运行期 `MAX_UPLOAD_FILE_MB`（默认 `20` MB）。
+  - `ExecutionTimeline.vue` 对齐 `step_trace`、`heal_feedback`、`l3_approval_required`、`l3_approval_resolved`、`plan_ready`、`task_status`、`task_completed` 实际载荷字段。
+- **验收状态（W17 已验收待提交）**：SQLite `190 passed` / PG16 `32 passed` / 前端 `17 files / 69 passed` / `vue-tsc` 0 / `vite build` 通过；W14 R1–R10 与 PG 封板零 `skip`/`xfail`。

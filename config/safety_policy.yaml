@@ -25,6 +25,8 @@ high_risk_verbs:
   - "正式上报"
   - "发布"
   - "结算"
+  - "核销"
+  - "出账"
   - "submit"
   - "checkout"
   - "pay"

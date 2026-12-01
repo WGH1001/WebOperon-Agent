@@ -42,11 +42,19 @@ from core.safety_gate import (
 )
 from core.som_vision import SoMVisionRenderer
 
+_DEFAULT_LOGIN_URL_PATTERNS = ("/login", "/signin", "/auth/login", "/sso/login")
+
 _RESOLVE_TARGET_HANDLE_JS = r"""
 (arg) => {
   if (arg.selector) {
     try {
       const el = document.querySelector(arg.selector);
+      if (el) return el;
+    } catch (e) {}
+  }
+  if (arg.css_selector) {
+    try {
+      const el = document.querySelector(arg.css_selector);
       if (el) return el;
     } catch (e) {}
   }
@@ -63,7 +71,7 @@ _RESOLVE_TARGET_HANDLE_JS = r"""
         const matchedAncestor = hit.closest(arg.tag_name);
         if (matchedAncestor) return matchedAncestor;
       }
-      return hit.closest('button,a,input,select,textarea,summary,[role="button"],[role="combobox"],[role="option"],[role="tab"]') || hit;
+      return hit.closest('button,a,input,select,textarea,summary,[role="button"],[role="combobox"],[role="option"],[role="tab"],[onclick]') || hit;
     }
   }
   return null;
@@ -210,6 +218,9 @@ class ActionExecutor:
         if st is None:
             pol_rule = self.policy_store.auth_login_rules.get(session.profile_id)
             init_pats = list(pol_rule.login_url_patterns) if pol_rule else []
+            for p in _DEFAULT_LOGIN_URL_PATTERNS:
+                if p not in init_pats:
+                    init_pats.append(p)
             st = _SessionExecutionState(trusted_login_patterns=init_pats)
             self._session_states[session.session_id] = st
         return st
@@ -303,6 +314,7 @@ class ActionExecutor:
             _RESOLVE_TARGET_HANDLE_JS,
             {
                 "selector": selector_hint,
+                "css_selector": node.css_selector if node is not None else "",
                 "testid": node.testid if node is not None else "",
                 "tag_name": node.tag_name if node is not None else "",
                 "local_cx": local_cx,
@@ -505,7 +517,38 @@ class ActionExecutor:
             fpath = Path(action.file_path)
             if not fpath.is_file():
                 raise FileNotFoundError(f"Upload file does not exist: {fpath}")
-            await el.set_input_files(str(fpath))
+            is_file_input = True
+            eval_fn = getattr(el, "evaluate", None)
+            if callable(eval_fn):
+                with suppress(Exception):
+                    is_file_input = bool(
+                        await eval_fn("e => (e.tagName || '').toLowerCase() === 'input' && (e.type || '').toLowerCase() === 'file'")
+                    )
+            if is_file_input:
+                await el.set_input_files(str(fpath))
+            else:
+                nested_file_el = None
+                eval_h = getattr(frame, "evaluate_handle", None)
+                if callable(eval_h):
+                    with suppress(Exception):
+                        fh = await eval_h(
+                            "(el) => el.querySelector('input[type=\"file\"]') "
+                            "|| (el.parentElement && el.parentElement.querySelector('input[type=\"file\"]')) "
+                            "|| null",
+                            el,
+                        )
+                        nested_file_el = fh.as_element() if fh else None
+                if nested_file_el is not None:
+                    await nested_file_el.set_input_files(str(fpath))
+                elif callable(getattr(session.page, "expect_file_chooser", None)):
+                    async with session.page.expect_file_chooser(
+                        timeout=max(2000, int(action.wait_timeout_ms))
+                    ) as fc_info:
+                        await el.click(timeout=max(1000, int(action.wait_timeout_ms)))
+                    fc = await fc_info.value
+                    await fc.set_files(str(fpath))
+                else:
+                    await el.set_input_files(str(fpath))
             await self._settle_page(session.page)
             session.touch()
             return None, ()

@@ -86,6 +86,7 @@ class AXNode:
     bbox: BoundingBox = BoundingBox(0, 0, 1, 1)
     parent_bbox: BoundingBox | None = None
     is_semantic_vacuum: bool = False
+    css_selector: str = ""
 
     def format_compact_line(self) -> str:
         safe_name = self.name.replace('"', '\\"')
@@ -131,6 +132,9 @@ class AXSnapshot:
     captcha_element_ids: tuple[int, ...]
     frame_count: int
     cdp_node_count: int
+    page_text_excerpt: str = ""
+    scroll_y: int = 0
+    scroll_height: int = 0
 
     def get_node(self, element_id: int) -> AXNode | None:
         for node in self.nodes:

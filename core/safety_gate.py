@@ -37,7 +37,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_SAFETY_POLICY_YAML = _PROJECT_ROOT / "config" / "safety_policy.yaml"
 _CENT = Decimal("0.01")
 _INVALID_CAPTCHA_SENTINELS = frozenset({"", "disabled", "none", "null", "false", "0"})
-_AUTH_LOGIN_LABELS = ("登录", "登入", "sign in", "log in", "login")
+_AUTH_LOGIN_LABELS = ("登录", "登入", "进入", "sign in", "log in", "login")
+_DEFAULT_LOGIN_URL_PATTERNS = ("/login", "/signin", "/auth/login", "/sso/login")
 _NON_SLIDER_CHALLENGE_KEYWORDS = (
     "图形验证",
     "图片验证",
@@ -110,19 +111,23 @@ _INSPECT_CLICK_TARGET_JS = r"""
   if (arg.selector) {
     try { target = document.querySelector(arg.selector); } catch (e) {}
   }
+  if (!target && arg.css_selector) {
+    try { target = document.querySelector(arg.css_selector); } catch (e) {}
+  }
   if (!target && arg.testid) {
     try { target = document.querySelector(`[data-testid="${CSS.escape(arg.testid)}"]`); } catch (e) {}
   }
   if (!target && typeof arg.local_cx === 'number' && typeof arg.local_cy === 'number') {
     const hit = document.elementFromPoint(arg.local_cx, arg.local_cy);
     if (hit) {
-      target = hit.closest('button,a,input,summary,[role="button"],[role="link"],[role="combobox"],[role="option"],[role="tab"],[data-testid]') || hit;
+      target = hit.closest('button,a,input,summary,[role="button"],[role="link"],[role="combobox"],[role="option"],[role="tab"],[data-testid],[onclick],[tabindex]') || hit;
     }
   }
 
   if (!target) {
     return {
       found: false,
+      tag_name: '',
       button_type: '',
       href: '',
       in_form: false,
@@ -169,6 +174,7 @@ _INSPECT_CLICK_TARGET_JS = r"""
 
   return {
     found: true,
+    tag_name: tag,
     button_type: buttonType,
     href,
     in_form: Boolean(form),
@@ -933,6 +939,7 @@ class SafetyGate:
     ) -> dict[str, Any]:
         default_meta = {
             "found": False,
+            "tag_name": "",
             "button_type": "",
             "href": "",
             "in_form": False,
@@ -971,8 +978,10 @@ class SafetyGate:
             local_cx: int | None = None
             local_cy: int | None = None
             testid = ""
+            css_selector = ""
             if node is not None:
                 testid = node.testid
+                css_selector = (getattr(node, "css_selector", "") or "").strip()
                 cx, cy = node.bbox.center
                 local_cx = cx - fx
                 local_cy = cy - fy
@@ -981,6 +990,7 @@ class SafetyGate:
                     _INSPECT_CLICK_TARGET_JS,
                     {
                         "selector": selector_hint,
+                        "css_selector": css_selector,
                         "testid": testid,
                         "local_cx": local_cx,
                         "local_cy": local_cy,
@@ -1137,6 +1147,9 @@ class SafetyGate:
 
         # 豁免路径 1：服务端 AUTH 阶段锚定单次登录点击豁免（严格 AND 链）
         all_login_pats = list(trusted_login_patterns)
+        for p in _DEFAULT_LOGIN_URL_PATTERNS:
+            if p not in all_login_pats:
+                all_login_pats.append(p)
         pol_auth = self.policy.auth_login_rules.get(profile_id)
         if pol_auth:
             for p in pol_auth.login_url_patterns:
@@ -1145,6 +1158,7 @@ class SafetyGate:
 
         label_lower = node.name.strip().lower()
         has_auth_label = any(k in label_lower for k in _AUTH_LOGIN_LABELS)
+        btn_type = str(dom_meta.get("button_type") or "").lower()
         form_id_ok = True
         if pol_auth and pol_auth.form_id:
             form_id_ok = str(dom_meta.get("form_id") or "") == pol_auth.form_id
@@ -1159,7 +1173,7 @@ class SafetyGate:
             and not bool(dom_meta.get("has_amount_field_in_form"))
             and len(action.expected_fields) == 0
             and reconciliation is None
-            and has_auth_label
+            and (has_auth_label or btn_type == "submit")
             and not node.is_semantic_vacuum
         ):
             return GateDecision(
@@ -1174,7 +1188,6 @@ class SafetyGate:
             )
 
         # 豁免路径 2：运营侧 config/safety_policy.yaml 可信 L2 点击白名单（强校验 origin + path + form_id + 非 submit）
-        btn_type = str(dom_meta.get("button_type") or "").lower()
         actual_form_id = str(dom_meta.get("form_id") or "")
         parsed_url = urlsplit(snapshot.url)
         url_path = parsed_url.path or "/"
@@ -1207,6 +1220,52 @@ class SafetyGate:
                     phase=phase,
                     reason=f"命中运营侧可信 L2 点击白名单 ({rule.rule_id})",
                 )
+
+        # 豁免路径 3：已验证可逆通用 UI 交互点击（严格校验 DOM 实测命中、非空语义、非提交、非金额表单、未冒用 L2 规则签名）
+        tag_name = str(dom_meta.get("tag_name") or "").lower()
+        matches_configured_l2_sig = any(
+            (r.accessible_name and node.name.strip() == r.accessible_name)
+            or (r.testid and node.testid.strip() == r.testid)
+            for r in self.policy.l2_safe_click_rules
+        )
+        non_form_interactive_roles = {
+            "link",
+            "tab",
+            "menuitem",
+            "option",
+            "checkbox",
+            "radio",
+            "switch",
+            "combobox",
+            "listbox",
+            "treeitem",
+        }
+        reversible_target = (
+            node.role.lower() in non_form_interactive_roles
+            or not bool(dom_meta.get("in_form"))
+            or (
+                bool(dom_meta.get("in_form"))
+                and (btn_type == "button" or tag_name not in ("", "button", "input"))
+            )
+        )
+        if (
+            dom_meta.get("found") is True
+            and not node.is_semantic_vacuum
+            and not bool(dom_meta.get("has_amount_field_in_form"))
+            and btn_type not in ("submit", "image")
+            and not matches_configured_l2_sig
+            and reversible_target
+        ):
+            return GateDecision(
+                level="L2",
+                requires_approval=False,
+                requires_takeover=False,
+                matched_rules=("verified_reversible_ui_click_l2",),
+                target_element_id=node.element_id,
+                target_label=target_label,
+                phase=phase,
+                reason="命中已验证可逆通用 UI 交互元素（非提交且非金额表单）L2 放行",
+            )
 
         # Fail-closed 默认兜底：一切未命中可信白名单的未知/歧义/submit 点击强制拦截为 L3
         fallback_reason = (

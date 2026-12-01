@@ -2178,7 +2178,7 @@ class BackendTaskManager:
                         user_role=user.role,
                         state=run_state,
                         session=session,
-                        now=now_dt,
+                        now=now,
                     )
             except asyncio.CancelledError:
                 await self._release_task_session(task_id, cleanup_state=True)
@@ -2229,7 +2229,7 @@ class BackendTaskManager:
                     event="FAILED",
                     error_code="EXECUTION_FAILED",
                     error_message=str(exc),
-                    now=now_dt,
+                    now=now,
                 )
                 return to_task_summary(row)
 
@@ -3343,13 +3343,14 @@ class BackendTaskManager:
                     detail=str(exc),
                 ) from None
 
+            finish_now = _ensure_utc(now)
             if next_state.status == "TERMINATED_SECURITY":
                 with suppress(ValueError):
                     updated_apr = self.state_store.mark_approval_resolved(
                         approval_id,
                         status="EXPIRED_OR_STALE",
                         expected_statuses=None,
-                        now=now_dt,
+                        now=finish_now,
                     )
                 task_summary = await self._finalize_orchestrator_state(
                     tenant_id=user.tenant_id,
@@ -3357,7 +3358,7 @@ class BackendTaskManager:
                     user_role=task.initiator_role,
                     state=next_state,
                     session=session,
-                    now=now_dt,
+                    now=finish_now,
                 )
                 return ApprovalDecisionResponse(approval=to_approval_summary(updated_apr), task=task_summary)
 
@@ -3380,7 +3381,7 @@ class BackendTaskManager:
                     "approval_mode": approval_mode,
                 },
                 forbidden_secrets=forbidden,
-                created_at=now_dt,
+                created_at=finish_now,
             )
             try:
                 updated_apr = self.state_store.mark_approval_resolved(
@@ -3390,7 +3391,7 @@ class BackendTaskManager:
                     decision="APPROVE",
                     comment=comment,
                     is_second_stage=is_second,
-                    now=now_dt,
+                    now=finish_now,
                 )
             except ValueError as exc:
                 raise TaskConflictError(
@@ -3405,7 +3406,7 @@ class BackendTaskManager:
                     user_role=task.initiator_role,
                     state=next_state,
                     session=session,
-                    now=now_dt,
+                    now=finish_now,
                 )
             except AuditPersistenceError as exc:
                 await self._escalate_on_audit_failure(
@@ -3413,7 +3414,7 @@ class BackendTaskManager:
                     tenant_id=user.tenant_id,
                     reason=str(exc),
                     forbidden=forbidden,
-                    now=now_dt,
+                    now=finish_now,
                 )
                 raise TaskConflictError(
                     status_code=503,
