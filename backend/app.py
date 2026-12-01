@@ -156,9 +156,7 @@ _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._\u4e00-\u9fff-]+")
 _LOGGER = logging.getLogger(__name__)
 DEMO_LOGIN_ACCOUNTS: tuple[tuple[str, str, str], ...] = (
     ("op1", "USER", "普通用户 · 任务执行"),
-    ("apr1", "USER", "普通用户 · 他人复核"),
     ("admin1", "ADMIN", "管理员 · 全局管控"),
-    ("aud1", "USER", "普通用户 · 台账核验"),
 )
 _DEMO_LOGIN_USERNAMES = frozenset(name for name, _, _ in DEMO_LOGIN_ACCOUNTS)
 

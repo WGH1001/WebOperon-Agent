@@ -190,6 +190,19 @@ describe('W13.5 personal model config, admin per-user management & allow_user_by
     expect(wrap.find('[data-testid="tenant-price-in-input"]').exists()).toBe(false);
     expect(wrap.find('[data-testid="tenant-price-out-input"]').exists()).toBe(false);
 
+    // W15 快捷填充模板：一键回填 BYOK 端点与文本/视觉模型
+    await wrap.find('[data-testid="preset-tpl-siliconflow"]').trigger('click');
+    expect((wrap.find('[data-testid="model-source-select"]').element as HTMLSelectElement).value).toBe('BYOK');
+    expect((wrap.find('[data-testid="custom-base-url-input"]').element as HTMLInputElement).value).toBe(
+      'https://api.siliconflow.cn/v1',
+    );
+    expect((wrap.find('[data-testid="text-model-input"]').element as HTMLInputElement).value).toBe(
+      'deepseek-ai/DeepSeek-V4.1-Flash',
+    );
+    expect((wrap.find('[data-testid="vision-model-input"]').element as HTMLInputElement).value).toBe(
+      'deepseek-ai/DeepSeek-V4.1-Flash',
+    );
+
     // 填写个人 BYOK 并保存
     await wrap.find('[data-testid="model-source-select"]').setValue('BYOK');
     await wrap.find('[data-testid="custom-base-url-input"]').setValue('https://alice.example.com/v1');

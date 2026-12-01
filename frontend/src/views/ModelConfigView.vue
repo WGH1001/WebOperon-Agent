@@ -23,7 +23,6 @@ import { useCockpitStore } from '../stores/cockpit';
 import type {
   AdminUserModelConfigItem,
   AdminUserModelConfigListResponse,
-  CatalogModelItem,
   TenantModelCatalogResponse,
   TenantModelConfigEffective,
   TenantModelConfigResponse,
@@ -369,20 +368,111 @@ async function handleDeleteAdminUser(item: AdminUserModelConfigItem): Promise<vo
   }
 }
 
-function applyCatalogTemplate(item: CatalogModelItem): void {
+interface EndpointPreset {
+  key: string;
+  label: string;
+  model_source: 'CATALOG' | 'BYOK';
+  preferred_channel_env: '' | 'prod' | 'demo';
+  custom_base_url: string;
+  text_model: string;
+  vision_model: string;
+}
+
+const ENDPOINT_PRESETS: EndpointPreset[] = [
+  {
+    key: 'catalog',
+    label: '平台内置目录（系统默认 · 免 Key）',
+    model_source: 'CATALOG',
+    preferred_channel_env: '',
+    custom_base_url: '',
+    text_model: '',
+    vision_model: '',
+  },
+  {
+    key: 'custom-intranet',
+    label: '企业内网（vLLM · Ollama · MaaS）',
+    model_source: 'BYOK',
+    preferred_channel_env: '',
+    custom_base_url: 'http://10.0.2.81:3000/v1',
+    text_model: 'DeepSeek-V4.1-Flash-1017',
+    vision_model: 'DeepSeek-V4.1-Flash-1017',
+  },
+  {
+    key: 'siliconflow',
+    label: 'SiliconFlow（硅基流动）',
+    model_source: 'BYOK',
+    preferred_channel_env: '',
+    custom_base_url: 'https://api.siliconflow.cn/v1',
+    text_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+    vision_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+  },
+  {
+    key: 'zhipu',
+    label: '智谱开放平台（BigModel）',
+    model_source: 'BYOK',
+    preferred_channel_env: '',
+    custom_base_url: 'https://open.bigmodel.cn/api/paas/v4',
+    text_model: 'glm-5.3-flash',
+    vision_model: 'glm-5.3-flash',
+  },
+  {
+    key: 'deepseek',
+    label: 'DeepSeek 官方开放平台',
+    model_source: 'BYOK',
+    preferred_channel_env: '',
+    custom_base_url: 'https://api.deepseek.com',
+    text_model: 'deepseek-chat',
+    vision_model: '',
+  },
+  {
+    key: 'kimi',
+    label: 'Kimi（月之暗面 Moonshot）',
+    model_source: 'BYOK',
+    preferred_channel_env: '',
+    custom_base_url: 'https://api.moonshot.cn/v1',
+    text_model: 'kimi-k3.1-pro-highspeed',
+    vision_model: '',
+  },
+  {
+    key: 'qwen',
+    label: '通义千问（阿里云百炼）',
+    model_source: 'BYOK',
+    preferred_channel_env: '',
+    custom_base_url: 'https://maas.qianwenaiapi.com/compatible-mode/v1',
+    text_model: 'qwen3.8-flash',
+    vision_model: '',
+  },
+];
+
+const selectedPresetKey = ref<string>('');
+
+const currentProviderName = computed<string>(() => {
+  const matched = ENDPOINT_PRESETS.find((p) => {
+    if (p.model_source !== form.model_source) {
+      return false;
+    }
+    if (p.model_source === 'CATALOG') {
+      return !form.custom_base_url.trim();
+    }
+    return p.custom_base_url === form.custom_base_url.trim();
+  });
+  return matched ? matched.label : '自定义 / 手动填写';
+});
+
+function applyEndpointPreset(p: EndpointPreset): void {
   if (!canEditMainForm.value) {
     return;
   }
-  form.model_source = 'CATALOG';
-  form.preferred_channel_env =
-    item.channel_env === 'prod' || item.channel_env === 'demo' ? item.channel_env : '';
-  form.custom_base_url = '';
-  if (item.channel_kind === 'vision') {
-    form.vision_model = item.model_name;
-  } else {
-    form.text_model = item.model_name;
-  }
-  successMsg.value = `已从平台目录填充模板：${item.channel_env}/${item.channel_kind} · ${item.model_name}`;
+  selectedPresetKey.value = p.key;
+  form.model_source = p.model_source;
+  form.preferred_channel_env = p.preferred_channel_env;
+  form.custom_base_url = p.custom_base_url;
+  form.text_model = p.text_model;
+  form.vision_model = p.vision_model;
+  successMsg.value =
+    p.model_source === 'CATALOG'
+      ? '已切换为平台内置目录（系统默认路由）'
+      : `已填充模板：${p.label}（仍需填写 API Key）`;
   errorMsg.value = '';
 }
 
@@ -947,21 +1037,24 @@ onMounted(() => {
       <!-- 主表单区：ADMIN 处于「全局默认」页签，或 USER 处于「我的模型配置」 -->
       <div v-else class="config-grid">
         <section class="panel-card">
-          <h2 class="panel-title">1. 平台实测目录快捷模板（非静态白名单）</h2>
-          <p class="panel-desc">点击一键回填模型与通道；选择 BYOK 模式时仍可自由输入任意 provider 模型名。</p>
-          <div class="catalog-list" data-testid="catalog-template-list">
+          <h2 class="panel-title">1. 快捷填充模板</h2>
+          <p class="panel-desc">
+            点击一键回填端点与模型；任何 OpenAI 兼容厂商均可手动填写。配置未生效或调用失败时自动回退平台默认路由，密钥仍需手动填写且绝不明文回显。
+          </p>
+          <div class="catalog-list" data-testid="model-preset-bar">
             <button
-              v-for="item in catalog?.platform_models ?? []"
-              :key="`${item.channel_env}:${item.channel_kind}:${item.model_key}`"
+              v-for="p in ENDPOINT_PRESETS"
+              :key="p.key"
               type="button"
               class="btn btn-sm catalog-btn"
+              :class="{ 'btn-primary': selectedPresetKey === p.key }"
               :disabled="!canEditMainForm"
-              :data-testid="`catalog-tpl-${item.channel_env}-${item.channel_kind}-${item.model_key}`"
-              @click="applyCatalogTemplate(item)"
+              :data-testid="`preset-tpl-${p.key}`"
+              @click="applyEndpointPreset(p)"
             >
-              <span>{{ item.channel_env }}/{{ item.channel_kind }} · {{ item.model_name }}</span>
-              <span class="muted-text mono">¥{{ item.price_in_per_1k }} / ¥{{ item.price_out_per_1k }}</span>
+              <span>{{ p.label }}</span>
             </button>
+            <span class="provider-tag muted-text">当前服务商：{{ currentProviderName }}</span>
           </div>
 
           <h2 class="panel-title" style="margin-top: 16px;">2. 路由模式与端点凭据</h2>

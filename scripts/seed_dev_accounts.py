@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""W13.3 / W13.4 · 本地开发与演示环境两角色四账号种子初始化脚本（支持 --reset；零密码输出）。"""
+"""W13.3 / W13.4 / W15 · 本地开发与演示环境两角色双账号种子初始化脚本（支持 --reset；零密码输出）。"""
 from __future__ import annotations
 
 import argparse
@@ -18,7 +18,7 @@ from core.settings import AppSettings  # noqa: E402
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Idempotently seed the 4 fixed demo RBAC accounts from DEMO_LOGIN_* env vars.",
+        description="Idempotently seed the 2 fixed demo RBAC accounts from DEMO_LOGIN_* env vars.",
     )
     parser.add_argument(
         "--reset",

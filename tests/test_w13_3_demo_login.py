@@ -75,13 +75,13 @@ def test_w13_3_02_demo_login_enabled_flow_scrypt_whitelist_tenant_pin_and_log_sa
     ctx = app.state.backend_ctx
 
     with TestClient(app) as client:
-        # 1) login-options 公开返回四账号，响应无 password/password_hash/user_id
+        # 1) login-options 公开返回双账号（W15 起默认 2 个），响应无 password/password_hash/user_id
         r_opt = client.get("/api/v1/auth/login-options")
         assert r_opt.status_code == 200
         body = r_opt.json()
         assert body["demo_login_enabled"] is True
         assert body["tenant_id"] == "tenant_a"
-        assert [a["username"] for a in body["accounts"]] == ["op1", "apr1", "admin1", "aud1"]
+        assert [a["username"] for a in body["accounts"]] == ["op1", "admin1"]
         raw_txt = r_opt.text
         for forbidden in ("password", "password_hash", "user_id", demo_pw):
             assert forbidden not in raw_txt
@@ -203,7 +203,7 @@ def test_w13_3_03_settings_fail_closed_secret_str_and_seed_idempotent_reset(
     monkeypatch.setenv("DEMO_LOGIN_PASSWORD", pw2)
     assert seed_dev_accounts.main([]) == 0
     out2 = capsys.readouterr().out
-    assert out2.count("exists tenant_a ") == 4
+    assert out2.count("exists tenant_a ") == 2
     assert pw1 not in out2 and pw2 not in out2
 
     store = AuthStore(
@@ -216,7 +216,7 @@ def test_w13_3_03_settings_fail_closed_secret_str_and_seed_idempotent_reset(
     # --reset 后：旧密码 pw1 失败，新密码 pw2 通过
     assert seed_dev_accounts.main(["--reset"]) == 0
     out3 = capsys.readouterr().out
-    assert out3.count("reset tenant_a ") == 4
+    assert out3.count("reset tenant_a ") == 2
     assert pw1 not in out3 and pw2 not in out3
 
     with pytest.raises(Exception):

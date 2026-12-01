@@ -1,68 +1,200 @@
 # 行者 · WebOperon（Web 自主执行 Agent）
 
-面向无开放 API 的企业外部与内部 Web 系统，提供「**任务下发 + 操作直播 + 人工放行**」三画面人机协同执行平台：
+<p align="center">
+  <img src="https://img.shields.io/badge/Version-v1.0.0-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Tests-SQLite%20182%20%2F%20PG16%2031-success?style=flat-square&logo=pytest" alt="Tests" />
+  <img src="https://img.shields.io/badge/Frontend-15%20Files%20%2F%2062%20Cases-4FC08D?style=flat-square&logo=vuedotjs" alt="Frontend" />
+  <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
+  <img src="https://img.shields.io/badge/FastAPI-0.165-009688?style=flat-square&logo=fastapi" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs" alt="Vue" />
+  <img src="https://img.shields.io/badge/Docker-5%20Containers-2496ED?style=flat-square&logo=docker" alt="Docker" />
+  <img src="https://img.shields.io/badge/Security-L3%20Gate%20%2B%20Vault%20%2B%20Allowlist-orange?style=flat-square" alt="Security" />
+</p>
 
-- **LLM-First 感知 + 确定性沙盒验证**：AXTree 无障碍树主通道（默认 `DeepSeek-V4.1-Flash`）+ 按需 ROI 局部裁剪 SoM 视觉辅通道 + 轨迹蒸馏 0-Token 回放 + 夜间低谷 `DeepSeek` 半价批量路由 + 校验错误自动回灌自愈。
-- **不可绕过安全底座**：Credential Vault 凭证内存盲填、域名白名单门禁、L3 不可逆提交/支付/删除物理拦截与 `Decimal` 反读对账、严禁破解验证码。
-- **全量规划与里程碑**：详见 [docs/cards/00-全量串行任务卡总览与里程碑依赖.md](docs/cards/00-全量串行任务卡总览与里程碑依赖.md)。
+> **面向无开放 API 的企业外部/内部 Web 系统，提供「任务下发 + 操作直播 + 人工放行」三画面人机协同执行平台。**
 
-## V1.0.0 封板（W14）
+**V1.0.0 · SQLite 182 / PG16 31 自动化测试全绿 · Vue 3.5 + FastAPI + PostgreSQL 16 · Docker 五容器部署（Nginx + app + browser-farm + PostgreSQL 16 + Redis 预留）· LLM-First 感知 + 确定性沙盒 + 报错回灌自愈**
 
-- **版本 `1.0.0`**：M3 全量企业级安全封板完成；R1–R10 红队矩阵（间接提示词注入、L3 绕过、自批策略、Vault 六通道零泄漏、凭据原子组、域名白名单、验证码转人工、归属越权、审计回收、个人 BYOK 回落）全部通过。
-- **验收数据**：SQLite `182 passed` / PG16 `31 passed`（四 Schema 20 表）/ 前端 `vue-tsc` 0 错误 + `15 files / 62 passed` + `vite build` 通过；离线包 `linux/amd64` 三卷 + `SHA256SUMS` 7/7 校验通过。
-- **发布说明**：[docs/RELEASE_NOTES_v1.0.md](docs/RELEASE_NOTES_v1.0.md)；**红队与封板验收报告**：[docs/W14-红队与封板验收报告.md](docs/W14-红队与封板验收报告.md)。
-- **待复验登记**：BidGuard-Agent 人工实弹轨与干净 Debian 12 安装演练按卡如实登记「待复验/环境阻塞」，未伪造通过记录。
+---
 
-## 快速测试
+## 🎯 业务定位与实战痛点
+
+企业大量核心业务系统（招投标后台、供应商门户、政务申报、财务共享、OA 审批）没有开放 API，人工重复填报耗时且易错。WebOperon 以浏览器为执行面，在**不破解验证码、不泄露凭证、不可逆动作必须人工签章**的前提下完成跨系统 UI 操作：
+
+1. **自然语言下发**：上传 Excel/CSV/PDF/Word 附件并描述目标，Agent 自主规划步骤、定位页面控件、填写与核对。
+2. **全程可看可接管**：SSE 步流 + WebSocket 实时画布，遇到验证码/滑块立即转人工接管，绝不自动绕过。
+3. **不可逆动作人工放行**：提交、支付、转账、删除、发布等 L3 动作物理挂起，展示 ROI 截图与 `Decimal` 逐字段对账，人工签章后仅执行单次点击。
+4. **越跑越快、越跑越稳**：成功轨迹蒸馏为语义剧本，常规步骤 0-Token 回放；网站改版自动唤醒大模型自愈并产出 `vNext` 提案。
+
+---
+
+## ✨ 核心特性与功能矩阵
+
+| 能力模块 | 名称 | 核心能力与技术实现 |
+| :--- | :--- | :--- |
+| 🧠 **感知与规划** | LLM-First 任务规划 | AXTree 无障碍树主通道 + 按需 ROI 局部裁剪 SoM 视觉辅通道；自然语言/附件拆解、缺参主动澄清、结构化输出失败自动回灌修复 |
+| 🖱️ **安全执行** | 9 类原子动作 + L3 物理闸门 | 提交/支付/转账/删除等不可逆动作强制 `PENDING_HUMAN_APPROVAL`；DOM `Decimal`（0.01 元）反读对账；一次性 HMAC 签章、DOM/URL/对账摘要/动作指纹防篡改 |
+| 🔐 **凭证与白名单** | Credential Vault + Domain Allowlist | `AES-256-GCM` 字段级加密、登录页内存盲填，明文永不进入 LLM/前端/日志/截图；域名白名单在任务、回放、批次、点击、Playwright 路由全入口硬阻断 |
+| 🤖 **反机器人合规** | 验证码零绕过 | CAPTCHA/滑块/扫码/短信/人脸核验一律 `WAITING_HUMAN_TAKEOVER`，实时画面推送给授权人工，零破解脚本 |
+| 🎥 **审计与留痕** | 脱敏录像 + Append-Only 哈希链 | 敏感区自动遮罩压缩；TTL/磁盘配额回收写 `FRAME_RECLAIMED`；SQLite 触发器 / PG16 `plpgsql` 触发器物理拒绝改写 |
+| 🖥️ **人机协同驾驶舱** | 任务下发 / 操作直播 / 人工放行 | 六业务页签、两角色 `USER`/`ADMIN`、归属隔离、`SELF_APPROVAL` 自批审计、严格审批与双人复核 |
+| 📦 **批量与导出** | Excel/CSV 队列 + 合规审计包 | 多行并发、断点续跑、夜间低谷半价路由、预算熔断；HTML/ZIP/PDF 审计报告与回执导出 |
+| 🔁 **轨迹蒸馏** | 0-Token 混合回放 | 语义剧本（Role + AccessibleName + 状态断言）零 XPath；改版失配原地自愈并聚合 `vNext` 提案 |
+| ⚙️ **模型配置** | 平台目录 + 个人 BYOK | 每个账号可配置自己的 OpenAI 兼容端点与 Key，**仅本账号生效**；快捷填充模板一键回填；`/probe` 限流/SSRF/零回显 |
+| 🐳 **私有化交付** | PG16 + 五容器 + 离线包 | 单库四 Schema 20 表；`linux/amd64` 三卷离线安装包 + `SHA256SUMS`；4C8G 起步 1~2 并发 |
+
+---
+
+## 🛡️ 安全铁律（不可绕过）
+
+1. **L3 不可逆动作物理拦截**：代码层强制执行，大模型零裁决权；伪造/重放/篡改签章一律拒绝。
+2. **`Decimal` 全程精确**：金额 `ROUND_HALF_UP` 量化 `0.01` 元、费用账本 `0.0001` 元，严禁 `float`。
+3. **Vault 明文零暴露**：凭证明文永不进入 LLM Prompt、前端、截图、日志、审计 payload、SSE 或导出包；误拼接触发 `SecretLeakBlockedError` fail-closed。
+4. **Domain Allowlist 硬门禁**：超域导航、`javascript:`/`data:` 伪协议、userinfo 欺骗全部物理阻断。
+5. **验证码零绕过**：只转人工，不破解。
+6. **归属与租户隔离**：任务/审批/剧本/批次/审计/导出/WS 全矩阵 `403`/`4403` + `OWNER_ISOLATION_VIOLATION`。
+
+> 红队 R1–R10 对抗验收与全量证据见 [docs/W14-红队与封板验收报告.md](docs/W14-红队与封板验收报告.md)。
+
+---
+
+## 🏗️ 架构与目录
+
+```text
+⑤ 应用展现层   Vue 3.5 + TypeScript + Vite + Pinia + Vue Router（三画面驾驶舱 + 六业务页签）
+④ 异步服务层   FastAPI + SSE 实时步流 + WebSocket 直播/接管 + 多租户 RBAC + 归属隔离
+③ 智能编排层   LLM-First 规划/自愈 + 安全闸门 + Decimal 对账 + 轨迹蒸馏/混合回放 + 批量调度
+② 执行与感知   Playwright Chromium 池 + CDP AXTree 全框架抽取 + ROI SoM + 脱敏审计帧
+① 数据存储层   PostgreSQL 16 单库四 Schema（backend/audit/vault/scripts，20 表）；SQLite 仅测试回退
+```
+
+```text
+WebOperon-Agent/
+├── core/            # 感知、规划、执行、安全闸门、审计、蒸馏回放等核心引擎
+├── backend/         # FastAPI 多租户服务、任务/批次管理、SSE/WS、模型配置
+├── frontend/        # Vue 3 驾驶舱（任务、直播、审批、蒸馏、成本、合规、批量、模型配置）
+├── range/           # 内置高仿真离线靶场（登录滑块、非标下拉、Excel 上传、L3 提交与回执）
+├── tests/           # SQLite 离线全量回归（182 项）
+├── tests_pg/        # PostgreSQL 16 实库回归（31 项）
+├── deploy/          # Dockerfile、Nginx、离线安装与打包脚本
+├── docs/cards/      # W01~W15 串行任务卡与验收记录
+├── docker-compose.yml / docker-compose.prod.yml
+└── README.md / AGENTS.md / HANDOVER.md / INTERFACE.md
+```
+
+---
+
+## 🚀 快速开始
+
+### 方式 A · Docker 五容器（推荐，本地/冒烟）
+
+```bash
+# 1. 复制开发环境模板并填入高熵密钥
+cp deploy/.env.docker.dev.example .env
+#    必填：POSTGRES_PASSWORD / VAULT_MASTER_KEY / JWT_SECRET_KEY / APPROVAL_HMAC_SECRET
+# 2. 启动（Nginx 8080，PG 15433）
+docker compose up --build -d
+# 3. 打开 http://127.0.0.1:8080
+```
+
+### 方式 B · 本地开发
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests/ -q --tb=short
+# 后端（8010，避开 BidGuard 8000）
+.venv/Scripts/python.exe -m uvicorn backend.app:create_backend_app --factory --host 127.0.0.1 --port 8010
+# 前端（5173，Vite 代理指向 8010）
+cd frontend
+npm ci
+npm run dev
 ```
 
-## 三项目全局端口规划与硬禁区（W12.6）
+**演示账号（默认 2 个，管理员可在 `/admin/users` 按需添加）**：
 
-同机并行开发与联调 `WebOperon-Agent`、`BidGuard-Agent`、`Contract-Review-Agent` 时，严守以下端口契约：
+| 账号 | 角色 | 用途 |
+|---|---|---|
+| `op1` | `USER` | 任务下发、执行、本人审批与接管 |
+| `admin1` | `ADMIN` | 全局管控、用户管理、全租户审计 |
 
-| 项目 / 服务 | 运行形态 | 服务端口 | 宿主机 PG 映射端口 | CORS / 代理指向 | 说明与禁区 |
-|---|---|---|---|---|---|
-| **WebOperon-Agent** | Docker 五容器 Nginx 入口（dev/smoke） | **`8080`** | **`15433`**（映射 `5432`） | `http://127.0.0.1:8080,http://localhost:8080` | `docker-compose.yml` + `deploy/.env.docker.dev.example` |
-| **WebOperon-Agent** | 本地裸跑 FastAPI 后端（dev） | **`8010`** | 本地 SQLite 或 `15433` PG | 允许 `http://127.0.0.1:5173,http://localhost:5173` | 避开 `BidGuard` `8000` |
-| **WebOperon-Agent** | 本地 Vite 前端开发服务器 | **`5173`** | — | `VITE_BACKEND_ORIGIN=http://127.0.0.1:8010` | `frontend/vite.config.ts` 默认直指 `8010` |
-| **WebOperon-Agent** | 独立离线生产交付包（prod） | **`80`**（保持） | 容器内网不暴露宿主机 | `http://127.0.0.1,http://localhost` | `docker-compose.prod.yml` + `deploy/.env.docker.example` |
-| **BidGuard-Agent** | 容器 / Nginx 入口 | **`8000`** | **`15432`**（映射 `5432`） | `http://localhost:8000,http://127.0.0.1:8000` | 保持 `8000` / `15432` 不动 |
-| **Contract-Review-Agent** | 容器 / Nginx 入口 | **`8082`**（运行覆盖） | `5432`（单跑）或独立避让端口 | 随 `APP_PORT=8082` 覆盖 | 不改对方仓库源码，同机启动传 `APP_PORT=8082` |
-| **系统保留禁用端口** | 宿主机系统 / 虚拟化占用 | **`80`**、**`8081`** | — | — | Windows 本机 `80` 被 `HTTP.sys` 占用；`8081` 被 VMware NAT 占用，全局禁止分配 |
+> 演示口令由 `DEMO_LOGIN_PASSWORD` 环境变量提供（长度 ≥ 8），`MODEL_ENV=prod` 时演示登录强制关闭；本地可执行 `python scripts/seed_dev_accounts.py` 幂等建号。
+> 每个账号在「模型配置」页填写的 BYOK 端点与 Key **仅在本账号生效**，不会同步给其他账号。
 
-## Dev / Prod Docker 模板切换指南
+### 关键环境变量
 
-1. **Windows / WSL2 本地五容器（`postgres` + `redis`[保留未接入] + `browser-farm` + `app` + `nginx`）开发与冒烟（`8080`）**：
-   - 复制 [deploy/.env.docker.dev.example](file:///e:/agent/WebOperon-Agent/deploy/.env.docker.dev.example) 为 `.env` 并填入高熵密钥（`POSTGRES_PASSWORD`、`VAULT_MASTER_KEY`、`JWT_SECRET_KEY`、`APPROVAL_HMAC_SECRET`），配套 [docker-compose.yml](file:///e:/agent/WebOperon-Agent/docker-compose.yml) 启动（对外 `8080`，PG 映射 `15433`）。
-2. **独立 Linux 离线生产交付（`80`）**：
-   - 复制 [deploy/.env.docker.example](file:///e:/agent/WebOperon-Agent/deploy/.env.docker.example) 为 `.env` 并填入生产密钥，配套 [docker-compose.prod.yml](file:///e:/agent/WebOperon-Agent/docker-compose.prod.yml) 启动（保留 `NGINX_HTTP_PORT=80`，PG 仅容器内网可见）。
+| 变量 | 说明 |
+|---|---|
+| `DATABASE_URL` | PG16 连接串；留空回退 SQLite（仅测试） |
+| `VAULT_MASTER_KEY` | 32 字节 Vault 主密钥（43/44 字符 URL-safe Base64 或 64 位 hex） |
+| `JWT_SECRET_KEY` / `APPROVAL_HMAC_SECRET` | ≥32 字节鉴权与 L3 签章密钥 |
+| `MODEL_ENV` | `demo`（硅基流动）/ `prod`（企业内网网关） |
+| `SILICONFLOW_API_KEY` / `PRIVATE_API_KEY` | 平台模型通道密钥 |
+| `BROWSER_POOL_MAX_SESSIONS` | 浏览器并发席位（4C8G 起步建议 1~2） |
+| `AUDIT_FRAME_RETENTION_DAYS` / `AUDIT_MAX_DISK_GB` | 审计帧保留期与磁盘配额 |
+| `BATCH_MAX_*` / `MAX_UPLOAD_FILE_MB` / `NGINX_CLIENT_MAX_BODY_MB` | 批量预算、上传与 Nginx 限制 |
 
-## WSL2 内存基准与 `.wslconfig` 示例
+完整清单见 [.env.example](.env.example) 与 [deploy/.env.docker.example](deploy/.env.docker.example)。
 
-- **单栈冒烟最低建议 `6GB`**：仅运行 `WebOperon` 五容器（`postgres` + `redis`[保留未接入] + `browser-farm` + `app` + `nginx`）与前端联调。
-- **三项目并行开发/联调推荐 `12GB`**：同时运行 `WebOperon` + `BidGuard` + `Contract-Review` 三套栈，建议在 `%USERPROFILE%\.wslconfig` 配置：
+---
 
-```ini
-[wsl2]
-memory=12GB
-swap=4GB
-```
-
-## 一键本地开发脚本（`scripts/dev_env.ps1`）
-
-脚本全英文纯 ASCII 编写，支持 PowerShell 5.1 无 BOM UTF-8 安全执行，且缺少 `VAULT_MASTER_KEY`/`JWT_SECRET_KEY`/`APPROVAL_HMAC_SECRET` 时严格 fail-closed 拒启（绝不注入默认密钥）：
+## 🧪 测试与验收
 
 ```powershell
-# 1. 静态校验 vite.config.ts / compose / env 模板与本机端口占用
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev_env.ps1 -Action check
+# SQLite 全量离线回归（含内置靶场，Windows 需 NO_PROXY 回环）
+$env:NO_PROXY="127.0.0.1,localhost"
+.venv\Scripts\python.exe -m pytest tests/ -q --tb=short      # 182 passed
 
-# 2. 启动本地 FastAPI (8010) + Vite (5173)（需先配置 .env 或进程环境变量中的三大密钥）
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev_env.ps1 -Action start
+# PostgreSQL 16 实库回归
+$env:WEBOPERON_TEST_DATABASE_URL="postgresql+psycopg://<user>:<password>@127.0.0.1:15433/weboperon_test"
+.venv\Scripts\python.exe -m pytest tests_pg/ -q --tb=short   # 31 passed
 
-# 3. 查询受管进程状态与健康探针 / 4. 仅停止本脚本启动的子进程
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev_env.ps1 -Action status
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev_env.ps1 -Action stop
+# 前端
+cd frontend
+npx vue-tsc --noEmit                                          # 0 错误
+npx vitest run                                                # 15 files / 62 passed
+npx vite build                                                # 生产构建
 ```
+
+离线包：`bash deploy/scripts/build_offline_bundle.sh` 产出 `linux/amd64` 三卷 + `SHA256SUMS`（`dist/` 不入库）。
+
+---
+
+## 📂 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [AGENTS.md](AGENTS.md) | 工程红线、安全闸门唯一例外条款、验收与 commit 纪律 |
+| [HANDOVER.md](HANDOVER.md) | 跨会话交接主文档（模块状态、实测基线、环境例外） |
+| [INTERFACE.md](INTERFACE.md) | 核心模块接口契约与封板口径 |
+| [docs/RELEASE_NOTES_v1.0.md](docs/RELEASE_NOTES_v1.0.md) | V1.0.0 发布说明、部署升级、已知限制 |
+| [docs/W14-红队与封板验收报告.md](docs/W14-红队与封板验收报告.md) | R1–R10 红队矩阵与封板验收证据 |
+| [docs/cards/00-全量串行任务卡总览与里程碑依赖.md](docs/cards/00-全量串行任务卡总览与里程碑依赖.md) | W01~W15 全量任务卡与里程碑 |
+
+---
+
+## 🤝 协作模式
+
+- **架构/验收侧**：制定工程红线、冻结接口契约、编写红队与端到端验收、逐卡核对白名单与实测数据；
+- **实现侧**：严格按单卡白名单实现，不越界改动未授权模块，遵守 LLM-First、`Decimal` 与安全闸门铁律；
+- **人类工程师**：把控产品方向、真实演示目标与最终方案拍板，所有 commit 经确认后入库。
+
+---
+
+## 🗺️ 版本与已知限制
+
+- **V1.0.0（W14 封板）**：M3 全量卡收口，R1–R10 全过；SQLite `182` / PG16 `31` / 前端 `15 files 62` / 离线包 SHA256 `7/7`。
+- **W15 体验收敛**：默认演示账号收敛为 2 个；模型配置页改为「快捷填充模板」；个人 BYOK 仅本账号生效。
+- **待复验**：BidGuard-Agent 人工实弹（登录 → 填写 → L3 → 人工签章 → 回执）与干净 Debian 12 目标机安装演练；两项已在发布说明与验收报告如实登记为「待复验/环境阻塞」，非失败。
+- **单进程单 app**：`backend/rbac.py` 的模块级归属审计回调为单进程设计，生产固定 `--workers 1`。
+- **Redis 容器保留未接入**；浏览器并发按 `BROWSER_POOL_MAX_SESSIONS=1~2`。
+
+---
+
+## 🔌 同机端口约定（W12.6）
+
+| 服务 | 端口 |
+|---|---|
+| WebOperon Docker dev/smoke（Nginx / PG） | `8080` / `15433` |
+| WebOperon 本地后端 / Vite | `8010` / `5173` |
+| WebOperon 独立离线生产包 | `80` |
+| BidGuard-Agent（保持不动） | `8000` / `15432` |
+| Contract-Review-Agent（同机覆盖） | `8082` |
+| 全局禁用 | `80`（Windows HTTP.sys）、`8081`（VMware NAT） |

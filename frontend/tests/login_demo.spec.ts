@@ -50,19 +50,17 @@ describe('W13.3 LoginView demo quick-login', () => {
     expect(wrap.html().toLowerCase()).not.toContain('demopassword');
   });
 
-  it('renders 4 demo cards (2 USER + 1 ADMIN) when enabled and posts strictly {username} without password', async () => {
+  it('renders 2 demo cards (1 USER + 1 ADMIN) when enabled and posts strictly {username} without password', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(
         jsonResponse(200, {
           demo_login_enabled: true,
           tenant_id: 'tenant_a',
-          // W13.4 两角色：后端固定 op1=USER, apr1=USER, admin1=ADMIN, aud1=USER
+          // W15 双账号默认：op1=USER, admin1=ADMIN；其余账号由管理员按需添加
           accounts: [
             { username: 'op1', role: 'USER', label: '普通用户 · 任务执行' },
-            { username: 'apr1', role: 'USER', label: '普通用户 · 他人复核' },
             { username: 'admin1', role: 'ADMIN', label: '管理员 · 全局管控' },
-            { username: 'aud1', role: 'USER', label: '普通用户 · 台账核验' },
           ],
         }),
       )
@@ -86,9 +84,9 @@ describe('W13.3 LoginView demo quick-login', () => {
     await flushPromises();
 
     expect(wrap.find('[data-testid="demo-login-op1"]').exists()).toBe(true);
-    expect(wrap.find('[data-testid="demo-login-apr1"]').exists()).toBe(true);
     expect(wrap.find('[data-testid="demo-login-admin1"]').exists()).toBe(true);
-    expect(wrap.find('[data-testid="demo-login-aud1"]').exists()).toBe(true);
+    expect(wrap.find('[data-testid="demo-login-apr1"]').exists()).toBe(false);
+    expect(wrap.find('[data-testid="demo-login-aud1"]').exists()).toBe(false);
     expect(wrap.find('[data-testid="demo-login-section"]').html()).not.toContain('password');
     expect(wrap.find('[data-testid="demo-login-section"]').text()).toContain('管理员 · 全局管控');
     expect(wrap.find('[data-testid="demo-login-section"]').text()).not.toContain('AUDITOR');

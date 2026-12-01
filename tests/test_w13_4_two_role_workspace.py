@@ -1035,11 +1035,10 @@ def test_w13_4_30_user_admin_endpoints_and_last_admin_protection(tmp_path: Path)
 def test_w13_4_31_demo_login_accounts_use_two_roles(tmp_path: Path) -> None:
     from backend.app import DEMO_LOGIN_ACCOUNTS
 
+    # W15 起默认演示账号收敛为 2 个（USER + ADMIN），其余账号由管理员按需添加
     assert DEMO_LOGIN_ACCOUNTS == (
         ("op1", "USER", "普通用户 · 任务执行"),
-        ("apr1", "USER", "普通用户 · 他人复核"),
         ("admin1", "ADMIN", "管理员 · 全局管控"),
-        ("aud1", "USER", "普通用户 · 台账核验"),
     )
 
 

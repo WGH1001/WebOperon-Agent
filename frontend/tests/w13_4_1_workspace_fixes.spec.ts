@@ -509,7 +509,7 @@ describe('W13.4.1 workspace regression fixes and hardening', () => {
     expect(userWrap.find('[data-testid="tenant-price-out-input"]').exists()).toBe(false);
 
     const mustBeDisabled = [
-      'catalog-tpl-demo-text-deepseek-v4-flash',
+      'preset-tpl-siliconflow',
       'model-enabled-checkbox',
       'model-source-select',
       'preferred-channel-env-select',
@@ -542,7 +542,7 @@ describe('W13.4.1 workspace regression fixes and hardening', () => {
     vi.spyOn(batchModelsApi, 'fetchTenantModelConfig').mockResolvedValue(configResponse);
     const adminWrap = mount(ModelConfigView, { global: { plugins: [router] } });
     await flushPromises();
-    for (const id of ['catalog-tpl-demo-text-deepseek-v4-flash', 'model-enabled-checkbox', 'text-model-input']) {
+    for (const id of ['preset-tpl-siliconflow', 'model-enabled-checkbox', 'text-model-input']) {
       expect(
         (adminWrap.find(`[data-testid="${id}"]`).element as HTMLInputElement).disabled,
         `${id} enabled for ADMIN`,
