@@ -2,7 +2,7 @@
 
 > 发布日期：2026-12-01
 > 版本：**`1.0.0`**（`backend/app.py` FastAPI `version`、`frontend/package.json`、`frontend/package-lock.json` 顶层两处统一）
-> 基线：`HEAD 46b0bcb`（W13.5 已入库）+ W14 封板改动
+> 基线：W14 `f3c7332`（V1.0.0 封板；上一入库 W13.5 `f85ba4f`）
 > 里程碑：**M3 · 全量企业级安全封板**
 > 配套验收报告：[W14-红队与封板验收报告.md](W14-红队与封板验收报告.md)
 
