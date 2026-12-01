@@ -15,5 +15,7 @@ data/vault/
 data/distilled_scripts/
 frontend/node_modules/
 frontend/dist/
+# W14 离线包构建产物（不入库）
+/dist/
 output/
 .workbuddy/

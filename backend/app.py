@@ -631,7 +631,7 @@ def create_backend_app(
             eff_chain_store.close()
             auth_store.close()
 
-    app = FastAPI(title="行者 · WebOperon Multi-Tenant Backend", version="0.8.0", lifespan=_lifespan)
+    app = FastAPI(title="行者 · WebOperon Multi-Tenant Backend", version="1.0.0", lifespan=_lifespan)
     app.state.backend_ctx = ctx
 
     @app.exception_handler(AuditPersistenceError)

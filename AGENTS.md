@@ -66,6 +66,14 @@
 
 ---
 
+## 三·五、V1.0 封板声明（W14）
+
+- 自 **V1.0.0（W14 封板）** 起项目进入维护态：L3 物理闸门、`Decimal` 反读、Vault 盲填、Domain Allowlist、验证码零绕过五项安全语义冻结，不得以任何功能迭代为由降级。
+- 后续安全修复与功能演进一律另开补丁卡/新卡，**不得直接修改已冻结的 W14 封板卡**；验收数据与已知限制以 `docs/RELEASE_NOTES_v1.0.md` 与 `docs/W14-红队与封板验收报告.md` 为准。
+- 发布门禁必跑：`tests/test_w14_redteam_sealing.py`（R1–R10）与 `tests_pg/test_w14_pg_sealing.py`，零 `skip`/`xfail`。
+
+---
+
 ## 四、commit 确认纪律
 
 1. **严禁未经用户确认自行 `git commit` 或 `git amend`**。

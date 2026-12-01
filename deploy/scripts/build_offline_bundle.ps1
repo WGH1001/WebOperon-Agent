@@ -11,7 +11,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "deploy\scripts") |
 Push-Location $RepoRoot
 try {
     $env:DOCKER_DEFAULT_PLATFORM = "linux/amd64"
-    docker compose -f docker-compose.prod.yml build --platform linux/amd64
+    # Docker Compose v2/v5 的 build 子命令不支持 --platform；跨架构强制由 DOCKER_DEFAULT_PLATFORM 承担
+    docker compose -f docker-compose.prod.yml build
     if ($LASTEXITCODE -ne 0) { throw "docker compose build failed" }
 
     docker pull --platform linux/amd64 postgres:16.8-alpine

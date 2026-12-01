@@ -496,3 +496,15 @@
   - 管理员用户配置端点（`PERM_TENANT_MANAGE`，仅 `ADMIN`）：`GET /api/v1/tenant/user-model-configs`（分页脱敏列表）、`GET / PUT / DELETE /api/v1/tenant/user-model-configs/{user_id}`（`{user_id}` 必须存在且同租户，否则 `404`；PUT 支持维护单价字段，加密 AAD 使用目标 `user_id`）；
   - 个人探活复用共享探活（`follow_redirects=False`、SSRF `422`、零 Key 回显、5 字段回执），限流键隔离为 `f"{tenant_id}:{user_id}"`，命中记 `PROBE_RATE_LIMITED`；模型配置变更审计事件 `task_id` 前缀固定为 `model_config:{tenant_id}` 或 `model_config:{tenant_id}:{user_id}`，不进入 L3 审批链；个人 BYOK 成本口径与租户 BYOK 保持一致（`platform_cost_rmb=0`、`tenant_cost_source="SELF_REPORTED"`）。
 - **前端（`frontend/src/`）**：`TenantPolicy` 补 `allow_user_byok`；`AdminUsersView.vue` 租户策略面板新增 `allow_user_byok` 开关（与 `strict_admin_approval` 并列）；`ModelConfigView.vue` 对 `USER` 展示「我的模型与 BYOK 配置」表单与「继承全局默认」/「个人配置生效」/「策略禁用」状态（无单价输入、无管理员页签、策略禁用时仍允许清除个人 Key），对 `ADMIN` 提供「全局默认」与「按用户管理」双子页签；Key 绝不明文回显。
+
+## 42. W14 红队验收与 V1.0 封板契约补充（W14）
+
+> 本卡**不新增业务接口、不改变任何安全语义**；以下仅为封板口径与验收约束登记。
+
+- **版本号**：`backend/app.py::create_backend_app` 的 FastAPI `version="1.0.0"`；`frontend/package.json` 与 `frontend/package-lock.json` 顶层两处 `version="1.0.0"`。`GET /openapi.json` 的 `info.version` 作为运行时核对口径。
+- **安全语义不变声明**：L3 物理闸门（`PENDING_HUMAN_APPROVAL` + 一次性 HMAC + DOM/URL/对账/动作指纹校验 + 过期重签）、`Decimal` 0.01 元反读对账、Vault `AES-256-GCM` 盲填、Domain Allowlist 全入口硬门禁、验证码零绕过转 `WAITING_HUMAN_TAKEOVER`、归属隔离 `assert_owner_or_admin` 多文件签名与行为均保持 W13.5 基线不变。
+- **L3 策略 fail-closed**：`resume_l3_approved` 不新增策略透传；`ApprovalAuthority.verify_and_consume` 在 `_signed_policies` 记录缺失时一律回退 `(self_approval=False, allow_same_role=False)` 严格拒绝，不提供任何绕过参数。
+- **单进程单 app 限制**：`backend/rbac.py` 的模块级 `_OWNER_VIOLATION_AUDITOR` 在同进程装配多个 app 时会被后装配者覆盖（测试装配限制）；生产固定 `uvicorn backend.app:create_backend_app --factory --workers 1` 单进程单 app 运行。本版不引入 `ContextVar` 改造、不改 `assert_owner_or_admin` 签名。
+- **审计存储**：SQLite 与 PG16 的 `audit_chain_entries` 均以触发器物理拒绝 `UPDATE` / `DELETE`；TTL 与磁盘配额回收必须携带 `chain_store`（缺失抛 `AuditChainRequiredError`），回收写 `FRAME_RECLAIMED` 且不破坏链校验。
+- **离线包脚本**：`deploy/scripts/build_offline_bundle.sh` / `.ps1` 通过 `DOCKER_DEFAULT_PLATFORM=linux/amd64` 强制目标架构；`docker compose build` 不传 `--platform`（Docker Compose v2/v5 不支持该参数）。产物镜像 tag 固定 `weboperon-app:1.0.0` / `weboperon-browser-farm:1.0.0` / `weboperon-nginx:1.0.0`，`SHA256SUMS` 覆盖三卷与四份部署文件。
+- **验收工件**：`tests/test_w14_redteam_sealing.py`（R1–R10）与 `tests_pg/test_w14_pg_sealing.py`（PG16 封板）为发布门禁必跑项，零 `skip` / 零 `xfail`；测试代码零口令/密钥字面量（运行期生成）。
