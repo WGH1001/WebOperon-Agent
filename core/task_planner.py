@@ -387,6 +387,8 @@ class AgentOrchestrator:
             merged["default_max_steps"] = state.budget_override_max_steps
         if state.budget_override_max_vision_calls is not None:
             merged["default_max_vision_calls"] = state.budget_override_max_vision_calls
+        if state.budget_override_max_total_tokens is not None:
+            merged["default_max_total_tokens"] = state.budget_override_max_total_tokens
         if state.budget_override_max_cost_rmb is not None:
             merged["default_max_cost_rmb"] = state.budget_override_max_cost_rmb
         eff_tid = (state.task_id or _ACTIVE_TASK_ID_VAR.get() or "").strip()
@@ -417,8 +419,13 @@ class AgentOrchestrator:
             if ov.get("default_max_vision_calls") is not None
             else base.max_vision_calls
         )
+        eff_tokens = (
+            int(ov["default_max_total_tokens"])
+            if ov.get("default_max_total_tokens") is not None
+            else base.max_total_tokens
+        )
         eff_cost = (
-            min(base.max_cost_rmb, _quant_cost(Decimal(str(ov["default_max_cost_rmb"]))))
+            _quant_cost(Decimal(str(ov["default_max_cost_rmb"])))
             if ov.get("default_max_cost_rmb") is not None
             else base.max_cost_rmb
         )
@@ -426,6 +433,7 @@ class AgentOrchestrator:
             base,
             max_steps=eff_steps,
             max_vision_calls=eff_vis,
+            max_total_tokens=eff_tokens,
             max_cost_rmb=eff_cost,
         )
 
@@ -966,6 +974,7 @@ class AgentOrchestrator:
         seen_vacuum_urls: set[str] = set()
 
         async def _emit_step_trace(rec: StepTraceRecord) -> None:
+            rec_total_tokens = rec.prompt_tokens + rec.vision_tokens + rec.completion_tokens
             trace_payload = {
                 "task_id": state.task_id,
                 "step_index": rec.step_index,
@@ -982,6 +991,10 @@ class AgentOrchestrator:
                 "used_vision": rec.used_vision,
                 "vision_route_source": rec.vision_route_source,
                 "model_source": rec.model_source,
+                "prompt_tokens": rec.prompt_tokens,
+                "vision_tokens": rec.vision_tokens,
+                "completion_tokens": rec.completion_tokens,
+                "total_tokens": rec_total_tokens,
                 "cost_rmb": str(rec.cost_rmb),
                 "platform_cost_rmb": str(rec.platform_cost_rmb),
                 "tenant_cost_rmb": f"{rec.tenant_cost_rmb:.4f}" if rec.tenant_cost_rmb is not None else None,
@@ -1009,6 +1022,14 @@ class AgentOrchestrator:
                     error_message=cb_step.message,
                     steps_used=out_state.steps_used,
                     vision_calls_used=out_state.vision_calls_used,
+                    prompt_tokens=out_state.total_prompt_tokens,
+                    vision_tokens=out_state.total_vision_tokens,
+                    completion_tokens=out_state.total_completion_tokens,
+                    total_tokens=(
+                        out_state.total_prompt_tokens
+                        + out_state.total_vision_tokens
+                        + out_state.total_completion_tokens
+                    ),
                     total_cost_rmb=str(out_state.total_cost_rmb),
                 )
                 return out_state
@@ -1059,6 +1080,14 @@ class AgentOrchestrator:
                     error_message=vis_cb.message,
                     steps_used=out_state.steps_used,
                     vision_calls_used=out_state.vision_calls_used,
+                    prompt_tokens=out_state.total_prompt_tokens,
+                    vision_tokens=out_state.total_vision_tokens,
+                    completion_tokens=out_state.total_completion_tokens,
+                    total_tokens=(
+                        out_state.total_prompt_tokens
+                        + out_state.total_vision_tokens
+                        + out_state.total_completion_tokens
+                    ),
                     total_cost_rmb=str(out_state.total_cost_rmb),
                 )
                 return out_state
@@ -1268,6 +1297,14 @@ class AgentOrchestrator:
                     "task_completed",
                     task_id=state.task_id,
                     receipt_summary=dict(out_state.receipt_summary),
+                    prompt_tokens=out_state.total_prompt_tokens,
+                    vision_tokens=out_state.total_vision_tokens,
+                    completion_tokens=out_state.total_completion_tokens,
+                    total_tokens=(
+                        out_state.total_prompt_tokens
+                        + out_state.total_vision_tokens
+                        + out_state.total_completion_tokens
+                    ),
                     total_cost_rmb=str(out_state.total_cost_rmb),
                 )
                 return out_state
@@ -1716,6 +1753,14 @@ class AgentOrchestrator:
                     "task_completed",
                     task_id=state.task_id,
                     receipt_summary=dict(out_state.receipt_summary),
+                    prompt_tokens=out_state.total_prompt_tokens,
+                    vision_tokens=out_state.total_vision_tokens,
+                    completion_tokens=out_state.total_completion_tokens,
+                    total_tokens=(
+                        out_state.total_prompt_tokens
+                        + out_state.total_vision_tokens
+                        + out_state.total_completion_tokens
+                    ),
                     total_cost_rmb=str(out_state.total_cost_rmb),
                 )
                 return out_state
@@ -1948,9 +1993,16 @@ class AgentOrchestrator:
         eff_tenant_id = tenant_id or (eff_llm_ctx.tenant_id if eff_llm_ctx else "")
         amt_cols = tuple(str(c).strip() for c in amount_columns if str(c).strip())
         qty_cols = tuple(str(c).strip() for c in quantity_columns if str(c).strip())
-        ov_dict = dict(budget_overrides or {})
+        with self._runtime_lock:
+            bound_ov = self._task_budget_overrides.get(eff_task_id)
+        ov_dict: dict[str, Any] = {}
+        if bound_ov:
+            ov_dict.update({k: v for k, v in bound_ov.items() if v is not None})
+        if budget_overrides:
+            ov_dict.update({k: v for k, v in budget_overrides.items() if v is not None})
         ov_steps = int(ov_dict["default_max_steps"]) if ov_dict.get("default_max_steps") is not None else None
         ov_vis = int(ov_dict["default_max_vision_calls"]) if ov_dict.get("default_max_vision_calls") is not None else None
+        ov_tokens = int(ov_dict["default_max_total_tokens"]) if ov_dict.get("default_max_total_tokens") is not None else None
         ov_cost = _quant_cost(Decimal(str(ov_dict["default_max_cost_rmb"]))) if ov_dict.get("default_max_cost_rmb") is not None else None
 
         if eff_llm_ctx is not None and eff_llm_ctx.require_byok_vision:
@@ -1974,6 +2026,7 @@ class AgentOrchestrator:
                     require_byok_vision=True,
                     budget_override_max_steps=ov_steps,
                     budget_override_max_vision_calls=ov_vis,
+                    budget_override_max_total_tokens=ov_tokens,
                     budget_override_max_cost_rmb=ov_cost,
                 )
                 await _emit_event(
@@ -2006,6 +2059,10 @@ class AgentOrchestrator:
                 quantity_columns=qty_cols,
                 error_message=str(exc),
                 tenant_id=eff_tenant_id,
+                budget_override_max_steps=ov_steps,
+                budget_override_max_vision_calls=ov_vis,
+                budget_override_max_total_tokens=ov_tokens,
+                budget_override_max_cost_rmb=ov_cost,
             )
             await _emit_event(
                 on_event,
@@ -2052,6 +2109,7 @@ class AgentOrchestrator:
             effective_vision_model=snap_vis_model,
             budget_override_max_steps=ov_steps,
             budget_override_max_vision_calls=ov_vis,
+            budget_override_max_total_tokens=ov_tokens,
             budget_override_max_cost_rmb=ov_cost,
         )
         return await self._plan_and_start_or_clarify(
@@ -2295,6 +2353,10 @@ class AgentOrchestrator:
                 dom_hash_after=rej_rec.dom_hash_after,
                 used_vision=False,
                 vision_route_source="NONE",
+                prompt_tokens=0,
+                vision_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
                 cost_rmb=str(rej_rec.cost_rmb),
                 note=rej_rec.note,
             )
@@ -2365,6 +2427,10 @@ class AgentOrchestrator:
             "dom_hash_after": approved_trace.dom_hash_after,
             "used_vision": False,
             "vision_route_source": "NONE",
+            "prompt_tokens": 0,
+            "vision_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
             "cost_rmb": str(approved_trace.cost_rmb),
             "execution_mode": approved_trace.execution_mode,
             "note": approved_trace.note,
@@ -2428,6 +2494,14 @@ class AgentOrchestrator:
                 "task_completed",
                 task_id=state.task_id,
                 receipt_summary=dict(out_state.receipt_summary),
+                prompt_tokens=out_state.total_prompt_tokens,
+                vision_tokens=out_state.total_vision_tokens,
+                completion_tokens=out_state.total_completion_tokens,
+                total_tokens=(
+                    out_state.total_prompt_tokens
+                    + out_state.total_vision_tokens
+                    + out_state.total_completion_tokens
+                ),
                 total_cost_rmb=str(out_state.total_cost_rmb),
             )
             return out_state

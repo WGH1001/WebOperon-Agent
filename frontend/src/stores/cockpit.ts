@@ -35,6 +35,7 @@ export interface RerunDraft {
 const TERMINAL_TASK_STATUSES = new Set([
   'COMPLETED',
   'CIRCUIT_BROKEN',
+  'TERMINATED_SECURITY',
   'FAILED',
   'CANCELLED',
   'NEEDS_RERUN',
@@ -300,7 +301,13 @@ export const useCockpitStore = defineStore('cockpit', () => {
             status: item.payload.status as TaskSummary['status'],
           };
         }
+        const statusTriggeredRefresh =
+          item.event === 'task_status' &&
+          typeof item.payload.status === 'string' &&
+          (item.payload.status === 'RUNNING' || TERMINAL_TASK_STATUSES.has(item.payload.status));
         if (
+          statusTriggeredRefresh ||
+          item.event === 'security_alert' ||
           item.event === 'l3_approval_required' ||
           item.event === 'l3_approval_progressed' ||
           item.event === 'l3_approval_resolved' ||
@@ -390,6 +397,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     files: File[];
     script_id?: string;
     script_params?: Record<string, string>;
+    wait_for_initial_pause?: boolean;
   }): Promise<TaskSummary> {
     const task = await auth.client.createTask(payload);
     rerunDraft.value = null;

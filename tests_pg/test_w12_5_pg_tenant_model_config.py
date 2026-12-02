@@ -304,6 +304,7 @@ def test_03_pg_migrate_sqlite_with_w12_5_tables_idempotent(pg_test_url: str, tmp
         vision_model="mig-vision",
         api_key="sk-mig-secret-4567",
         api_key_action="set",
+        default_max_total_tokens=450_000,
         tenant_price_in_per_1k=Decimal("0.0020"),
         tenant_price_out_per_1k=Decimal("0.0050"),
         updated_by="admin1",
@@ -320,6 +321,7 @@ def test_03_pg_migrate_sqlite_with_w12_5_tables_idempotent(pg_test_url: str, tmp
         instruction="迁移台账",
         now=now,
     )
+    state.update_task("t-mig-125", total_tokens=12345, now=now)
     state.upsert_task_cost_ledger(
         task_id="t-mig-125",
         tenant_id="t_mig125",
@@ -360,17 +362,36 @@ def test_03_pg_migrate_sqlite_with_w12_5_tables_idempotent(pg_test_url: str, tmp
     )
     assert all(s.inserted_or_planned == 0 for s in rep2.table_stats)
 
-    # 迁移后 PG 端可正常解密保留的 BYOK Key 与读取 require_byok_vision
+    # 迁移后 PG 端可正常解密保留的 BYOK Key、读取 require_byok_vision 与 W21 新列
     pg_auth = AuthStore(
         jwt_secret=jwt_secret,
         database_url=pg_test_url,
         vault_master_key=master_key,
     )
+    pg_state = BackendStateStore(engine=pg_auth.engine)
     try:
         cfg_pg = pg_auth.get_tenant_model_config("t_mig125")
         assert cfg_pg is not None
         assert cfg_pg.require_byok_vision is True
+        assert cfg_pg.default_max_total_tokens == 450_000
         assert cfg_pg.api_key_masked == "****4567"
         assert pg_auth.decrypt_tenant_model_api_key("t_mig125") == "sk-mig-secret-4567"
+        migrated_task = pg_state.get_task("t-mig-125")
+        assert migrated_task is not None
+        assert migrated_task.total_tokens == 12345
+
+        from sqlalchemy import text as _text
+
+        with pg_auth.engine.connect() as conn:
+            tbl_cnt = int(
+                conn.execute(
+                    _text(
+                        "SELECT COUNT(*) FROM information_schema.tables "
+                        "WHERE table_schema IN ('backend', 'audit', 'vault', 'scripts')"
+                    )
+                ).scalar_one()
+            )
+        assert tbl_cnt == 21
     finally:
+        pg_state.close()
         pg_auth.close()

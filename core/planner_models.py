@@ -249,4 +249,5 @@ class AgentRunState:
     vision_route_sources: tuple[VisionRouteSourceKind, ...] = ()
     budget_override_max_steps: int | None = None
     budget_override_max_vision_calls: int | None = None
+    budget_override_max_total_tokens: int | None = None
     budget_override_max_cost_rmb: Decimal | None = None

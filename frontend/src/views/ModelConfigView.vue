@@ -31,7 +31,18 @@ import type {
   TierMode,
   UserModelConfigResponse,
 } from '../types/api';
-import { formatLocalDateTime, formatRoleLabel, formatTierMode } from '../utils/formatters';
+import {
+  extractHostFromUrl,
+  formatChannelEnv,
+  formatCostBudgetLimit,
+  formatFieldSource,
+  formatLocalDateTime,
+  formatModelSource,
+  formatRoleLabel,
+  formatTierMode,
+  formatTokenBudgetLimit,
+  formatVisionRouteSource,
+} from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -74,10 +85,42 @@ interface ModelConfigDraft {
   default_tier: '' | TierMode;
   default_max_steps: string;
   default_max_vision_calls: string;
+  default_max_total_tokens: string;
+  unlimited_max_tokens: boolean;
   default_max_cost_rmb: string;
+  unlimited_max_cost: boolean;
   tenant_price_in_per_1k: string;
   tenant_price_out_per_1k: string;
 }
+
+interface ReferencePriceEntry {
+  inPer1k: string;
+  outPer1k: string;
+  label: string;
+}
+
+const REFERENCE_PRICE_TABLE: Array<{ match: RegExp; price: ReferencePriceEntry }> = [
+  {
+    match: /deepseek.*v4\.1.*flash|deepseek.*v3/i,
+    price: { inPer1k: '0.0010', outPer1k: '0.0020', label: 'DeepSeek Flash 参考价' },
+  },
+  {
+    match: /deepseek.*r1|deepseek.*reasoner/i,
+    price: { inPer1k: '0.0040', outPer1k: '0.0160', label: 'DeepSeek 推理档参考价' },
+  },
+  {
+    match: /glm.*5\.3.*flash|glm.*4.*flash|glm-4v/i,
+    price: { inPer1k: '0.0010', outPer1k: '0.0010', label: '智谱 Flash 参考价' },
+  },
+  {
+    match: /qwen.*vl.*max|qwen3\.5|qwen2\.5|qwen3\.8|qwen.*flash/i,
+    price: { inPer1k: '0.0020', outPer1k: '0.0060', label: '通义千问参考价' },
+  },
+  {
+    match: /kimi|moonshot/i,
+    price: { inPer1k: '0.0040', outPer1k: '0.0120', label: 'Kimi Moonshot 参考价' },
+  },
+];
 
 function createEmptyDraft(): ModelConfigDraft {
   return {
@@ -93,7 +136,10 @@ function createEmptyDraft(): ModelConfigDraft {
     default_tier: '',
     default_max_steps: '',
     default_max_vision_calls: '',
+    default_max_total_tokens: '',
+    unlimited_max_tokens: false,
     default_max_cost_rmb: '',
+    unlimited_max_cost: false,
     tenant_price_in_per_1k: '',
     tenant_price_out_per_1k: '',
   };
@@ -101,6 +147,7 @@ function createEmptyDraft(): ModelConfigDraft {
 
 const form = reactive<ModelConfigDraft>(createEmptyDraft());
 const adminUserForm = reactive<ModelConfigDraft>(createEmptyDraft());
+const lastPickedProbeModel = ref<string>('');
 
 const filteredProbeModels = computed(() => {
   const models = probeResult.value?.models ?? [];
@@ -109,8 +156,56 @@ const filteredProbeModels = computed(() => {
   return models.filter((m) => m.toLowerCase().includes(q));
 });
 
+function resolveReferencePrice(draft: ModelConfigDraft): ReferencePriceEntry {
+  const candidates = [lastPickedProbeModel.value, draft.text_model, draft.vision_model]
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const name of candidates) {
+    for (const row of REFERENCE_PRICE_TABLE) {
+      if (row.match.test(name)) {
+        return row.price;
+      }
+    }
+    const catHit = catalog.value?.platform_models.find((m) => m.model_name === name);
+    if (catHit && catHit.price_in_per_1k && catHit.price_out_per_1k) {
+      return {
+        inPer1k: catHit.price_in_per_1k,
+        outPer1k: catHit.price_out_per_1k,
+        label: `${name} 目录参考价`,
+      };
+    }
+  }
+  const url = draft.custom_base_url.trim().toLowerCase();
+  if (url.includes('bigmodel')) {
+    return { inPer1k: '0.0010', outPer1k: '0.0010', label: '智谱开放平台参考价' };
+  }
+  if (url.includes('moonshot')) {
+    return { inPer1k: '0.0040', outPer1k: '0.0120', label: 'Kimi 参考价' };
+  }
+  if (url.includes('qianwen') || url.includes('dashscope')) {
+    return { inPer1k: '0.0020', outPer1k: '0.0060', label: '通义千问参考价' };
+  }
+  return { inPer1k: '0.0010', outPer1k: '0.0020', label: 'DeepSeek Flash 参考价' };
+}
+
+function fillReferencePrices(draft: ModelConfigDraft): void {
+  const refPrice = resolveReferencePrice(draft);
+  draft.tenant_price_in_per_1k = refPrice.inPer1k;
+  draft.tenant_price_out_per_1k = refPrice.outPer1k;
+  errorMsg.value = '';
+  successMsg.value = `已填入「${refPrice.label}」（${refPrice.inPer1k} / ${refPrice.outPer1k} 元/1K），可按实际服务商账单手动修改；中转接口可能与官方不同`;
+}
+
+function clearPrices(draft: ModelConfigDraft): void {
+  draft.tenant_price_in_per_1k = '';
+  draft.tenant_price_out_per_1k = '';
+  errorMsg.value = '';
+  successMsg.value = '已清空参考单价（保存后自建接口费用将计为「未计量」）';
+}
+
 function applyProbedModel(modelId: string): void {
   if (!canEditMainForm.value) return;
+  lastPickedProbeModel.value = modelId;
   if (probeFillTarget.value === 'vision') {
     form.vision_model = modelId;
     successMsg.value = `已将「${modelId}」填入视觉模型输入框`;
@@ -218,6 +313,40 @@ const adminSelectedRequireByokIncomplete = computed(() => {
   return !(hasUrl && hasKey && Boolean(adminUserForm.vision_model.trim()));
 });
 
+const userTenantBudgetCeilingHint = computed<string>(() => {
+  if (isAdmin.value || !userConfigData.value) {
+    return '';
+  }
+  const td = userConfigData.value.tenant_default;
+  const parts: string[] = [];
+  if (
+    td.field_sources?.default_max_total_tokens === 'TENANT_CUSTOM' &&
+    td.default_max_total_tokens != null &&
+    td.default_max_total_tokens > 0
+  ) {
+    parts.push(`单任务 Token 上限 ≤ ${formatTokenBudgetLimit(td.default_max_total_tokens)}`);
+  }
+  if (
+    td.field_sources?.default_max_cost_rmb === 'TENANT_CUSTOM' &&
+    td.default_max_cost_rmb &&
+    Number(td.default_max_cost_rmb) > 0
+  ) {
+    parts.push(`单任务费用上限 ≤ ${formatCostBudgetLimit(td.default_max_cost_rmb)}`);
+  }
+  if (parts.length === 0) {
+    return '租户全局未限制单任务上限，可自由调整或勾选「不设上限」。';
+  }
+  return `租户全局已设预算上限：${parts.join('、')}（个人配置不得设为不限或超出该上限）。`;
+});
+
+function formatEffectiveEndpointText(eff: TenantModelConfigEffective): string {
+  if (eff.model_source === 'BYOK') {
+    const host = extractHostFromUrl(eff.custom_base_url);
+    return host ? `自定义接口（${host}）` : '自定义接口';
+  }
+  return `平台内置（${formatChannelEnv(eff.channel_env)}）`;
+}
+
 function syncDraftFromStored(target: ModelConfigDraft, s: TenantModelConfigStored): void {
   target.enabled = s.enabled;
   target.model_source = s.model_source === 'BYOK' ? 'BYOK' : 'CATALOG';
@@ -232,7 +361,21 @@ function syncDraftFromStored(target: ModelConfigDraft, s: TenantModelConfigStore
   target.default_max_steps = s.default_max_steps != null ? String(s.default_max_steps) : '';
   target.default_max_vision_calls =
     s.default_max_vision_calls != null ? String(s.default_max_vision_calls) : '';
-  target.default_max_cost_rmb = s.default_max_cost_rmb ?? '';
+  if (s.default_max_total_tokens === 0) {
+    target.unlimited_max_tokens = true;
+    target.default_max_total_tokens = '';
+  } else {
+    target.unlimited_max_tokens = false;
+    target.default_max_total_tokens =
+      s.default_max_total_tokens != null ? String(s.default_max_total_tokens) : '';
+  }
+  if (s.default_max_cost_rmb === '0.0000' || s.default_max_cost_rmb === '0') {
+    target.unlimited_max_cost = true;
+    target.default_max_cost_rmb = '';
+  } else {
+    target.unlimited_max_cost = false;
+    target.default_max_cost_rmb = s.default_max_cost_rmb ?? '';
+  }
   target.tenant_price_in_per_1k = s.tenant_price_in_per_1k ?? '';
   target.tenant_price_out_per_1k = s.tenant_price_out_per_1k ?? '';
 }
@@ -348,7 +491,14 @@ async function handleSaveAdminUser(): Promise<void> {
       default_max_vision_calls: adminUserForm.default_max_vision_calls.trim()
         ? Number(adminUserForm.default_max_vision_calls.trim())
         : null,
-      default_max_cost_rmb: adminUserForm.default_max_cost_rmb.trim() || null,
+      default_max_total_tokens: adminUserForm.unlimited_max_tokens
+        ? 0
+        : adminUserForm.default_max_total_tokens.trim()
+          ? Number(adminUserForm.default_max_total_tokens.trim())
+          : null,
+      default_max_cost_rmb: adminUserForm.unlimited_max_cost
+        ? '0.0000'
+        : adminUserForm.default_max_cost_rmb.trim() || null,
       tenant_price_in_per_1k: adminUserForm.tenant_price_in_per_1k.trim() || null,
       tenant_price_out_per_1k: adminUserForm.tenant_price_out_per_1k.trim() || null,
     });
@@ -501,6 +651,7 @@ async function handleProbe(channelKind: 'text' | 'vision'): Promise<void> {
   errorMsg.value = '';
   successMsg.value = '';
   probeModelSearch.value = '';
+  probeResult.value = null;
   try {
     const payload = {
       preferred_channel_env: form.preferred_channel_env || null,
@@ -518,6 +669,7 @@ async function handleProbe(channelKind: 'text' | 'vision'): Promise<void> {
     probeResult.value = res;
     probeFillTarget.value = channelKind;
   } catch (err) {
+    probeResult.value = null;
     errorMsg.value = err instanceof ApiError ? err.message : '模型连通性测试失败';
   } finally {
     probing.value = false;
@@ -538,6 +690,14 @@ async function handleSave(): Promise<void> {
     } else if (form.api_key.trim()) {
       apiKeyPayload = form.api_key.trim();
     }
+    const maxTotalTokensPayload = form.unlimited_max_tokens
+      ? 0
+      : form.default_max_total_tokens.trim()
+        ? Number(form.default_max_total_tokens.trim())
+        : null;
+    const maxCostPayload = form.unlimited_max_cost
+      ? '0.0000'
+      : form.default_max_cost_rmb.trim() || null;
 
     if (isAdmin.value) {
       const res = await updateTenantModelConfig({
@@ -557,7 +717,8 @@ async function handleSave(): Promise<void> {
         default_max_vision_calls: form.default_max_vision_calls.trim()
           ? Number(form.default_max_vision_calls.trim())
           : null,
-        default_max_cost_rmb: form.default_max_cost_rmb.trim() || null,
+        default_max_total_tokens: maxTotalTokensPayload,
+        default_max_cost_rmb: maxCostPayload,
         tenant_price_in_per_1k: form.tenant_price_in_per_1k.trim() || null,
         tenant_price_out_per_1k: form.tenant_price_out_per_1k.trim() || null,
       });
@@ -582,7 +743,8 @@ async function handleSave(): Promise<void> {
         default_max_vision_calls: form.default_max_vision_calls.trim()
           ? Number(form.default_max_vision_calls.trim())
           : null,
-        default_max_cost_rmb: form.default_max_cost_rmb.trim() || null,
+        default_max_total_tokens: maxTotalTokensPayload,
+        default_max_cost_rmb: maxCostPayload,
       });
       userConfigData.value = res;
       syncDraftFromStored(form, res.stored);
@@ -801,9 +963,14 @@ onMounted(() => {
                     <span v-else class="badge badge-sky">继承全局默认</span>
                   </td>
                   <td class="mono">
-                    <div>{{ item.effective.model_source === 'BYOK' ? '自定义接口' : '平台目录' }} / {{ item.effective.text_model }}</div>
+                    <div :title="item.effective.model_source">
+                      {{ formatModelSource(item.effective.model_source) }} / {{ item.effective.text_model }}
+                    </div>
+                    <div class="muted-text" :title="item.effective.vision_route_source">
+                      视觉={{ item.effective.vision_model }}（{{ formatVisionRouteSource(item.effective.vision_route_source) }}）
+                    </div>
                     <div class="muted-text">
-                      视觉={{ item.effective.vision_model }} ({{ item.effective.vision_route_source }})
+                      Token {{ formatTokenBudgetLimit(item.effective.default_max_total_tokens) }} · 费用 {{ formatCostBudgetLimit(item.effective.default_max_cost_rmb) }}
                     </div>
                   </td>
                   <td class="mono">{{ item.stored.api_key_masked || '未配置' }}</td>
@@ -1007,6 +1174,28 @@ onMounted(() => {
               />
             </div>
 
+            <div class="field-row field-span-2">
+              <div class="price-helper-row">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  data-testid="admin-user-fill-ref-price-btn"
+                  @click="fillReferencePrices(adminUserForm)"
+                >
+                  填入参考单价
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  data-testid="admin-user-clear-price-btn"
+                  @click="clearPrices(adminUserForm)"
+                >
+                  清空单价（不计量）
+                </button>
+                <span class="muted-text">参考单价，可按实际服务商账单手动修改；中转接口可能与官方不同。</span>
+              </div>
+            </div>
+
             <div class="field-row">
               <label class="field-label" for="admin-u-tier">默认执行档位</label>
               <select
@@ -1023,15 +1212,47 @@ onMounted(() => {
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-cost">单任务预算上限（元）</label>
+              <label class="field-label" for="admin-u-tokens">单任务 Token 上限（留空继承）</label>
+              <input
+                id="admin-u-tokens"
+                v-model="adminUserForm.default_max_total_tokens"
+                type="number"
+                min="10000"
+                max="10000000"
+                class="input-control mono"
+                :disabled="adminUserForm.unlimited_max_tokens"
+                placeholder="如 300000"
+                data-testid="admin-user-max-total-tokens-input"
+              />
+              <label class="checkbox-row inline-check">
+                <input
+                  v-model="adminUserForm.unlimited_max_tokens"
+                  type="checkbox"
+                  data-testid="admin-user-unlimited-tokens"
+                />
+                <span>不设单任务 Token 上限</span>
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-cost">单任务费用上限（元，留空继承）</label>
               <input
                 id="admin-u-cost"
                 v-model="adminUserForm.default_max_cost_rmb"
                 type="text"
                 class="input-control mono"
+                :disabled="adminUserForm.unlimited_max_cost"
                 placeholder="如 2.0000"
                 data-testid="admin-user-max-cost-input"
               />
+              <label class="checkbox-row inline-check">
+                <input
+                  v-model="adminUserForm.unlimited_max_cost"
+                  type="checkbox"
+                  data-testid="admin-user-unlimited-cost"
+                />
+                <span>不设单任务费用上限</span>
+              </label>
             </div>
           </div>
 
@@ -1115,7 +1336,9 @@ onMounted(() => {
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="channel-env-select">平台内置通道环境</label>
+              <label class="field-label" for="channel-env-select">
+                {{ form.model_source === 'BYOK' ? '未配自备视觉时平台回落通道' : '平台内置通道环境' }}
+              </label>
               <select
                 id="channel-env-select"
                 v-model="form.preferred_channel_env"
@@ -1242,66 +1465,159 @@ onMounted(() => {
             测速只验证连通性与模型存在，不证明支持视觉；请用真实截图验证。
           </div>
 
-          <h2 class="panel-title" style="margin-top: 14px;">
-            {{ isAdmin ? '3. 自填参考单价与默认执行上限（可选）' : '3. 默认档位与单任务费用上限（可选）' }}
-          </h2>
-          <p v-if="isAdmin" class="panel-desc">
-            以下单价仅用于计算自建模型内部参考估算成本（SELF_REPORTED），不作为对账或结算依据；留空计为「未计量」。
-          </p>
-          <p v-else class="panel-desc">
-            可设定个人默认执行档位与单任务预算上限（不能超出全局上限）；参考单价由系统管理员统一维护。
-          </p>
-          <div class="two-col-grid">
-            <div v-if="isAdmin" class="field-row">
-              <label class="field-label" for="price-in" title="Decimal 4 位小数">输入单价（元 / 1K Tokens）</label>
-              <input
-                id="price-in"
-                v-model="form.tenant_price_in_per_1k"
-                type="text"
-                class="input-control mono"
-                placeholder="如 0.0020"
-                data-testid="tenant-price-in-input"
-              />
+          <details class="toggle-card advanced-details" data-testid="advanced-budget-details">
+            <summary class="details-summary">
+              <span>
+                {{
+                  isAdmin
+                    ? '3. 自填参考单价与默认执行上限（可选 · 点击展开）'
+                    : '3. 默认档位与单任务预算上限（可选 · 点击展开）'
+                }}
+              </span>
+            </summary>
+            <div class="details-body">
+              <p v-if="isAdmin" class="panel-desc" title="SELF_REPORTED">
+                以下单价仅用于计算自建模型内部参考估算成本，不作为对账或结算依据；留空计为「未计量」。
+              </p>
+              <p v-else class="panel-desc" data-testid="user-budget-ceiling-hint">
+                可设定个人默认执行档位与单任务预算上限；参考单价由系统管理员统一维护。{{ userTenantBudgetCeilingHint }}
+              </p>
+              <div class="two-col-grid">
+                <div v-if="isAdmin" class="field-row">
+                  <label class="field-label" for="price-in" title="Decimal 4 位小数">输入单价（元 / 1K Tokens）</label>
+                  <input
+                    id="price-in"
+                    v-model="form.tenant_price_in_per_1k"
+                    type="text"
+                    class="input-control mono"
+                    placeholder="如 0.0020"
+                    data-testid="tenant-price-in-input"
+                  />
+                </div>
+                <div v-if="isAdmin" class="field-row">
+                  <label class="field-label" for="price-out" title="Decimal 4 位小数">输出单价（元 / 1K Tokens）</label>
+                  <input
+                    id="price-out"
+                    v-model="form.tenant_price_out_per_1k"
+                    type="text"
+                    class="input-control mono"
+                    placeholder="如 0.0080"
+                    data-testid="tenant-price-out-input"
+                  />
+                </div>
+                <div v-if="isAdmin" class="field-row field-span-2">
+                  <div class="price-helper-row">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      data-testid="fill-ref-price-btn"
+                      @click="fillReferencePrices(form)"
+                    >
+                      填入参考单价
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      data-testid="clear-price-btn"
+                      @click="clearPrices(form)"
+                    >
+                      清空单价（不计量）
+                    </button>
+                    <span class="muted-text">
+                      参考单价，可按实际服务商账单手动修改；中转接口可能与官方不同。
+                    </span>
+                  </div>
+                </div>
+                <div class="field-row">
+                  <label class="field-label" for="default-tier-select">默认执行档位</label>
+                  <select
+                    id="default-tier-select"
+                    v-model="form.default_tier"
+                    class="select-control"
+                    :disabled="!canEditMainForm"
+                    data-testid="default-tier-select"
+                  >
+                    <option value="">{{ isAdmin ? '跟随平台默认' : '跟随租户/平台默认' }}</option>
+                    <option value="fast">极速省费</option>
+                    <option value="balanced">均衡模式</option>
+                    <option value="precision">高精度看图</option>
+                  </select>
+                </div>
+                <div class="field-row">
+                  <label class="field-label" for="default-max-cost">单任务费用上限（元，留空继承）</label>
+                  <input
+                    id="default-max-cost"
+                    v-model="form.default_max_cost_rmb"
+                    type="text"
+                    class="input-control mono"
+                    :disabled="!canEditMainForm || form.unlimited_max_cost"
+                    placeholder="如 2.0000（留空继承）"
+                    data-testid="default-max-cost-input"
+                  />
+                  <label class="checkbox-row inline-check">
+                    <input
+                      v-model="form.unlimited_max_cost"
+                      type="checkbox"
+                      :disabled="!canEditMainForm"
+                      data-testid="unlimited-max-cost-checkbox"
+                    />
+                    <span>不设单任务费用上限</span>
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label class="field-label" for="default-max-total-tokens">单任务 Token 上限（留空继承）</label>
+                  <input
+                    id="default-max-total-tokens"
+                    v-model="form.default_max_total_tokens"
+                    type="number"
+                    min="10000"
+                    max="10000000"
+                    class="input-control mono"
+                    :disabled="!canEditMainForm || form.unlimited_max_tokens"
+                    placeholder="如 300000（留空继承）"
+                    data-testid="default-max-total-tokens-input"
+                  />
+                  <label class="checkbox-row inline-check">
+                    <input
+                      v-model="form.unlimited_max_tokens"
+                      type="checkbox"
+                      :disabled="!canEditMainForm"
+                      data-testid="unlimited-max-tokens-checkbox"
+                    />
+                    <span>不设单任务 Token 上限</span>
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label class="field-label" for="default-max-steps">单任务最大步数（留空继承）</label>
+                  <input
+                    id="default-max-steps"
+                    v-model="form.default_max_steps"
+                    type="number"
+                    min="1"
+                    max="200"
+                    class="input-control mono"
+                    :disabled="!canEditMainForm"
+                    placeholder="留空继承档位默认"
+                    data-testid="default-max-steps-input"
+                  />
+                </div>
+                <div class="field-row">
+                  <label class="field-label" for="default-max-vision-calls">单任务最大看图次数（留空继承）</label>
+                  <input
+                    id="default-max-vision-calls"
+                    v-model="form.default_max_vision_calls"
+                    type="number"
+                    min="0"
+                    max="100"
+                    class="input-control mono"
+                    :disabled="!canEditMainForm"
+                    placeholder="留空继承档位默认"
+                    data-testid="default-max-vision-calls-input"
+                  />
+                </div>
+              </div>
             </div>
-            <div v-if="isAdmin" class="field-row">
-              <label class="field-label" for="price-out" title="Decimal 4 位小数">输出单价（元 / 1K Tokens）</label>
-              <input
-                id="price-out"
-                v-model="form.tenant_price_out_per_1k"
-                type="text"
-                class="input-control mono"
-                placeholder="如 0.0080"
-                data-testid="tenant-price-out-input"
-              />
-            </div>
-            <div class="field-row">
-              <label class="field-label" for="default-tier-select">默认执行档位</label>
-              <select
-                id="default-tier-select"
-                v-model="form.default_tier"
-                class="select-control"
-                :disabled="!canEditMainForm"
-                data-testid="default-tier-select"
-              >
-                <option value="">{{ isAdmin ? '跟随平台默认' : '跟随租户/平台默认' }}</option>
-                <option value="fast">极速省费</option>
-                <option value="balanced">均衡模式</option>
-                <option value="precision">高精度看图</option>
-              </select>
-            </div>
-            <div class="field-row">
-              <label class="field-label" for="default-max-cost">单任务预算上限（元，不得超过全局上限）</label>
-              <input
-                id="default-max-cost"
-                v-model="form.default_max_cost_rmb"
-                type="text"
-                class="input-control mono"
-                :disabled="!canEditMainForm"
-                placeholder="如 2.0000"
-                data-testid="default-max-cost-input"
-              />
-            </div>
-          </div>
+          </details>
 
           <div class="action-bar">
             <button
@@ -1367,12 +1683,16 @@ onMounted(() => {
                     ? '列表已命中'
                     : probeResult.model_present === false
                       ? '未在列表命中'
-                      : '实发探测通过'
+                      : probeResult.models.length > 0
+                        ? '已拉取可用列表'
+                        : probeResult.ok
+                          ? '实发探测通过'
+                          : '未检测到列表'
                 }}
               </span>
             </div>
             <div class="mono muted-text">
-              通道={{ probeResult.effective_channel }} | 模型={{ probeResult.effective_model }} | 地址={{ probeResult.target_endpoint }}
+              通道={{ probeResult.effective_channel }} | 模型={{ probeResult.effective_model || '（列表探测）' }} | 地址={{ probeResult.target_endpoint }}
             </div>
             <p class="probe-msg" data-testid="probe-message">{{ probeResult.message }}</p>
             <div
@@ -1443,11 +1763,15 @@ onMounted(() => {
           <table v-if="activeEffective" class="data-table" data-testid="effective-config-table">
             <tbody>
               <tr>
-                <th>生效来源 / 通道</th>
-                <td class="mono">
-                  {{ activeEffective.model_source === 'BYOK' ? '自定义接口' : '平台目录' }} / {{ activeEffective.channel_env }}
-                  <span v-if="activeEffective.field_sources.channel_env" class="chip">
-                    {{ activeEffective.field_sources.channel_env }}
+                <th>生效接口</th>
+                <td class="mono" data-testid="effective-endpoint-cell">
+                  {{ formatEffectiveEndpointText(activeEffective) }}
+                  <span
+                    v-if="activeEffective.field_sources.custom_base_url || activeEffective.field_sources.channel_env"
+                    class="chip"
+                    :title="activeEffective.field_sources.custom_base_url || activeEffective.field_sources.channel_env"
+                  >
+                    {{ formatFieldSource(activeEffective.field_sources.custom_base_url || activeEffective.field_sources.channel_env) }}
                   </span>
                 </td>
               </tr>
@@ -1455,17 +1779,25 @@ onMounted(() => {
                 <th>文本模型</th>
                 <td class="mono">
                   {{ activeEffective.text_model }}
-                  <span v-if="activeEffective.field_sources.text_model" class="chip">
-                    {{ activeEffective.field_sources.text_model }}
+                  <span
+                    v-if="activeEffective.field_sources.text_model"
+                    class="chip"
+                    :title="activeEffective.field_sources.text_model"
+                  >
+                    {{ formatFieldSource(activeEffective.field_sources.text_model) }}
                   </span>
                 </td>
               </tr>
               <tr>
                 <th>视觉模型 / 路线</th>
-                <td class="mono">
-                  {{ activeEffective.vision_model }} ({{ activeEffective.vision_route_source }})
-                  <span v-if="activeEffective.field_sources.vision_model" class="chip">
-                    {{ activeEffective.field_sources.vision_model }}
+                <td class="mono" :title="activeEffective.vision_route_source">
+                  {{ activeEffective.vision_model }}（{{ formatVisionRouteSource(activeEffective.vision_route_source) }}）
+                  <span
+                    v-if="activeEffective.field_sources.vision_model"
+                    class="chip"
+                    :title="activeEffective.field_sources.vision_model"
+                  >
+                    {{ formatFieldSource(activeEffective.field_sources.vision_model) }}
                   </span>
                 </td>
               </tr>
@@ -1473,16 +1805,27 @@ onMounted(() => {
                 <th>强制视觉自备接口</th>
                 <td class="mono">{{ activeEffective.require_byok_vision ? '已开启' : '未开启' }}</td>
               </tr>
-              <tr>
-                <th>回落视觉主机</th>
-                <td class="mono">{{ activeEffective.vision_fallback_channel }} → {{ activeEffective.vision_fallback_endpoint_host }}</td>
+              <tr
+                v-if="activeEffective.vision_route_source !== 'BYOK' && !activeEffective.require_byok_vision"
+                data-testid="effective-vision-fallback-row"
+              >
+                <th>未配视觉时回落通道</th>
+                <td class="mono" :title="activeEffective.vision_fallback_channel">
+                  {{ formatChannelEnv(activeEffective.vision_fallback_channel.split('/')[0]) }} → {{ activeEffective.vision_fallback_endpoint_host }}
+                </td>
               </tr>
               <tr>
-                <th>默认档位 / 费用上限</th>
-                <td class="mono">
-                  {{ formatTierMode(activeEffective.default_tier) }} / ¥{{ activeEffective.default_max_cost_rmb }}
-                  <span v-if="activeEffective.field_sources.default_tier" class="chip">
-                    {{ activeEffective.field_sources.default_tier }}
+                <th>默认档位 / 预算上限</th>
+                <td class="mono" data-testid="effective-budget-cell">
+                  {{ formatTierMode(activeEffective.default_tier) }} /
+                  Token {{ formatTokenBudgetLimit(activeEffective.default_max_total_tokens) }} /
+                  费用 {{ formatCostBudgetLimit(activeEffective.default_max_cost_rmb) }}
+                  <span
+                    v-if="activeEffective.field_sources.default_tier"
+                    class="chip"
+                    :title="activeEffective.field_sources.default_tier"
+                  >
+                    {{ formatFieldSource(activeEffective.field_sources.default_tier) }}
                   </span>
                 </td>
               </tr>
@@ -1496,13 +1839,15 @@ onMounted(() => {
           >
             <h3 class="panel-subtitle">全局默认配置（未覆盖时自动继承）</h3>
             <div class="mono muted-text">
-              来源={{ userConfigData.tenant_default.model_source === 'BYOK' ? '自定义接口' : '平台目录' }} / {{ userConfigData.tenant_default.channel_env }}
+              接口={{ formatEffectiveEndpointText(userConfigData.tenant_default) }}
+            </div>
+            <div class="mono muted-text" :title="userConfigData.tenant_default.vision_route_source">
+              文本={{ userConfigData.tenant_default.text_model }} | 视觉={{ userConfigData.tenant_default.vision_model }}（{{ formatVisionRouteSource(userConfigData.tenant_default.vision_route_source) }}）
             </div>
             <div class="mono muted-text">
-              文本={{ userConfigData.tenant_default.text_model }} | 视觉={{ userConfigData.tenant_default.vision_model }} ({{ userConfigData.tenant_default.vision_route_source }})
-            </div>
-            <div class="mono muted-text">
-              档位={{ formatTierMode(userConfigData.tenant_default.default_tier) }} | 上限=¥{{ userConfigData.tenant_default.default_max_cost_rmb }}
+              档位={{ formatTierMode(userConfigData.tenant_default.default_tier) }} |
+              Token {{ formatTokenBudgetLimit(userConfigData.tenant_default.default_max_total_tokens) }} |
+              费用 {{ formatCostBudgetLimit(userConfigData.tenant_default.default_max_cost_rmb) }}
             </div>
           </div>
         </aside>
@@ -1674,10 +2019,55 @@ onMounted(() => {
 }
 
 .action-bar {
+  position: sticky;
+  bottom: 0;
+  background: var(--bg-card, #ffffff);
+  z-index: 2;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 16px;
+  padding: 10px 0 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.advanced-details {
+  padding: 8px 12px;
+}
+
+.details-summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-primary);
+  list-style: disclosure-closed;
+}
+
+.advanced-details[open] > .details-summary {
+  list-style: disclosure-open;
+  margin-bottom: 10px;
+}
+
+.details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field-span-2 {
+  grid-column: 1 / -1;
+}
+
+.price-helper-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-check {
+  margin-top: 4px;
+  font-size: 12px;
 }
 
 .probe-card {

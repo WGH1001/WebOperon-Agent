@@ -572,6 +572,68 @@ describe('W18 · 本地时间统一、交互优化与全站普通话收敛回归
       chain_valid: true,
       broken_reason: '',
     });
+    vi.spyOn(batchModelsApi, 'fetchModelCatalog').mockResolvedValue({
+      default_env: 'demo',
+      offpeak_window_utc: '18:00-00:00',
+      offpeak_active: false,
+      strict_inner_model_only: false,
+      platform_models: [],
+      tenant_custom_models: [],
+      default_tier: 'balanced',
+      tier_defaults: [],
+    });
+    vi.spyOn(batchModelsApi, 'fetchTenantModelConfig').mockResolvedValue({
+      stored: {
+        tenant_id: 'tenant_a',
+        configured: true,
+        enabled: true,
+        preferred_channel_env: 'demo',
+        text_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+        vision_model: null,
+        model_source: 'BYOK',
+        require_byok_vision: false,
+        custom_base_url: 'https://example.invalid/v1',
+        has_custom_api_key: true,
+        api_key_masked: 'sk-****1234',
+        default_tier: 'balanced',
+        default_max_steps: 25,
+        default_max_vision_calls: 6,
+        default_max_total_tokens: 300000,
+        default_max_cost_rmb: '1.5000',
+        tenant_price_in_per_1k: null,
+        tenant_price_out_per_1k: null,
+        updated_at_iso: '2026-12-01T08:00:00Z',
+        updated_by: 'admin_w18',
+      },
+      effective: {
+        channel_env: 'demo',
+        text_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+        vision_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+        model_source: 'BYOK',
+        custom_base_url: 'https://example.invalid/v1',
+        require_byok_vision: false,
+        vision_route_source: 'CATALOG',
+        vision_fallback_channel: 'demo/vision',
+        vision_fallback_endpoint_host: 'example.invalid',
+        byok_vision_ready: false,
+        default_tier: 'balanced',
+        default_max_steps: 25,
+        default_max_vision_calls: 6,
+        default_max_total_tokens: 300000,
+        default_max_cost_rmb: '1.5000',
+        strict_inner_model_only: false,
+        field_sources: { text_model: 'TENANT_CUSTOM' },
+      },
+      source: 'TENANT_CUSTOM',
+    });
+    vi.spyOn(batchModelsApi, 'fetchAdminUserModelConfigs').mockResolvedValue({
+      tenant_id: 'tenant_a',
+      allow_user_byok: true,
+      items: [],
+      total: 0,
+      limit: 20,
+      offset: 0,
+    });
 
     const wraps = [
       mount(TopNavShell, { global: { plugins: [router] } }),
@@ -581,6 +643,7 @@ describe('W18 · 本地时间统一、交互优化与全站普通话收敛回归
       mount(AllowlistManagementPanel),
       mount(AuditTimelinePanel),
       mount(VaultSummaryPanel),
+      mount(ModelConfigView, { global: { plugins: [router] } }),
     ];
     await flushPromises();
 

@@ -40,7 +40,12 @@ from backend.state_store import (
 from core.action_executor import ActionExecutor
 from core.audit_frame_store import AuditFrameStore
 from core.audit_models import AuditEventKind
-from core.browser_pool import AsyncBrowserPool, BrowserSession, BrowserSessionClosedError
+from core.browser_pool import (
+    AsyncBrowserPool,
+    BrowserPoolExhaustedError,
+    BrowserSession,
+    BrowserSessionClosedError,
+)
 from core.credential_vault import AuthorizationSpec, CredentialVault
 from core.domain_allowlist import AllowlistProfile, DomainAllowlistGuard, DomainNotAllowedError, HostRule
 from core.executor_models import (
@@ -207,6 +212,23 @@ def _serialize_reconciliation(rec: Any) -> dict[str, Any]:
     }
 
 
+def get_tenant_budget_ceilings(tenant_row: Any | None) -> tuple[int | None, Decimal | None]:
+    """提取租户全局启用态正数预算天花板；未设或设为 0（不限）时返回 None。"""
+    if tenant_row is None or not bool(getattr(tenant_row, "enabled", False)):
+        return None, None
+    tok_ceil: int | None = None
+    raw_tok = getattr(tenant_row, "default_max_total_tokens", None)
+    if raw_tok is not None and int(raw_tok) > 0:
+        tok_ceil = int(raw_tok)
+    cost_ceil: Decimal | None = None
+    raw_cost = getattr(tenant_row, "default_max_cost_rmb", None)
+    if raw_cost is not None:
+        dec_cost = Decimal(str(raw_cost))
+        if dec_cost > Decimal("0.0000"):
+            cost_ceil = dec_cost
+    return tok_ceil, cost_ceil
+
+
 def resolve_effective_model_snapshot(
     auth_store: AuthStore,
     *,
@@ -299,6 +321,8 @@ def resolve_effective_model_snapshot(
                 budget_ov["default_max_steps"] = t_row.default_max_steps
             if t_row.default_max_vision_calls is not None:
                 budget_ov["default_max_vision_calls"] = t_row.default_max_vision_calls
+            if getattr(t_row, "default_max_total_tokens", None) is not None:
+                budget_ov["default_max_total_tokens"] = int(t_row.default_max_total_tokens)
             if t_row.default_max_cost_rmb is not None:
                 budget_ov["default_max_cost_rmb"] = Decimal(t_row.default_max_cost_rmb)
         return (
@@ -436,11 +460,30 @@ def resolve_effective_model_snapshot(
         budget_ov["default_max_vision_calls"] = t_row.default_max_vision_calls
         field_sources["default_max_vision_calls"] = "TENANT_CUSTOM"
 
+    t_tok_ceil, t_cost_ceil = get_tenant_budget_ceilings(t_row)
+    u_raw_tok = getattr(u_row, "default_max_total_tokens", None)
+    if u_raw_tok is not None:
+        u_tok = int(u_raw_tok)
+        if (not is_admin) and t_tok_ceil is not None and (u_tok == 0 or u_tok > t_tok_ceil):
+            budget_ov["default_max_total_tokens"] = t_tok_ceil
+            field_sources["default_max_total_tokens"] = "TENANT_CUSTOM"
+        else:
+            budget_ov["default_max_total_tokens"] = u_tok
+            field_sources["default_max_total_tokens"] = "USER_CUSTOM"
+    elif t_enabled and t_row is not None and getattr(t_row, "default_max_total_tokens", None) is not None:
+        budget_ov["default_max_total_tokens"] = int(t_row.default_max_total_tokens)
+        field_sources["default_max_total_tokens"] = "TENANT_CUSTOM"
+
     if u_row.default_max_cost_rmb is not None:
-        budget_ov["default_max_cost_rmb"] = Decimal(u_row.default_max_cost_rmb)
-        field_sources["default_max_cost_rmb"] = "USER_CUSTOM"
+        u_cost = Decimal(str(u_row.default_max_cost_rmb))
+        if (not is_admin) and t_cost_ceil is not None and (u_cost == Decimal("0.0000") or u_cost > t_cost_ceil):
+            budget_ov["default_max_cost_rmb"] = t_cost_ceil
+            field_sources["default_max_cost_rmb"] = "TENANT_CUSTOM"
+        else:
+            budget_ov["default_max_cost_rmb"] = u_cost
+            field_sources["default_max_cost_rmb"] = "USER_CUSTOM"
     elif t_enabled and t_row is not None and t_row.default_max_cost_rmb is not None:
-        budget_ov["default_max_cost_rmb"] = Decimal(t_row.default_max_cost_rmb)
+        budget_ov["default_max_cost_rmb"] = Decimal(str(t_row.default_max_cost_rmb))
         field_sources["default_max_cost_rmb"] = "TENANT_CUSTOM"
 
     eff_tier = explicit_tier or merged_tier_override or default_tier
@@ -486,6 +529,7 @@ def to_task_summary(row: BackendTaskModel) -> TaskSummaryResponse:
         circuit_break_reason=row.circuit_break_reason,
         steps_used=row.steps_used,
         vision_calls_used=row.vision_calls_used,
+        total_tokens=int(getattr(row, "total_tokens", 0) or 0),
         total_cost_rmb=row.total_cost_rmb,
         receipt_summary=json.loads(row.receipt_summary_json or "{}"),
         error_message=row.error_message,
@@ -1329,6 +1373,10 @@ class BackendTaskManager:
                     "execution_status": evt.get("execution_status"),
                     "used_vision": bool(evt.get("used_vision", False)),
                     "vision_route_source": str(evt.get("vision_route_source") or "NONE"),
+                    "prompt_tokens": int(evt.get("prompt_tokens") or 0),
+                    "vision_tokens": int(evt.get("vision_tokens") or 0),
+                    "completion_tokens": int(evt.get("completion_tokens") or 0),
+                    "total_tokens": int(evt.get("total_tokens") or 0),
                     "cost_rmb": str(evt.get("cost_rmb") or "0.0000"),
                     "execution_mode": str(evt.get("execution_mode") or "LLM"),
                 }
@@ -1476,6 +1524,10 @@ class BackendTaskManager:
         now: datetime | None = None,
     ) -> TaskSummaryResponse:
         now_dt = _ensure_utc(now)
+        p_tok = int(state.total_prompt_tokens)
+        v_tok = int(state.total_vision_tokens)
+        c_tok = int(state.total_completion_tokens)
+        state_total_tokens = p_tok + v_tok + c_tok
         forbidden = self._forbidden_secrets_for(state.credential_id, tenant_id=tenant_id, user_id=user_id)
         with self._lock:
             self._run_states_by_task[state.task_id] = state
@@ -1557,6 +1609,7 @@ class BackendTaskManager:
                     status="NEEDS_RERUN",
                     steps_used=state.steps_used,
                     vision_calls_used=state.vision_calls_used,
+                    total_tokens=state_total_tokens,
                     total_cost_rmb=state.total_cost_rmb,
                     pending_approval_id=None,
                     active_session_id=None,
@@ -1585,6 +1638,7 @@ class BackendTaskManager:
                 status="PENDING_HUMAN_APPROVAL",
                 steps_used=state.steps_used,
                 vision_calls_used=state.vision_calls_used,
+                total_tokens=state_total_tokens,
                 total_cost_rmb=state.total_cost_rmb,
                 pending_approval_id=pkt.challenge.approval_id,
                 suspended_since_iso=now_dt.isoformat(),
@@ -1632,6 +1686,7 @@ class BackendTaskManager:
                 status="WAITING_HUMAN_TAKEOVER",
                 steps_used=state.steps_used,
                 vision_calls_used=state.vision_calls_used,
+                total_tokens=state_total_tokens,
                 total_cost_rmb=state.total_cost_rmb,
                 pending_approval_id=None,
                 suspended_since_iso=now_dt.isoformat(),
@@ -1659,6 +1714,7 @@ class BackendTaskManager:
                 status="NEEDS_CLARIFICATION",
                 steps_used=state.steps_used,
                 vision_calls_used=state.vision_calls_used,
+                total_tokens=state_total_tokens,
                 total_cost_rmb=state.total_cost_rmb,
                 clarification_questions=state.clarification_questions,
                 suspended_since_iso=None,
@@ -1705,6 +1761,10 @@ class BackendTaskManager:
                 target_url=final_url,
                 payload={
                     "receipt_summary": dict(state.receipt_summary),
+                    "prompt_tokens": p_tok,
+                    "vision_tokens": v_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": state_total_tokens,
                     "total_cost_rmb": str(state.total_cost_rmb),
                 },
                 forbidden_secrets=forbidden,
@@ -1719,7 +1779,14 @@ class BackendTaskManager:
                 actor_id=user_id,
                 event_kind=AuditEventKind.SECURITY_ALERT,
                 target_url=final_url,
-                payload={"reason": "TERMINATED_SECURITY", "detail": state.security_reason},
+                payload={
+                    "reason": "TERMINATED_SECURITY",
+                    "detail": state.security_reason,
+                    "prompt_tokens": p_tok,
+                    "vision_tokens": v_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": state_total_tokens,
+                },
                 forbidden_secrets=forbidden,
                 created_at=now_dt,
             )
@@ -1732,7 +1799,14 @@ class BackendTaskManager:
                 actor_id=user_id,
                 event_kind=AuditEventKind.TASK_FAILED,
                 target_url=final_url,
-                payload={"reason": "CIRCUIT_BROKEN", "circuit_break_reason": state.circuit_break_reason},
+                payload={
+                    "reason": "CIRCUIT_BROKEN",
+                    "circuit_break_reason": state.circuit_break_reason,
+                    "prompt_tokens": p_tok,
+                    "vision_tokens": v_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": state_total_tokens,
+                },
                 forbidden_secrets=forbidden,
                 created_at=now_dt,
             )
@@ -1745,7 +1819,14 @@ class BackendTaskManager:
                 actor_id=user_id,
                 event_kind=AuditEventKind.TASK_FAILED,
                 target_url=final_url,
-                payload={"reason": "EXECUTION_FAILED", "detail": state.error_message},
+                payload={
+                    "reason": "EXECUTION_FAILED",
+                    "detail": state.error_message,
+                    "prompt_tokens": p_tok,
+                    "vision_tokens": v_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": state_total_tokens,
+                },
                 forbidden_secrets=forbidden,
                 created_at=now_dt,
             )
@@ -1753,7 +1834,14 @@ class BackendTaskManager:
                 state.task_id,
                 tenant_id=tenant_id,
                 event_type="task_failed",
-                data={"reason": state.status, "error_message": state.error_message},
+                data={
+                    "reason": state.status,
+                    "error_message": state.error_message,
+                    "prompt_tokens": p_tok,
+                    "vision_tokens": v_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": state_total_tokens,
+                },
                 forbidden_secrets=forbidden,
             )
 
@@ -1765,6 +1853,7 @@ class BackendTaskManager:
             circuit_break_reason=state.circuit_break_reason,
             steps_used=state.steps_used,
             vision_calls_used=state.vision_calls_used,
+            total_tokens=state_total_tokens,
             total_cost_rmb=state.total_cost_rmb,
             receipt_summary=state.receipt_summary,
             pending_approval_id=None,
@@ -1970,21 +2059,6 @@ class BackendTaskManager:
                     task_id,
                     exc,
                 )
-        with self._lock:
-            if park_on_l3:
-                self._batch_park_l3_tasks.add(task_id)
-            if is_batch:
-                self._batch_is_batch_tasks.add(task_id)
-            if now_local is not None:
-                self._batch_now_local_by_task[task_id] = now_local
-        self.sse_bus.publish(
-            task_id,
-            tenant_id=user.tenant_id,
-            event_type="task_status",
-            data={"status": "RUNNING"},
-            forbidden_secrets=forbidden,
-        )
-
         if profile_id in self._builtin_allowlist_ids():
             session_guard = self.browser_pool.allowlist_guard
         else:
@@ -1994,21 +2068,7 @@ class BackendTaskManager:
                 now=now_dt,
             )
             session_guard.get_profile(profile_id)
-        with self._lock:
-            self._allowlist_guards_by_task[task_id] = session_guard
-        try:
-            session = await self.browser_pool.acquire(task_id, profile_id)
-        except BaseException:
-            with self._lock:
-                self._allowlist_guards_by_task.pop(task_id, None)
-            raise
-        with self._lock:
-            self._sessions_by_task[task_id] = session
-            self._authorizations_by_task[task_id] = authorization
-            self._llm_contexts_by_task[task_id] = llm_ctx
-            self._budget_overrides_by_task[task_id] = budget_ov
-            if published_script is not None:
-                self._origin_script_by_task[task_id] = (published_script.script_id, published_script.version)
+
         should_navigate = bool(start_url)
         if published_script is not None:
             if published_script.profile_id != profile_id:
@@ -2017,96 +2077,28 @@ class BackendTaskManager:
                 cred_sum = self.vault.get_credential_summary(credential_id)
                 if cred_sum.allowlist_profile_id != published_script.profile_id:
                     should_navigate = False
-        try:
-            self.state_store.update_task(
-                task_id,
-                status="RUNNING",
-                active_session_id=session.session_id,
-                now=now_dt,
-            )
-            if should_navigate:
-                await session.goto(start_url)
-        except asyncio.CancelledError:
-            await self._release_task_session(task_id, cleanup_state=True)
-            raise
-        except DomainNotAllowedError as exc:
-            await self._release_task_session(task_id, cleanup_state=True)
-            with suppress(AuditPersistenceError):
-                self._append_audit_strict(
-                    tenant_id=user.tenant_id,
-                    task_id=task_id,
-                    actor_role=user.role,
-                    actor_id=user.user_id,
-                    event_kind=AuditEventKind.SECURITY_ALERT,
-                    target_url=start_url,
-                    payload={"reason": "TERMINATED_SECURITY", "detail": str(exc)},
-                    forbidden_secrets=forbidden,
-                )
-            self.state_store.update_task(
-                task_id,
-                status="TERMINATED_SECURITY",
-                security_reason=str(exc),
-                error_message=str(exc),
-            )
-            self.sse_bus.publish(
-                task_id,
-                tenant_id=user.tenant_id,
-                event_type="task_status",
-                data={"status": "TERMINATED_SECURITY"},
-                forbidden_secrets=forbidden,
-            )
-            await self._notify_batch_terminal(
-                task_id=task_id,
-                event="TERMINATED_SECURITY",
-                error_code="DOMAIN_NOT_ALLOWED",
-                error_message=str(exc),
-                now=now_dt,
-            )
-            raise
-        except Exception as exc:
-            await self._release_task_session(task_id, cleanup_state=True)
-            try:
-                self._append_audit_strict(
-                    tenant_id=user.tenant_id,
-                    task_id=task_id,
-                    actor_role=user.role,
-                    actor_id=user.user_id,
-                    event_kind=AuditEventKind.TASK_FAILED,
-                    target_url=start_url,
-                    payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
-                    forbidden_secrets=forbidden,
-                )
-            except AuditPersistenceError as aud_exc:
-                return await self._escalate_on_audit_failure(
-                    task_id=task_id,
-                    tenant_id=user.tenant_id,
-                    reason=str(aud_exc),
-                    forbidden=forbidden,
-                    now=now_dt,
-                )
-            row = self.state_store.update_task(task_id, status="FAILED", error_message=str(exc))
-            self.sse_bus.publish(
-                task_id,
-                tenant_id=user.tenant_id,
-                event_type="task_failed",
-                data={"reason": "EXECUTION_FAILED", "error_message": str(exc)},
-                forbidden_secrets=forbidden,
-            )
-            self.sse_bus.publish(
-                task_id,
-                tenant_id=user.tenant_id,
-                event_type="task_status",
-                data={"status": "FAILED"},
-                forbidden_secrets=forbidden,
-            )
-            await self._notify_batch_terminal(
-                task_id=task_id,
-                event="FAILED",
-                error_code="EXECUTION_FAILED",
-                error_message=str(exc),
-                now=now_dt,
-            )
-            return to_task_summary(row)
+
+        with self._lock:
+            self._allowlist_guards_by_task[task_id] = session_guard
+            self._authorizations_by_task[task_id] = authorization
+            self._llm_contexts_by_task[task_id] = llm_ctx
+            self._budget_overrides_by_task[task_id] = budget_ov
+            if published_script is not None:
+                self._origin_script_by_task[task_id] = (published_script.script_id, published_script.version)
+            if park_on_l3:
+                self._batch_park_l3_tasks.add(task_id)
+            if is_batch:
+                self._batch_is_batch_tasks.add(task_id)
+            if now_local is not None:
+                self._batch_now_local_by_task[task_id] = now_local
+
+        self.sse_bus.publish(
+            task_id,
+            tenant_id=user.tenant_id,
+            event_type="task_status",
+            data={"status": "QUEUED"},
+            forbidden_secrets=forbidden,
+        )
 
         on_event = self._build_event_callback(
             tenant_id=user.tenant_id,
@@ -2124,123 +2116,474 @@ class BackendTaskManager:
         )
 
         async def _runner() -> TaskSummaryResponse:
+            session: BrowserSession | None = None
             try:
-                with self.orchestrator.bind_task_runtime(
-                    task_id,
-                    tenant_llm_context=llm_ctx,
-                    extra_forbidden_secrets=forbidden,
-                    budget_overrides=budget_ov,
-                    is_batch=is_batch,
-                    now_local=now_local,
-                ):
-                    if published_script is not None:
-                        replay_state = await self.replay_runner.start_replay(
-                            session,
-                            published_script,
-                            task_id=task_id,
-                            tenant_id=user.tenant_id,
-                            profile_id=profile_id,
-                            start_url=start_url,
-                            instruction=instruction,
-                            credential_id=credential_id,
-                            tier=eff_tier,
-                            attachment_paths=attachments,
-                            script_params=dict(script_params or {}),
-                            extra_expected_fields=extra_expected_fields,
-                            actor_role=user.role,
-                            actor_id=user.user_id,
-                            authorization=authorization,
-                            now=now_dt,
-                            on_event=on_event,
-                            on_audit=on_audit,
-                        )
-                        with self._lock:
-                            self._replay_states_by_task[task_id] = replay_state
-                        run_state = replay_state.run_state
-                    else:
-                        run_state = await self.orchestrator.run_task(
-                            session,
-                            instruction=instruction,
-                            attachments=attachments,
-                            amount_columns=amount_columns,
-                            quantity_columns=quantity_columns,
-                            extra_expected_fields=extra_expected_fields,
-                            tier=eff_tier,
-                            credential_id=credential_id,
-                            authorization=authorization,
-                            actor_role=user.role,
-                            actor_id=user.user_id,
-                            task_id=task_id,
-                            now=now_dt,
-                            on_event=on_event,
-                            on_audit=on_audit,
-                            tenant_id=user.tenant_id,
-                            tenant_llm_context=llm_ctx,
-                            extra_forbidden_secrets=forbidden,
-                            budget_overrides=budget_ov,
-                            is_batch=is_batch,
-                            now_local=now_local,
-                        )
-                    return await self._finalize_orchestrator_state(
-                        tenant_id=user.tenant_id,
-                        user_id=user.user_id,
-                        user_role=user.role,
-                        state=run_state,
-                        session=session,
-                        now=now,
-                    )
-            except asyncio.CancelledError:
-                await self._release_task_session(task_id, cleanup_state=True)
-                raise
-            except AuditPersistenceError as exc:
-                return await self._escalate_on_audit_failure(
-                    task_id=task_id,
-                    tenant_id=user.tenant_id,
-                    reason=str(exc),
-                    forbidden=forbidden,
-                )
-            except Exception as exc:
-                await self._release_task_session(task_id, cleanup_state=True)
                 try:
-                    self._append_audit_strict(
-                        tenant_id=user.tenant_id,
-                        task_id=task_id,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        event_kind=AuditEventKind.TASK_FAILED,
-                        payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
-                        forbidden_secrets=forbidden,
-                    )
-                except AuditPersistenceError as aud_exc:
-                    return await self._escalate_on_audit_failure(
-                        task_id=task_id,
-                        tenant_id=user.tenant_id,
-                        reason=str(aud_exc),
-                        forbidden=forbidden,
-                    )
-                row = self.state_store.update_task(task_id, status="FAILED", error_message=str(exc))
-                self.sse_bus.publish(
-                    task_id,
-                    tenant_id=user.tenant_id,
-                    event_type="task_failed",
-                    data={"reason": "EXECUTION_FAILED", "error_message": str(exc)},
-                    forbidden_secrets=forbidden,
-                )
-                self.sse_bus.publish(
-                    task_id,
-                    tenant_id=user.tenant_id,
-                    event_type="task_status",
-                    data={"status": "FAILED"},
-                    forbidden_secrets=forbidden,
-                )
-                await self._notify_batch_terminal(
-                    task_id=task_id,
-                    event="FAILED",
-                    error_code="EXECUTION_FAILED",
-                    error_message=str(exc),
-                    now=now,
-                )
-                return to_task_summary(row)
+                    session = await self.browser_pool.acquire(task_id, profile_id)
+                except asyncio.CancelledError:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    raise
+                except BrowserPoolExhaustedError as exc:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    row_pool: BackendTaskModel | None = None
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status in (
+                            "COMPLETED",
+                            "FAILED",
+                            "CANCELLED",
+                            "TERMINATED_SECURITY",
+                        ):
+                            row_pool = cur_row
+                        else:
+                            try:
+                                self._append_audit_strict(
+                                    tenant_id=user.tenant_id,
+                                    task_id=task_id,
+                                    actor_role=user.role,
+                                    actor_id=user.user_id,
+                                    event_kind=AuditEventKind.TASK_FAILED,
+                                    target_url=start_url,
+                                    payload={
+                                        "reason": "EXECUTION_FAILED",
+                                        "sub_reason": "BROWSER_POOL_EXHAUSTED",
+                                        "detail": str(exc),
+                                        "prompt_tokens": 0,
+                                        "vision_tokens": 0,
+                                        "completion_tokens": 0,
+                                        "total_tokens": 0,
+                                    },
+                                    forbidden_secrets=forbidden,
+                                )
+                            except AuditPersistenceError as aud_exc:
+                                if wait_for_initial_pause:
+                                    with suppress(Exception):
+                                        await self._escalate_on_audit_failure(
+                                            task_id=task_id,
+                                            tenant_id=user.tenant_id,
+                                            reason=str(aud_exc),
+                                            forbidden=forbidden,
+                                            now=now_dt,
+                                        )
+                                    raise exc from None
+                                return await self._escalate_on_audit_failure(
+                                    task_id=task_id,
+                                    tenant_id=user.tenant_id,
+                                    reason=str(aud_exc),
+                                    forbidden=forbidden,
+                                    now=now_dt,
+                                )
+                            row_pool = self.state_store.update_task(
+                                task_id,
+                                status="FAILED",
+                                error_message=str(exc),
+                            )
+                            self.sse_bus.publish(
+                                task_id,
+                                tenant_id=user.tenant_id,
+                                event_type="task_failed",
+                                data={
+                                    "reason": "EXECUTION_FAILED",
+                                    "error_message": str(exc),
+                                    "prompt_tokens": 0,
+                                    "vision_tokens": 0,
+                                    "completion_tokens": 0,
+                                    "total_tokens": 0,
+                                },
+                                forbidden_secrets=forbidden,
+                            )
+                            self.sse_bus.publish(
+                                task_id,
+                                tenant_id=user.tenant_id,
+                                event_type="task_status",
+                                data={"status": "FAILED"},
+                                forbidden_secrets=forbidden,
+                            )
+                            await self._notify_batch_terminal(
+                                task_id=task_id,
+                                event="FAILED",
+                                error_code="BROWSER_POOL_EXHAUSTED",
+                                error_message=str(exc),
+                                now=now_dt,
+                            )
+                    if wait_for_initial_pause:
+                        raise
+                    assert row_pool is not None
+                    return to_task_summary(row_pool)
+                except Exception as exc:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status in (
+                            "COMPLETED",
+                            "FAILED",
+                            "CANCELLED",
+                            "TERMINATED_SECURITY",
+                        ):
+                            return to_task_summary(cur_row)
+                        try:
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task_id,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                target_url=start_url,
+                                payload={
+                                    "reason": "EXECUTION_FAILED",
+                                    "detail": str(exc),
+                                    "prompt_tokens": 0,
+                                    "vision_tokens": 0,
+                                    "completion_tokens": 0,
+                                    "total_tokens": 0,
+                                },
+                                forbidden_secrets=forbidden,
+                            )
+                        except AuditPersistenceError as aud_exc:
+                            return await self._escalate_on_audit_failure(
+                                task_id=task_id,
+                                tenant_id=user.tenant_id,
+                                reason=str(aud_exc),
+                                forbidden=forbidden,
+                                now=now_dt,
+                            )
+                        row_acq = self.state_store.update_task(
+                            task_id,
+                            status="FAILED",
+                            error_message=str(exc),
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_failed",
+                            data={"reason": "EXECUTION_FAILED", "error_message": str(exc)},
+                            forbidden_secrets=forbidden,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_status",
+                            data={"status": "FAILED"},
+                            forbidden_secrets=forbidden,
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=now_dt,
+                        )
+                        return to_task_summary(row_acq)
+
+                try:
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status in (
+                            "CANCELLED",
+                            "COMPLETED",
+                            "FAILED",
+                            "TERMINATED_SECURITY",
+                        ):
+                            with suppress(Exception):
+                                await self.browser_pool.release(session.session_id)
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return to_task_summary(cur_row)
+                        with self._lock:
+                            self._sessions_by_task[task_id] = session
+                        self.state_store.update_task(
+                            task_id,
+                            status="RUNNING",
+                            active_session_id=session.session_id,
+                            now=now_dt,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_status",
+                            data={"status": "RUNNING"},
+                            forbidden_secrets=forbidden,
+                        )
+                except asyncio.CancelledError:
+                    with self._lock:
+                        tracked = self._sessions_by_task.get(task_id)
+                    if session is not None and tracked is not session:
+                        with suppress(Exception):
+                            await self.browser_pool.release(session.session_id)
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    raise
+
+                try:
+                    if should_navigate:
+                        await session.goto(start_url)
+                except asyncio.CancelledError:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    raise
+                except DomainNotAllowedError as exc:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    row_sec: BackendTaskModel | None = None
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status in (
+                            "CANCELLED",
+                            "COMPLETED",
+                            "FAILED",
+                            "TERMINATED_SECURITY",
+                        ):
+                            row_sec = cur_row
+                        else:
+                            with suppress(AuditPersistenceError):
+                                self._append_audit_strict(
+                                    tenant_id=user.tenant_id,
+                                    task_id=task_id,
+                                    actor_role=user.role,
+                                    actor_id=user.user_id,
+                                    event_kind=AuditEventKind.SECURITY_ALERT,
+                                    target_url=start_url,
+                                    payload={
+                                        "reason": "TERMINATED_SECURITY",
+                                        "detail": str(exc),
+                                        "prompt_tokens": 0,
+                                        "vision_tokens": 0,
+                                        "completion_tokens": 0,
+                                        "total_tokens": 0,
+                                    },
+                                    forbidden_secrets=forbidden,
+                                )
+                            row_sec = self.state_store.update_task(
+                                task_id,
+                                status="TERMINATED_SECURITY",
+                                security_reason=str(exc),
+                                error_message=str(exc),
+                            )
+                            self.sse_bus.publish(
+                                task_id,
+                                tenant_id=user.tenant_id,
+                                event_type="security_alert",
+                                data={"reason": "TERMINATED_SECURITY", "detail": str(exc)},
+                                forbidden_secrets=forbidden,
+                            )
+                            self.sse_bus.publish(
+                                task_id,
+                                tenant_id=user.tenant_id,
+                                event_type="task_status",
+                                data={"status": "TERMINATED_SECURITY"},
+                                forbidden_secrets=forbidden,
+                            )
+                            await self._notify_batch_terminal(
+                                task_id=task_id,
+                                event="TERMINATED_SECURITY",
+                                error_code="DOMAIN_NOT_ALLOWED",
+                                error_message=str(exc),
+                                now=now_dt,
+                            )
+                    if wait_for_initial_pause:
+                        raise
+                    assert row_sec is not None
+                    return to_task_summary(row_sec)
+                except Exception as exc:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status in (
+                            "CANCELLED",
+                            "COMPLETED",
+                            "FAILED",
+                            "TERMINATED_SECURITY",
+                        ):
+                            return to_task_summary(cur_row)
+                        try:
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task_id,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                target_url=start_url,
+                                payload={
+                                    "reason": "EXECUTION_FAILED",
+                                    "detail": str(exc),
+                                    "prompt_tokens": 0,
+                                    "vision_tokens": 0,
+                                    "completion_tokens": 0,
+                                    "total_tokens": 0,
+                                },
+                                forbidden_secrets=forbidden,
+                            )
+                        except AuditPersistenceError as aud_exc:
+                            return await self._escalate_on_audit_failure(
+                                task_id=task_id,
+                                tenant_id=user.tenant_id,
+                                reason=str(aud_exc),
+                                forbidden=forbidden,
+                                now=now_dt,
+                            )
+                        row_goto = self.state_store.update_task(task_id, status="FAILED", error_message=str(exc))
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_failed",
+                            data={"reason": "EXECUTION_FAILED", "error_message": str(exc)},
+                            forbidden_secrets=forbidden,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_status",
+                            data={"status": "FAILED"},
+                            forbidden_secrets=forbidden,
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=now_dt,
+                        )
+                        return to_task_summary(row_goto)
+
+                try:
+                    with self.orchestrator.bind_task_runtime(
+                        task_id,
+                        tenant_llm_context=llm_ctx,
+                        extra_forbidden_secrets=forbidden,
+                        budget_overrides=budget_ov,
+                        is_batch=is_batch,
+                        now_local=now_local,
+                    ):
+                        if published_script is not None:
+                            replay_state = await self.replay_runner.start_replay(
+                                session,
+                                published_script,
+                                task_id=task_id,
+                                tenant_id=user.tenant_id,
+                                profile_id=profile_id,
+                                start_url=start_url,
+                                instruction=instruction,
+                                credential_id=credential_id,
+                                tier=eff_tier,
+                                attachment_paths=attachments,
+                                script_params=dict(script_params or {}),
+                                extra_expected_fields=extra_expected_fields,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                authorization=authorization,
+                                now=now_dt,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                            )
+                            with self._lock:
+                                self._replay_states_by_task[task_id] = replay_state
+                            run_state = replay_state.run_state
+                        else:
+                            run_state = await self.orchestrator.run_task(
+                                session,
+                                instruction=instruction,
+                                attachments=attachments,
+                                amount_columns=amount_columns,
+                                quantity_columns=quantity_columns,
+                                extra_expected_fields=extra_expected_fields,
+                                tier=eff_tier,
+                                credential_id=credential_id,
+                                authorization=authorization,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                task_id=task_id,
+                                now=now_dt,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                                tenant_id=user.tenant_id,
+                                tenant_llm_context=llm_ctx,
+                                extra_forbidden_secrets=forbidden,
+                                budget_overrides=budget_ov,
+                                is_batch=is_batch,
+                                now_local=now_local,
+                            )
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status == "CANCELLED":
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return to_task_summary(cur_row)
+                        return await self._finalize_orchestrator_state(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            user_role=user.role,
+                            state=run_state,
+                            session=session,
+                            now=now,
+                        )
+                except asyncio.CancelledError:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    raise
+                except AuditPersistenceError as exc:
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status == "CANCELLED":
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return to_task_summary(cur_row)
+                        return await self._escalate_on_audit_failure(
+                            task_id=task_id,
+                            tenant_id=user.tenant_id,
+                            reason=str(exc),
+                            forbidden=forbidden,
+                        )
+                except Exception as exc:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status == "CANCELLED":
+                            return to_task_summary(cur_row)
+                        try:
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task_id,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                payload={
+                                    "reason": "EXECUTION_FAILED",
+                                    "detail": str(exc),
+                                    "prompt_tokens": 0,
+                                    "vision_tokens": 0,
+                                    "completion_tokens": 0,
+                                    "total_tokens": 0,
+                                },
+                                forbidden_secrets=forbidden,
+                            )
+                        except AuditPersistenceError as aud_exc:
+                            return await self._escalate_on_audit_failure(
+                                task_id=task_id,
+                                tenant_id=user.tenant_id,
+                                reason=str(aud_exc),
+                                forbidden=forbidden,
+                            )
+                        row_err = self.state_store.update_task(task_id, status="FAILED", error_message=str(exc))
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_failed",
+                            data={"reason": "EXECUTION_FAILED", "error_message": str(exc)},
+                            forbidden_secrets=forbidden,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_status",
+                            data={"status": "FAILED"},
+                            forbidden_secrets=forbidden,
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=now,
+                        )
+                        return to_task_summary(row_err)
+            finally:
+                cur_bg = asyncio.current_task()
+                with self._lock:
+                    if cur_bg is not None and self._bg_tasks.get(task_id) is cur_bg:
+                        self._bg_tasks.pop(task_id, None)
 
         if wait_for_initial_pause:
             return await _runner()

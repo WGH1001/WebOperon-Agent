@@ -111,6 +111,7 @@ class TenantModelConfigORM(_AuthBase):
     default_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
     default_max_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
     default_max_vision_calls: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_max_total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     default_max_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_price_in_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_price_out_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -140,6 +141,7 @@ class UserModelConfigORM(_AuthBase):
     default_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
     default_max_steps: Mapped[int | None] = mapped_column(Integer, nullable=True)
     default_max_vision_calls: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_max_total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     default_max_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_price_in_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_price_out_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -302,6 +304,17 @@ class AuthStore:
                                 "ALTER TABLE tenants ADD COLUMN allow_user_byok BOOLEAN NOT NULL DEFAULT 1"
                             )
                         )
+                    for cfg_tbl in ("tenant_model_configs", "user_model_configs"):
+                        cfg_cols = {
+                            str(r[1])
+                            for r in conn.execute(text(f"PRAGMA table_info({cfg_tbl})")).fetchall()
+                        }
+                        if cfg_cols and "default_max_total_tokens" not in cfg_cols:
+                            conn.execute(
+                                text(
+                                    f"ALTER TABLE {cfg_tbl} ADD COLUMN default_max_total_tokens INTEGER"
+                                )
+                            )
                 else:
                     conn.execute(
                         text(
@@ -311,6 +324,16 @@ class AuthStore:
                     conn.execute(
                         text(
                             "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "ALTER TABLE backend.tenant_model_configs ADD COLUMN IF NOT EXISTS default_max_total_tokens INTEGER"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "ALTER TABLE backend.user_model_configs ADD COLUMN IF NOT EXISTS default_max_total_tokens INTEGER"
                         )
                     )
                 for old_role, new_role in LEGACY_ROLE_MAP.items():
@@ -781,6 +804,7 @@ class AuthStore:
         default_tier: str | None = None,
         default_max_steps: int | None = None,
         default_max_vision_calls: int | None = None,
+        default_max_total_tokens: int | None = None,
         default_max_cost_rmb: Decimal | str | None = None,
         tenant_price_in_per_1k: Decimal | str | None = None,
         tenant_price_out_per_1k: Decimal | str | None = None,
@@ -829,6 +853,7 @@ class AuthStore:
                     default_tier=default_tier,
                     default_max_steps=default_max_steps,
                     default_max_vision_calls=default_max_vision_calls,
+                    default_max_total_tokens=default_max_total_tokens,
                     default_max_cost_rmb=_format_decimal_4dp(default_max_cost_rmb),
                     tenant_price_in_per_1k=_format_decimal_4dp(tenant_price_in_per_1k),
                     tenant_price_out_per_1k=_format_decimal_4dp(tenant_price_out_per_1k),
@@ -856,6 +881,7 @@ class AuthStore:
                 row.default_tier = default_tier
                 row.default_max_steps = default_max_steps
                 row.default_max_vision_calls = default_max_vision_calls
+                row.default_max_total_tokens = default_max_total_tokens
                 row.default_max_cost_rmb = _format_decimal_4dp(default_max_cost_rmb)
                 row.tenant_price_in_per_1k = _format_decimal_4dp(tenant_price_in_per_1k)
                 row.tenant_price_out_per_1k = _format_decimal_4dp(tenant_price_out_per_1k)
@@ -953,6 +979,7 @@ class AuthStore:
         default_tier: str | None = None,
         default_max_steps: int | None = None,
         default_max_vision_calls: int | None = None,
+        default_max_total_tokens: int | None = None,
         default_max_cost_rmb: Decimal | str | None = None,
         tenant_price_in_per_1k: Decimal | str | None = None,
         tenant_price_out_per_1k: Decimal | str | None = None,
@@ -1004,6 +1031,7 @@ class AuthStore:
                     default_tier=default_tier,
                     default_max_steps=default_max_steps,
                     default_max_vision_calls=default_max_vision_calls,
+                    default_max_total_tokens=default_max_total_tokens,
                     default_max_cost_rmb=_format_decimal_4dp(default_max_cost_rmb),
                     tenant_price_in_per_1k=(
                         None if preserve_prices else _format_decimal_4dp(tenant_price_in_per_1k)
@@ -1035,6 +1063,7 @@ class AuthStore:
                 row.default_tier = default_tier
                 row.default_max_steps = default_max_steps
                 row.default_max_vision_calls = default_max_vision_calls
+                row.default_max_total_tokens = default_max_total_tokens
                 row.default_max_cost_rmb = _format_decimal_4dp(default_max_cost_rmb)
                 if not preserve_prices:
                     row.tenant_price_in_per_1k = _format_decimal_4dp(tenant_price_in_per_1k)

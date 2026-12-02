@@ -125,6 +125,7 @@ from backend.state_store import (
 from backend.task_manager import (
     BackendTaskManager,
     TaskConflictError,
+    get_tenant_budget_ceilings,
     has_effective_clarification_answers,
     resolve_effective_model_snapshot,
     to_approval_detail,
@@ -226,6 +227,7 @@ def _default_model_probe(
     import httpx
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    has_target_model = bool((model_name or "").strip())
     t0 = time.perf_counter()
     try:
         with httpx.Client(follow_redirects=False, timeout=timeout_sec) as client:
@@ -255,12 +257,25 @@ def _default_model_probe(
                                 models_out.append(mid)
                                 if len(models_out) >= max_models:
                                     break
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    if not has_target_model:
+                        return {
+                            "ok": True,
+                            "model_present": None,
+                            "models": models_out,
+                            "latency_ms": elapsed_ms,
+                            "message": (
+                                f"已连接接口并拉取 {len(models_out)} 个可用模型，请点选模型填入"
+                                if models_out
+                                else "已连接接口，但 /models 返回空列表，请手动填写模型名称"
+                            ),
+                        }
                     present = model_name in models_out
                     return {
                         "ok": present,
                         "model_present": present,
                         "models": models_out,
-                        "latency_ms": int((time.perf_counter() - t0) * 1000),
+                        "latency_ms": elapsed_ms,
                         "message": (
                             f"模型 {model_name!r} 在 provider /models 列表命中"
                             if present
@@ -269,6 +284,14 @@ def _default_model_probe(
                     }
 
             if resp.status_code in (404, 405, 501) or resp.status_code == 200:
+                if not has_target_model:
+                    return {
+                        "ok": False,
+                        "model_present": None,
+                        "models": [],
+                        "latency_ms": int((time.perf_counter() - t0) * 1000),
+                        "message": "该接口不支持 /models 列表，请先填写模型名称后再测试",
+                    }
                 resp2 = client.post(
                     f"{base_url}/chat/completions",
                     headers=headers,
@@ -3101,6 +3124,7 @@ def create_backend_app(
                 default_tier=None,
                 default_max_steps=None,
                 default_max_vision_calls=None,
+                default_max_total_tokens=None,
                 default_max_cost_rmb=None,
                 tenant_price_in_per_1k=None,
                 tenant_price_out_per_1k=None,
@@ -3134,6 +3158,8 @@ def create_backend_app(
                     budget_ov["default_max_steps"] = row.default_max_steps
                 if row.default_max_vision_calls is not None:
                     budget_ov["default_max_vision_calls"] = row.default_max_vision_calls
+                if getattr(row, "default_max_total_tokens", None) is not None:
+                    budget_ov["default_max_total_tokens"] = int(row.default_max_total_tokens)
                 if row.default_max_cost_rmb is not None:
                     budget_ov["default_max_cost_rmb"] = row.default_max_cost_rmb
             eff_dict = cur_ctx.llm_gateway.describe_effective_tenant_config(
@@ -3157,6 +3183,7 @@ def create_backend_app(
                 default_tier=row.default_tier,  # type: ignore[arg-type]
                 default_max_steps=row.default_max_steps,
                 default_max_vision_calls=row.default_max_vision_calls,
+                default_max_total_tokens=getattr(row, "default_max_total_tokens", None),
                 default_max_cost_rmb=row.default_max_cost_rmb,
                 tenant_price_in_per_1k=row.tenant_price_in_per_1k,
                 tenant_price_out_per_1k=row.tenant_price_out_per_1k,
@@ -3328,11 +3355,6 @@ def create_backend_app(
                     f"超出 {eff_tier_for_ceiling} 档上限 {tier_spec.max_vision_calls}"
                 ),
             )
-        if req.default_max_cost_rmb is not None and req.default_max_cost_rmb > tier_spec.max_cost_rmb:  # type: ignore[operator]
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"default_max_cost_rmb 超出 {eff_tier_for_ceiling} 档预算上限 {tier_spec.max_cost_rmb:.4f}",
-            )
 
         if req.require_byok_vision:
             missing_parts: list[str] = []
@@ -3390,6 +3412,8 @@ def create_backend_app(
             (existing.default_tier if existing else None) != saved.default_tier
             or (existing.default_max_steps if existing else None) != saved.default_max_steps
             or (existing.default_max_vision_calls if existing else None) != saved.default_max_vision_calls
+            or (getattr(existing, "default_max_total_tokens", None) if existing else None)
+            != getattr(saved, "default_max_total_tokens", None)
             or (existing.default_max_cost_rmb if existing else None) != saved.default_max_cost_rmb
         ):
             return False, "TIER_QUOTA_UPDATED"
@@ -3418,6 +3442,7 @@ def create_backend_app(
                 default_tier=None,
                 default_max_steps=None,
                 default_max_vision_calls=None,
+                default_max_total_tokens=None,
                 default_max_cost_rmb=None,
                 tenant_price_in_per_1k=None,
                 tenant_price_out_per_1k=None,
@@ -3440,6 +3465,7 @@ def create_backend_app(
             default_tier=row.default_tier,  # type: ignore[arg-type]
             default_max_steps=row.default_max_steps,
             default_max_vision_calls=row.default_max_vision_calls,
+            default_max_total_tokens=getattr(row, "default_max_total_tokens", None),
             default_max_cost_rmb=row.default_max_cost_rmb,
             tenant_price_in_per_1k=row.tenant_price_in_per_1k,
             tenant_price_out_per_1k=row.tenant_price_out_per_1k,
@@ -3509,11 +3535,19 @@ def create_backend_app(
                 detail="模型端点探活请求过于频繁，请稍后再试",
             )
 
-        cand_base_url = (
-            req.custom_base_url
-            if req.custom_base_url is not None
-            else (existing.custom_base_url if (existing and req.model_source != "CATALOG") else None)
-        )
+        fields_set = req.model_fields_set
+        if req.model_source == "CATALOG":
+            cand_base_url = None
+        elif "custom_base_url" in fields_set:
+            cand_base_url = req.custom_base_url
+        else:
+            cand_base_url = existing.custom_base_url if existing else None
+        if req.model_source == "BYOK" and not cand_base_url:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="自定义接口探活必须提供 custom_base_url",
+            )
+
         cand_key = (
             req.api_key.strip()
             if (req.api_key is not None and req.api_key.strip())
@@ -3521,7 +3555,7 @@ def create_backend_app(
         )
         cand_env = (
             req.preferred_channel_env
-            if req.preferred_channel_env is not None
+            if "preferred_channel_env" in fields_set
             else (existing.preferred_channel_env if existing else None)
         )
         if cur_ctx.settings.strict_inner_model_only and cand_env == "demo":
@@ -3529,6 +3563,12 @@ def create_backend_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="STRICT_INNER_MODEL_ONLY 已开启，禁止探测外网 demo 通道",
             )
+
+        target_field = "vision_model" if req.channel_kind == "vision" else "text_model"
+        if target_field in fields_set:
+            requested_model = getattr(req, target_field)
+        else:
+            requested_model = getattr(existing, target_field) if existing else None
 
         if cand_base_url:
             try:
@@ -3544,16 +3584,7 @@ def create_backend_app(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"自定义 custom_base_url 探活必须配置{owner_label}自备 BYOK api_key，拒绝使用平台或他层密钥",
                 )
-            target_model = (
-                (req.vision_model or (existing.vision_model if existing else None) or "")
-                if req.channel_kind == "vision"
-                else (req.text_model or (existing.text_model if existing else None) or "")
-            ).strip()
-            if not target_model:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"探活目标 {req.channel_kind} 模型名不能为空",
-                )
+            target_model = (requested_model or "").strip()
             probe_url = norm_url
             eff_channel = f"BYOK/{req.channel_kind}"
             active_key = cand_key
@@ -3562,11 +3593,6 @@ def create_backend_app(
                 "prod"
                 if cur_ctx.settings.strict_inner_model_only
                 else (cand_env or cur_ctx.llm_gateway._resolve_env_name())
-            )
-            requested_model = (
-                (req.vision_model or (existing.vision_model if existing else None))
-                if req.channel_kind == "vision"
-                else (req.text_model or (existing.text_model if existing else None))
             )
             if requested_model and cur_ctx.llm_gateway.catalog_lookup_model(
                 requested_model, env=eff_env, channel=req.channel_kind
@@ -3665,6 +3691,7 @@ def create_backend_app(
             default_tier=req.default_tier,
             default_max_steps=req.default_max_steps,
             default_max_vision_calls=req.default_max_vision_calls,
+            default_max_total_tokens=req.default_max_total_tokens,
             default_max_cost_rmb=req.default_max_cost_rmb,  # type: ignore[arg-type]
             tenant_price_in_per_1k=req.tenant_price_in_per_1k,  # type: ignore[arg-type]
             tenant_price_out_per_1k=req.tenant_price_out_per_1k,  # type: ignore[arg-type]
@@ -3812,6 +3839,23 @@ def create_backend_app(
             return validated
         api_key_action, eff_new_key, norm_custom_url, eff_model_source = validated
 
+        if user.role != "ADMIN":
+            t_row = cur_ctx.auth_store.get_tenant_model_config(user.tenant_id)
+            tok_ceil, cost_ceil = get_tenant_budget_ceilings(t_row)
+            if tok_ceil is not None and req.default_max_total_tokens is not None:
+                if req.default_max_total_tokens == 0 or req.default_max_total_tokens > tok_ceil:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"租户全局默认已设单任务 Token 上限为 {tok_ceil}，个人配置不得设为不限或超出该上限",
+                    )
+            if cost_ceil is not None and req.default_max_cost_rmb is not None:
+                req_cost_dec = Decimal(str(req.default_max_cost_rmb))
+                if req_cost_dec == Decimal("0.0000") or req_cost_dec > cost_ceil:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"租户全局默认已设单任务费用上限为 ¥{cost_ceil:.4f}，个人配置不得设为不限或超出该上限",
+                    )
+
         saved = cur_ctx.auth_store.upsert_user_model_config(
             tenant_id=user.tenant_id,
             user_id=user.user_id,
@@ -3827,6 +3871,7 @@ def create_backend_app(
             default_tier=req.default_tier,
             default_max_steps=req.default_max_steps,
             default_max_vision_calls=req.default_max_vision_calls,
+            default_max_total_tokens=req.default_max_total_tokens,
             default_max_cost_rmb=req.default_max_cost_rmb,  # type: ignore[arg-type]
             preserve_prices=True,
             updated_by=user.user_id,
@@ -4051,6 +4096,7 @@ def create_backend_app(
             default_tier=req.default_tier,
             default_max_steps=req.default_max_steps,
             default_max_vision_calls=req.default_max_vision_calls,
+            default_max_total_tokens=req.default_max_total_tokens,
             default_max_cost_rmb=req.default_max_cost_rmb,  # type: ignore[arg-type]
             tenant_price_in_per_1k=req.tenant_price_in_per_1k,  # type: ignore[arg-type]
             tenant_price_out_per_1k=req.tenant_price_out_per_1k,  # type: ignore[arg-type]

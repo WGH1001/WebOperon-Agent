@@ -72,6 +72,7 @@ class BackendTaskModel(_StateBase):
     circuit_break_reason: Mapped[str] = mapped_column(String(32), nullable=False, default="NONE")
     steps_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     vision_calls_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_cost_rmb: Mapped[str] = mapped_column(PgNumericDecimalStr(scale=4), nullable=False, default="0.0000")
     amount_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     quantity_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
@@ -350,10 +351,23 @@ class BackendStateStore:
                     conn.execute(
                         text("ALTER TABLE backend_allowlist_profiles ADD COLUMN default_start_url TEXT NOT NULL DEFAULT ''")
                     )
+                task_cols = {
+                    str(r[1])
+                    for r in conn.execute(text("PRAGMA table_info(backend_tasks)")).fetchall()
+                }
+                if task_cols and "total_tokens" not in task_cols:
+                    conn.execute(
+                        text("ALTER TABLE backend_tasks ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0")
+                    )
             else:
                 conn.execute(
                     text(
                         "ALTER TABLE backend.backend_allowlist_profiles ADD COLUMN IF NOT EXISTS default_start_url TEXT NOT NULL DEFAULT ''"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS total_tokens INTEGER NOT NULL DEFAULT 0"
                     )
                 )
 
@@ -914,6 +928,7 @@ class BackendStateStore:
             circuit_break_reason="NONE",
             steps_used=0,
             vision_calls_used=0,
+            total_tokens=0,
             total_cost_rmb="0.0000",
             amount_columns_json=json.dumps(list(amount_columns), ensure_ascii=False),
             quantity_columns_json=json.dumps(list(quantity_columns), ensure_ascii=False),
@@ -985,6 +1000,7 @@ class BackendStateStore:
         circuit_break_reason: str | None = None,
         steps_used: int | None = None,
         vision_calls_used: int | None = None,
+        total_tokens: int | None = None,
         total_cost_rmb: Decimal | str | None = None,
         attachment_paths: Sequence[str] | None = None,
         clarification_questions: Sequence[str] | None = None,
@@ -1009,6 +1025,8 @@ class BackendStateStore:
                 row.steps_used = steps_used
             if vision_calls_used is not None:
                 row.vision_calls_used = vision_calls_used
+            if total_tokens is not None:
+                row.total_tokens = max(0, int(total_tokens))
             if total_cost_rmb is not None:
                 dec = total_cost_rmb if isinstance(total_cost_rmb, Decimal) else Decimal(str(total_cost_rmb))
                 row.total_cost_rmb = f"{dec:.4f}"
@@ -2032,6 +2050,8 @@ class TenantAuditGateway:
         task = self.state_store.get_task_for_tenant(task_id, tenant_id=tenant_id)
         entries = self.chain_store.list_entries(task_id=task_id)
         inferred: BackendTaskStatus | None = None
+        inferred_total_tokens: int | None = None
+        step_tokens_sum = 0
         for entry in entries:
             if entry.event_kind == AuditEventKind.FRAME_RECLAIMED:
                 continue
@@ -2041,6 +2061,11 @@ class TenantAuditGateway:
                 pay = {}
             if pay.get("tenant_id") != tenant_id:
                 continue
+            if entry.event_kind == AuditEventKind.ACTION_EXECUTED and pay.get("total_tokens") is not None:
+                try:
+                    step_tokens_sum += max(0, int(pay["total_tokens"]))
+                except (TypeError, ValueError):
+                    pass
             if entry.event_kind == AuditEventKind.TASK_STARTED:
                 inferred = "RUNNING"
             elif entry.event_kind == AuditEventKind.ACTION_PLANNED:
@@ -2061,8 +2086,18 @@ class TenantAuditGateway:
                     inferred = "RUNNING"
             elif entry.event_kind == AuditEventKind.SECURITY_ALERT and pay.get("reason") == "TERMINATED_SECURITY":
                 inferred = "TERMINATED_SECURITY"
+                if pay.get("total_tokens") is not None:
+                    try:
+                        inferred_total_tokens = max(inferred_total_tokens or 0, int(pay["total_tokens"]))
+                    except (TypeError, ValueError):
+                        pass
             elif entry.event_kind == AuditEventKind.TASK_COMPLETED:
                 inferred = "COMPLETED"
+                if pay.get("total_tokens") is not None:
+                    try:
+                        inferred_total_tokens = max(inferred_total_tokens or 0, int(pay["total_tokens"]))
+                    except (TypeError, ValueError):
+                        pass
             elif entry.event_kind == AuditEventKind.TASK_FAILED:
                 r = str(pay.get("reason") or "")
                 if r == "CIRCUIT_BROKEN":
@@ -2073,6 +2108,21 @@ class TenantAuditGateway:
                     inferred = "CANCELLED"
                 else:
                     inferred = "FAILED"
+                if pay.get("total_tokens") is not None:
+                    try:
+                        inferred_total_tokens = max(inferred_total_tokens or 0, int(pay["total_tokens"]))
+                    except (TypeError, ValueError):
+                        pass
+
+        best_tokens = (
+            inferred_total_tokens
+            if inferred_total_tokens is not None
+            else (step_tokens_sum if step_tokens_sum > 0 else None)
+        )
+        cur_tokens = max(0, int(getattr(task, "total_tokens", 0) or 0))
+        tok_kwargs: dict[str, Any] = {}
+        if best_tokens is not None and best_tokens > cur_tokens:
+            tok_kwargs["total_tokens"] = best_tokens
 
         if inferred is not None and inferred != task.status:
             if inferred in ("COMPLETED", "FAILED", "CANCELLED", "CIRCUIT_BROKEN", "TERMINATED_SECURITY", "NEEDS_RERUN"):
@@ -2081,9 +2131,13 @@ class TenantAuditGateway:
                     status=inferred,
                     pending_approval_id=None,
                     suspended_since_iso=None,
+                    **tok_kwargs,
                 )
             else:
-                updated = self.state_store.update_task(task_id, status=inferred)
+                updated = self.state_store.update_task(task_id, status=inferred, **tok_kwargs)
+            return updated.status  # type: ignore[return-value]
+        if tok_kwargs:
+            updated = self.state_store.update_task(task_id, **tok_kwargs)
             return updated.status  # type: ignore[return-value]
         return task.status  # type: ignore[return-value]
 

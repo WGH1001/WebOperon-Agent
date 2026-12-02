@@ -473,6 +473,7 @@ class TaskSummaryResponse(BaseModel):
     circuit_break_reason: str
     steps_used: int
     vision_calls_used: int
+    total_tokens: int = 0
     total_cost_rmb: str
     receipt_summary: dict[str, str]
     error_message: str
@@ -676,6 +677,7 @@ class AnalyticsSummaryResponse(BaseModel):
     steps_total: int
     ax_tree_steps: int
     vision_calls: int
+    total_tokens: int = 0
     replay_task_count: int
     script_count: int
     proposal_count: int
@@ -833,6 +835,7 @@ class TenantModelConfigStoredResponse(BaseModel):
     default_tier: TierMode | None = None
     default_max_steps: int | None = None
     default_max_vision_calls: int | None = None
+    default_max_total_tokens: int | None = None
     default_max_cost_rmb: str | None = None
     tenant_price_in_per_1k: str | None = None
     tenant_price_out_per_1k: str | None = None
@@ -854,6 +857,7 @@ class TenantModelConfigEffectiveResponse(BaseModel):
     default_tier: TierMode
     default_max_steps: int
     default_max_vision_calls: int
+    default_max_total_tokens: int = 0
     default_max_cost_rmb: str
     strict_inner_model_only: bool
     field_sources: dict[str, str]
@@ -887,6 +891,7 @@ class TenantModelConfigUpdateRequest(BaseModel):
     default_tier: TierMode | None = None
     default_max_steps: int | None = Field(default=None, ge=1, le=200)
     default_max_vision_calls: int | None = Field(default=None, ge=0, le=100)
+    default_max_total_tokens: int | None = None
     default_max_cost_rmb: str | int | Decimal | None = None
     tenant_price_in_per_1k: str | int | Decimal | None = None
     tenant_price_out_per_1k: str | int | Decimal | None = None
@@ -896,11 +901,22 @@ class TenantModelConfigUpdateRequest(BaseModel):
     def _norm_opt_str(cls, val: Any) -> str | None:
         return _clean_optional_str(val)
 
-    @field_validator("default_max_steps", "default_max_vision_calls", mode="before")
+    @field_validator("default_max_steps", "default_max_vision_calls", "default_max_total_tokens", mode="before")
     @classmethod
     def _reject_bool_int(cls, val: Any) -> Any:
         if isinstance(val, (bool, float)):
-            raise ValueError("步数或次数上限必须为整数")
+            raise ValueError("步数、次数或 Token 上限必须为整数")
+        if isinstance(val, str) and not val.strip():
+            return None
+        return val
+
+    @field_validator("default_max_total_tokens", mode="after")
+    @classmethod
+    def _validate_max_total_tokens(cls, val: int | None) -> int | None:
+        if val is None or val == 0:
+            return val
+        if not (10_000 <= val <= 10_000_000):
+            raise ValueError("单任务 Token 上限须为 0（不限）或 10000～10000000 之间的整数")
         return val
 
     @field_validator(
@@ -912,6 +928,15 @@ class TenantModelConfigUpdateRequest(BaseModel):
     @classmethod
     def _validate_decimal_cost_fields(cls, val: Any) -> Decimal | None:
         return parse_optional_decimal_cost(val)
+
+    @field_validator("default_max_cost_rmb", mode="after")
+    @classmethod
+    def _validate_max_cost_range(cls, val: Decimal | None) -> Decimal | None:
+        if val is None or val == Decimal("0.0000"):
+            return val
+        if not (Decimal("0.0100") <= val <= Decimal("1000.0000")):
+            raise ValueError("单任务费用上限须为 0（不限）或 0.0100～1000.0000 元")
+        return val
 
 
 class TenantModelProbeRequest(BaseModel):
@@ -925,7 +950,7 @@ class TenantModelProbeRequest(BaseModel):
     custom_base_url: str | None = Field(default=None, max_length=512)
     api_key: str | None = Field(default=None, max_length=512)
 
-    @field_validator("text_model", "vision_model", "custom_base_url", mode="before")
+    @field_validator("preferred_channel_env", "text_model", "vision_model", "custom_base_url", mode="before")
     @classmethod
     def _norm_probe_str(cls, val: Any) -> str | None:
         return _clean_optional_str(val)
@@ -973,6 +998,7 @@ class UserModelConfigUpdateRequest(BaseModel):
     default_tier: TierMode | None = None
     default_max_steps: int | None = Field(default=None, ge=1, le=200)
     default_max_vision_calls: int | None = Field(default=None, ge=0, le=100)
+    default_max_total_tokens: int | None = None
     default_max_cost_rmb: str | int | Decimal | None = None
 
     @field_validator("text_model", "vision_model", "custom_base_url", mode="before")
@@ -980,17 +1006,37 @@ class UserModelConfigUpdateRequest(BaseModel):
     def _norm_opt_str(cls, val: Any) -> str | None:
         return _clean_optional_str(val)
 
-    @field_validator("default_max_steps", "default_max_vision_calls", mode="before")
+    @field_validator("default_max_steps", "default_max_vision_calls", "default_max_total_tokens", mode="before")
     @classmethod
     def _reject_bool_int(cls, val: Any) -> Any:
         if isinstance(val, (bool, float)):
-            raise ValueError("步数或次数上限必须为整数")
+            raise ValueError("步数、次数或 Token 上限必须为整数")
+        if isinstance(val, str) and not val.strip():
+            return None
+        return val
+
+    @field_validator("default_max_total_tokens", mode="after")
+    @classmethod
+    def _validate_max_total_tokens(cls, val: int | None) -> int | None:
+        if val is None or val == 0:
+            return val
+        if not (10_000 <= val <= 10_000_000):
+            raise ValueError("单任务 Token 上限须为 0（不限）或 10000～10000000 之间的整数")
         return val
 
     @field_validator("default_max_cost_rmb", mode="before")
     @classmethod
     def _validate_decimal_cost_field(cls, val: Any) -> Decimal | None:
         return parse_optional_decimal_cost(val)
+
+    @field_validator("default_max_cost_rmb", mode="after")
+    @classmethod
+    def _validate_max_cost_range(cls, val: Decimal | None) -> Decimal | None:
+        if val is None or val == Decimal("0.0000"):
+            return val
+        if not (Decimal("0.0100") <= val <= Decimal("1000.0000")):
+            raise ValueError("单任务费用上限须为 0（不限）或 0.0100～1000.0000 元")
+        return val
 
 
 class AdminUserModelConfigItemResponse(BaseModel):

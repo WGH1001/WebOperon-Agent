@@ -138,6 +138,21 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
         )
         conn.execute(
             text(
+                "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS total_tokens INTEGER NOT NULL DEFAULT 0"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.tenant_model_configs ADD COLUMN IF NOT EXISTS default_max_total_tokens INTEGER"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.user_model_configs ADD COLUMN IF NOT EXISTS default_max_total_tokens INTEGER"
+            )
+        )
+        conn.execute(
+            text(
                 "ALTER TABLE vault.vault_credentials ADD COLUMN IF NOT EXISTS revoked BOOLEAN NOT NULL DEFAULT FALSE"
             )
         )
@@ -305,7 +320,7 @@ def migrate_sqlite_to_pg(
                 (
                     "task_id", "tenant_id", "initiator_id", "initiator_role", "profile_id", "credential_id",
                     "tier", "instruction", "status", "circuit_break_reason", "steps_used", "vision_calls_used",
-                    "total_cost_rmb", "amount_columns_json", "quantity_columns_json", "attachment_paths_json",
+                    "total_tokens", "total_cost_rmb", "amount_columns_json", "quantity_columns_json", "attachment_paths_json",
                     "expected_fields_json", "clarification_questions_json", "receipt_summary_json",
                     "pending_approval_id", "active_session_id", "suspended_since_iso", "error_message",
                     "security_reason", "created_at_iso", "updated_at_iso",
@@ -316,6 +331,7 @@ def migrate_sqlite_to_pg(
                     "initiator_role": _norm_migrated_role(r["initiator_role"]),
                     "steps_used": int(r["steps_used"]),
                     "vision_calls_used": int(r["vision_calls_used"]),
+                    "total_tokens": int(r.get("total_tokens") or 0),
                     "total_cost_rmb": _parse_decimal(r["total_cost_rmb"]),
                     "suspended_since_iso": _parse_dt_utc(r["suspended_since_iso"]),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
@@ -392,7 +408,7 @@ def migrate_sqlite_to_pg(
                     "tenant_id", "enabled", "preferred_channel_env", "text_model", "vision_model",
                     "model_source", "require_byok_vision", "custom_base_url", "api_key_ciphertext",
                     "api_key_nonce", "api_key_masked", "default_tier", "default_max_steps",
-                    "default_max_vision_calls", "default_max_cost_rmb", "tenant_price_in_per_1k",
+                    "default_max_vision_calls", "default_max_total_tokens", "default_max_cost_rmb", "tenant_price_in_per_1k",
                     "tenant_price_out_per_1k", "updated_by", "created_at_iso", "updated_at_iso",
                 ),
                 ("tenant_id",),
@@ -413,6 +429,9 @@ def migrate_sqlite_to_pg(
                     "default_max_vision_calls": (
                         int(r["default_max_vision_calls"]) if r.get("default_max_vision_calls") is not None else None
                     ),
+                    "default_max_total_tokens": (
+                        int(r["default_max_total_tokens"]) if r.get("default_max_total_tokens") is not None else None
+                    ),
                     "default_max_cost_rmb": r.get("default_max_cost_rmb"),
                     "tenant_price_in_per_1k": r.get("tenant_price_in_per_1k"),
                     "tenant_price_out_per_1k": r.get("tenant_price_out_per_1k"),
@@ -427,7 +446,7 @@ def migrate_sqlite_to_pg(
                     "tenant_id", "user_id", "enabled", "preferred_channel_env", "text_model", "vision_model",
                     "model_source", "require_byok_vision", "custom_base_url", "api_key_ciphertext",
                     "api_key_nonce", "api_key_masked", "default_tier", "default_max_steps",
-                    "default_max_vision_calls", "default_max_cost_rmb", "tenant_price_in_per_1k",
+                    "default_max_vision_calls", "default_max_total_tokens", "default_max_cost_rmb", "tenant_price_in_per_1k",
                     "tenant_price_out_per_1k", "updated_by", "created_at_iso", "updated_at_iso",
                 ),
                 ("tenant_id", "user_id"),
@@ -448,6 +467,9 @@ def migrate_sqlite_to_pg(
                     "default_max_steps": int(r["default_max_steps"]) if r.get("default_max_steps") is not None else None,
                     "default_max_vision_calls": (
                         int(r["default_max_vision_calls"]) if r.get("default_max_vision_calls") is not None else None
+                    ),
+                    "default_max_total_tokens": (
+                        int(r["default_max_total_tokens"]) if r.get("default_max_total_tokens") is not None else None
                     ),
                     "default_max_cost_rmb": r.get("default_max_cost_rmb"),
                     "tenant_price_in_per_1k": r.get("tenant_price_in_per_1k"),

@@ -19,11 +19,14 @@ import type {
   TierPolicyResponse,
 } from '../types/api';
 import {
+  formatCostBudgetLimit,
   formatCostSource,
   formatCostStatus,
   formatLocalDate,
   formatTaskStatus,
   formatTierMode,
+  formatTokenBudgetLimit,
+  formatTokenCount,
   formatVisionMode,
 } from '../utils/formatters';
 
@@ -295,6 +298,17 @@ onMounted(() => {
             </div>
             <div class="kpi-sub">当前已沉淀操作模板与待审修复建议（全量存量）</div>
           </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">
+              <span>窗口 Token 总消耗</span>
+              <span class="badge badge-sky">实际累计</span>
+            </div>
+            <div class="kpi-value mono" data-testid="cost-summary-total-tokens">
+              {{ formatTokenCount(summary.total_tokens) }}
+            </div>
+            <div class="kpi-sub">当前时间窗内全部匹配任务累计 Token 用量</div>
+          </div>
         </section>
 
         <section class="two-col-grid">
@@ -409,7 +423,12 @@ onMounted(() => {
 
         <section class="panel-card">
           <div class="sub-head">
-            <strong>三档执行与成本保护策略</strong>
+            <div>
+              <strong>三档执行与成本保护策略</strong>
+              <span class="muted-text policy-baseline-note" data-testid="tier-policy-baseline-note">
+                以下为平台默认档位基线；自定义上限以模型配置页生效值为准
+              </span>
+            </div>
             <span v-if="tierPolicy" class="badge badge-sky" :title="tierPolicy.default_tier">
               默认档位：{{ formatTierMode(tierPolicy.default_tier) }}
             </span>
@@ -443,8 +462,8 @@ onMounted(() => {
                   <td class="mono">{{ tp.max_steps }}</td>
                   <td class="mono">{{ tp.max_vision_calls }}</td>
                   <td class="mono">{{ tp.max_consecutive_heals }}</td>
-                  <td class="mono">{{ tp.max_total_tokens }}</td>
-                  <td class="mono">{{ formatRmb(tp.max_cost_rmb) }}</td>
+                  <td class="mono">{{ formatTokenBudgetLimit(tp.max_total_tokens) }}</td>
+                  <td class="mono">{{ formatCostBudgetLimit(tp.max_cost_rmb) }}</td>
                   <td :title="tp.vision_mode">{{ formatVisionMode(tp.vision_mode) }}</td>
                 </tr>
               </tbody>
@@ -479,8 +498,12 @@ onMounted(() => {
 
 .kpi-grid-5 {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 10px;
+}
+
+.policy-baseline-note {
+  margin-left: 10px;
 }
 
 @media (max-width: 1180px) {

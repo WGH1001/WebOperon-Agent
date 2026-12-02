@@ -53,11 +53,13 @@ export function formatLocalDate(raw: string | null | undefined): string {
 }
 
 const TASK_STATUS_LABELS: Record<string, string> = {
+  QUEUED: '排队等待执行',
   PENDING: '等待执行',
   RUNNING: '执行中',
   NEEDS_CLARIFICATION: '待补充信息',
   WAITING_HUMAN_TAKEOVER: '等待人工接管',
   PENDING_HUMAN_APPROVAL: '待提交前人工确认',
+  TERMINATED_SECURITY: '安全规则终止',
   COMPLETED: '已完成',
   FAILED: '执行失败',
   CIRCUIT_BROKEN: '保护性中止',
@@ -70,6 +72,7 @@ const TERMINAL_TASK_STATUSES = new Set<string>([
   'COMPLETED',
   'FAILED',
   'CIRCUIT_BROKEN',
+  'TERMINATED_SECURITY',
   'CANCELLED',
   'NEEDS_RERUN',
   'ESCALATED_TO_HUMAN',
@@ -385,6 +388,84 @@ export function formatCostSource(source: string | null | undefined): string {
   const key = String(source ?? '').trim().toUpperCase();
   if (key === 'SELF_REPORTED') return '自填单价估算';
   return key || '—';
+}
+
+export function formatTokenCount(tokens: number | null | undefined): string {
+  const num = Number(tokens ?? 0);
+  if (!Number.isFinite(num) || num <= 0) {
+    return '0';
+  }
+  return Math.trunc(num).toLocaleString('en-US');
+}
+
+export function formatTokenBudgetLimit(tokens: number | null | undefined): string {
+  if (tokens === 0) {
+    return '不限';
+  }
+  if (tokens == null) {
+    return '—';
+  }
+  return `${formatTokenCount(tokens)} Tokens`;
+}
+
+export function formatCostBudgetLimit(rmb: string | number | null | undefined): string {
+  if (rmb == null || String(rmb).trim() === '') {
+    return '—';
+  }
+  const clean = String(rmb).trim();
+  const parsed = Number(clean);
+  if (Number.isFinite(parsed) && parsed === 0) {
+    return '不限';
+  }
+  return `¥${clean}`;
+}
+
+const FIELD_SOURCE_LABELS: Record<string, string> = {
+  GLOBAL_LOCK: '内网强制锁定',
+  TASK_OVERRIDE: '任务指定',
+  USER_CUSTOM: '个人覆盖',
+  TENANT_CUSTOM: '租户全局',
+  DEFAULT_FALLBACK: '系统默认',
+};
+
+export function formatFieldSource(src: string | null | undefined): string {
+  const key = String(src ?? '').trim().toUpperCase();
+  if (!key) return '';
+  return FIELD_SOURCE_LABELS[key] || key;
+}
+
+export function formatModelSource(src: string | null | undefined): string {
+  const key = String(src ?? '').trim().toUpperCase();
+  if (key === 'BYOK') return '自定义接口';
+  if (key === 'CATALOG') return '平台内置';
+  return key || '平台内置';
+}
+
+export function formatVisionRouteSource(src: string | null | undefined): string {
+  const key = String(src ?? '').trim().toUpperCase();
+  if (key === 'BYOK') return '自备视觉接口';
+  if (key === 'CATALOG') return '平台内置视觉';
+  if (key === 'NONE') return '未启用视觉';
+  return key || '—';
+}
+
+export function formatChannelEnv(env: string | null | undefined): string {
+  const key = String(env ?? '').trim().toLowerCase();
+  if (key === 'prod') return '企业内网';
+  if (key === 'demo') return '平台外网默认';
+  return env ? String(env) : '系统默认';
+}
+
+export function extractHostFromUrl(rawUrl: string | null | undefined): string {
+  const clean = String(rawUrl ?? '').trim();
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    return parsed.host || parsed.hostname || '';
+  } catch {
+    const m = clean.match(/^[a-zA-Z]+:\/\/([^/?#]+)/);
+    return m ? m[1] : clean;
+  }
 }
 
 const CONN_STATE_LABELS: Record<string, string> = {

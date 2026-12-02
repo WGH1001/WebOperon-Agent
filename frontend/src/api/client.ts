@@ -61,6 +61,7 @@ export interface CreateTaskFormPayload {
   files: File[];
   script_id?: string;
   script_params?: Record<string, string>;
+  wait_for_initial_pause?: boolean;
 }
 
 export class ApiClient {
@@ -220,7 +221,7 @@ export class ApiClient {
     fd.append('start_url', payload.start_url);
     fd.append('credential_id', payload.credential_id);
     fd.append('tier', payload.tier);
-    fd.append('wait_for_initial_pause', 'true');
+    fd.append('wait_for_initial_pause', payload.wait_for_initial_pause === true ? 'true' : 'false');
     if (payload.script_id) {
       fd.append('script_id', payload.script_id);
     }

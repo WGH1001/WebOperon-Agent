@@ -74,14 +74,25 @@ class TierPolicyStore:
             cfg = tiers_raw.get(key)
             if not isinstance(cfg, Mapping):
                 raise ValueError(f"Missing tier {key!r} in {self.policy_path}")
+            max_steps_v = int(cfg["max_steps"])
+            max_vis_v = int(cfg["max_vision_calls"])
+            max_heals_v = int(cfg["max_consecutive_heals"])
+            max_tok_v = int(cfg["max_total_tokens"])
+            max_cost_v = _quant_cost(Decimal(str(cfg["max_cost_rmb"])))
+            if max_steps_v <= 0 or max_heals_v <= 0 or max_vis_v < 0:
+                raise ValueError(f"Invalid step/heal/vision threshold for tier {key!r}")
+            if max_tok_v < 0:
+                raise ValueError(f"max_total_tokens for tier {key!r} must be >= 0")
+            if max_cost_v < Decimal("0.0000"):
+                raise ValueError(f"max_cost_rmb for tier {key!r} must be >= 0.0000")
             parsed[key] = TierBudgetSpec(
                 tier=key,  # type: ignore[arg-type]
                 description=str(cfg.get("description") or ""),
-                max_steps=int(cfg["max_steps"]),
-                max_vision_calls=int(cfg["max_vision_calls"]),
-                max_consecutive_heals=int(cfg["max_consecutive_heals"]),
-                max_total_tokens=int(cfg["max_total_tokens"]),
-                max_cost_rmb=_quant_cost(Decimal(str(cfg["max_cost_rmb"]))),
+                max_steps=max_steps_v,
+                max_vision_calls=max_vis_v,
+                max_consecutive_heals=max_heals_v,
+                max_total_tokens=max_tok_v,
+                max_cost_rmb=max_cost_v,
                 step_timeout_sec=int(cfg["step_timeout_sec"]),
                 stagnation_threshold=int(cfg["stagnation_threshold"]),
                 allow_proactive_vision=bool(cfg.get("allow_proactive_vision", False)),
@@ -141,7 +152,7 @@ class TierCircuitBreaker:
                     f"({self.consecutive_heals}/{self.spec.max_consecutive_heals})，已熔断升级人工"
                 ),
             )
-        if self.total_tokens >= self.spec.max_total_tokens:
+        if self.spec.max_total_tokens > 0 and self.total_tokens >= self.spec.max_total_tokens:
             return CircuitBreakDecision(
                 broken=True,
                 reason="TOKEN_BUDGET",
@@ -150,7 +161,7 @@ class TierCircuitBreaker:
                     f"({self.total_tokens}/{self.spec.max_total_tokens})，已熔断保护"
                 ),
             )
-        if self.total_cost_rmb >= self.spec.max_cost_rmb:
+        if self.spec.max_cost_rmb > Decimal("0.0000") and self.total_cost_rmb >= self.spec.max_cost_rmb:
             return CircuitBreakDecision(
                 broken=True,
                 reason="COST_BUDGET",

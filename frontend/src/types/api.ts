@@ -37,11 +37,13 @@ export type TierMode = 'fast' | 'balanced' | 'precision';
 export type LiveViewMode = 'clean' | 'som' | 'axtree';
 
 export type BackendTaskStatus =
+  | 'QUEUED'
   | 'PENDING'
   | 'RUNNING'
   | 'NEEDS_CLARIFICATION'
   | 'WAITING_HUMAN_TAKEOVER'
   | 'PENDING_HUMAN_APPROVAL'
+  | 'TERMINATED_SECURITY'
   | 'COMPLETED'
   | 'CIRCUIT_BROKEN'
   | 'FAILED'
@@ -128,6 +130,7 @@ export interface TaskSummary {
   circuit_break_reason: string;
   steps_used: number;
   vision_calls_used: number;
+  total_tokens?: number;
   total_cost_rmb: string;
   receipt_summary: Record<string, string>;
   error_message: string;
@@ -327,6 +330,7 @@ export interface AnalyticsSummary {
   steps_total: number;
   ax_tree_steps: number;
   vision_calls: number;
+  total_tokens?: number;
   replay_task_count: number;
   script_count: number;
   proposal_count: number;
@@ -497,6 +501,7 @@ export interface TenantModelConfigStored {
   default_tier: TierMode | null;
   default_max_steps: number | null;
   default_max_vision_calls: number | null;
+  default_max_total_tokens?: number | null;
   default_max_cost_rmb: string | null;
   tenant_price_in_per_1k: string | null;
   tenant_price_out_per_1k: string | null;
@@ -518,6 +523,7 @@ export interface TenantModelConfigEffective {
   default_tier: TierMode;
   default_max_steps: number;
   default_max_vision_calls: number;
+  default_max_total_tokens?: number;
   default_max_cost_rmb: string;
   strict_inner_model_only: boolean;
   field_sources: Record<string, string>;
@@ -540,6 +546,7 @@ export interface TenantModelConfigUpdateRequest {
   default_tier: TierMode | null;
   default_max_steps: number | null;
   default_max_vision_calls: number | null;
+  default_max_total_tokens?: number | null;
   default_max_cost_rmb: string | null;
   tenant_price_in_per_1k: string | null;
   tenant_price_out_per_1k: string | null;
@@ -593,6 +600,7 @@ export interface UserModelConfigUpdateRequest {
   default_tier: TierMode | null;
   default_max_steps: number | null;
   default_max_vision_calls: number | null;
+  default_max_total_tokens?: number | null;
   default_max_cost_rmb: string | null;
 }
 

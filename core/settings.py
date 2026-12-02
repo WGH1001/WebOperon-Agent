@@ -39,6 +39,7 @@ class AppSettings(BaseModel):
     model_env: str = Field(default="demo")
     strict_inner_model_only: bool = Field(default=False)
     inner_model_extra_hosts: tuple[str, ...] = Field(default=())
+    allow_proxy_fake_ip: bool = Field(default=False)
 
     # 服务器并发与 Chromium 实例池（4C8G 起步建议 1~2 并发，按服务器配置动态扩缩）
     browser_pool_max_sessions: int = Field(default=2, ge=1)
@@ -163,6 +164,7 @@ class AppSettings(BaseModel):
             model_env=(src.get("MODEL_ENV") or "demo").strip() or "demo",
             strict_inner_model_only=_parse_bool(src.get("STRICT_INNER_MODEL_ONLY"), False),
             inner_model_extra_hosts=extra_hosts,
+            allow_proxy_fake_ip=_parse_bool(src.get("ALLOW_PROXY_FAKE_IP"), False),
             browser_pool_max_sessions=int((src.get("BROWSER_POOL_MAX_SESSIONS") or "2").strip()),
             browser_headless=_parse_bool(src.get("BROWSER_HEADLESS"), True),
             browser_ws_endpoint=(src.get("BROWSER_WS_ENDPOINT") or "").strip(),

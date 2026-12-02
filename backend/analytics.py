@@ -231,6 +231,7 @@ def register_analytics_routes(app: FastAPI) -> None:
         steps_total = 0
         vision_calls = 0
         ax_tree_steps = 0
+        total_tokens = 0
 
         for row in matched_rows:
             st = str(row.status)
@@ -242,6 +243,7 @@ def register_analytics_routes(app: FastAPI) -> None:
             steps_total += s_used
             vision_calls += v_used
             ax_tree_steps += max(0, s_used - v_used)
+            total_tokens += max(0, int(getattr(row, "total_tokens", 0) or 0))
 
         (
             platform_cost_rmb,
@@ -287,6 +289,7 @@ def register_analytics_routes(app: FastAPI) -> None:
             steps_total=steps_total,
             ax_tree_steps=ax_tree_steps,
             vision_calls=vision_calls,
+            total_tokens=total_tokens,
             replay_task_count=replay_task_count,
             script_count=script_count,
             proposal_count=proposal_count,

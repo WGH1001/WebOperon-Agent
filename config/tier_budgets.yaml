@@ -7,7 +7,7 @@ tiers:
     max_steps: 25
     max_vision_calls: 2
     max_consecutive_heals: 2
-    max_total_tokens: 30000
+    max_total_tokens: 150000
     max_cost_rmb: "0.2000"
     step_timeout_sec: 15
     stagnation_threshold: 2
@@ -19,7 +19,7 @@ tiers:
     max_steps: 40
     max_vision_calls: 6
     max_consecutive_heals: 3
-    max_total_tokens: 60000
+    max_total_tokens: 300000
     max_cost_rmb: "0.5000"
     step_timeout_sec: 15
     stagnation_threshold: 2
@@ -31,7 +31,7 @@ tiers:
     max_steps: 50
     max_vision_calls: 15
     max_consecutive_heals: 4
-    max_total_tokens: 60000
+    max_total_tokens: 600000
     max_cost_rmb: "1.0000"
     step_timeout_sec: 20
     stagnation_threshold: 1

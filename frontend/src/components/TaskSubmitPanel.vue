@@ -8,6 +8,7 @@ import {
   formatLocalDateTime,
   formatTaskStatus,
   formatTierMode,
+  formatTokenCount,
   isTerminalTaskStatus,
   suggestStartUrlFromProfile,
 } from '../utils/formatters';
@@ -372,6 +373,7 @@ async function handleClarify(): Promise<void> {
 const isCancellable = computed(() => {
   const st = cockpit.activeTask?.status;
   return (
+    st === 'QUEUED' ||
     st === 'PENDING' ||
     st === 'RUNNING' ||
     st === 'NEEDS_CLARIFICATION' ||
@@ -410,7 +412,7 @@ const filteredTasks = computed(() =>
       return false;
     }
     if (taskStatusFilter.value === 'active') {
-      return t.status === 'PENDING' || t.status === 'RUNNING';
+      return t.status === 'QUEUED' || t.status === 'PENDING' || t.status === 'RUNNING';
     }
     if (taskStatusFilter.value === 'waiting') {
       return (
@@ -428,7 +430,9 @@ const filteredTasks = computed(() =>
 
 function taskStatusBadgeClass(status: string): string {
   if (status === 'COMPLETED') return 'badge-ok';
-  if (status === 'FAILED' || status === 'CIRCUIT_BROKEN') return 'badge-danger';
+  if (status === 'FAILED' || status === 'CIRCUIT_BROKEN' || status === 'TERMINATED_SECURITY') {
+    return 'badge-danger';
+  }
   if (
     status === 'NEEDS_CLARIFICATION' ||
     status === 'WAITING_HUMAN_TAKEOVER' ||
@@ -889,7 +893,11 @@ function switchScope(next: 'own' | 'all'): void {
           </div>
           <div class="task-inst" :title="item.instruction">{{ item.instruction }}</div>
           <div class="task-meta">
-            <span>{{ formatTierMode(item.tier) }} · {{ item.steps_used }} 步 · ¥{{ item.total_cost_rmb }}</span>
+            <span>
+              {{ formatTierMode(item.tier) }} · {{ item.steps_used }} 步 ·
+              <span data-testid="task-item-tokens">用量 {{ formatTokenCount(item.total_tokens) }} Token</span> ·
+              ¥{{ item.total_cost_rmb }}
+            </span>
             <span :title="item.updated_at_iso">{{ formatLocalDateTime(item.updated_at_iso) }}</span>
           </div>
           <div v-if="isTerminalTaskStatus(item.status)" class="task-row-ops">

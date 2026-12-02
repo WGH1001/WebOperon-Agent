@@ -36,6 +36,7 @@ _DEFAULT_MODELS_YAML = _PROJECT_ROOT / "config" / "models.yaml"
 _ENV_EXPAND_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _COST_QUANT = Decimal("0.0001")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_PROXY_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 def _get_byok_timeout_sec() -> float:
     raw = (os.environ.get("LLM_BYOK_TIMEOUT_SEC") or "180").strip()
     try:
@@ -209,10 +210,15 @@ def extract_endpoint_host(base_url: str) -> str:
     return host
 
 
-def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def _is_blocked_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_proxy_fake_ip: bool = False,
+) -> bool:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        if _is_blocked_ip(ip_obj.ipv4_mapped):
-            return True
+        return _is_blocked_ip(ip_obj.ipv4_mapped, allow_proxy_fake_ip=allow_proxy_fake_ip)
+    if allow_proxy_fake_ip and isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _PROXY_FAKE_IP_NET:
+        return False
     return bool(
         ip_obj.is_loopback
         or ip_obj.is_link_local
@@ -268,6 +274,8 @@ def validate_custom_base_url(
     if scheme == "http" and not is_explicit_inner:
         raise CustomBaseUrlValidationError("非内网白名单主机严禁使用明文 http://，请改用 https://")
 
+    allow_fake_ip = bool(settings.allow_proxy_fake_ip) and not bool(settings.strict_inner_model_only)
+
     if not is_explicit_inner:
         literal_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
         try:
@@ -276,7 +284,7 @@ def validate_custom_base_url(
             literal_ip = None
 
         if literal_ip is not None:
-            if _is_blocked_ip(literal_ip):
+            if _is_blocked_ip(literal_ip, allow_proxy_fake_ip=allow_fake_ip):
                 raise CustomBaseUrlValidationError(
                     f"custom_base_url 命中被禁用的回环/内网/元数据 IP 地址: {host}"
                 )
@@ -310,7 +318,7 @@ def validate_custom_base_url(
                     ip_obj = ipaddress.ip_address(ip_text)
                 except ValueError:
                     continue
-                if _is_blocked_ip(ip_obj):
+                if _is_blocked_ip(ip_obj, allow_proxy_fake_ip=allow_fake_ip):
                     raise CustomBaseUrlValidationError(
                         f"custom_base_url DNS 解析命中禁止访问地址 ({host} -> {ip_text})"
                     )
@@ -1023,11 +1031,20 @@ class LLMGateway:
                 else "TENANT_CUSTOM"
             )
 
+        eff_max_tokens = spec.max_total_tokens
+        tokens_src: FieldSourceKind = "DEFAULT_FALLBACK"
+        if ov.get("default_max_total_tokens") is not None:
+            eff_max_tokens = int(ov["default_max_total_tokens"])
+            tokens_src = (
+                tenant_llm_context.source_for("default_max_total_tokens")
+                if tenant_llm_context
+                else "TENANT_CUSTOM"
+            )
+
         eff_max_cost = spec.max_cost_rmb
         cost_src: FieldSourceKind = "DEFAULT_FALLBACK"
         if ov.get("default_max_cost_rmb") is not None:
-            cand_cost = _quantize_cost(Decimal(str(ov["default_max_cost_rmb"])))
-            eff_max_cost = min(spec.max_cost_rmb, cand_cost)
+            eff_max_cost = _quantize_cost(Decimal(str(ov["default_max_cost_rmb"])))
             cost_src = (
                 tenant_llm_context.source_for("default_max_cost_rmb")
                 if tenant_llm_context
@@ -1055,6 +1072,7 @@ class LLMGateway:
             "default_tier": eff_tier,
             "default_max_steps": eff_steps,
             "default_max_vision_calls": eff_vis_calls,
+            "default_max_total_tokens": eff_max_tokens,
             "default_max_cost_rmb": _format_cost_str(eff_max_cost),
             "strict_inner_model_only": bool(self.settings.strict_inner_model_only),
             "field_sources": {
@@ -1065,6 +1083,7 @@ class LLMGateway:
                 "default_tier": tier_src,
                 "default_max_steps": steps_src,
                 "default_max_vision_calls": vis_calls_src,
+                "default_max_total_tokens": tokens_src,
                 "default_max_cost_rmb": cost_src,
             },
         }

@@ -7,6 +7,7 @@ import {
   formatConnState,
   formatRoleLabel,
   formatTaskStatus,
+  formatTokenCount,
   isTerminalTaskStatus,
 } from '../utils/formatters';
 import { HumanDragCollector, scaleClientToViewport } from '../utils/takeoverInput';
@@ -28,7 +29,12 @@ const viewModes: Array<{ value: LiveViewMode; label: string; tip: string }> = [
 const statusBadgeClass = computed(() => {
   const st = cockpit.activeTask?.status;
   if (st === 'COMPLETED') return 'badge-ok';
-  if (st === 'PENDING_HUMAN_APPROVAL' || st === 'FAILED' || st === 'CIRCUIT_BROKEN') {
+  if (
+    st === 'PENDING_HUMAN_APPROVAL' ||
+    st === 'FAILED' ||
+    st === 'CIRCUIT_BROKEN' ||
+    st === 'TERMINATED_SECURITY'
+  ) {
     return 'badge-danger';
   }
   if (st === 'WAITING_HUMAN_TAKEOVER' || st === 'NEEDS_CLARIFICATION' || st === 'NEEDS_RERUN') {
@@ -135,6 +141,7 @@ function handleSendText(): void {
           </span>
           <span class="mono meta-text">
             已执行 {{ cockpit.activeTask.steps_used }} 步 | 看图 {{ cockpit.activeTask.vision_calls_used }} 次 |
+            <span data-testid="live-task-tokens">Token {{ formatTokenCount(cockpit.activeTask.total_tokens) }}</span> |
             费用 ¥{{ cockpit.activeTask.total_cost_rmb }}
           </span>
         </div>
