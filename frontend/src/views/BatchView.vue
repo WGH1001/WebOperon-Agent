@@ -55,6 +55,8 @@ import {
 } from '../utils/formatters';
 
 const TERMINAL_JOB_STATUSES = new Set(['COMPLETED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED', 'PENDING_BUDGET']);
+const MAX_UPLOAD_FILE_MB = 200;
+const MAX_UPLOAD_FILE_BYTES = MAX_UPLOAD_FILE_MB * 1024 * 1024;
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -248,7 +250,17 @@ function hydratePreview(res: BatchPreviewResponse, preserveCustom = false): void
 
 function onFileChange(evt: Event): void {
   const target = evt.target as HTMLInputElement;
-  selectedFile.value = target.files?.[0] ?? null;
+  const file = target.files?.[0] ?? null;
+  if (file && file.size > MAX_UPLOAD_FILE_BYTES) {
+    errorMsg.value = `表格文件 ${file.name} 超过单文件上限 ${MAX_UPLOAD_FILE_MB}MB`;
+    selectedFile.value = null;
+    target.value = '';
+    previewResult.value = null;
+    clearColumnMapping();
+    return;
+  }
+  errorMsg.value = '';
+  selectedFile.value = file;
   previewResult.value = null;
   clearColumnMapping();
 }
@@ -588,7 +600,7 @@ onBeforeUnmount(() => {
             <input id="batch-title" v-model="form.title" type="text" class="input-control" placeholder="可选，留空自动使用表格文件名" />
           </div>
           <div class="field-row">
-            <label class="field-label" for="batch-file">上传数据表格（.csv / .xlsx）</label>
+            <label class="field-label" for="batch-file">上传数据表格（.csv / .xlsx，单文件 ≤200MB）</label>
             <input
               id="batch-file"
               type="file"

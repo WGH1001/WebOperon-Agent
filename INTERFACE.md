@@ -43,7 +43,7 @@
   - `suspended_task_max_hold_sec: int = 900`（`>= 10`）
   - `suspended_reap_interval_sec: int = 10`（`>= 1`）
   - `cors_allowed_origins: tuple[str, ...]`
-  - `max_upload_file_mb: int = 20`（`>= 1`）
+  - `max_upload_file_mb: int = 200`（`>= 1`）
   - `@classmethod def from_env(cls, env: Mapping[str, str] | None = None) -> "AppSettings"`
   - `def is_offpeak_time(self, now_local: datetime | None = None) -> bool`
 
@@ -548,7 +548,7 @@
   - `AgentOrchestrator._build_step_messages` 注入脱敏且映射枚举标签（不回显原始 `DECIMAL_MISMATCH` 词条）的 `recent_steps`（近 12 步）、`scroll_state` 与 `<untrusted_page_observation source="page_text">`；`COMPLETE` 结论经掩码 PII/秘钥后持久化写入 `receipt_summary["summary"]`；登录页/AUTH 阶段及纯文本未填充中间页不再误入 `DECIMAL_MISMATCH` 循环；`resume_after_l3_decision` 仅在取得终局 `receipt_no`、剧本回落模式（`state.plan is None`）或同页告警留驻时立即收口，否则续跑 `_run_execution_loop`。
 - **SSE、审计时间戳与环境变量配置（`backend/sse_bus.py`, `backend/task_manager.py`, `core/llm_gateway.py`, `core/attachment_parser.py`, `frontend/src/components/ExecutionTimeline.vue`）**：
   - `SSEEvent.format_sse_frame()` 输出 JSON 载荷固定包含 `"timestamp_iso"`；`BackendTaskManager` 异步完成与 L3 放行收口审计/状态时间戳在未注入固定 `now` 时实时采样 `datetime.now(UTC)`。
-  - `LLMGateway.describe_effective_tenant_config()` 在读取态捕获 `CustomBaseUrlValidationError`（如代理 Fake-IP）并回落目录描述，`PUT`/探活/`resolve_route()` 仍严格执行 SSRF 阻断；BYOK 路由超时读取运行期环境变量 `LLM_BYOK_TIMEOUT_SEC`（默认 `180` 秒）；附件与 Zip 解压体积上限读取运行期 `MAX_UPLOAD_FILE_MB`（默认 `20` MB）。
+  - `LLMGateway.describe_effective_tenant_config()` 在读取态捕获 `CustomBaseUrlValidationError`（如代理 Fake-IP）并回落目录描述，`PUT`/探活/`resolve_route()` 仍严格执行 SSRF 阻断；BYOK 路由超时读取运行期环境变量 `LLM_BYOK_TIMEOUT_SEC`（默认 `180` 秒）；附件与 Zip 解压体积上限读取运行期 `MAX_UPLOAD_FILE_MB`（W17 阶段默认 `20` MB，W20 起统一提升为 `200` MB）。
   - `ExecutionTimeline.vue` 对齐 `step_trace`、`heal_feedback`、`l3_approval_required`、`l3_approval_resolved`、`plan_ready`、`task_status`、`task_completed` 实际载荷字段。
 - **验收状态（W17 已入库 `079703d`）**：SQLite `190 passed` / PG16 `32 passed` / 前端 `17 files / 69 passed` / `vue-tsc` 0 / `vite build` 通过；W14 R1–R10 与 PG 封板零 `skip`/`xfail`。
 
@@ -590,4 +590,19 @@
 - **容器与部署对齐（`Dockerfile`、`docker-compose*.yml`、`deploy/`）**：
   - 新增根目录统一多阶段 `Dockerfile`（`frontend-builder`、`browser-farm`、`app`、`nginx`，安装 `tzdata` 并设 `TZ=Asia/Shanghai`、非 root uid `10001`，同步 `deploy/Dockerfile.*`）；
   - `docker-compose.yml` 与 `docker-compose.prod.yml` 为五服务显式声明短名 `container_name`（`weboperon-postgres`、`weboperon-redis`、`weboperon-browser-farm`、`weboperon-app`、`weboperon-nginx`）并注入 `TZ=${TZ:-Asia/Shanghai}`；`.env.example`、`deploy/.env.docker.dev.example`、`deploy/.env.docker.example` 补齐 `TZ=Asia/Shanghai`；新增运维控制脚本 `deploy/ctl.sh`（支持 `status|logs|restart|up|down|backup|health`）。
-- **验收状态（W19 已验收）**：SQLite `195 passed` / PG16 `33 passed` / 前端 `19 files / 80 passed` / `vue-tsc` 0 / `vite build` 通过 / 禁用词 `TOTAL_HITS=0` / `docker compose config` 0。
+- **验收状态（W19 已入库 `bc1c888`）**：SQLite `195 passed` / PG16 `33 passed` / 前端 `19 files / 80 passed` / `vue-tsc` 0 / `vite build` 通过 / 禁用词 `TOTAL_HITS=0` / `docker compose config` 0。
+
+## 48. W20 上传上限提升至 200MB 与全链路口径统一契约（W20）
+
+> 本卡为 V1.0.0 封板后大文件业务能力对齐；**不改变**六项冻结安全语义，保持 PG 21 表不变，且**不改写**历史定版文档 `docs/cards/W11-*.md` 与 `docs/RELEASE_NOTES_v1.0.md`。
+
+- **全链统一定额（`.env.example`, `deploy/.env.docker*.example`, `docker-compose*.yml`, `deploy/scripts/install_offline.sh`, `core/settings.py`, `core/attachment_parser.py`）**：
+  - `AppSettings.max_upload_file_mb` 默认与环境变量空值回退统一提升至 `200`（`MAX_UPLOAD_FILE_MB=200`，即 `209,715,200` 字节）；
+  - `NGINX_CLIENT_MAX_BODY_MB` 模板、编排与离线安装默认设为 `410`（严格满足 `NGINX_CLIENT_MAX_BODY_MB >= MAX_UPLOAD_FILE_MB + 5`，并可支持同传两份 200MB 大文件）；`deploy/nginx/nginx.conf` 保持 `${NGINX_CLIENT_MAX_BODY_MB}m` 动态注入；
+  - `core/attachment_parser.py` 彻底移除 `20` 与 `50` 硬编码回退：`MAX_ATTACHMENT_BYTES = _MAX_UPLOAD_MB * 1024 * 1024`（默认 `209,715,200`）、`MAX_ZIP_UNCOMPRESSED_BYTES = max(400 * 1024 * 1024, MAX_ATTACHMENT_BYTES * 2)`（默认 `419,430,400`），`AttachmentParser.parse_file()` 优先检查 `p.stat().st_size > max_attachment_bytes` 避免超限文件整块读入内存。
+- **后端流式截断与残片清理（`backend/app.py`）**：
+  - `_save_uploaded_task_files()` 遇超限 `413`（或任何读写异常）立即 `dest.unlink(missing_ok=True)` 清理半写盘文件，不遗留垃圾文件；
+  - 新增 `_read_bounded_upload_bytes(upload, *, filename, max_upload_file_mb)`，于 `/api/v1/batches/preview` 与 `/api/v1/batches` 内部按 64KB 分块有界读取表格并在超出 `MAX_UPLOAD_FILE_MB` 时立即抛出 `BatchValidationError(status_code=413, error_code="BATCH_FILE_TOO_LARGE")`，避免无界 `await file.read()` 撑爆内存。
+- **前端上传校验与提示（`frontend/src/components/TaskSubmitPanel.vue`, `frontend/src/views/BatchView.vue`）**：
+  - 任务创建、澄清补传与批量上传均在客户端前置拦截 `file.size > 200 * 1024 * 1024`，提示文案统一标注 `单文件 ≤200MB`（保持零禁用词）。
+- **验收状态（W20 已验收）**：SQLite `199 passed, 0 failed, 0 skipped`（含 `test_w20_upload_limits.py` 4 项及升级后 W06/W13 Zip Bomb 用例）/ PG16 `33 passed, 0 failed, 0 skipped` / 前端 `20 files / 82 passed` / `vue-tsc` 0 / `vite build` 通过 / 禁用词 `TOTAL_HITS=0`。

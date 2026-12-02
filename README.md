@@ -2,8 +2,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Version-v1.0.0-blue?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/Tests-SQLite%20195%20%2F%20PG16%2033-success?style=flat-square&logo=pytest" alt="Tests" />
-  <img src="https://img.shields.io/badge/Frontend-19%20Files%20%2F%2080%20Cases-4FC08D?style=flat-square&logo=vuedotjs" alt="Frontend" />
+  <img src="https://img.shields.io/badge/Tests-SQLite%20199%20%2F%20PG16%2033-success?style=flat-square&logo=pytest" alt="Tests" />
+  <img src="https://img.shields.io/badge/Frontend-20%20Files%20%2F%2082%20Cases-4FC08D?style=flat-square&logo=vuedotjs" alt="Frontend" />
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-0.165-009688?style=flat-square&logo=fastapi" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs" alt="Vue" />
@@ -13,7 +13,7 @@
 
 > **面向无开放 API 的企业外部/内部 Web 系统，提供「任务下发 + 操作直播 + 人工放行」三画面人机协同执行平台。**
 
-**V1.0.0 · SQLite 195 / PG16 33 自动化测试全绿 · Vue 3.5 + FastAPI + PostgreSQL 16 · Docker 五容器部署（`weboperon-nginx` / `weboperon-app` / `weboperon-browser-farm` / `weboperon-postgres` / `weboperon-redis`，统一 `TZ=Asia/Shanghai`）· LLM-First 感知 + 确定性沙盒 + 报错回灌自愈**
+**V1.0.0 · SQLite 199 / PG16 33 自动化测试全绿 · Vue 3.5 + FastAPI + PostgreSQL 16 · Docker 五容器部署（`weboperon-nginx` / `weboperon-app` / `weboperon-browser-farm` / `weboperon-postgres` / `weboperon-redis`，统一 `TZ=Asia/Shanghai`）· LLM-First 感知 + 确定性沙盒 + 报错回灌自愈**
 
 ---
 
@@ -74,7 +74,7 @@ WebOperon-Agent/
 ├── backend/         # FastAPI 多租户服务、任务/批次管理、SSE/WS、模型配置
 ├── frontend/        # Vue 3 驾驶舱（任务、直播、审批、蒸馏、成本、合规、批量、模型配置）
 ├── range/           # 内置高仿真离线靶场（登录滑块、非标下拉、Excel 上传、L3 提交与回执）
-├── tests/           # SQLite 离线全量回归（195 项）
+├── tests/           # SQLite 离线全量回归（199 项）
 ├── tests_pg/        # PostgreSQL 16 实库回归（33 项）
 ├── deploy/          # Nginx、运维控制 ctl.sh、离线安装与打包脚本
 ├── docs/cards/      # W01~W20 串行任务卡与验收记录
@@ -130,7 +130,7 @@ npm run dev
 | `SILICONFLOW_API_KEY` / `PRIVATE_API_KEY` | 平台模型通道密钥 |
 | `BROWSER_POOL_MAX_SESSIONS` | 浏览器并发席位（4C8G 起步建议 1~2） |
 | `AUDIT_FRAME_RETENTION_DAYS` / `AUDIT_MAX_DISK_GB` | 审计帧保留期与磁盘配额 |
-| `BATCH_MAX_*` / `MAX_UPLOAD_FILE_MB` / `NGINX_CLIENT_MAX_BODY_MB` | 批量预算、上传与 Nginx 限制 |
+| `BATCH_MAX_*` / `MAX_UPLOAD_FILE_MB` / `NGINX_CLIENT_MAX_BODY_MB` | 批量预算与上传上限（默认单文件 `200MB`，Nginx 请求体 `410MB`） |
 
 完整清单见 [.env.example](.env.example) 与 [deploy/.env.docker.example](deploy/.env.docker.example)。
 
@@ -141,7 +141,7 @@ npm run dev
 ```powershell
 # SQLite 全量离线回归（含内置靶场，Windows 需 NO_PROXY 回环）
 $env:NO_PROXY="127.0.0.1,localhost"
-.venv\Scripts\python.exe -m pytest tests/ -q --tb=short      # 195 passed
+.venv\Scripts\python.exe -m pytest tests/ -q --tb=short      # 199 passed
 
 # PostgreSQL 16 实库回归
 $env:WEBOPERON_TEST_DATABASE_URL="postgresql+psycopg://<user>:<password>@127.0.0.1:15433/weboperon_test"
@@ -150,7 +150,7 @@ $env:WEBOPERON_TEST_DATABASE_URL="postgresql+psycopg://<user>:<password>@127.0.0
 # 前端
 cd frontend
 npx vue-tsc --noEmit                                          # 0 错误
-npx vitest run                                                # 19 files / 80 passed
+npx vitest run                                                # 20 files / 82 passed
 npx vite build                                                # 生产构建
 ```
 

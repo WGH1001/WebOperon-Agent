@@ -254,10 +254,15 @@ def _make_xlsx_bytes(headers: list[str], rows: list[list[Any]], *, formula_no_v:
 
 
 def _make_zip_bomb_xlsx_bytes() -> bytes:
+    from core.attachment_parser import MAX_ZIP_UNCOMPRESSED_BYTES
+
     buf = io.BytesIO()
-    huge_payload = b"A" * (52 * 1024 * 1024)
+    bomb_chunks = (MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)) + 2
+    zero_mb = b"A" * (1024 * 1024)
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("xl/worksheets/sheet1.xml", huge_payload)
+        with zf.open("xl/worksheets/sheet1.xml", "w") as out:
+            for _ in range(bomb_chunks):
+                out.write(zero_mb)
     return buf.getvalue()
 
 

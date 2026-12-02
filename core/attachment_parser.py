@@ -20,19 +20,19 @@ from pypdf import PdfReader
 from core.planner_models import AttachmentFormat, AttachmentSummary
 
 def _parse_max_upload_mb() -> int:
-    raw = (os.environ.get("MAX_UPLOAD_FILE_MB") or "20").strip()
+    raw = (os.environ.get("MAX_UPLOAD_FILE_MB") or "200").strip()
     try:
         val = int(raw)
         if val >= 1:
             return val
     except (TypeError, ValueError):
         pass
-    return 20
+    return 200
 
 
 _MAX_UPLOAD_MB = _parse_max_upload_mb()
 MAX_ATTACHMENT_BYTES = _MAX_UPLOAD_MB * 1024 * 1024
-MAX_ZIP_UNCOMPRESSED_BYTES = max(50 * 1024 * 1024, MAX_ATTACHMENT_BYTES * 2)
+MAX_ZIP_UNCOMPRESSED_BYTES = max(400 * 1024 * 1024, MAX_ATTACHMENT_BYTES * 2)
 MAX_TABLE_ROWS = 50_000
 
 
@@ -45,7 +45,7 @@ def _effective_max_attachment_bytes() -> int:
 def _effective_max_zip_uncompressed_bytes() -> int:
     if (os.environ.get("MAX_UPLOAD_FILE_MB") or "").strip():
         max_bytes = _effective_max_attachment_bytes()
-        return max(50 * 1024 * 1024, max_bytes * 2)
+        return max(400 * 1024 * 1024, max_bytes * 2)
     return MAX_ZIP_UNCOMPRESSED_BYTES
 
 _CENT = Decimal("0.01")
@@ -449,8 +449,7 @@ class AttachmentParser:
         if not p.is_file():
             raise AttachmentParseError(f"附件文件不存在: {p}")
 
-        raw_bytes = p.read_bytes()
-        size_bytes = len(raw_bytes)
+        size_bytes = p.stat().st_size
         if size_bytes == 0:
             raise AttachmentParseError(f"附件文件为空: {p.name}")
         max_attachment_bytes = _effective_max_attachment_bytes()
@@ -459,6 +458,7 @@ class AttachmentParser:
                 f"附件 {p.name} 体积 {size_bytes} 字节超过限制 {max_attachment_bytes}"
             )
 
+        raw_bytes = p.read_bytes()
         sha256 = hashlib.sha256(raw_bytes).hexdigest()
         suffix = p.suffix.lower()
 

@@ -461,20 +461,50 @@ async def _save_uploaded_task_files(
                 dest = (upload_root / f"{stem}_{dup_idx}{suffix}").resolve()
                 dup_idx += 1
         total_read = 0
-        with dest.open("wb") as out_fh:
-            while True:
-                chunk = await up.read(65536)
-                if not chunk:
-                    break
-                total_read += len(chunk)
-                if total_read > max_bytes:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                        detail=f"附件 {safe_name} 超过上限 {max_upload_file_mb}MB",
-                    )
-                out_fh.write(chunk)
+        try:
+            with dest.open("wb") as out_fh:
+                while True:
+                    chunk = await up.read(65536)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_bytes:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            detail=f"附件 {safe_name} 超过上限 {max_upload_file_mb}MB",
+                        )
+                    out_fh.write(chunk)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
         saved_files.append(dest)
     return saved_files
+
+
+async def _read_bounded_upload_bytes(
+    upload: UploadFile,
+    *,
+    filename: str,
+    max_upload_file_mb: int,
+) -> bytes:
+    """流式分块读取表格上传并按 MAX_UPLOAD_FILE_MB 有界截断，超限即抛 413。"""
+    clean_filename = Path(filename or "upload.csv").name
+    max_bytes = int(max_upload_file_mb) * 1024 * 1024
+    chunks: list[bytes] = []
+    total_read = 0
+    while True:
+        chunk = await upload.read(65536)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > max_bytes:
+            raise BatchValidationError(
+                status_code=413,
+                error_code="BATCH_FILE_TOO_LARGE",
+                detail=f"批量上传文件 {clean_filename} 超过上限 {max_upload_file_mb}MB",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _parse_json_str_list(raw: str) -> tuple[str, ...]:
@@ -4135,8 +4165,12 @@ def create_backend_app(
         cm_raw = column_mapping if column_mapping is not None else ("" if "column_mapping" in raw_form else None)
         ic_raw = instruction_column if instruction_column is not None else ("" if "instruction_column" in raw_form else None)
         it_raw = instruction_template if instruction_template is not None else ("" if "instruction_template" in raw_form else None)
-        raw_bytes = await file.read()
         try:
+            raw_bytes = await _read_bounded_upload_bytes(
+                file,
+                filename=file.filename or "upload.csv",
+                max_upload_file_mb=cur_ctx.settings.max_upload_file_mb,
+            )
             if script_id.strip():
                 with suppress(KeyError):
                     script_owner = cur_ctx.script_store.get_script_owner(user.tenant_id, script_id.strip())
@@ -4189,10 +4223,14 @@ def create_backend_app(
     ) -> Any:
         assert_permission(user, PERM_TASK_CREATE)
         cur_ctx = _get_ctx(request)
-        raw_bytes = await file.read()
         parsed_amt_cols = _parse_json_str_list(amount_columns)
         parsed_qty_cols = _parse_json_str_list(quantity_columns)
         try:
+            raw_bytes = await _read_bounded_upload_bytes(
+                file,
+                filename=file.filename or "upload.csv",
+                max_upload_file_mb=cur_ctx.settings.max_upload_file_mb,
+            )
             detail = cur_ctx.batch_manager.create_batch(
                 user=user,
                 filename=file.filename or "upload.csv",

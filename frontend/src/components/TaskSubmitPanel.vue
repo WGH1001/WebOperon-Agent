@@ -13,6 +13,8 @@ import {
 } from '../utils/formatters';
 
 const ALLOWED_EXT = ['.xlsx', '.pdf', '.docx'];
+const MAX_UPLOAD_FILE_MB = 200;
+const MAX_UPLOAD_FILE_BYTES = MAX_UPLOAD_FILE_MB * 1024 * 1024;
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -80,6 +82,12 @@ function mergeAcceptedFiles(current: File[], fileList: FileList | null): { files
       return {
         files: current,
         error: `不支持的附件格式：${file.name}（仅允许 .xlsx / .pdf / .docx）`,
+      };
+    }
+    if (file.size > MAX_UPLOAD_FILE_BYTES) {
+      return {
+        files: current,
+        error: `附件 ${file.name} 超过单文件上限 ${MAX_UPLOAD_FILE_MB}MB`,
       };
     }
     const key = fileKey(file);
@@ -528,7 +536,7 @@ function switchScope(next: 'own' | 'all'): void {
         <div>
           <div class="attach-head">
             <label class="field-label" for="attachment-input">
-              业务附件（可跨文件夹多次添加，仅限 .xlsx / .pdf / .docx）
+              业务附件（可跨文件夹多次添加，单文件 ≤200MB，仅限 .xlsx / .pdf / .docx）
             </label>
             <button
               v-if="selectedFiles.length > 0"
@@ -704,7 +712,7 @@ function switchScope(next: 'own' | 'all'): void {
       </div>
       <div>
         <label class="field-label" for="clarify-attachment-input">
-          补充上传附件（可选，支持 .xlsx / .pdf / .docx）
+          补充上传附件（可选，单文件 ≤200MB，支持 .xlsx / .pdf / .docx）
         </label>
         <input
           ref="clarifyInputRef"

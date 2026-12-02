@@ -454,10 +454,16 @@ def test_attachment_parser_xlsx_fail_closed_on_formula_error_date_and_zip_bomb(t
     with pytest.raises(AttachmentParseError):
         parser.parse_file(date_amt_xlsx, amount_columns=("不存在的列",))
 
-    # 5) Zip Bomb 超解压上限拦截
+    # 5) Zip Bomb 超解压上限拦截（高于 W20 400MB 上限）
+    from core.attachment_parser import MAX_ZIP_UNCOMPRESSED_BYTES
+
     bomb_p = tmp_path / "bomb.xlsx"
+    bomb_chunks = (MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)) + 2
+    zero_mb = b"A" * (1024 * 1024)
     with zipfile.ZipFile(bomb_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("xl/sharedStrings.xml", b"A" * (52 * 1024 * 1024))
+        with zf.open("xl/sharedStrings.xml", "w") as out:
+            for _ in range(bomb_chunks):
+                out.write(zero_mb)
     with pytest.raises(AttachmentParseError):
         parser.parse_file(bomb_p)
 

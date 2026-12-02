@@ -85,7 +85,7 @@ class AppSettings(BaseModel):
     cors_allowed_origins: tuple[str, ...] = Field(
         default=("http://127.0.0.1:5173", "http://localhost:5173")
     )
-    max_upload_file_mb: int = Field(default=20, ge=1)
+    max_upload_file_mb: int = Field(default=200, ge=1)
 
     # 轨迹蒸馏与 0-Token 混合回放独立存储配置（W10）
     distilled_scripts_dir: str = Field(default="data/distilled_scripts")
@@ -201,7 +201,7 @@ class AppSettings(BaseModel):
             suspended_task_max_hold_sec=int((src.get("SUSPENDED_TASK_MAX_HOLD_SEC") or "900").strip()),
             suspended_reap_interval_sec=int((src.get("SUSPENDED_REAP_INTERVAL_SEC") or "10").strip()),
             cors_allowed_origins=cors_origins,
-            max_upload_file_mb=int((src.get("MAX_UPLOAD_FILE_MB") or "20").strip()),
+            max_upload_file_mb=int((src.get("MAX_UPLOAD_FILE_MB") or "200").strip()),
             distilled_scripts_dir=(
                 (src.get("DISTILLED_SCRIPTS_DIR") or "data/distilled_scripts").strip() or "data/distilled_scripts"
             ),
