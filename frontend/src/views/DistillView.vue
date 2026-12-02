@@ -56,6 +56,43 @@ function switchScriptScope(next: 'own' | 'all'): void {
   void loadWorkspace();
 }
 
+const scriptQuery = ref('');
+const scriptProfileFilter = ref('');
+const scriptSortBy = ref<'updated_at' | 'latest_version' | 'script_id'>('updated_at');
+const scriptSortOrder = ref<'asc' | 'desc'>('desc');
+
+const scriptProfileOptions = computed(() =>
+  Array.from(new Set(scripts.value.map((s) => s.profile_id).filter(Boolean))).sort(),
+);
+
+const filteredSortedScripts = computed(() => {
+  const cleanQ = scriptQuery.value.trim().toLowerCase();
+  const profFilter = scriptProfileFilter.value;
+  let list = scripts.value.filter((s) => {
+    if (profFilter && s.profile_id !== profFilter) {
+      return false;
+    }
+    if (cleanQ) {
+      const hay = `${s.script_id} ${s.name ?? ''} ${s.profile_id}`.toLowerCase();
+      if (!hay.includes(cleanQ)) {
+        return false;
+      }
+    }
+    return true;
+  });
+  const mult = scriptSortOrder.value === 'asc' ? 1 : -1;
+  list = [...list].sort((a, b) => {
+    if (scriptSortBy.value === 'latest_version') {
+      return (Number(a.latest_version) - Number(b.latest_version)) * mult;
+    }
+    if (scriptSortBy.value === 'script_id') {
+      return String(a.script_id).localeCompare(String(b.script_id)) * mult;
+    }
+    return String(a.updated_at).localeCompare(String(b.updated_at)) * mult;
+  });
+  return list;
+});
+
 const publishedCount = computed(
   () => scripts.value.filter((s) => s.published_version !== null).length,
 );
@@ -442,14 +479,36 @@ onMounted(() => {
       <section class="distill-split">
         <div class="panel-card">
           <div class="sub-head">
-            <strong>操作模板清单</strong>
+            <strong>操作模板清单（{{ filteredSortedScripts.length }}）</strong>
             <span class="muted-text">点击列表项查看版本演进与修复对比</span>
+          </div>
+          <div class="distill-filter-bar" data-testid="distill-filter-bar">
+            <input
+              v-model="scriptQuery"
+              type="text"
+              class="input-control distill-q"
+              placeholder="搜索模板编号 / 名称 / 规则"
+              data-testid="distill-search-input"
+            />
+            <select v-model="scriptProfileFilter" class="select-control distill-sel" data-testid="distill-profile-filter">
+              <option value="">全部网站规则</option>
+              <option v-for="pid in scriptProfileOptions" :key="pid" :value="pid">{{ pid }}</option>
+            </select>
+            <select v-model="scriptSortBy" class="select-control distill-sel" data-testid="distill-sort-by">
+              <option value="updated_at">按更新时间</option>
+              <option value="latest_version">按版本号</option>
+              <option value="script_id">按模板编号</option>
+            </select>
+            <select v-model="scriptSortOrder" class="select-control distill-ord" data-testid="distill-sort-order">
+              <option value="desc">降序</option>
+              <option value="asc">升序</option>
+            </select>
           </div>
           <div v-if="loading && scripts.length === 0" class="state-box" data-testid="distill-loading-box">
             正在加载操作模板清单...
           </div>
-          <div v-else-if="scripts.length === 0" class="state-box" data-testid="distill-empty-box">
-            当前暂无操作模板，可点击上方「+ 从成功操作生成模板」选取已完成任务生成
+          <div v-else-if="filteredSortedScripts.length === 0" class="state-box" data-testid="distill-empty-box">
+            当前筛选条件下暂无操作模板
           </div>
           <div v-else class="table-scroll">
             <table class="data-table" data-testid="distill-scripts-table">
@@ -464,7 +523,7 @@ onMounted(() => {
               </thead>
               <tbody>
                 <tr
-                  v-for="sc in scripts"
+                  v-for="sc in filteredSortedScripts"
                   :key="sc.script_id"
                   class="clickable-row"
                   :class="{ 'row-selected': sc.script_id === selectedScriptId }"
@@ -669,6 +728,26 @@ onMounted(() => {
 
 .row-selected {
   background: var(--accent-soft);
+}
+
+.distill-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.distill-q {
+  flex: 1 1 180px;
+  min-width: 150px;
+}
+
+.distill-sel {
+  flex: 0 1 140px;
+}
+
+.distill-ord {
+  flex: 0 0 85px;
 }
 
 .time-nowrap {

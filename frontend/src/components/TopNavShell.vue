@@ -1,15 +1,21 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
-import { formatRoleLabel } from '../utils/formatters';
+import { useBrandingStore } from '../stores/branding';
+import { useNotificationStore } from '../stores/notifications';
+import type { BrandTheme } from '../types/api';
+import { formatRoleLabel, formatThemeLabel } from '../utils/formatters';
 import ChangePasswordModal from './ChangePasswordModal.vue';
+import NotificationDrawer from './NotificationDrawer.vue';
 
 const emit = defineEmits<{
   (e: 'logout'): void;
 }>();
 
 const auth = useAuthStore();
+const branding = useBrandingStore();
+const notifications = useNotificationStore();
 const route = useRoute();
 const router = useRouter();
 const showChangePassword = ref(false);
@@ -25,14 +31,34 @@ function navigateTab(path: string): void {
     void router.push(path);
   }
 }
+
+function onThemeSelect(ev: Event): void {
+  const val = (ev.target as HTMLSelectElement).value as BrandTheme;
+  branding.setLocalTheme(val);
+}
+
+onMounted(() => {
+  branding.syncDocumentChrome();
+  if (auth.isAuthenticated) {
+    void branding.loadTenantBranding();
+    void notifications.refreshUnreadCount();
+  }
+});
 </script>
 
 <template>
   <header class="topnav">
     <div class="topnav-left">
       <div class="brand">
-        <span class="brand-dot" />
-        <strong>行者 · WebOperon</strong>
+        <img
+          v-if="branding.displayLogoUrl"
+          :src="branding.displayLogoUrl"
+          alt="系统徽标"
+          class="brand-logo"
+          data-testid="topnav-brand-logo"
+        />
+        <span v-else class="brand-dot" />
+        <strong data-testid="topnav-brand-title">{{ branding.displayTitle }}</strong>
       </div>
       <nav class="nav-tabs" aria-label="主功能导航">
         <button
@@ -103,6 +129,34 @@ function navigateTab(path: string): void {
     </div>
 
     <div class="topnav-right">
+      <select
+        :value="branding.effectiveTheme"
+        class="select-control theme-select"
+        aria-label="界面主题配色"
+        data-testid="theme-switcher"
+        @change="onThemeSelect"
+      >
+        <option value="light">{{ formatThemeLabel('light') }}</option>
+        <option value="dark">{{ formatThemeLabel('dark') }}</option>
+        <option value="slate">{{ formatThemeLabel('slate') }}</option>
+      </select>
+      <button
+        v-if="auth.isAuthenticated"
+        type="button"
+        class="btn btn-sm notif-bell-btn"
+        aria-label="站内通知"
+        data-testid="notification-bell-btn"
+        @click="notifications.toggleDrawer()"
+      >
+        <span>通知</span>
+        <span
+          v-if="notifications.unreadCount > 0"
+          class="notif-badge mono"
+          data-testid="notification-unread-badge"
+        >
+          {{ notifications.unreadCount }}
+        </span>
+      </button>
       <span
         v-if="auth.user"
         class="badge badge-ok user-pill"
@@ -126,6 +180,7 @@ function navigateTab(path: string): void {
     </div>
   </header>
   <ChangePasswordModal v-if="showChangePassword" @close="showChangePassword = false" />
+  <NotificationDrawer v-if="auth.isAuthenticated" />
 </template>
 
 <style scoped>
@@ -204,5 +259,39 @@ function navigateTab(path: string): void {
 
 .user-pill {
   white-space: nowrap;
+}
+
+.brand-logo {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  border-radius: 5px;
+}
+
+.theme-select {
+  width: auto;
+  min-width: 102px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.notif-bell-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.notif-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--danger-rose);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
 }
 </style>

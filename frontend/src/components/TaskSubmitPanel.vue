@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
-import type { TierMode } from '../types/api';
+import type { TaskListQuery, TaskSummary, TenantDictionaryItem, TierMode } from '../types/api';
 import {
   formatAllowlistTrack,
   formatLocalDateTime,
@@ -23,6 +23,68 @@ const cockpit = useCockpitStore();
 const activeLeftTab = ref<'create' | 'tasks'>('create');
 const taskStatusFilter = ref<'all' | 'active' | 'waiting' | 'terminal'>('all');
 const showHiddenTasks = ref(false);
+
+const taskCategories = ref<TenantDictionaryItem[]>([]);
+const selectedCategoryCode = ref('');
+const taskQuery = ref('');
+const taskCategoryFilter = ref('');
+const taskSortBy = ref<'created_at' | 'updated_at' | 'steps_used' | 'total_cost_rmb' | 'total_tokens'>('created_at');
+const taskSortOrder = ref<'desc' | 'asc'>('desc');
+const serverTasksOverride = ref<TaskSummary[] | null>(null);
+const searchingTasks = ref(false);
+
+const hasServerTaskFilterOrSort = computed(() =>
+  Boolean(
+    taskQuery.value.trim() ||
+      taskCategoryFilter.value ||
+      taskSortBy.value !== 'created_at' ||
+      taskSortOrder.value !== 'desc',
+  ),
+);
+
+async function loadTaskCategoriesBestEffort(): Promise<void> {
+  if (!auth.isAuthenticated) return;
+  try {
+    taskCategories.value = await auth.client.listTenantDictionaries('task_category', false);
+  } catch {
+    // ignore in isolated unit tests that don't mock dictionaries
+  }
+}
+
+async function applyTaskSearchOrSort(): Promise<void> {
+  if (!hasServerTaskFilterOrSort.value) {
+    serverTasksOverride.value = null;
+    return;
+  }
+  searchingTasks.value = true;
+  try {
+    const query: TaskListQuery = {
+      scope: cockpit.effectiveTaskScope,
+      sort_by: taskSortBy.value,
+      sort_order: taskSortOrder.value,
+    };
+    if (taskQuery.value.trim()) query.q = taskQuery.value.trim();
+    if (taskCategoryFilter.value) query.category_code = taskCategoryFilter.value;
+    serverTasksOverride.value = await auth.client.listTasks(undefined, cockpit.effectiveTaskScope, query);
+  } catch {
+    serverTasksOverride.value = null;
+  } finally {
+    searchingTasks.value = false;
+  }
+}
+
+onMounted(() => {
+  void loadTaskCategoriesBestEffort();
+});
+
+watch(
+  () => cockpit.effectiveTaskScope,
+  () => {
+    if (hasServerTaskFilterOrSort.value) {
+      void applyTaskSearchOrSort();
+    }
+  },
+);
 
 const instruction = ref('');
 const selectedCredentialId = ref('');
@@ -304,12 +366,13 @@ async function handleCreateTask(): Promise<void> {
   }
   submitting.value = true;
   try {
-    await cockpit.createTaskAndFocus({
+    const payload = {
       instruction: instruction.value.trim(),
       profile_id: selectedProfileId.value,
       start_url: startUrl.value.trim(),
       credential_id: selectedCredentialId.value,
       tier: tier.value,
+      ...(selectedCategoryCode.value ? { category_code: selectedCategoryCode.value } : {}),
       files: selectedFiles.value,
       ...(selectedScriptId.value
         ? {
@@ -317,7 +380,8 @@ async function handleCreateTask(): Promise<void> {
             script_params: parsedScriptParams,
           }
         : {}),
-    });
+    };
+    await cockpit.createTaskAndFocus(payload as Parameters<typeof cockpit.createTaskAndFocus>[0]);
     selectedFiles.value = [];
     resetFileInputDom(attachmentInputRef.value);
     attachmentConfirmed.value = true;
@@ -406,8 +470,12 @@ watch(hiddenCountInList, (cnt) => {
   }
 });
 
+const baseTaskList = computed(() =>
+  serverTasksOverride.value !== null ? serverTasksOverride.value : cockpit.tasks,
+);
+
 const filteredTasks = computed(() =>
-  cockpit.tasks.filter((t) => {
+  baseTaskList.value.filter((t) => {
     if (!showHiddenTasks.value && hiddenSet.value.has(t.task_id)) {
       return false;
     }
@@ -589,6 +657,20 @@ function switchScope(next: 'own' | 'all'): void {
           </summary>
 
           <div class="advanced-body">
+            <div v-if="taskCategories.length > 0">
+              <label class="field-label" for="task-category-select">任务分类（可选）</label>
+              <select
+                id="task-category-select"
+                v-model="selectedCategoryCode"
+                class="select-control"
+                data-testid="task-category-select"
+              >
+                <option value="">（未指定分类）</option>
+                <option v-for="c in taskCategories" :key="c.dict_id" :value="c.code">
+                  {{ c.label }}
+                </option>
+              </select>
+            </div>
             <div>
               <label class="field-label" for="cred-select">托管登录账号（可选，不填则由页面引导登录）</label>
               <select
@@ -787,7 +869,7 @@ function switchScope(next: 'own' | 'all'): void {
     <!-- 任务列表页签 -->
     <section v-show="activeLeftTab === 'tasks'" class="task-queue-section">
       <div class="queue-head">
-        <div class="field-label">{{ queueTitle }}（{{ filteredTasks.length }}/{{ cockpit.tasks.length }}）</div>
+        <div class="field-label">{{ queueTitle }}（{{ filteredTasks.length }}/{{ baseTaskList.length }}）</div>
         <div v-if="auth.role === 'ADMIN'" class="scope-switch" role="group" aria-label="任务视图范围" data-testid="task-scope-switch">
           <button
             type="button"
@@ -871,6 +953,38 @@ function switchScope(next: 'own' | 'all'): void {
           </button>
         </div>
       </div>
+
+      <form class="task-search-bar" data-testid="task-search-bar" @submit.prevent="applyTaskSearchOrSort">
+        <input
+          v-model="taskQuery"
+          type="text"
+          class="input-control task-search-q"
+          placeholder="搜索任务编号 / 指令 / 分类"
+          data-testid="task-search-input"
+        />
+        <select
+          v-if="taskCategories.length > 0"
+          v-model="taskCategoryFilter"
+          class="select-control task-search-sel"
+          data-testid="task-category-filter"
+          @change="applyTaskSearchOrSort"
+        >
+          <option value="">全部分类</option>
+          <option v-for="c in taskCategories" :key="c.dict_id" :value="c.code">{{ c.label }}</option>
+        </select>
+        <select v-model="taskSortBy" class="select-control task-search-sel" data-testid="task-sort-by" @change="applyTaskSearchOrSort">
+          <option value="created_at">创建时间</option>
+          <option value="updated_at">更新时间</option>
+          <option value="steps_used">步数</option>
+          <option value="total_cost_rmb">费用</option>
+          <option value="total_tokens">用量</option>
+        </select>
+        <select v-model="taskSortOrder" class="select-control task-search-ord" data-testid="task-sort-order" @change="applyTaskSearchOrSort">
+          <option value="desc">降序</option>
+          <option value="asc">正序</option>
+        </select>
+        <button type="submit" class="btn btn-xs" :disabled="searchingTasks" data-testid="task-search-btn">查</button>
+      </form>
 
       <div class="task-queue">
         <div v-if="filteredTasks.length === 0" class="empty-tip">暂无符合条件的任务记录</div>
@@ -1211,5 +1325,25 @@ function switchScope(next: 'own' | 'all'): void {
   display: flex;
   justify-content: flex-end;
   margin-top: 2px;
+}
+
+.task-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.task-search-q {
+  flex: 1 1 130px;
+  min-width: 110px;
+}
+
+.task-search-sel {
+  flex: 0 1 95px;
+}
+
+.task-search-ord {
+  flex: 0 0 70px;
 }
 </style>

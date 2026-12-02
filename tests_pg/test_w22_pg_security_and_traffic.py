@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""W22 · PostgreSQL 16 实库验收：22 表架构、tenants 7 列幂等迁移、自助改密审计与流量日志隔离。"""
+"""W22 · PostgreSQL 16 实库验收：24 表架构（W23 同步）、tenants 7 列幂等迁移、自助改密审计与流量日志隔离。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -68,7 +68,7 @@ def test_w22_pg_01_22_tables_security_policy_change_pw_and_traffic_logs(
                     )
                 ).fetchall()
             }
-            assert len(tables) == 22
+            assert len(tables) == 24
             assert "backend.http_traffic_logs" in tables
 
             tenant_cols = {

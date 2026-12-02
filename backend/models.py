@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -57,6 +58,11 @@ ApprovalRecordStatus = Literal[
 
 StreamChannelKind = Literal["sse", "ws"]
 LiveViewMode = Literal["clean", "som", "axtree"]
+BrandThemeKind = Literal["light", "dark", "slate"]
+NotificationCategoryKind = Literal["task", "approval", "permission", "system"]
+DictionaryTypeKind = Literal["task_category", "department", "position"]
+
+_DICT_CODE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 
 _CENT = Decimal("0.01")
 _COST_QUANT = Decimal("0.0001")
@@ -148,6 +154,13 @@ class DemoAccountOptionResponse(BaseModel):
     label: str
 
 
+class TenantBrandingPublicResponse(BaseModel):
+    brand_title: str = ""
+    brand_subtitle: str = ""
+    brand_logo_data_url: str | None = None
+    brand_theme: BrandThemeKind = "light"
+
+
 class LoginOptionsResponse(BaseModel):
     demo_login_enabled: bool
     tenant_id: str
@@ -155,6 +168,7 @@ class LoginOptionsResponse(BaseModel):
     captcha_required: bool | None = None
     agreement_required: bool | None = None
     agreement_version: str | None = None
+    branding: TenantBrandingPublicResponse | None = None
 
 
 class DemoLoginRequest(BaseModel):
@@ -170,6 +184,8 @@ class UserProfileResponse(BaseModel):
     role: RoleKind
     display_name: str
     active: bool
+    department_code: str | None = None
+    position_code: str | None = None
 
 
 class TokenResponse(BaseModel):
@@ -241,6 +257,8 @@ class CreateUserRequest(BaseModel):
     password: str = Field(min_length=8, max_length=256)
     role: RoleKind
     display_name: str = Field(default="", max_length=128)
+    department_code: str | None = Field(default=None, max_length=64)
+    position_code: str | None = Field(default=None, max_length=64)
 
 
 class UpdateUserRequest(BaseModel):
@@ -249,6 +267,8 @@ class UpdateUserRequest(BaseModel):
     active: bool | None = None
     role: RoleKind | None = None
     display_name: str | None = Field(default=None, max_length=128)
+    department_code: str | None = Field(default=None, max_length=64)
+    position_code: str | None = Field(default=None, max_length=64)
 
 
 class ResetUserPasswordRequest(BaseModel):
@@ -504,6 +524,7 @@ class TaskSummaryResponse(BaseModel):
     credential_id: str | None
     tier: TierMode
     instruction: str
+    category_code: str | None = None
     status: BackendTaskStatus
     circuit_break_reason: str
     steps_used: int
@@ -1285,4 +1306,112 @@ class HttpTrafficLogListResponse(BaseModel):
     total: int
     items: list[HttpTrafficLogItemResponse]
     summary: HttpTrafficLogSummaryResponse
+
+
+class TenantBrandingResponse(BaseModel):
+    tenant_id: str
+    brand_title: str = ""
+    brand_subtitle: str = ""
+    brand_logo_data_url: str | None = None
+    brand_theme: BrandThemeKind = "light"
+    updated_at_iso: str = ""
+
+
+class TenantBrandingUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    brand_title: str | None = Field(default=None, max_length=64)
+    brand_subtitle: str | None = Field(default=None, max_length=128)
+    brand_theme: BrandThemeKind | None = None
+    clear_logo: bool = False
+
+
+class NotificationItemResponse(BaseModel):
+    notification_id: str
+    tenant_id: str
+    user_id: str
+    category: NotificationCategoryKind
+    title: str
+    content: str
+    related_type: str = "task"
+    related_id: str | None = None
+    is_read: bool = False
+    read_at_iso: str | None = None
+    created_at_iso: str
+
+
+class NotificationListResponse(BaseModel):
+    unread_count: int = 0
+    total: int = 0
+    items: list[NotificationItemResponse] = Field(default_factory=list)
+
+
+class NotificationReadAllRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: NotificationCategoryKind | None = None
+
+
+class TenantDictionaryItemResponse(BaseModel):
+    dict_id: str
+    tenant_id: str
+    dict_type: DictionaryTypeKind
+    code: str
+    label: str
+    sort_order: int = 0
+    enabled: bool = True
+    created_by: str = ""
+    created_at_iso: str
+    updated_at_iso: str
+
+
+class TenantDictionaryCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dict_type: DictionaryTypeKind
+    code: str = Field(min_length=1, max_length=32)
+    label: str = Field(min_length=1, max_length=64)
+    sort_order: int = Field(default=0, ge=-9999, le=9999)
+    enabled: bool = True
+
+    @field_validator("code")
+    @classmethod
+    def _validate_code(cls, val: str) -> str:
+        clean = str(val or "").strip()
+        if not _DICT_CODE_RE.fullmatch(clean):
+            raise ValueError("字典编码仅允许 1-32 位字母、数字、下划线或短横线")
+        return clean
+
+    @field_validator("label")
+    @classmethod
+    def _validate_label(cls, val: str) -> str:
+        clean = str(val or "").strip()
+        if not clean:
+            raise ValueError("字典显示名称不能为空")
+        return clean
+
+
+class TenantDictionaryUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(default=None, min_length=1, max_length=64)
+    sort_order: int | None = Field(default=None, ge=-9999, le=9999)
+    enabled: bool | None = None
+
+    @field_validator("label")
+    @classmethod
+    def _validate_opt_label(cls, val: str | None) -> str | None:
+        if val is None:
+            return None
+        clean = str(val).strip()
+        if not clean:
+            raise ValueError("字典显示名称不能为空")
+        return clean
+
+
+class TenantDictionaryToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+
 

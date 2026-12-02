@@ -2,7 +2,7 @@
 """W14 · PostgreSQL 16 实库安全对抗与 V1.0 封板验收测试。
 
 覆盖：
-1. 四 Schema（backend / audit / vault / scripts）22 张生产表完整性；
+1. 四 Schema（backend / audit / vault / scripts）24 张生产表完整性；
 2. PG16 audit.audit_chain_entries 触发器（trg_audit_chain_no_update / trg_audit_chain_no_delete）
    物理阻断 UPDATE/DELETE，以及 TTL/配额 FRAME_RECLAIMED 回收后哈希链 valid=True；
 3. PG16 实库下两角色归属隔离（OWNER_ISOLATION_VIOLATION）、自批/严格模式策略、
@@ -86,7 +86,7 @@ def test_w14_pg_01_twenty_tables_and_append_only_triggers_and_reclaim_chain(
     pg_test_url: str,
     tmp_path: Path,
 ) -> None:
-    """PG16：验证四 Schema 共 22 张表就绪、audit.audit_chain_entries 拒绝 UPDATE/DELETE、
+    """PG16：验证四 Schema 共 24 张表就绪、audit.audit_chain_entries 拒绝 UPDATE/DELETE、
     TTL 与配额回收写入 FRAME_RECLAIMED 后哈希链 valid=True。
     """
     settings = _pg_settings(pg_test_url, tmp_path)
@@ -112,7 +112,7 @@ def test_w14_pg_01_twenty_tables_and_append_only_triggers_and_reclaim_chain(
                 )
             ).fetchall()
         table_set = {f"{r[0]}.{r[1]}" for r in rows}
-        assert len(table_set) == 22, f"期望 22 张表，实测 {len(table_set)}: {sorted(table_set)}"
+        assert len(table_set) == 24, f"期望 24 张表，实测 {len(table_set)}: {sorted(table_set)}"
         assert "backend.user_model_configs" in table_set
         assert "backend.tenant_model_configs" in table_set
         assert "audit.audit_chain_entries" in table_set

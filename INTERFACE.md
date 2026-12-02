@@ -648,4 +648,45 @@
 - **前端契约（`frontend/src/`）**：
   - `types/api.ts` 新增字段全部声明为可选（`?`）；`ApiClient` 豁免 `/api/v1/auth/change-password` 401 清退登录态，无参 `loadLoginOptions()` 保持精确请求 `/api/v1/auth/login-options`；
   - `LoginView.vue` 按开关渲染验证码与用户协议弹窗；`TopNavShell.vue` + `ChangePasswordModal.vue` 提供顶栏自助改密；`AdminUsersView.vue` 扩展登录安全与密码复杂度策略配置及校验提示；`ComplianceView.vue` + `AuditTimelinePanel.vue` + `TrafficLogPanel.vue` 补 5 类权限审计事件与 ADMIN 专属「接口流量日志」子页签（`compliance-mode-badge` 保留「只读」，全站 `BANNED_TERM_RE` 零命中）。
-- **验收状态（W22 已完成）**：SQLite `214 passed, 0 failed, 0 skipped` / PG16 `35 passed, 0 failed, 0 skipped`（`tests_pg/`，22 表，4 处 PG 表数断言同步、安全断言零改动）/ 前端 `vue-tsc` 0 错误、`vitest run` `22 files / 90 passed`（含 `w18` 纳入 `ChangePasswordModal` & `TrafficLogPanel` 禁用词校验）、`vite build` 通过 / `frontend/src` 禁用词扫描 `FILES_SCANNED=33 TOTAL_HITS=0` / `docker compose`（dev + prod）校验均为 `0`。
+- **验收状态（W22 已入库 `7e7a2a3`）**：SQLite `214 passed, 0 failed, 0 skipped` / PG16 `35 passed, 0 failed, 0 skipped`（`tests_pg/`，22 表，4 处 PG 表数断言同步、安全断言零改动）/ 前端 `vue-tsc` 0 错误、`vitest run` `22 files / 90 passed`（含 `w18` 纳入 `ChangePasswordModal` & `TrafficLogPanel` 禁用词校验）、`vite build` 通过 / `frontend/src` 禁用词扫描 `FILES_SCANNED=33 TOTAL_HITS=0` / `docker compose`（dev + prod）校验均为 `0`。
+
+## 51. W23 全局通知中心、品牌样式主题、数据字典与全站检索排序契约（W23）
+
+> 本卡为 V1.0.0 封板后通用运营平台能力补齐；**不改变**六项冻结安全语义（L3 物理闸门、`Decimal` 反读、Domain Allowlist、Vault 盲填、**目标网站验证码零绕过**、归属/租户隔离）；**不新增第三方依赖**（Logo 校验与缩放复用 `Pillow==13.0.0`）；PG 四 Schema 表数 `22 -> 24`。
+
+- **数据模型与迁移（`backend/auth_store.py`, `backend/state_store.py`, `scripts/migrate_sqlite_to_pg.py`）**：
+  - 既有表幂等补列（SQLite `PRAGMA table_info` + PG16 `ADD COLUMN IF NOT EXISTS`）：
+    - `backend.tenants`（`_AuthBase`）：`brand_title VARCHAR(64)`（默认 `""`）、`brand_subtitle VARCHAR(128)`（默认 `""`）、`brand_logo_data_url TEXT NULL`、`brand_theme VARCHAR(24)`（默认 `"light"`，枚举 `light | dark | slate`）；
+    - `backend.users`（`_AuthBase`）：`department_code VARCHAR(64) NULL`、`position_code VARCHAR(64) NULL`；
+    - `backend.backend_tasks`（`_StateBase`）：`category_code VARCHAR(64) NULL`（带索引）；
+  - 新增 `UserNotificationModel`（`backend.user_notifications`，`_StateBase`，第 23 表）：`notification_id`、`tenant_id`、`user_id`、`category`（`task | approval | permission | system`）、`title`、`content`、`related_type`（`task | approval | batch | script | user | policy`）、`related_id`、`is_read`、`read_at_iso`、`created_at_iso`；
+  - 新增 `TenantDictionaryModel`（`backend.tenant_dictionaries`，`_StateBase`，第 24 表）：`dict_id`、`tenant_id`、`dict_type`（`task_category | department | position`）、`code`、`label`、`sort_order`、`enabled`、`created_by`、`created_at_iso`、`updated_at_iso`，联合唯一约束 `uq_tenant_dict_code(tenant_id, dict_type, code)`；
+  - `scripts/migrate_sqlite_to_pg.py` 同步上述 3 张表补列与 2 张新表幂等迁移。
+- **品牌样式主题 REST 契约（`backend/models.py`, `backend/auth_store.py`, `backend/app.py`）**：
+  - `GET /api/v1/auth/login-options`：在 `LoginOptionsResponse` 新增可选 `branding: TenantBrandingPublicResponse | None = None`（`response_model_exclude_none=True`，未传 `tenant_id` 且默认租户无自定义品牌时省略该键，保障历史契约与 `login_demo.spec.ts` 精确匹配）；传入不存在的 `?tenant_id=` 时静默回落默认品牌、绝不返回 `404` 防止匿名枚举租户；
+  - `GET /api/v1/tenant/branding`（`PERM_TASK_READ`，`USER`/`ADMIN` 均可读）：返回 `TenantBrandingResponse`；
+  - `PUT /api/v1/tenant/branding`（仅 `ADMIN` `PERM_TENANT_MANAGE`）：接收 `TenantBrandingUpdateRequest`（`extra="forbid"`：`brand_title`、`brand_subtitle`、`brand_theme`、`clear_logo`），写入变更审计并在持久化失败时回滚；
+  - `POST /api/v1/tenant/branding/logo`（仅 `ADMIN` `PERM_TENANT_MANAGE`，`multipart/form-data`）：大小上限 `512KB`（超限返 `413`）；严禁 SVG/XML 脚本文件与非图字节（返 `400`）；仅允许 `PNG`/`JPEG`/`WebP`；在像素解码前校验尺寸与像素数上限 `<= 4096x4096` 防解压炸弹，随后 `verify()` 并 `thumbnail((256, 256), LANCZOS)` 重编码为干净 `data:image/png;base64,...` 落库。
+- **全局站内通知中心（`backend/models.py`, `backend/state_store.py`, `backend/task_manager.py`, `backend/batch_manager.py`, `backend/app.py`）**：
+  - 接口严格按 `(tenant_id, user_id)` 个人隔离：
+    - `GET /api/v1/notifications`（`PERM_TASK_READ`）：可选 `category`、`unread_only`、`limit`（默认 `30`，`1..100`）、`offset`，返回 `NotificationListResponse`（`{unread_count, total, items}`）；
+    - `POST /api/v1/notifications/{notification_id}/read`（`PERM_TASK_READ`）：标记本人通知已读，他人或他租户通知返 `404`；
+    - `POST /api/v1/notifications/read-all`（`PERM_TASK_READ`）：可选请求体 `NotificationReadAllRequest(category?)`，一键全部已读返回 `{"status": "ok", "updated": int}`；
+  - 四类全脱敏 best-effort 自动通知（统一经 `core/privacy_sanitizer.sanitize_text(..., forbidden_secrets=...)` 清洗、先剔除已知秘钥并解包 `(sanitized_text, stats)`，不阻断核心执行与审计）：
+    - `task`：终局状态与 `NEEDS_CLARIFICATION` / `WAITING_HUMAN_TAKEOVER` 通知 `initiator_id`；
+    - `approval`：`PENDING_HUMAN_APPROVAL` / `AWAITING_SECOND_APPROVER` 经 `_eligible_approver_user_ids` 过滤租户活跃签批人（`strict_admin_approval` 或 `dual_review_required` 排除 `initiator_id`，二审额外排除 `first_approver_id`），**不改动任何 L3 审批裁决逻辑**；
+    - `permission`：用户角色/启停/重置密码及 `allow_user_byok` / `strict_admin_approval` 策略变更通知受影响用户；
+    - `system`：批量任务终态/`PENDING_BUDGET` 及 `task_manager` 生成 `PROPOSAL_PENDING` 模板更新提案时通知创建人。
+- **数据字典与全站查找筛选排序（`backend/models.py`, `backend/auth_store.py`, `backend/state_store.py`, `backend/analytics.py`, `backend/batch_manager.py`, `backend/app.py`）**：
+  - 字典 CRUD：`GET /api/v1/tenant/dictionaries`（`PERM_TASK_READ`，可选 `dict_type`、`include_disabled`）、`POST /api/v1/tenant/dictionaries`、`PUT /api/v1/tenant/dictionaries/{dict_id}`、`POST /api/v1/tenant/dictionaries/{dict_id}/toggle`（均 `PERM_TENANT_MANAGE`，`code` 校验 `^[a-zA-Z0-9_-]{1,32}$`，跨租户 `404`）；
+  - 路由层解耦校验：`_validate_optional_dict_code` 在 `app.py` 路由层校验 `POST/PATCH /api/v1/tenant/users` 的 `department_code`/`position_code` 与 `POST /api/v1/tasks` 的 `category_code`（非法或未启用/跨租户返 `400`），保持 `AuthStore` 与 `_StateBase` 解耦；
+  - 检索筛选排序扩展（不传新参保持 W22 行为）：
+    - `GET /api/v1/tasks`：增 `q`、`category_code`、`status`、`sort_by`（`created_at | updated_at | steps_used | total_cost_rmb | total_tokens`）、`sort_order`（`desc | asc`）；其中 `sort_by == "total_cost_rmb"` 在 Python 侧按 `Decimal` 排序保证 SQLite/PG16 一致；
+    - `GET /api/v1/batches`：增 `q`、`status`、`sort_by`（`created_at | status | total_rows`）、`sort_order`；
+    - `GET /api/v1/tenant/users`：增 `q`、`role`、`active`、`department_code`、`sort_by`（`created_at | username | role`）、`sort_order`；
+    - `GET /api/v1/audit/timeline`：增 `q`（严格在租户、时间窗与 `scope=own|all` 过滤之后生效，不越权泄露）。
+- **前端与主题契约（`frontend/src/`）**：
+  - `types/api.ts` 既有接口新增字段均声明为可选（`?`）；`tokens.css` 新增 `[data-theme="dark"]` 与 `[data-theme="slate"]`，清理 `BatchView.vue` / `ModelConfigView.vue` 裸浅色 Hex；
+  - `stores/branding.ts` 与 `stores/notifications.ts` 接入 `auth.ts` 登出/清会话（`clearSession()` 同步清空通知与租户品牌，防止多账号切换串号）；`App.vue` 与 `LoginView.vue` 未登录态零额外 `/api/v1/tenant/branding` 请求（`LoginView` 仅消费 `login-options.branding`）；
+  - 交付 `NotificationDrawer.vue`、`BrandingSettingsPanel.vue`、`DictionaryManagementPanel.vue`，`AdminUsersView.vue` 默认激活「用户与安全策略」子页签，补齐任务/批量/模板（本地）/用户/审计搜索筛选与排序。
+- **验收状态（W23 已完成）**：SQLite `218 passed, 0 failed, 0 skipped` / PG16 `36 passed, 0 failed, 0 skipped`（`tests_pg/`，24 表，5 处 PG 表数断言同步含用户授权增补的 `test_w22_pg_security_and_traffic.py`、安全断言零改动）/ 前端 `vue-tsc` 0 错误、`vitest run` `23 files / 94 passed`（含 `w23_platform_features.spec.ts` 与 `w18` 新增 `NotificationDrawer`/`BrandingSettingsPanel`/`DictionaryManagementPanel` 禁用词校验）、`vite build` 通过 / `.vue` 模板禁用词扫描 `FILES_SCANNED=39 TOTAL_HITS=0` / `docker compose`（dev + prod）校验均为 `0`。

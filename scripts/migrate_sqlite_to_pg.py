@@ -139,9 +139,20 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
             ("password_require_lower", "BOOLEAN NOT NULL DEFAULT FALSE"),
             ("password_require_digit", "BOOLEAN NOT NULL DEFAULT FALSE"),
             ("password_require_special", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("brand_title", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("brand_subtitle", "VARCHAR(128) NOT NULL DEFAULT ''"),
+            ("brand_logo_data_url", "TEXT"),
+            ("brand_theme", "VARCHAR(24) NOT NULL DEFAULT 'light'"),
         ):
             conn.execute(
                 text(f"ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS {col_name} {ddl}")
+            )
+        for col_name, ddl in (
+            ("department_code", "VARCHAR(64)"),
+            ("position_code", "VARCHAR(64)"),
+        ):
+            conn.execute(
+                text(f"ALTER TABLE backend.users ADD COLUMN IF NOT EXISTS {col_name} {ddl}")
             )
         conn.execute(
             text(
@@ -151,6 +162,11 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
         conn.execute(
             text(
                 "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS total_tokens INTEGER NOT NULL DEFAULT 0"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS category_code VARCHAR(64)"
             )
         )
         conn.execute(
@@ -256,6 +272,7 @@ def migrate_sqlite_to_pg(
                                 backend.backend_authorizations, backend.task_cost_ledgers,
                                 backend.batch_jobs, backend.batch_items,
                                 backend.http_traffic_logs,
+                                backend.user_notifications, backend.tenant_dictionaries,
                                 audit.audit_chain_entries,
                                 vault.vault_secret_fields, vault.vault_credentials,
                                 vault.authorization_records, vault.vault_access_audit,
@@ -287,6 +304,7 @@ def migrate_sqlite_to_pg(
                     "password_min_length", "password_require_upper",
                     "password_require_lower", "password_require_digit",
                     "password_require_special",
+                    "brand_title", "brand_subtitle", "brand_logo_data_url", "brand_theme",
                     "created_at_iso", "updated_at_iso",
                 ),
                 ("tenant_id",),
@@ -312,13 +330,17 @@ def migrate_sqlite_to_pg(
                     "password_require_lower": bool(r.get("password_require_lower", False)),
                     "password_require_digit": bool(r.get("password_require_digit", False)),
                     "password_require_special": bool(r.get("password_require_special", False)),
+                    "brand_title": str(r.get("brand_title") or ""),
+                    "brand_subtitle": str(r.get("brand_subtitle") or ""),
+                    "brand_logo_data_url": r.get("brand_logo_data_url"),
+                    "brand_theme": str(r.get("brand_theme") or "light"),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                     "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),
                 },
             ),
             (
                 "users",
-                ("user_id", "tenant_id", "username", "password_hash", "role", "display_name", "active", "created_at_iso"),
+                ("user_id", "tenant_id", "username", "password_hash", "role", "display_name", "department_code", "position_code", "active", "created_at_iso"),
                 ("user_id",),
                 lambda r: {
                     "user_id": r["user_id"],
@@ -327,6 +349,8 @@ def migrate_sqlite_to_pg(
                     "password_hash": r["password_hash"],
                     "role": _norm_migrated_role(r["role"]),
                     "display_name": r["display_name"],
+                    "department_code": r.get("department_code"),
+                    "position_code": r.get("position_code"),
                     "active": bool(r["active"]),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                 },
@@ -351,7 +375,7 @@ def migrate_sqlite_to_pg(
                 "backend_tasks",
                 (
                     "task_id", "tenant_id", "initiator_id", "initiator_role", "profile_id", "credential_id",
-                    "tier", "instruction", "status", "circuit_break_reason", "steps_used", "vision_calls_used",
+                    "tier", "category_code", "instruction", "status", "circuit_break_reason", "steps_used", "vision_calls_used",
                     "total_tokens", "total_cost_rmb", "amount_columns_json", "quantity_columns_json", "attachment_paths_json",
                     "expected_fields_json", "clarification_questions_json", "receipt_summary_json",
                     "pending_approval_id", "active_session_id", "suspended_since_iso", "error_message",
@@ -360,6 +384,7 @@ def migrate_sqlite_to_pg(
                 ("task_id",),
                 lambda r: {
                     **r,
+                    "category_code": r.get("category_code"),
                     "initiator_role": _norm_migrated_role(r["initiator_role"]),
                     "steps_used": int(r["steps_used"]),
                     "vision_calls_used": int(r["vision_calls_used"]),
@@ -637,6 +662,48 @@ def migrate_sqlite_to_pg(
                     "request_bytes": int(r.get("request_bytes") or 0),
                     "response_bytes": int(r.get("response_bytes") or 0),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
+                },
+            ),
+            (
+                "user_notifications",
+                (
+                    "notification_id", "tenant_id", "user_id", "category", "title",
+                    "content", "related_type", "related_id", "is_read", "read_at_iso",
+                    "created_at_iso",
+                ),
+                ("notification_id",),
+                lambda r: {
+                    "notification_id": r["notification_id"],
+                    "tenant_id": r["tenant_id"],
+                    "user_id": r["user_id"],
+                    "category": r["category"],
+                    "title": r["title"],
+                    "content": str(r.get("content") or ""),
+                    "related_type": str(r.get("related_type") or "task"),
+                    "related_id": r.get("related_id"),
+                    "is_read": bool(r.get("is_read", False)),
+                    "read_at_iso": _parse_dt_utc(r.get("read_at_iso")),
+                    "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
+                },
+            ),
+            (
+                "tenant_dictionaries",
+                (
+                    "dict_id", "tenant_id", "dict_type", "code", "label",
+                    "sort_order", "enabled", "created_by", "created_at_iso", "updated_at_iso",
+                ),
+                ("dict_id",),
+                lambda r: {
+                    "dict_id": r["dict_id"],
+                    "tenant_id": r["tenant_id"],
+                    "dict_type": r["dict_type"],
+                    "code": r["code"],
+                    "label": r["label"],
+                    "sort_order": int(r.get("sort_order") or 0),
+                    "enabled": bool(r["enabled"]) if r.get("enabled") is not None else True,
+                    "created_by": str(r.get("created_by") or ""),
+                    "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
+                    "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),
                 },
             ),
         ]

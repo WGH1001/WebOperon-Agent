@@ -32,6 +32,7 @@ export interface AuditTimelineQueryParams {
   to?: string;
   task_id?: string;
   event_kind?: string;
+  q?: string;
   scope?: QueryScope;
 }
 
@@ -266,6 +267,9 @@ export function fetchAuditTimeline(params?: AuditTimelineQueryParams): Promise<A
   }
   if (params?.event_kind) {
     qs.set('event_kind', params.event_kind);
+  }
+  if (params?.q) {
+    qs.set('q', params.q);
   }
   if (params?.scope) {
     qs.set('scope', params.scope);

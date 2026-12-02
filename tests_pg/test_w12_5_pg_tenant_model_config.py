@@ -391,7 +391,7 @@ def test_03_pg_migrate_sqlite_with_w12_5_tables_idempotent(pg_test_url: str, tmp
                     )
                 ).scalar_one()
             )
-        assert tbl_cnt == 22
+        assert tbl_cnt == 24
     finally:
         pg_state.close()
         pg_auth.close()

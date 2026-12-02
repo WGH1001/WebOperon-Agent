@@ -5,10 +5,13 @@ import * as analyticsApi from '../src/api/analytics';
 import * as batchModelsApi from '../src/api/batch_and_models';
 import AllowlistManagementPanel from '../src/components/AllowlistManagementPanel.vue';
 import AuditTimelinePanel from '../src/components/AuditTimelinePanel.vue';
+import BrandingSettingsPanel from '../src/components/BrandingSettingsPanel.vue';
 import ChangePasswordModal from '../src/components/ChangePasswordModal.vue';
+import DictionaryManagementPanel from '../src/components/DictionaryManagementPanel.vue';
 import ExecutionTimeline from '../src/components/ExecutionTimeline.vue';
 import L3ApprovalPanel from '../src/components/L3ApprovalPanel.vue';
 import LiveCanvasPanel from '../src/components/LiveCanvasPanel.vue';
+import NotificationDrawer from '../src/components/NotificationDrawer.vue';
 import TaskSubmitPanel from '../src/components/TaskSubmitPanel.vue';
 import TopNavShell from '../src/components/TopNavShell.vue';
 import TrafficLogPanel from '../src/components/TrafficLogPanel.vue';
@@ -16,6 +19,7 @@ import VaultSummaryPanel from '../src/components/VaultSummaryPanel.vue';
 import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
 import { useCockpitStore } from '../src/stores/cockpit';
+import { useNotificationStore } from '../src/stores/notifications';
 import type {
   AllowlistProfile,
   ApprovalDetail,
@@ -663,8 +667,43 @@ describe('W18 · 本地时间统一、交互优化与全站普通话收敛回归
       },
     });
 
+    vi.spyOn(auth.client, 'getTenantBranding').mockResolvedValue({
+      tenant_id: 'tenant_a',
+      brand_title: '',
+      brand_subtitle: '',
+      brand_logo_data_url: null,
+      brand_theme: 'light',
+      updated_at_iso: '',
+    });
+    vi.spyOn(auth.client, 'listNotifications').mockResolvedValue({
+      unread_count: 1,
+      total: 1,
+      items: [
+        {
+          notification_id: 'ntf_w18_1',
+          tenant_id: 'tenant_a',
+          user_id: 'op_w18',
+          category: 'system',
+          title: '操作模板更新提案待审核',
+          content: '系统已生成新版本建议，请审核后发布。',
+          related_type: 'script',
+          related_id: 'tpl_1',
+          is_read: false,
+          read_at_iso: null,
+          created_at_iso: '2026-12-01T08:00:00Z',
+        },
+      ],
+    });
+    vi.spyOn(auth.client, 'listTenantDictionaries').mockResolvedValue([]);
+    const notifStore = useNotificationStore();
+    notifStore.drawerOpen = true;
+    await notifStore.fetchNotifications();
+
     const wraps = [
       mount(TopNavShell, { global: { plugins: [router] } }),
+      mount(NotificationDrawer, { global: { plugins: [router] } }),
+      mount(BrandingSettingsPanel),
+      mount(DictionaryManagementPanel),
       mount(ChangePasswordModal),
       mount(TaskSubmitPanel),
       mount(ExecutionTimeline),

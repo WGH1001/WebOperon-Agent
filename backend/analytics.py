@@ -399,6 +399,7 @@ def register_analytics_routes(app: FastAPI) -> None:
         to_iso: str | None = Query(default=None, alias="to"),
         task_id: str | None = Query(default=None),
         event_kind: str | None = Query(default=None),
+        q: str | None = Query(default=None),
         scope: str = Query(default="own"),
         user=Depends(authenticate_bearer_request),
     ) -> AuditTimelineResponse:
@@ -458,6 +459,7 @@ def register_analytics_routes(app: FastAPI) -> None:
             event_kind=clean_event_kind,
             allowed_task_ids=allowed_task_ids,
             exclude_security_alerts=(eff_scope == "own"),
+            q=q,
         )
 
         return AuditTimelineResponse(

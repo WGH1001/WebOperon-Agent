@@ -87,6 +87,10 @@ class TenantModel(_AuthBase):
     password_require_lower: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     password_require_digit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     password_require_special: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    brand_title: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    brand_subtitle: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    brand_logo_data_url: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    brand_theme: Mapped[str] = mapped_column(String(24), nullable=False, default="light")
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
@@ -104,6 +108,8 @@ class UserModel(_AuthBase):
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     role: Mapped[str] = mapped_column(String(32), nullable=False)
     display_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    department_code: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    position_code: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
@@ -344,9 +350,23 @@ class AuthStore:
                         ("password_require_lower", "BOOLEAN NOT NULL DEFAULT 0"),
                         ("password_require_digit", "BOOLEAN NOT NULL DEFAULT 0"),
                         ("password_require_special", "BOOLEAN NOT NULL DEFAULT 0"),
+                        ("brand_title", "VARCHAR(64) NOT NULL DEFAULT ''"),
+                        ("brand_subtitle", "VARCHAR(128) NOT NULL DEFAULT ''"),
+                        ("brand_logo_data_url", "TEXT"),
+                        ("brand_theme", "VARCHAR(24) NOT NULL DEFAULT 'light'"),
                     ):
                         if col_name not in cols:
                             conn.execute(text(f"ALTER TABLE tenants ADD COLUMN {col_name} {ddl}"))
+                    user_cols = {
+                        str(r[1])
+                        for r in conn.execute(text("PRAGMA table_info(users)")).fetchall()
+                    }
+                    for col_name, ddl in (
+                        ("department_code", "VARCHAR(64)"),
+                        ("position_code", "VARCHAR(64)"),
+                    ):
+                        if user_cols and col_name not in user_cols:
+                            conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {ddl}"))
                     for cfg_tbl in ("tenant_model_configs", "user_model_configs"):
                         cfg_cols = {
                             str(r[1])
@@ -377,10 +397,23 @@ class AuthStore:
                         ("password_require_lower", "BOOLEAN NOT NULL DEFAULT FALSE"),
                         ("password_require_digit", "BOOLEAN NOT NULL DEFAULT FALSE"),
                         ("password_require_special", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                        ("brand_title", "VARCHAR(64) NOT NULL DEFAULT ''"),
+                        ("brand_subtitle", "VARCHAR(128) NOT NULL DEFAULT ''"),
+                        ("brand_logo_data_url", "TEXT"),
+                        ("brand_theme", "VARCHAR(24) NOT NULL DEFAULT 'light'"),
                     ):
                         conn.execute(
                             text(
                                 f"ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS {col_name} {ddl}"
+                            )
+                        )
+                    for col_name, ddl in (
+                        ("department_code", "VARCHAR(64)"),
+                        ("position_code", "VARCHAR(64)"),
+                    ):
+                        conn.execute(
+                            text(
+                                f"ALTER TABLE backend.users ADD COLUMN IF NOT EXISTS {col_name} {ddl}"
                             )
                         )
                     conn.execute(
@@ -519,6 +552,77 @@ class AuthStore:
             db.refresh(row)
             return row
 
+    def get_tenant_branding(self, tenant_id: str) -> dict[str, Any]:
+        clean_tid = str(tenant_id or "").strip()
+        row = self.get_tenant_or_none(clean_tid) if clean_tid else None
+        if row is None:
+            return {
+                "tenant_id": clean_tid,
+                "brand_title": "",
+                "brand_subtitle": "",
+                "brand_logo_data_url": None,
+                "brand_theme": "light",
+                "updated_at_iso": "",
+            }
+        raw_theme = str(getattr(row, "brand_theme", "light") or "light").strip()
+        eff_theme = raw_theme if raw_theme in {"light", "dark", "slate"} else "light"
+        return {
+            "tenant_id": row.tenant_id,
+            "brand_title": str(getattr(row, "brand_title", "") or ""),
+            "brand_subtitle": str(getattr(row, "brand_subtitle", "") or ""),
+            "brand_logo_data_url": getattr(row, "brand_logo_data_url", None),
+            "brand_theme": eff_theme,
+            "updated_at_iso": str(getattr(row, "updated_at_iso", "") or ""),
+        }
+
+    def update_tenant_branding(
+        self,
+        tenant_id: str,
+        *,
+        brand_title: str | None = None,
+        brand_subtitle: str | None = None,
+        brand_theme: str | None = None,
+        clear_logo: bool = False,
+        now: datetime | None = None,
+    ) -> TenantModel:
+        if brand_theme is not None and brand_theme not in {"light", "dark", "slate"}:
+            raise ValueError(f"不支持的主题样式 {brand_theme!r}，仅允许 light / dark / slate")
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(TenantModel, tenant_id.strip())
+            if row is None:
+                raise KeyError(f"Unknown tenant {tenant_id!r}")
+            if brand_title is not None:
+                row.brand_title = brand_title.strip()[:64]
+            if brand_subtitle is not None:
+                row.brand_subtitle = brand_subtitle.strip()[:128]
+            if brand_theme is not None:
+                row.brand_theme = brand_theme
+            if clear_logo:
+                row.brand_logo_data_url = None
+            row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def update_tenant_logo(
+        self,
+        tenant_id: str,
+        *,
+        logo_data_url: str | None,
+        now: datetime | None = None,
+    ) -> TenantModel:
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(TenantModel, tenant_id.strip())
+            if row is None:
+                raise KeyError(f"Unknown tenant {tenant_id!r}")
+            row.brand_logo_data_url = logo_data_url
+            row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
     def create_user(
         self,
         *,
@@ -527,6 +631,8 @@ class AuthStore:
         password: str,
         role: str,
         display_name: str = "",
+        department_code: str | None = None,
+        position_code: str | None = None,
         user_id: str | None = None,
         now: datetime | None = None,
     ) -> UserModel:
@@ -534,6 +640,8 @@ class AuthStore:
         clean_tid = tenant_id.strip()
         clean_uname = username.strip()
         eff_role = normalize_role(role)
+        clean_dept = (department_code or "").strip()[:64] or None
+        clean_pos = (position_code or "").strip()[:64] or None
         uid = user_id or f"usr_{secrets.token_hex(8)}"
         with self._lock, self._session_factory() as db:
             tenant_row = db.get(TenantModel, clean_tid)
@@ -566,6 +674,8 @@ class AuthStore:
                 password_hash=pw_hash,
                 role=eff_role,
                 display_name=(display_name or clean_uname).strip(),
+                department_code=clean_dept,
+                position_code=clean_pos,
                 active=True,
                 created_at_iso=now_iso,
             )
@@ -582,6 +692,10 @@ class AuthStore:
         active: bool | None = None,
         role: RoleKind | None = None,
         display_name: str | None = None,
+        department_code: str | None = None,
+        set_department_code: bool = False,
+        position_code: str | None = None,
+        set_position_code: bool = False,
     ) -> UserModel:
         clean_tid = tenant_id.strip()
         clean_uid = user_id.strip()
@@ -611,6 +725,10 @@ class AuthStore:
                 row.role = target_role
             if display_name is not None:
                 row.display_name = display_name.strip() or row.username
+            if set_department_code or department_code is not None:
+                row.department_code = (department_code or "").strip()[:64] or None
+            if set_position_code or position_code is not None:
+                row.position_code = (position_code or "").strip()[:64] or None
             db.commit()
             db.refresh(row)
             return row
@@ -682,6 +800,10 @@ class AuthStore:
         active: bool,
         role: str,
         display_name: str,
+        department_code: str | None = None,
+        set_department_code: bool = False,
+        position_code: str | None = None,
+        set_position_code: bool = False,
     ) -> None:
         clean_tid = tenant_id.strip()
         clean_uid = user_id.strip()
@@ -691,6 +813,10 @@ class AuthStore:
                 row.active = bool(active)
                 row.role = str(role)
                 row.display_name = str(display_name)
+                if set_department_code:
+                    row.department_code = department_code
+                if set_position_code:
+                    row.position_code = position_code
                 db.commit()
 
     def restore_user_password_hash(
@@ -755,10 +881,48 @@ class AuthStore:
             db.refresh(row)
             return row
 
-    def list_users(self, tenant_id: str) -> list[UserModel]:
+    def list_users(
+        self,
+        tenant_id: str,
+        *,
+        q: str | None = None,
+        role: str | None = None,
+        active: bool | None = None,
+        department_code: str | None = None,
+        sort_by: str = "created_at",
+        sort_order: str = "asc",
+    ) -> list[UserModel]:
+        clean_q = str(q or "").strip().lower()
+        clean_role = normalize_role(role) if role and str(role).strip() else None
+        clean_dept = str(department_code or "").strip() or None
+        eff_sort_by = str(sort_by or "created_at").strip()
+        eff_order = str(sort_order or "asc").strip().lower()
         with self._lock, self._session_factory() as db:
-            stmt = select(UserModel).where(UserModel.tenant_id == tenant_id).order_by(UserModel.created_at_iso.asc())
-            return list(db.scalars(stmt).all())
+            stmt = select(UserModel).where(UserModel.tenant_id == tenant_id.strip())
+            if clean_role is not None:
+                stmt = stmt.where(UserModel.role == clean_role)
+            if active is not None:
+                stmt = stmt.where(UserModel.active.is_(bool(active)))
+            if clean_dept is not None:
+                stmt = stmt.where(UserModel.department_code == clean_dept)
+            rows = list(db.scalars(stmt.order_by(UserModel.created_at_iso.asc())).all())
+        if clean_q:
+            rows = [
+                r
+                for r in rows
+                if clean_q in str(r.username or "").lower()
+                or clean_q in str(r.display_name or "").lower()
+                or clean_q in str(r.department_code or "").lower()
+                or clean_q in str(r.position_code or "").lower()
+            ]
+        reverse = eff_order == "desc"
+        if eff_sort_by == "username":
+            rows.sort(key=lambda r: (str(r.username or "").lower(), str(r.created_at_iso)), reverse=reverse)
+        elif eff_sort_by == "role":
+            rows.sort(key=lambda r: (str(r.role or ""), str(r.username or "").lower()), reverse=reverse)
+        else:
+            rows.sort(key=lambda r: (str(r.created_at_iso), str(r.user_id)), reverse=reverse)
+        return rows
 
     def get_user(self, user_id: str) -> UserModel | None:
         with self._lock, self._session_factory() as db:

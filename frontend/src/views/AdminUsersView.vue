@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
+import BrandingSettingsPanel from '../components/BrandingSettingsPanel.vue';
+import DictionaryManagementPanel from '../components/DictionaryManagementPanel.vue';
 import TopNavShell from '../components/TopNavShell.vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
-import type { RoleKind, TenantPolicy, UserProfile } from '../types/api';
+import type { RoleKind, TenantDictionaryItem, TenantPolicy, TenantUserListQuery, UserProfile } from '../types/api';
 import { formatLocalDateTime, formatRoleLabel } from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
 const router = useRouter();
+
+const activeSubtab = ref<'users' | 'branding' | 'dictionaries'>('users');
 
 const loading = ref(false);
 const errorMsg = ref('');
@@ -17,6 +21,21 @@ const successMsg = ref('');
 
 const users = ref<UserProfile[]>([]);
 const policy = ref<TenantPolicy | null>(null);
+const dictItems = ref<TenantDictionaryItem[]>([]);
+
+const userQuery = ref('');
+const userRoleFilter = ref<'' | RoleKind>('');
+const userActiveFilter = ref<'all' | 'active' | 'inactive'>('all');
+const userDeptFilter = ref('');
+const userSortBy = ref<'created_at' | 'username' | 'role'>('created_at');
+const userSortOrder = ref<'asc' | 'desc'>('asc');
+
+const departmentOptions = computed(() =>
+  dictItems.value.filter((d) => d.dict_type === 'department' && d.enabled),
+);
+const positionOptions = computed(() =>
+  dictItems.value.filter((d) => d.dict_type === 'position' && d.enabled),
+);
 
 const showCreate = ref(false);
 const creating = ref(false);
@@ -25,6 +44,8 @@ const createForm = reactive({
   password: '',
   role: 'USER' as RoleKind,
   display_name: '',
+  department_code: '',
+  position_code: '',
 });
 
 const resetTarget = ref<UserProfile | null>(null);
@@ -74,14 +95,62 @@ function syncPolicyRefs(pol: TenantPolicy | null): void {
   pwRequireSpecial.value = Boolean(pol.password_require_special ?? false);
 }
 
+function hasActiveUserFilters(): boolean {
+  return Boolean(
+    userQuery.value.trim() ||
+      userRoleFilter.value ||
+      userActiveFilter.value !== 'all' ||
+      userDeptFilter.value ||
+      userSortBy.value !== 'created_at' ||
+      userSortOrder.value !== 'asc',
+  );
+}
+
+async function fetchFilteredUsers(): Promise<UserProfile[]> {
+  if (!hasActiveUserFilters()) {
+    return auth.client.listTenantUsers();
+  }
+  const params: TenantUserListQuery = {
+    sort_by: userSortBy.value,
+    sort_order: userSortOrder.value,
+  };
+  if (userQuery.value.trim()) params.q = userQuery.value.trim();
+  if (userRoleFilter.value) params.role = userRoleFilter.value;
+  if (userActiveFilter.value === 'active') params.active = true;
+  else if (userActiveFilter.value === 'inactive') params.active = false;
+  if (userDeptFilter.value) params.department_code = userDeptFilter.value;
+  return auth.client.listTenantUsers(params);
+}
+
+async function loadUsersOnly(): Promise<void> {
+  loading.value = true;
+  errorMsg.value = '';
+  try {
+    users.value = await fetchFilteredUsers();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '筛选用户列表失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function loadDictionariesBestEffort(): Promise<void> {
+  try {
+    dictItems.value = await auth.client.listTenantDictionaries(undefined, false);
+  } catch {
+    // ignore in isolated unit tests that only mock users/policy
+  }
+}
+
 async function loadAll(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
-    const [list, pol] = await Promise.all([auth.client.listTenantUsers(), auth.client.getTenantPolicy()]);
+    const [list, pol] = await Promise.all([fetchFilteredUsers(), auth.client.getTenantPolicy()]);
     users.value = list;
     policy.value = pol;
     syncPolicyRefs(pol);
+    void loadDictionariesBestEffort();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载用户与策略失败';
   } finally {
@@ -102,17 +171,42 @@ async function handleCreate(): Promise<void> {
       password: createForm.password,
       role: createForm.role,
       display_name: createForm.display_name.trim(),
+      ...(createForm.department_code ? { department_code: createForm.department_code } : {}),
+      ...(createForm.position_code ? { position_code: createForm.position_code } : {}),
     });
     successMsg.value = `用户 ${createForm.username.trim()} 已创建`;
     createForm.username = '';
     createForm.password = '';
     createForm.display_name = '';
+    createForm.department_code = '';
+    createForm.position_code = '';
     showCreate.value = false;
     await loadAll();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '创建用户失败';
   } finally {
     creating.value = false;
+  }
+}
+
+async function updateUserOrg(
+  user: UserProfile,
+  field: 'department_code' | 'position_code',
+  ev: Event,
+): Promise<void> {
+  if (!auth.canManageTenant) return;
+  const val = (ev.target as HTMLSelectElement).value || null;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    await auth.client.updateTenantUser(
+      user.user_id,
+      field === 'department_code' ? { department_code: val } : { position_code: val },
+    );
+    successMsg.value = `已更新用户 ${user.username} 组织信息`;
+    await loadUsersOnly();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '更新组织信息失败';
   }
 }
 
@@ -266,6 +360,37 @@ onMounted(() => {
   <div class="view-shell" data-testid="admin-users-view">
     <TopNavShell @logout="handleLogout" />
     <main class="view-container">
+      <div class="subtab-bar" role="tablist" aria-label="系统管理功能分组">
+        <button
+          type="button"
+          class="btn btn-sm"
+          :class="{ 'btn-primary': activeSubtab === 'users' }"
+          data-testid="admin-subtab-users"
+          @click="activeSubtab = 'users'"
+        >
+          用户与安全策略
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          :class="{ 'btn-primary': activeSubtab === 'branding' }"
+          data-testid="admin-subtab-branding"
+          @click="activeSubtab = 'branding'"
+        >
+          品牌与主题样式
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          :class="{ 'btn-primary': activeSubtab === 'dictionaries' }"
+          data-testid="admin-subtab-dictionaries"
+          @click="activeSubtab = 'dictionaries'"
+        >
+          数据字典管理
+        </button>
+      </div>
+
+      <template v-if="activeSubtab === 'users'">
       <div class="view-header-row">
         <div>
           <h1 class="view-title">用户与租户策略管理</h1>
@@ -325,6 +450,20 @@ onMounted(() => {
           <div class="field-row">
             <label class="field-label" for="new-display">显示名（可选）</label>
             <input id="new-display" v-model="createForm.display_name" type="text" class="input-control" />
+          </div>
+          <div v-if="departmentOptions.length > 0" class="field-row">
+            <label class="field-label" for="new-dept">所属部门（可选）</label>
+            <select id="new-dept" v-model="createForm.department_code" class="select-control" data-testid="admin-new-department">
+              <option value="">（未设置部门）</option>
+              <option v-for="d in departmentOptions" :key="d.dict_id" :value="d.code">{{ d.label }}</option>
+            </select>
+          </div>
+          <div v-if="positionOptions.length > 0" class="field-row">
+            <label class="field-label" for="new-pos">岗位职位（可选）</label>
+            <select id="new-pos" v-model="createForm.position_code" class="select-control" data-testid="admin-new-position">
+              <option value="">（未设置职位）</option>
+              <option v-for="p in positionOptions" :key="p.dict_id" :value="p.code">{{ p.label }}</option>
+            </select>
           </div>
           <button
             type="submit"
@@ -464,12 +603,47 @@ onMounted(() => {
 
       <section class="panel-card" data-testid="admin-users-panel">
         <h2 class="panel-title">用户列表（{{ users.length }}）</h2>
+        <form class="user-filter-bar" @submit.prevent="loadUsersOnly">
+          <input
+            v-model="userQuery"
+            type="text"
+            class="input-control filter-q"
+            placeholder="搜索用户名 / 显示名 / 部门 / 职位"
+            data-testid="admin-users-search"
+          />
+          <select v-model="userRoleFilter" class="select-control filter-sm" data-testid="admin-users-role-filter" @change="loadUsersOnly">
+            <option value="">全部角色</option>
+            <option value="USER">普通用户 (USER)</option>
+            <option value="ADMIN">系统管理员 (ADMIN)</option>
+          </select>
+          <select v-model="userActiveFilter" class="select-control filter-sm" data-testid="admin-users-active-filter" @change="loadUsersOnly">
+            <option value="all">全部状态</option>
+            <option value="active">仅启用</option>
+            <option value="inactive">仅停用</option>
+          </select>
+          <select v-if="departmentOptions.length > 0" v-model="userDeptFilter" class="select-control filter-sm" data-testid="admin-users-dept-filter" @change="loadUsersOnly">
+            <option value="">全部部门</option>
+            <option v-for="d in departmentOptions" :key="d.dict_id" :value="d.code">{{ d.label }}</option>
+          </select>
+          <select v-model="userSortBy" class="select-control filter-sm" data-testid="admin-users-sort-by" @change="loadUsersOnly">
+            <option value="created_at">按创建时间</option>
+            <option value="username">按用户名</option>
+            <option value="role">按角色</option>
+          </select>
+          <select v-model="userSortOrder" class="select-control filter-xs" data-testid="admin-users-sort-order" @change="loadUsersOnly">
+            <option value="asc">正序</option>
+            <option value="desc">倒序</option>
+          </select>
+          <button type="submit" class="btn btn-sm" data-testid="admin-users-search-btn">查找</button>
+        </form>
         <div class="table-scroll">
           <table class="data-table">
             <thead>
               <tr>
                 <th>用户名</th>
                 <th>角色</th>
+                <th>部门</th>
+                <th>职位</th>
                 <th>状态</th>
                 <th>操作</th>
               </tr>
@@ -492,6 +666,32 @@ onMounted(() => {
                     <option value="USER">普通用户 (USER)</option>
                     <option value="ADMIN">系统管理员 (ADMIN)</option>
                   </select>
+                </td>
+                <td>
+                  <select
+                    v-if="departmentOptions.length > 0"
+                    class="select-control"
+                    :value="u.department_code ?? ''"
+                    :data-testid="`admin-dept-${u.username}`"
+                    @change="updateUserOrg(u, 'department_code', $event)"
+                  >
+                    <option value="">（未设置）</option>
+                    <option v-for="d in departmentOptions" :key="d.dict_id" :value="d.code">{{ d.label }}</option>
+                  </select>
+                  <span v-else class="mono muted-text">{{ u.department_code || '—' }}</span>
+                </td>
+                <td>
+                  <select
+                    v-if="positionOptions.length > 0"
+                    class="select-control"
+                    :value="u.position_code ?? ''"
+                    :data-testid="`admin-pos-${u.username}`"
+                    @change="updateUserOrg(u, 'position_code', $event)"
+                  >
+                    <option value="">（未设置）</option>
+                    <option v-for="p in positionOptions" :key="p.dict_id" :value="p.code">{{ p.label }}</option>
+                  </select>
+                  <span v-else class="mono muted-text">{{ u.position_code || '—' }}</span>
                 </td>
                 <td :data-testid="`admin-status-${u.username}`">
                   {{ u.active ? '启用' : '已停用' }}
@@ -549,6 +749,10 @@ onMounted(() => {
           </div>
         </form>
       </section>
+      </template>
+
+      <BrandingSettingsPanel v-else-if="activeSubtab === 'branding'" />
+      <DictionaryManagementPanel v-else />
     </main>
   </div>
 </template>
@@ -654,5 +858,33 @@ onMounted(() => {
 .len-input {
   width: 68px;
   padding: 3px 6px;
+}
+
+.subtab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.user-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.filter-q {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
+.filter-sm {
+  flex: 0 1 140px;
+}
+
+.filter-xs {
+  flex: 0 0 90px;
 }
 </style>

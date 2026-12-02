@@ -32,6 +32,7 @@ import type {
   BatchItem,
   BatchJobDetail,
   BatchJobSummary,
+  BatchListQuery,
   BatchPreviewResponse,
   BatchScheduleMode,
   CredentialOption,
@@ -89,6 +90,10 @@ const profiles = ref<AllowlistProfile[]>([]);
 const credentials = ref<CredentialOption[]>([]);
 const scripts = ref<DistilledScriptSummary[]>([]);
 const batches = ref<BatchJobSummary[]>([]);
+const batchQuery = ref('');
+const batchStatusFilter = ref('');
+const batchSortBy = ref<'created_at' | 'status' | 'total_rows'>('created_at');
+const batchSortOrder = ref<'desc' | 'asc'>('desc');
 const selectedBatch = ref<BatchJobDetail | null>(null);
 const pendingApprovals = ref<ApprovalSummary[]>([]);
 
@@ -348,8 +353,28 @@ async function handleCreateBatch(): Promise<void> {
   }
 }
 
+function hasActiveBatchFilters(): boolean {
+  return Boolean(
+    batchQuery.value.trim() ||
+      batchStatusFilter.value ||
+      batchSortBy.value !== 'created_at' ||
+      batchSortOrder.value !== 'desc',
+  );
+}
+
 async function loadBatchesOnly(): Promise<void> {
-  const listRes = await fetchBatches(50, 0, effectiveBatchScope.value);
+  if (!hasActiveBatchFilters()) {
+    const listRes = await fetchBatches(50, 0, effectiveBatchScope.value);
+    batches.value = listRes.items;
+    return;
+  }
+  const params: BatchListQuery = {
+    sort_by: batchSortBy.value,
+    sort_order: batchSortOrder.value,
+  };
+  if (batchQuery.value.trim()) params.q = batchQuery.value.trim();
+  if (batchStatusFilter.value) params.status = batchStatusFilter.value;
+  const listRes = await fetchBatches(50, 0, effectiveBatchScope.value, params);
   batches.value = listRes.items;
 }
 
@@ -828,6 +853,36 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
+          <form class="batch-filter-bar" data-testid="batch-filter-bar" @submit.prevent="loadBatchesOnly">
+            <input
+              v-model="batchQuery"
+              type="text"
+              class="input-control batch-filter-q"
+              placeholder="搜索批次编号 / 名称 / 文件名"
+              data-testid="batch-search-input"
+            />
+            <select v-model="batchStatusFilter" class="select-control batch-filter-sel" data-testid="batch-status-filter" @change="loadBatchesOnly">
+              <option value="">全部状态</option>
+              <option value="PENDING">待执行</option>
+              <option value="RUNNING">执行中</option>
+              <option value="WAITING_OFFPEAK">低谷等待</option>
+              <option value="PENDING_BUDGET">预算暂停</option>
+              <option value="COMPLETED">已完成</option>
+              <option value="PARTIAL_FAILED">部分失败</option>
+              <option value="FAILED">失败</option>
+              <option value="CANCELLED">已取消</option>
+            </select>
+            <select v-model="batchSortBy" class="select-control batch-filter-sel" data-testid="batch-sort-by" @change="loadBatchesOnly">
+              <option value="created_at">按创建时间</option>
+              <option value="status">按状态</option>
+              <option value="total_rows">按总行数</option>
+            </select>
+            <select v-model="batchSortOrder" class="select-control batch-filter-ord" data-testid="batch-sort-order" @change="loadBatchesOnly">
+              <option value="desc">降序</option>
+              <option value="asc">正序</option>
+            </select>
+            <button type="submit" class="btn btn-xs" data-testid="batch-search-btn">查询</button>
+          </form>
           <div v-if="loadingList && batches.length === 0" class="state-box">正在加载批量任务...</div>
           <div v-else-if="batches.length === 0" class="state-box" data-testid="batch-list-empty">
             暂无批量任务记录
@@ -1333,17 +1388,17 @@ onBeforeUnmount(() => {
 }
 
 .notice-warn {
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #92400e;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
 }
 
 .state-ok {
   padding: 10px 12px;
   border-radius: 8px;
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
-  color: #166534;
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
   font-size: 13px;
 }
 
@@ -1362,5 +1417,26 @@ onBeforeUnmount(() => {
   width: min(760px, 100%);
   max-height: 85vh;
   overflow: auto;
+}
+
+.batch-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.batch-filter-q {
+  flex: 1 1 160px;
+  min-width: 140px;
+}
+
+.batch-filter-sel {
+  flex: 0 1 120px;
+}
+
+.batch-filter-ord {
+  flex: 0 0 80px;
 }
 </style>

@@ -2,10 +2,12 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
+import { useBrandingStore } from '../stores/branding';
 import { useCockpitStore } from '../stores/cockpit';
 import { formatRoleLabel } from '../utils/formatters';
 
 const auth = useAuthStore();
+const branding = useBrandingStore();
 const cockpit = useCockpitStore();
 const router = useRouter();
 
@@ -116,8 +118,19 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
   <main class="login-page">
     <section class="panel-card login-card">
       <div class="login-header">
-        <h1 class="login-title">行者 · WebOperon</h1>
-        <p class="login-sub">企业级网页自主执行工作台 · 多租户安全鉴权入口</p>
+        <div class="login-brand-row">
+          <img
+            v-if="branding.displayLogoUrl"
+            :src="branding.displayLogoUrl"
+            alt="系统徽标"
+            class="login-brand-logo"
+            data-testid="login-brand-logo"
+          />
+          <div>
+            <h1 class="login-title" data-testid="login-brand-title">{{ branding.displayTitle }}</h1>
+            <p class="login-sub" data-testid="login-brand-subtitle">{{ branding.displaySubtitle }}</p>
+          </div>
+        </div>
       </div>
 
       <form class="login-form" @submit.prevent="handleLogin">
@@ -320,6 +333,20 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
   margin: 0 0 4px;
   font-size: 20px;
   color: var(--accent-sky);
+}
+
+.login-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.login-brand-logo {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  border-radius: 6px;
+  flex-shrink: 0;
 }
 
 .login-sub {

@@ -567,3 +567,37 @@ export function parseTargetUrlToAllowlistRule(rawInput: string): ParsedAllowlist
     suggestedName: `${pattern} 业务系统`,
   };
 }
+
+const NOTIFICATION_CATEGORY_LABELS: Record<string, string> = {
+  task: '任务进度',
+  approval: '人工确认',
+  permission: '权限与账号',
+  system: '系统通知',
+};
+
+export function formatNotificationCategoryLabel(category: string | null | undefined): string {
+  const key = String(category ?? '').trim().toLowerCase();
+  return NOTIFICATION_CATEGORY_LABELS[key] || (category ? String(category) : '通知');
+}
+
+const DICTIONARY_TYPE_LABELS: Record<string, string> = {
+  task_category: '任务分类',
+  department: '所属部门',
+  position: '岗位职位',
+};
+
+export function formatDictionaryTypeLabel(dictType: string | null | undefined): string {
+  const key = String(dictType ?? '').trim().toLowerCase();
+  return DICTIONARY_TYPE_LABELS[key] || (dictType ? String(dictType) : '字典');
+}
+
+const BRAND_THEME_LABELS: Record<string, string> = {
+  light: '浅色企业风',
+  dark: '深色专业风',
+  slate: '商务蓝绿',
+};
+
+export function formatThemeLabel(theme: string | null | undefined): string {
+  const key = String(theme ?? '').trim().toLowerCase();
+  return BRAND_THEME_LABELS[key] || '浅色企业风';
+}

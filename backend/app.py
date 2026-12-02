@@ -22,7 +22,7 @@ from urllib.parse import parse_qsl, quote_plus
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 from pydantic import ValidationError
 from sqlalchemy import text
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -53,11 +53,16 @@ from backend.models import (
     CredentialSummaryResponse,
     DemoAccountOptionResponse,
     DemoLoginRequest,
+    DictionaryTypeKind,
     DistillScriptRequest,
     ExportFormat,
     HttpTrafficLogListResponse,
     LoginOptionsResponse,
     LoginRequest,
+    NotificationCategoryKind,
+    NotificationItemResponse,
+    NotificationListResponse,
+    NotificationReadAllRequest,
     ResetUserPasswordRequest,
     RotateCredentialRequest,
     ScriptDecisionRequest,
@@ -69,7 +74,15 @@ from backend.models import (
     TakeoverCompleteRequest,
     TenantAllowlistProfileCreateRequest,
     TenantAllowlistProfileDisableRequest,
+    TenantBrandingPublicResponse,
+    TenantBrandingResponse,
+    TenantBrandingUpdateRequest,
     TenantCustomModelItemResponse,
+    TenantDictionaryCreateRequest,
+    TenantDictionaryItemResponse,
+    TenantDictionaryToggleRequest,
+    TenantDictionaryUpdateRequest,
+    normalize_role,
     TenantVaultCredentialCreateRequest,
     TenantVaultCredentialRevokeRequest,
     TenantVaultCredentialRotateRequest,
@@ -1001,6 +1014,142 @@ def _tenant_policy_response(pol: Any, cfg: AppSettings) -> TenantPolicyResponse:
     )
 
 
+def _to_user_profile(row: Any) -> UserProfileResponse:
+    return UserProfileResponse(
+        user_id=row.user_id,
+        username=row.username,
+        tenant_id=row.tenant_id,
+        role=row.role,  # type: ignore[arg-type]
+        display_name=row.display_name,
+        active=bool(row.active),
+        department_code=getattr(row, "department_code", None),
+        position_code=getattr(row, "position_code", None),
+    )
+
+
+def _to_tenant_dict_item(row: Any) -> TenantDictionaryItemResponse:
+    return TenantDictionaryItemResponse(
+        dict_id=row.dict_id,
+        tenant_id=row.tenant_id,
+        dict_type=row.dict_type,  # type: ignore[arg-type]
+        code=row.code,
+        label=row.label,
+        sort_order=int(row.sort_order),
+        enabled=bool(row.enabled),
+        created_by=str(row.created_by or ""),
+        created_at_iso=str(row.created_at_iso),
+        updated_at_iso=str(row.updated_at_iso),
+    )
+
+
+def _validate_optional_dict_code(
+    cur_ctx: AppContext,
+    *,
+    tenant_id: str,
+    dict_type: str,
+    code: str | None,
+) -> str | None:
+    if code is None:
+        return None
+    clean = str(code).strip()
+    if not clean:
+        return None
+    if not cur_ctx.state_store.has_enabled_dictionary_code(
+        tenant_id=tenant_id,
+        dict_type=dict_type,
+        code=clean,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"无效或未启用的数据字典编码 {clean!r}（类型 {dict_type}）",
+        )
+    return clean
+
+
+def _notify_permission_best_effort(
+    cur_ctx: AppContext,
+    *,
+    tenant_id: str,
+    user_ids: Sequence[str],
+    title: str,
+    content: str,
+    related_type: str = "user",
+    related_id: str | None = None,
+) -> None:
+    clean_title_str, _ = sanitize_text(title)
+    clean_content_str, _ = sanitize_text(content)
+    clean_title = clean_title_str[:160]
+    clean_content = clean_content_str
+    with suppress(Exception):
+        cur_ctx.state_store.create_notifications_bulk(
+            tenant_id=tenant_id,
+            user_ids=user_ids,
+            category="permission",
+            title=clean_title,
+            content=clean_content,
+            related_type=related_type,
+            related_id=related_id,
+        )
+
+
+def _process_branding_logo_bytes(
+    raw: bytes,
+    *,
+    filename: str = "",
+    content_type: str = "",
+) -> str:
+    max_bytes = 512 * 1024
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Logo 文件不能为空")
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Logo 图片大小不能超过 512KB")
+
+    lower_name = str(filename or "").strip().lower()
+    lower_ct = str(content_type or "").strip().lower()
+    head_lower = raw[:256].lstrip().lower()
+    if (
+        lower_name.endswith(".svg")
+        or "svg" in lower_ct
+        or b"<svg" in head_lower
+        or head_lower.startswith(b"<?xml")
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="严禁上传 SVG 或 XML 脚本文件，仅支持 PNG/JPEG/WebP")
+
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            fmt = str(im.format or "").upper()
+            if fmt not in {"PNG", "JPEG", "WEBP"}:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="仅允许 PNG、JPEG 或 WebP 格式图片")
+            width, height = im.size
+            if width <= 0 or height <= 0 or width > 4096 or height > 4096 or (width * height) > (4096 * 4096):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Logo 分辨率超出安全上限（最大支持 4096x4096 像素）",
+                )
+            im.verify()
+
+        with Image.open(io.BytesIO(raw)) as decoded:
+            width2, height2 = decoded.size
+            if width2 <= 0 or height2 <= 0 or width2 > 4096 or height2 > 4096 or (width2 * height2) > (4096 * 4096):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Logo 分辨率超出安全上限（最大支持 4096x4096 像素）",
+                )
+            rgba = decoded.convert("RGBA")
+            rgba.thumbnail((256, 256), Image.Resampling.LANCZOS)
+            out_buf = io.BytesIO()
+            rgba.save(out_buf, format="PNG", optimize=True)
+            encoded = base64.b64encode(out_buf.getvalue()).decode("ascii")
+            return f"data:image/png;base64,{encoded}"
+    except HTTPException:
+        raise
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"图片解析失败或存在安全风险：{exc}",
+        ) from None
+
+
 def _parse_optional_iso_utc(raw: str | None, *, param_name: str) -> datetime | None:
     if raw is None or not str(raw).strip():
         return None
@@ -1493,14 +1642,7 @@ def create_backend_app(
         return TokenResponse(
             access_token=token,
             expires_at_iso=exp_iso,
-            user=UserProfileResponse(
-                user_id=user_row.user_id,
-                username=user_row.username,
-                tenant_id=user_row.tenant_id,
-                role=user_row.role,  # type: ignore[arg-type]
-                display_name=user_row.display_name,
-                active=user_row.active,
-            ),
+            user=_to_user_profile(user_row),
         )
 
     @app.get(
@@ -1527,6 +1669,20 @@ def create_backend_app(
             if include_security
             else {}
         )
+        brand_dict = cur_ctx.auth_store.get_tenant_branding(lookup_tid)
+        has_custom_branding = bool(
+            brand_dict.get("brand_title")
+            or brand_dict.get("brand_subtitle")
+            or brand_dict.get("brand_logo_data_url")
+            or (brand_dict.get("brand_theme") not in (None, "", "light"))
+        )
+        if (tenant_id is not None) or has_custom_branding:
+            sec_kwargs["branding"] = TenantBrandingPublicResponse(
+                brand_title=str(brand_dict.get("brand_title") or ""),
+                brand_subtitle=str(brand_dict.get("brand_subtitle") or ""),
+                brand_logo_data_url=brand_dict.get("brand_logo_data_url"),
+                brand_theme=brand_dict.get("brand_theme", "light"),  # type: ignore[arg-type]
+            )
         if not cfg.demo_login_enabled or len(cfg.demo_login_password.get_secret_value()) < 8:
             return LoginOptionsResponse(
                 demo_login_enabled=False,
@@ -1575,14 +1731,7 @@ def create_backend_app(
         return TokenResponse(
             access_token=token,
             expires_at_iso=exp_iso,
-            user=UserProfileResponse(
-                user_id=user_row.user_id,
-                username=user_row.username,
-                tenant_id=user_row.tenant_id,
-                role=user_row.role,  # type: ignore[arg-type]
-                display_name=user_row.display_name,
-                active=user_row.active,
-            ),
+            user=_to_user_profile(user_row),
         )
 
     @app.post("/api/v1/auth/change-password")
@@ -1660,15 +1809,9 @@ def create_backend_app(
         return {"status": "ok", "user_id": row.user_id, "username": row.username}
 
     @app.get("/api/v1/auth/me", response_model=UserProfileResponse)
-    def auth_me(user=Depends(authenticate_bearer_request)) -> UserProfileResponse:
-        return UserProfileResponse(
-            user_id=user.user_id,
-            username=user.username,
-            tenant_id=user.tenant_id,
-            role=user.role,
-            display_name=user.display_name,
-            active=user.active,
-        )
+    def auth_me(request: Request, user=Depends(authenticate_bearer_request)) -> UserProfileResponse:
+        row = _get_ctx(request).auth_store.get_user(user.user_id)
+        return _to_user_profile(row if row is not None else user)
 
     @app.post("/api/v1/auth/stream-ticket", response_model=StreamTicketResponse)
     def issue_stream_ticket(
@@ -1753,23 +1896,58 @@ def create_backend_app(
             with suppress(Exception):
                 cur_ctx.auth_store.restore_tenant_policy_snapshot(user.tenant_id, before_snap)
             return _audit_persistence_failed_response(exc)
+        changed_byok = bool(before_pol.allow_user_byok) != bool(pol.allow_user_byok)
+        changed_strict = bool(before_pol.strict_admin_approval) != bool(pol.strict_admin_approval)
+        if changed_byok or changed_strict:
+            changes: list[str] = []
+            if changed_byok:
+                changes.append(f"允许个人自备模型密钥已调整为{'开启' if pol.allow_user_byok else '关闭'}")
+            if changed_strict:
+                changes.append(f"严格人工复核模式已调整为{'开启' if pol.strict_admin_approval else '关闭'}")
+            active_uids = [r.user_id for r in cur_ctx.auth_store.list_users(user.tenant_id, active=True)]
+            _notify_permission_best_effort(
+                cur_ctx,
+                tenant_id=user.tenant_id,
+                user_ids=active_uids,
+                title="租户权限策略已更新",
+                content="；".join(changes) + "。",
+                related_type="policy",
+                related_id=user.tenant_id,
+            )
         return _tenant_policy_response(pol, cur_ctx.settings)
 
     @app.get("/api/v1/tenant/users", response_model=list[UserProfileResponse])
-    def list_tenant_users(request: Request, user=Depends(authenticate_bearer_request)) -> list[UserProfileResponse]:
+    def list_tenant_users(
+        request: Request,
+        q: str | None = Query(default=None),
+        role: str | None = Query(default=None),
+        active: bool | None = Query(default=None),
+        department_code: str | None = Query(default=None),
+        sort_by: str = Query(default="created_at"),
+        sort_order: str = Query(default="asc"),
+        user=Depends(authenticate_bearer_request),
+    ) -> list[UserProfileResponse]:
         assert_permission(user, PERM_TENANT_MANAGE)
-        rows = _get_ctx(request).auth_store.list_users(user.tenant_id)
-        return [
-            UserProfileResponse(
-                user_id=r.user_id,
-                username=r.username,
-                tenant_id=r.tenant_id,
-                role=r.role,  # type: ignore[arg-type]
-                display_name=r.display_name,
-                active=r.active,
-            )
-            for r in rows
-        ]
+        if sort_by not in ("created_at", "username", "role"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"不支持的用户排序字段 {sort_by!r}")
+        if sort_order.lower() not in ("asc", "desc"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"不支持的排序方向 {sort_order!r}")
+        eff_role: str | None = None
+        if role is not None and role.strip():
+            try:
+                eff_role = normalize_role(role)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+        rows = _get_ctx(request).auth_store.list_users(
+            user.tenant_id,
+            q=q,
+            role=eff_role,
+            active=active,
+            department_code=department_code,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+        return [_to_user_profile(r) for r in rows]
 
     @app.post("/api/v1/tenant/users", response_model=UserProfileResponse, status_code=201)
     def create_tenant_user(
@@ -1779,6 +1957,18 @@ def create_backend_app(
     ) -> Any:
         assert_permission(user, PERM_TENANT_MANAGE)
         cur_ctx = _get_ctx(request)
+        dept_code = _validate_optional_dict_code(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            dict_type="department",
+            code=req.department_code,
+        )
+        pos_code = _validate_optional_dict_code(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            dict_type="position",
+            code=req.position_code,
+        )
         try:
             row = cur_ctx.auth_store.create_user(
                 tenant_id=user.tenant_id,
@@ -1786,6 +1976,8 @@ def create_backend_app(
                 password=req.password,
                 role=req.role,
                 display_name=req.display_name,
+                department_code=dept_code,
+                position_code=pos_code,
             )
         except PasswordPolicyViolationError as exc:
             return JSONResponse(
@@ -1805,20 +1997,15 @@ def create_backend_app(
                     "username": row.username,
                     "role": row.role,
                     "display_name": row.display_name,
+                    "department_code": row.department_code,
+                    "position_code": row.position_code,
                 },
             )
         except AuditPersistenceError as exc:
             with suppress(Exception):
                 cur_ctx.auth_store.delete_user(tenant_id=user.tenant_id, user_id=row.user_id)
             return _audit_persistence_failed_response(exc)
-        return UserProfileResponse(
-            user_id=row.user_id,
-            username=row.username,
-            tenant_id=row.tenant_id,
-            role=row.role,  # type: ignore[arg-type]
-            display_name=row.display_name,
-            active=row.active,
-        )
+        return _to_user_profile(row)
 
     @app.patch("/api/v1/tenant/users/{user_id}", response_model=UserProfileResponse)
     def update_tenant_user(
@@ -1829,12 +2016,36 @@ def create_backend_app(
     ) -> Any:
         assert_permission(user, PERM_TENANT_MANAGE)
         cur_ctx = _get_ctx(request)
+        set_dept = "department_code" in req.model_fields_set
+        set_pos = "position_code" in req.model_fields_set
+        eff_dept = (
+            _validate_optional_dict_code(
+                cur_ctx,
+                tenant_id=user.tenant_id,
+                dict_type="department",
+                code=req.department_code,
+            )
+            if set_dept
+            else None
+        )
+        eff_pos = (
+            _validate_optional_dict_code(
+                cur_ctx,
+                tenant_id=user.tenant_id,
+                dict_type="position",
+                code=req.position_code,
+            )
+            if set_pos
+            else None
+        )
         before_row = cur_ctx.auth_store.get_user_for_tenant(tenant_id=user.tenant_id, user_id=user_id)
         before_snap = (
             {
                 "active": bool(before_row.active),
                 "role": str(before_row.role),
                 "display_name": str(before_row.display_name),
+                "department_code": getattr(before_row, "department_code", None),
+                "position_code": getattr(before_row, "position_code", None),
             }
             if before_row is not None
             else None
@@ -1846,6 +2057,10 @@ def create_backend_app(
                 active=req.active,
                 role=req.role,
                 display_name=req.display_name,
+                department_code=eff_dept,
+                set_department_code=set_dept,
+                position_code=eff_pos,
+                set_position_code=set_pos,
             )
         except KeyError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在") from None
@@ -1855,6 +2070,8 @@ def create_backend_app(
             "active": bool(row.active),
             "role": str(row.role),
             "display_name": str(row.display_name),
+            "department_code": getattr(row, "department_code", None),
+            "position_code": getattr(row, "position_code", None),
         }
         try:
             _audit_auth_admin_event(
@@ -1878,16 +2095,30 @@ def create_backend_app(
                         active=bool(before_snap["active"]),
                         role=str(before_snap["role"]),
                         display_name=str(before_snap["display_name"]),
+                        department_code=before_snap.get("department_code"),  # type: ignore[arg-type]
+                        set_department_code=True,
+                        position_code=before_snap.get("position_code"),  # type: ignore[arg-type]
+                        set_position_code=True,
                     )
             return _audit_persistence_failed_response(exc)
-        return UserProfileResponse(
-            user_id=row.user_id,
-            username=row.username,
-            tenant_id=row.tenant_id,
-            role=row.role,  # type: ignore[arg-type]
-            display_name=row.display_name,
-            active=row.active,
-        )
+        if before_snap is not None and (
+            before_snap["role"] != after_snap["role"] or before_snap["active"] != after_snap["active"]
+        ):
+            parts: list[str] = []
+            if before_snap["role"] != after_snap["role"]:
+                parts.append(f"角色已由 {before_snap['role']} 变更为 {after_snap['role']}")
+            if before_snap["active"] != after_snap["active"]:
+                parts.append(f"账号已{'重新启用' if after_snap['active'] else '停用'}")
+            _notify_permission_best_effort(
+                cur_ctx,
+                tenant_id=user.tenant_id,
+                user_ids=[row.user_id],
+                title="您的账号权限或状态已变更",
+                content="；".join(parts) + "。",
+                related_type="user",
+                related_id=row.user_id,
+            )
+        return _to_user_profile(row)
 
     @app.post("/api/v1/tenant/users/{user_id}/reset-password", response_model=UserProfileResponse)
     def reset_tenant_user_password(
@@ -1932,14 +2163,244 @@ def create_backend_app(
                         password_hash=before_hash,
                     )
             return _audit_persistence_failed_response(exc)
-        return UserProfileResponse(
-            user_id=row.user_id,
-            username=row.username,
-            tenant_id=row.tenant_id,
-            role=row.role,  # type: ignore[arg-type]
-            display_name=row.display_name,
-            active=row.active,
+        _notify_permission_best_effort(
+            cur_ctx,
+            tenant_id=user.tenant_id,
+            user_ids=[row.user_id],
+            title="管理员已重置您的登录密码",
+            content="您的账号登录密码已由管理员重置，请使用新密码登录并及时前往个人设置修改。",
+            related_type="user",
+            related_id=row.user_id,
         )
+        return _to_user_profile(row)
+
+    # ---------- 品牌与主题样式 ----------
+
+    @app.get("/api/v1/tenant/branding", response_model=TenantBrandingResponse)
+    def get_tenant_branding(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantBrandingResponse:
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        data = cur_ctx.auth_store.get_tenant_branding(user.tenant_id)
+        return TenantBrandingResponse(**data)
+
+    @app.put("/api/v1/tenant/branding", response_model=TenantBrandingResponse)
+    def update_tenant_branding(
+        req: TenantBrandingUpdateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        before = cur_ctx.auth_store.get_tenant_branding(user.tenant_id)
+        try:
+            row = cur_ctx.auth_store.update_tenant_branding(
+                user.tenant_id,
+                brand_title=req.brand_title,
+                brand_subtitle=req.brand_subtitle,
+                brand_theme=req.brand_theme,
+                clear_logo=req.clear_logo,
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="租户不存在") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+        with suppress(AuditPersistenceError):
+            _audit_auth_admin_event(
+                cur_ctx,
+                user,
+                AuditEventKind.TENANT_POLICY_UPDATED,
+                user.tenant_id,
+                {
+                    "action": "TENANT_BRANDING_UPDATED",
+                    "before_theme": before.get("brand_theme"),
+                    "after_theme": getattr(row, "brand_theme", "light"),
+                    "clear_logo": bool(req.clear_logo),
+                },
+            )
+        return TenantBrandingResponse(**cur_ctx.auth_store.get_tenant_branding(user.tenant_id))
+
+    @app.post("/api/v1/tenant/branding/logo", response_model=TenantBrandingResponse)
+    async def upload_tenant_branding_logo(
+        request: Request,
+        file: UploadFile = File(...),
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantBrandingResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        raw = await file.read(512 * 1024 + 1)
+        data_url = _process_branding_logo_bytes(
+            raw,
+            filename=str(file.filename or ""),
+            content_type=str(file.content_type or ""),
+        )
+        try:
+            cur_ctx.auth_store.update_tenant_logo(user.tenant_id, logo_data_url=data_url)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="租户不存在") from None
+        with suppress(AuditPersistenceError):
+            _audit_auth_admin_event(
+                cur_ctx,
+                user,
+                AuditEventKind.TENANT_POLICY_UPDATED,
+                user.tenant_id,
+                {"action": "TENANT_BRANDING_LOGO_UPDATED", "byte_len": len(raw)},
+            )
+        return TenantBrandingResponse(**cur_ctx.auth_store.get_tenant_branding(user.tenant_id))
+
+    # ---------- 全局站内通知中心 ----------
+
+    @app.get("/api/v1/notifications", response_model=NotificationListResponse)
+    def list_notifications(
+        request: Request,
+        category: NotificationCategoryKind | None = Query(default=None),
+        unread_only: bool = Query(default=False),
+        limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        user=Depends(authenticate_bearer_request),
+    ) -> NotificationListResponse:
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        res = cur_ctx.state_store.list_notifications(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            category=category,
+            unread_only=unread_only,
+            limit=limit,
+            offset=offset,
+        )
+        return NotificationListResponse(
+            unread_count=int(res["unread_count"]),
+            total=int(res["total"]),
+            items=[NotificationItemResponse(**it) for it in res["items"]],
+        )
+
+    @app.post("/api/v1/notifications/{notification_id}/read", response_model=NotificationItemResponse)
+    def mark_notification_read(
+        notification_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> NotificationItemResponse:
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            row = cur_ctx.state_store.mark_notification_read(
+                tenant_id=user.tenant_id,
+                user_id=user.user_id,
+                notification_id=notification_id,
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="通知不存在") from None
+        return NotificationItemResponse(
+            notification_id=row.notification_id,
+            tenant_id=row.tenant_id,
+            user_id=row.user_id,
+            category=row.category,  # type: ignore[arg-type]
+            title=row.title,
+            content=row.content,
+            related_type=row.related_type,
+            related_id=row.related_id,
+            is_read=bool(row.is_read),
+            read_at_iso=str(row.read_at_iso) if row.read_at_iso else None,
+            created_at_iso=str(row.created_at_iso),
+        )
+
+    @app.post("/api/v1/notifications/read-all")
+    def mark_all_notifications_read(
+        request: Request,
+        req: NotificationReadAllRequest | None = Body(default=None),
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        updated = cur_ctx.state_store.mark_all_notifications_read(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            category=(req.category if req is not None else None),
+        )
+        return {"status": "ok", "updated": int(updated)}
+
+    # ---------- 数据字典管理 ----------
+
+    @app.get("/api/v1/tenant/dictionaries", response_model=list[TenantDictionaryItemResponse])
+    def list_tenant_dictionaries(
+        request: Request,
+        dict_type: DictionaryTypeKind | None = Query(default=None),
+        include_disabled: bool = Query(default=False),
+        user=Depends(authenticate_bearer_request),
+    ) -> list[TenantDictionaryItemResponse]:
+        assert_permission(user, PERM_TASK_READ)
+        rows = _get_ctx(request).state_store.list_dictionaries(
+            user.tenant_id,
+            dict_type=dict_type,
+            include_disabled=include_disabled,
+        )
+        return [_to_tenant_dict_item(r) for r in rows]
+
+    @app.post(
+        "/api/v1/tenant/dictionaries",
+        response_model=TenantDictionaryItemResponse,
+        status_code=201,
+    )
+    def create_tenant_dictionary(
+        req: TenantDictionaryCreateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantDictionaryItemResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        try:
+            row = _get_ctx(request).state_store.create_dictionary(
+                tenant_id=user.tenant_id,
+                dict_type=req.dict_type,
+                code=req.code,
+                label=req.label,
+                sort_order=req.sort_order,
+                enabled=req.enabled,
+                created_by=user.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        return _to_tenant_dict_item(row)
+
+    @app.put("/api/v1/tenant/dictionaries/{dict_id}", response_model=TenantDictionaryItemResponse)
+    def update_tenant_dictionary(
+        dict_id: str,
+        req: TenantDictionaryUpdateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantDictionaryItemResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        try:
+            row = _get_ctx(request).state_store.update_dictionary(
+                tenant_id=user.tenant_id,
+                dict_id=dict_id,
+                label=req.label,
+                sort_order=req.sort_order,
+                enabled=req.enabled,
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="字典项不存在") from None
+        return _to_tenant_dict_item(row)
+
+    @app.post("/api/v1/tenant/dictionaries/{dict_id}/toggle", response_model=TenantDictionaryItemResponse)
+    def toggle_tenant_dictionary(
+        dict_id: str,
+        request: Request,
+        req: TenantDictionaryToggleRequest | None = Body(default=None),
+        user=Depends(authenticate_bearer_request),
+    ) -> TenantDictionaryItemResponse:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        try:
+            row = _get_ctx(request).state_store.toggle_dictionary(
+                tenant_id=user.tenant_id,
+                dict_id=dict_id,
+                enabled=(req.enabled if req is not None else None),
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="字典项不存在") from None
+        return _to_tenant_dict_item(row)
 
     @app.get("/api/v1/allowlist/profiles")
     def list_allowlist_profiles(request: Request, user=Depends(authenticate_bearer_request)) -> list[dict[str, Any]]:
@@ -2803,6 +3264,7 @@ def create_backend_app(
         start_url: str = Form(default=""),
         credential_id: str = Form(default=""),
         tier: str = Form(default=""),
+        category_code: str = Form(default=""),
         amount_columns: str = Form(default=""),
         quantity_columns: str = Form(default=""),
         extra_expected_fields: str = Form(default=""),
@@ -2827,6 +3289,12 @@ def create_backend_app(
             parsed_qty_cols = _parse_json_str_list(quantity_columns)
             parsed_expected = _parse_expected_fields(extra_expected_fields)
             parsed_script_params = _parse_json_str_dict(script_params)
+            eff_category_code = _validate_optional_dict_code(
+                cur_ctx,
+                tenant_id=user.tenant_id,
+                dict_type="task_category",
+                code=category_code,
+            )
         except Exception:
             shutil.rmtree(upload_root, ignore_errors=True)
             raise
@@ -2842,6 +3310,7 @@ def create_backend_app(
                 start_url=start_url.strip(),
                 credential_id=eff_cred,
                 tier=eff_tier,
+                category_code=eff_category_code,
                 attachments=saved_files,
                 amount_columns=parsed_amt_cols,
                 quantity_columns=parsed_qty_cols,
@@ -2915,16 +3384,30 @@ def create_backend_app(
     def list_tasks(
         request: Request,
         status_filter: str | None = Query(default=None),
+        status_param: str | None = Query(default=None, alias="status"),
+        q: str | None = Query(default=None),
+        category_code: str | None = Query(default=None),
+        sort_by: str = Query(default="created_at"),
+        sort_order: str = Query(default="desc"),
         scope: str = Query(default="own"),
         user=Depends(authenticate_bearer_request),
     ) -> list[dict[str, Any]]:
         assert_permission(user, PERM_TASK_READ)
+        if sort_by not in ("created_at", "updated_at", "steps_used", "total_cost_rmb", "total_tokens"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"不支持的任务排序字段 {sort_by!r}")
+        if sort_order.lower() not in ("asc", "desc"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"不支持的排序方向 {sort_order!r}")
         eff_scope = resolve_query_scope(user, scope)
         initiator_filter = user.user_id if eff_scope == "own" else None
+        eff_status = status_filter or status_param
         rows = _get_ctx(request).state_store.list_tasks(
             user.tenant_id,
-            status_filter=status_filter,
+            status_filter=eff_status,
             initiator_id=initiator_filter,
+            q=q,
+            category_code=category_code,
+            sort_by=sort_by,
+            sort_order=sort_order,
         )
         return [to_task_summary(r).model_dump() for r in rows]
 
@@ -4904,13 +5387,25 @@ def create_backend_app(
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
         scope: str = Query(default="own"),
+        q: str | None = Query(default=None),
+        status_param: str | None = Query(default=None, alias="status"),
+        sort_by: str = Query(default="created_at"),
+        sort_order: str = Query(default="desc"),
         user=Depends(authenticate_bearer_request),
     ) -> BatchListResponse:
+        if sort_by not in ("created_at", "status", "total_rows"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"不支持的批量排序字段 {sort_by!r}")
+        if sort_order.lower() not in ("asc", "desc"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"不支持的排序方向 {sort_order!r}")
         cur_ctx = _get_ctx(request)
         try:
             items, total = cur_ctx.batch_manager.list_batches_for_user(
                 user=user,
                 scope=scope,  # type: ignore[arg-type]
+                q=q,
+                status=status_param,
+                sort_by=sort_by,
+                sort_order=sort_order,
                 limit=limit,
                 offset=offset,
             )

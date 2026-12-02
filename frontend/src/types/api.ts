@@ -40,12 +40,113 @@ export interface CreateUserRequest {
   password: string;
   role: RoleKind;
   display_name?: string;
+  department_code?: string | null;
+  position_code?: string | null;
 }
 
 export interface UpdateUserRequest {
   active?: boolean;
   role?: RoleKind;
   display_name?: string;
+  department_code?: string | null;
+  position_code?: string | null;
+}
+
+export type BrandTheme = 'light' | 'dark' | 'slate';
+
+export interface TenantBrandingPublic {
+  brand_title: string;
+  brand_subtitle: string;
+  brand_logo_data_url: string | null;
+  brand_theme: BrandTheme;
+}
+
+export interface TenantBranding extends TenantBrandingPublic {
+  tenant_id: string;
+  updated_at_iso: string;
+}
+
+export interface TenantBrandingUpdateRequest {
+  brand_title?: string;
+  brand_subtitle?: string;
+  brand_theme?: BrandTheme;
+  clear_logo?: boolean;
+}
+
+export type NotificationCategory = 'task' | 'approval' | 'permission' | 'system';
+
+export interface NotificationItem {
+  notification_id: string;
+  tenant_id: string;
+  user_id: string;
+  category: NotificationCategory;
+  title: string;
+  content: string;
+  related_type: string;
+  related_id: string | null;
+  is_read: boolean;
+  read_at_iso: string | null;
+  created_at_iso: string;
+}
+
+export interface NotificationListResponse {
+  unread_count: number;
+  total: number;
+  items: NotificationItem[];
+}
+
+export type DictionaryType = 'task_category' | 'department' | 'position';
+
+export interface TenantDictionaryItem {
+  dict_id: string;
+  tenant_id: string;
+  dict_type: DictionaryType;
+  code: string;
+  label: string;
+  sort_order: number;
+  enabled: boolean;
+  created_by: string;
+  created_at_iso: string;
+  updated_at_iso: string;
+}
+
+export interface TenantDictionaryCreateRequest {
+  dict_type: DictionaryType;
+  code: string;
+  label: string;
+  sort_order?: number;
+  enabled?: boolean;
+}
+
+export interface TenantDictionaryUpdateRequest {
+  label?: string;
+  sort_order?: number;
+  enabled?: boolean;
+}
+
+export interface TaskListQuery {
+  status_filter?: string;
+  q?: string;
+  category_code?: string;
+  sort_by?: 'created_at' | 'updated_at' | 'steps_used' | 'total_cost_rmb' | 'total_tokens';
+  sort_order?: 'asc' | 'desc';
+  scope?: QueryScope;
+}
+
+export interface TenantUserListQuery {
+  q?: string;
+  role?: RoleKind | '';
+  active?: boolean | null;
+  department_code?: string;
+  sort_by?: 'created_at' | 'username' | 'role';
+  sort_order?: 'asc' | 'desc';
+}
+
+export interface BatchListQuery {
+  q?: string;
+  status?: string;
+  sort_by?: 'created_at' | 'status' | 'total_rows';
+  sort_order?: 'asc' | 'desc';
 }
 
 export type TierMode = 'fast' | 'balanced' | 'precision';
@@ -74,6 +175,8 @@ export interface UserProfile {
   role: RoleKind;
   display_name: string;
   active: boolean;
+  department_code?: string | null;
+  position_code?: string | null;
 }
 
 export interface TokenResponse {
@@ -96,6 +199,7 @@ export interface LoginOptionsResponse {
   captcha_required?: boolean;
   agreement_required?: boolean;
   agreement_version?: string;
+  branding?: TenantBrandingPublic | null;
 }
 
 export interface LoginRequest {
@@ -171,6 +275,7 @@ export interface TaskSummary {
   credential_id: string | null;
   tier: TierMode;
   instruction: string;
+  category_code?: string | null;
   status: BackendTaskStatus;
   circuit_break_reason: string;
   steps_used: number;

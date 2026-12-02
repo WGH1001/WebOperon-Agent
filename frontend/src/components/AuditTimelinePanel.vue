@@ -62,8 +62,14 @@ const chainValid = ref<boolean>(true);
 const rangePreset = ref<'all' | '7d' | '30d'>('all');
 const taskIdFilter = ref('');
 const eventKindFilter = ref('');
+const keywordFilter = ref('');
+const displayOrder = ref<'desc' | 'asc'>('desc');
 const appliedFrom = ref<string | null>(null);
 const appliedTo = ref<string | null>(null);
+
+const displayedEntries = computed(() =>
+  displayOrder.value === 'asc' ? [...entries.value].reverse() : entries.value,
+);
 
 const previewFrameId = ref<string | null>(null);
 const previewTaskId = ref<string | null>(null);
@@ -112,6 +118,7 @@ async function loadTimeline(beforeSeq: number | null = null): Promise<void> {
       to: range.to,
       task_id: taskIdFilter.value.trim() || undefined,
       event_kind: eventKindFilter.value || undefined,
+      q: keywordFilter.value.trim() || undefined,
       scope: effectiveTimelineScope.value,
     });
     entries.value = res.entries;
@@ -250,6 +257,29 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </div>
+      <div class="filter-item">
+        <label class="field-label" for="audit-q-input">关键词过滤</label>
+        <input
+          id="audit-q-input"
+          v-model="keywordFilter"
+          type="text"
+          class="input-control"
+          placeholder="任务 / 网址 / 操作人"
+          data-testid="audit-q-filter"
+        />
+      </div>
+      <div class="filter-item">
+        <label class="field-label" for="audit-order-select">时间排序</label>
+        <select
+          id="audit-order-select"
+          v-model="displayOrder"
+          class="select-control"
+          data-testid="audit-order-select"
+        >
+          <option value="desc">时间倒序</option>
+          <option value="asc">时间正序</option>
+        </select>
+      </div>
       <div class="filter-submit">
         <button
           type="submit"
@@ -298,7 +328,7 @@ onBeforeUnmount(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="entry in entries" :key="entry.seq">
+          <tr v-for="entry in displayedEntries" :key="entry.seq">
             <td class="mono nowrap">#{{ entry.seq }}</td>
             <td class="mono nowrap">
               <div

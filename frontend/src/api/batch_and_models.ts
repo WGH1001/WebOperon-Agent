@@ -8,6 +8,7 @@ import type {
   ApprovalSummary,
   BatchItem,
   BatchJobDetail,
+  BatchListQuery,
   BatchListResponse,
   BatchPreviewResponse,
   BatchResumeRequest,
@@ -254,10 +255,27 @@ export function createBatchJob(formData: FormData): Promise<BatchJobDetail> {
 }
 
 /** W13.4：ADMIN 可传 scope=all 查看全租户批次；缺省为本人 own */
-export function fetchBatches(limit = 50, offset = 0, scope?: QueryScope): Promise<BatchListResponse> {
+export function fetchBatches(
+  limit = 50,
+  offset = 0,
+  scope?: QueryScope,
+  params?: BatchListQuery,
+): Promise<BatchListResponse> {
   const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (scope) {
     qs.set('scope', scope);
+  }
+  if (params?.q) {
+    qs.set('q', params.q);
+  }
+  if (params?.status) {
+    qs.set('status', params.status);
+  }
+  if (params?.sort_by) {
+    qs.set('sort_by', params.sort_by);
+  }
+  if (params?.sort_order) {
+    qs.set('sort_order', params.sort_order);
   }
   return requestAuthedJson<BatchListResponse>(`/api/v1/batches?${qs.toString()}`);
 }

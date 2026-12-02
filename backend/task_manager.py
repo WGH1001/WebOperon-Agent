@@ -525,6 +525,7 @@ def to_task_summary(row: BackendTaskModel) -> TaskSummaryResponse:
         credential_id=row.credential_id,
         tier=row.tier,  # type: ignore[arg-type]
         instruction=row.instruction,
+        category_code=getattr(row, "category_code", None),
         status=row.status,  # type: ignore[arg-type]
         circuit_break_reason=row.circuit_break_reason,
         steps_used=row.steps_used,
@@ -632,6 +633,107 @@ class BackendTaskManager:
         self.browser_pool.set_guard_resolver(self._resolve_task_allowlist_guard)
         self._batch_is_batch_tasks: set[str] = set()
         self._batch_now_local_by_task: dict[str, datetime | None] = {}
+
+    def _notify_users_best_effort(
+        self,
+        *,
+        tenant_id: str,
+        user_ids: Sequence[str],
+        category: str,
+        title: str,
+        content: str,
+        related_type: str = "task",
+        related_id: str | None = None,
+        forbidden_secrets: Sequence[str] = (),
+        now: datetime | None = None,
+    ) -> None:
+        def _scrub(raw: str) -> str:
+            text = str(raw or "")
+            for sec in forbidden_secrets:
+                if sec:
+                    text = text.replace(sec, "***")
+            try:
+                sanitized, _ = sanitize_text(text, forbidden_secrets=forbidden_secrets)
+                return sanitized
+            except SecretLeakBlockedError:
+                sanitized, _ = sanitize_text(text, forbidden_secrets=())
+                return sanitized
+
+        clean_title = _scrub(title)[:160]
+        clean_content = _scrub(content)
+        with suppress(Exception):
+            self.state_store.create_notifications_bulk(
+                tenant_id=tenant_id,
+                user_ids=user_ids,
+                category=category,
+                title=clean_title,
+                content=clean_content,
+                related_type=related_type,
+                related_id=related_id,
+                now=now,
+            )
+
+    def _eligible_approver_user_ids(
+        self,
+        *,
+        tenant_id: str,
+        initiator_id: str,
+        dual_review_required: bool,
+        exclude_user_ids: Sequence[str] = (),
+    ) -> list[str]:
+        excluded = {str(uid).strip() for uid in exclude_user_ids if str(uid).strip()}
+        with suppress(Exception):
+            pol = self.auth_store.get_tenant_policy(tenant_id)
+            if bool(getattr(pol, "strict_admin_approval", False)) or dual_review_required:
+                excluded.add(str(initiator_id).strip())
+            rows = self.auth_store.list_users(tenant_id, active=True)
+            return [r.user_id for r in rows if r.user_id not in excluded]
+        return []
+
+    def _notify_task_state_event(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        task_id: str,
+        status_val: str,
+        error_message: str = "",
+        security_reason: str = "",
+        forbidden_secrets: Sequence[str] = (),
+        now: datetime | None = None,
+    ) -> None:
+        title_map = {
+            "COMPLETED": "任务已完成",
+            "FAILED": "任务执行失败",
+            "CIRCUIT_BROKEN": "任务已保护性中止",
+            "TERMINATED_SECURITY": "任务已保护性中止",
+            "ESCALATED_TO_HUMAN": "任务已转人工核查",
+            "NEEDS_CLARIFICATION": "任务待补充信息",
+            "WAITING_HUMAN_TAKEOVER": "需人工接管验证",
+        }
+        title = title_map.get(status_val)
+        if not title:
+            return
+        if status_val == "COMPLETED":
+            content = f"任务 {task_id} 已执行完成。"
+        elif status_val == "NEEDS_CLARIFICATION":
+            content = f"任务 {task_id} 需要您补充说明后继续执行。"
+        elif status_val == "WAITING_HUMAN_TAKEOVER":
+            content = f"任务 {task_id} 遇到人工核验或验证码画面，请及时接管完成。"
+        else:
+            detail = (security_reason or error_message or "").strip()[:240]
+            content = f"任务 {task_id} 状态为 {status_val}" + (f"：{detail}" if detail else "。")
+        self._notify_users_best_effort(
+            tenant_id=tenant_id,
+            user_ids=[user_id],
+            category="task",
+            title=title,
+            content=content,
+            related_type="task",
+            related_id=task_id,
+            forbidden_secrets=forbidden_secrets,
+            now=now,
+        )
 
     def set_batch_terminal_callback(self, cb: Callable[..., Any] | None) -> None:
         self._batch_terminal_callback = cb
@@ -1475,6 +1577,26 @@ class BackendTaskManager:
                     },
                     forbidden_secrets=forbidden,
                 )
+                target_uid = ""
+                if sid:
+                    with suppress(Exception):
+                        target_uid = str(self.script_store.get_script_owner(tenant_id, sid) or "").strip()
+                if not target_uid:
+                    target_uid = str(actor_id or "").strip()
+                if target_uid:
+                    ver_str = (
+                        f"v{evt.get('script_version')}" if evt.get("script_version") is not None else "新版本"
+                    )
+                    self._notify_users_best_effort(
+                        tenant_id=tenant_id,
+                        user_ids=[target_uid],
+                        category="system",
+                        title="操作模板更新提案待审核",
+                        content=f"操作模板 {sid} 已生成 {ver_str} 更新提案，请前往模板管理审核。",
+                        related_type="script",
+                        related_id=sid or None,
+                        forbidden_secrets=forbidden,
+                    )
             elif etype == "script_proposal_rejected":
                 sid = str(evt.get("script_id") or "")
                 gov_tid = f"script-gov:{sid}" if sid else task_id
@@ -1659,6 +1781,22 @@ class BackendTaskManager:
                 is_offpeak_routed=is_offpeak_routed,
                 now=now_dt,
             )
+            approver_ids = self._eligible_approver_user_ids(
+                tenant_id=tenant_id,
+                initiator_id=user_id,
+                dual_review_required=dual_req,
+            )
+            self._notify_users_best_effort(
+                tenant_id=tenant_id,
+                user_ids=approver_ids,
+                category="approval",
+                title="提交前人工确认待处理",
+                content=f"任务 {state.task_id} 已暂停在「{pkt.gate_decision.target_label}」，请核对确认。",
+                related_type="approval",
+                related_id=pkt.challenge.approval_id,
+                forbidden_secrets=forbidden,
+                now=now_dt,
+            )
             return to_task_summary(updated)
 
         if state.status == "WAITING_HUMAN_TAKEOVER":
@@ -1706,6 +1844,14 @@ class BackendTaskManager:
                 is_offpeak_routed=is_offpeak_routed,
                 now=now_dt,
             )
+            self._notify_task_state_event(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                task_id=state.task_id,
+                status_val="WAITING_HUMAN_TAKEOVER",
+                forbidden_secrets=forbidden,
+                now=now_dt,
+            )
             return to_task_summary(updated)
 
         if state.status == "NEEDS_CLARIFICATION":
@@ -1734,6 +1880,14 @@ class BackendTaskManager:
                 error_code="NEEDS_CLARIFICATION",
                 error_message=state.error_message,
                 is_offpeak_routed=is_offpeak_routed,
+                now=now_dt,
+            )
+            self._notify_task_state_event(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                task_id=state.task_id,
+                status_val="NEEDS_CLARIFICATION",
+                forbidden_secrets=forbidden,
                 now=now_dt,
             )
             return to_task_summary(updated)
@@ -1891,6 +2045,16 @@ class BackendTaskManager:
             is_offpeak_routed=is_offpeak_routed,
             now=now_dt,
         )
+        self._notify_task_state_event(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            task_id=state.task_id,
+            status_val=str(state.status),
+            error_message=state.error_message,
+            security_reason=state.security_reason,
+            forbidden_secrets=forbidden,
+            now=now_dt,
+        )
         return to_task_summary(updated)
 
     async def _extract_semantic_fingerprint(
@@ -1940,6 +2104,7 @@ class BackendTaskManager:
         batch_item_id: str | None = None,
         now: datetime | None = None,
         wait_for_initial_pause: bool = True,
+        category_code: str | None = None,
     ) -> TaskSummaryResponse:
         """创建任务、前置超保活抢占巡检、启动执行并在需要时保留挂起浏览器席位。"""
         now_dt = _ensure_utc(now)
@@ -2040,6 +2205,7 @@ class BackendTaskManager:
             credential_id=credential_id,
             tier=eff_tier,
             instruction=instruction,
+            category_code=category_code,
             amount_columns=amount_columns,
             quantity_columns=quantity_columns,
             attachment_paths=[str(a) for a in attachments],
@@ -2206,6 +2372,15 @@ class BackendTaskManager:
                                 error_message=str(exc),
                                 now=now_dt,
                             )
+                            self._notify_task_state_event(
+                                tenant_id=user.tenant_id,
+                                user_id=user.user_id,
+                                task_id=task_id,
+                                status_val="FAILED",
+                                error_message=str(exc),
+                                forbidden_secrets=forbidden,
+                                now=now_dt,
+                            )
                     if wait_for_initial_pause:
                         raise
                     assert row_pool is not None
@@ -2271,6 +2446,15 @@ class BackendTaskManager:
                             event="FAILED",
                             error_code="EXECUTION_FAILED",
                             error_message=str(exc),
+                            now=now_dt,
+                        )
+                        self._notify_task_state_event(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            task_id=task_id,
+                            status_val="FAILED",
+                            error_message=str(exc),
+                            forbidden_secrets=forbidden,
                             now=now_dt,
                         )
                         return to_task_summary(row_acq)
@@ -2376,6 +2560,15 @@ class BackendTaskManager:
                                 error_message=str(exc),
                                 now=now_dt,
                             )
+                            self._notify_task_state_event(
+                                tenant_id=user.tenant_id,
+                                user_id=user.user_id,
+                                task_id=task_id,
+                                status_val="TERMINATED_SECURITY",
+                                security_reason=str(exc),
+                                forbidden_secrets=forbidden,
+                                now=now_dt,
+                            )
                     if wait_for_initial_pause:
                         raise
                     assert row_sec is not None
@@ -2437,6 +2630,15 @@ class BackendTaskManager:
                             event="FAILED",
                             error_code="EXECUTION_FAILED",
                             error_message=str(exc),
+                            now=now_dt,
+                        )
+                        self._notify_task_state_event(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            task_id=task_id,
+                            status_val="FAILED",
+                            error_message=str(exc),
+                            forbidden_secrets=forbidden,
                             now=now_dt,
                         )
                         return to_task_summary(row_goto)
@@ -2576,6 +2778,15 @@ class BackendTaskManager:
                             event="FAILED",
                             error_code="EXECUTION_FAILED",
                             error_message=str(exc),
+                            now=now,
+                        )
+                        self._notify_task_state_event(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            task_id=task_id,
+                            status_val="FAILED",
+                            error_message=str(exc),
+                            forbidden_secrets=forbidden,
                             now=now,
                         )
                         return to_task_summary(row_err)
@@ -3589,6 +3800,23 @@ class BackendTaskManager:
                         "first_approver_id": user.user_id,
                     },
                     forbidden_secrets=forbidden,
+                )
+                second_ids = self._eligible_approver_user_ids(
+                    tenant_id=user.tenant_id,
+                    initiator_id=task.initiator_id,
+                    dual_review_required=True,
+                    exclude_user_ids=[user.user_id],
+                )
+                self._notify_users_best_effort(
+                    tenant_id=user.tenant_id,
+                    user_ids=second_ids,
+                    category="approval",
+                    title="二次复核待确认",
+                    content=f"任务 {task.task_id}「{approval.target_label}」已完成一审，等待二次复核确认。",
+                    related_type="approval",
+                    related_id=approval_id,
+                    forbidden_secrets=forbidden,
+                    now=now_dt,
                 )
                 return ApprovalDecisionResponse(
                     approval=to_approval_summary(updated_apr),

@@ -161,13 +161,18 @@ def test_01_pg_four_schemas_create_all_idempotent_and_column_types(pg_test_url: 
             expected_w22_tables = {
                 ("backend", "http_traffic_logs"),
             }
+            expected_w23_tables = {
+                ("backend", "user_notifications"),
+                ("backend", "tenant_dictionaries"),
+            }
             assert len(expected_w11_tables) == 15
             assert expected_w11_tables.issubset(tables)
             assert expected_w12_5_tables.issubset(tables)
             assert expected_w13_tables.issubset(tables)
             assert expected_w13_5_tables.issubset(tables)
             assert expected_w22_tables.issubset(tables)
-            assert len(tables) == 22
+            assert expected_w23_tables.issubset(tables)
+            assert len(tables) == 24
 
             col_types = {
                 (r[0], r[1], r[2]): r[3]

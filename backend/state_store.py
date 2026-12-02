@@ -68,6 +68,7 @@ class BackendTaskModel(_StateBase):
     profile_id: Mapped[str] = mapped_column(String(64), nullable=False)
     credential_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     tier: Mapped[str] = mapped_column(String(32), nullable=False)
+    category_code: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True, default=None)
     instruction: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(48), index=True, nullable=False)
     circuit_break_reason: Mapped[str] = mapped_column(String(32), nullable=False, default="NONE")
@@ -315,6 +316,46 @@ class HttpTrafficLogModel(_StateBase):
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), index=True, nullable=False)
 
 
+class UserNotificationModel(_StateBase):
+    """W23 · 全局站内个人通知表（按 tenant_id + user_id 严格隔离，PG 第 23 表）。"""
+
+    __tablename__ = "user_notifications"
+    __table_args__ = {"schema": "backend"}
+
+    notification_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    user_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    category: Mapped[str] = mapped_column(String(24), nullable=False)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    related_type: Mapped[str] = mapped_column(String(32), nullable=False, default="task")
+    related_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_read: Mapped[bool] = mapped_column(Boolean, index=True, nullable=False, default=False)
+    read_at_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), index=True, nullable=False)
+
+
+class TenantDictionaryModel(_StateBase):
+    """W23 · 租户数据字典表（task_category / department / position，PG 第 24 表）。"""
+
+    __tablename__ = "tenant_dictionaries"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "dict_type", "code", name="uq_tenant_dict_code"),
+        {"schema": "backend"},
+    )
+
+    dict_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    dict_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    label: Mapped[str] = mapped_column(String(64), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+    updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+
+
 def _ensure_utc(dt: datetime | None) -> datetime:
     if dt is None:
         return datetime.now(UTC)
@@ -381,6 +422,10 @@ class BackendStateStore:
                     conn.execute(
                         text("ALTER TABLE backend_tasks ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0")
                     )
+                if task_cols and "category_code" not in task_cols:
+                    conn.execute(
+                        text("ALTER TABLE backend_tasks ADD COLUMN category_code VARCHAR(64)")
+                    )
             else:
                 conn.execute(
                     text(
@@ -390,6 +435,11 @@ class BackendStateStore:
                 conn.execute(
                     text(
                         "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS total_tokens INTEGER NOT NULL DEFAULT 0"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS category_code VARCHAR(64)"
                     )
                 )
 
@@ -930,6 +980,7 @@ class BackendStateStore:
         credential_id: str | None,
         tier: str,
         instruction: str,
+        category_code: str | None = None,
         amount_columns: Sequence[str] = (),
         quantity_columns: Sequence[str] = (),
         attachment_paths: Sequence[str] = (),
@@ -945,6 +996,7 @@ class BackendStateStore:
             profile_id=profile_id.strip(),
             credential_id=credential_id,
             tier=tier,
+            category_code=(category_code or "").strip()[:64] or None,
             instruction=instruction,
             status="QUEUED",
             circuit_break_reason="NONE",
@@ -992,15 +1044,76 @@ class BackendStateStore:
         *,
         status_filter: str | None = None,
         initiator_id: str | None = None,
+        q: str | None = None,
+        category_code: str | None = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
     ) -> list[BackendTaskModel]:
+        clean_status = str(status_filter or "").strip() or None
+        clean_cat = str(category_code or "").strip() or None
+        clean_q = str(q or "").strip().lower()
+        eff_sort_by = str(sort_by or "created_at").strip()
+        eff_order = str(sort_order or "desc").strip().lower()
+        reverse = eff_order == "desc"
+
         with self._lock, self._session_factory() as db:
-            stmt = select(BackendTaskModel).where(BackendTaskModel.tenant_id == tenant_id)
-            if status_filter:
-                stmt = stmt.where(BackendTaskModel.status == status_filter)
+            stmt = select(BackendTaskModel).where(BackendTaskModel.tenant_id == tenant_id.strip())
+            if clean_status:
+                stmt = stmt.where(BackendTaskModel.status == clean_status)
             if initiator_id is not None:
                 stmt = stmt.where(BackendTaskModel.initiator_id == initiator_id.strip())
-            stmt = stmt.order_by(BackendTaskModel.created_at_iso.desc())
-            return list(db.scalars(stmt).all())
+            if clean_cat:
+                stmt = stmt.where(BackendTaskModel.category_code == clean_cat)
+            if eff_sort_by == "updated_at":
+                order_col = (
+                    BackendTaskModel.updated_at_iso.desc()
+                    if reverse
+                    else BackendTaskModel.updated_at_iso.asc()
+                )
+                stmt = stmt.order_by(order_col, BackendTaskModel.task_id.desc())
+            elif eff_sort_by == "steps_used":
+                order_col = (
+                    BackendTaskModel.steps_used.desc()
+                    if reverse
+                    else BackendTaskModel.steps_used.asc()
+                )
+                stmt = stmt.order_by(order_col, BackendTaskModel.created_at_iso.desc())
+            elif eff_sort_by == "total_tokens":
+                order_col = (
+                    BackendTaskModel.total_tokens.desc()
+                    if reverse
+                    else BackendTaskModel.total_tokens.asc()
+                )
+                stmt = stmt.order_by(order_col, BackendTaskModel.created_at_iso.desc())
+            else:
+                order_col = (
+                    BackendTaskModel.created_at_iso.desc()
+                    if reverse
+                    else BackendTaskModel.created_at_iso.asc()
+                )
+                stmt = stmt.order_by(order_col, BackendTaskModel.task_id.desc())
+            rows = list(db.scalars(stmt).all())
+
+        if clean_q:
+            rows = [
+                r
+                for r in rows
+                if clean_q in str(r.task_id or "").lower()
+                or clean_q in str(r.instruction or "").lower()
+                or clean_q in str(r.profile_id or "").lower()
+                or clean_q in str(r.category_code or "").lower()
+            ]
+
+        if eff_sort_by == "total_cost_rmb":
+            rows.sort(
+                key=lambda r: (
+                    Decimal(str(r.total_cost_rmb or "0")),
+                    str(r.created_at_iso or ""),
+                    str(r.task_id or ""),
+                ),
+                reverse=reverse,
+            )
+        return rows
 
     def list_suspended_tasks(self) -> list[BackendTaskModel]:
         with self._lock, self._session_factory() as db:
@@ -1536,25 +1649,64 @@ class BackendStateStore:
         tenant_id: str,
         *,
         created_by: str | None = None,
+        q: str | None = None,
+        status_filter: str | None = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[BatchJobModel], int]:
         clean_tid = tenant_id.strip()
+        clean_status = str(status_filter or "").strip() or None
+        clean_q = str(q or "").strip().lower()
+        eff_sort_by = str(sort_by or "created_at").strip()
+        eff_order = str(sort_order or "desc").strip().lower()
+        reverse = eff_order == "desc"
         eff_limit = max(1, min(int(limit), 200))
         eff_offset = max(0, int(offset))
+
         with self._lock, self._session_factory() as db:
-            filters = [BatchJobModel.tenant_id == clean_tid]
+            filters: list[Any] = [BatchJobModel.tenant_id == clean_tid]
             if created_by is not None:
                 filters.append(BatchJobModel.created_by == created_by)
-            total = int(db.scalar(select(func.count()).select_from(BatchJobModel).where(*filters)) or 0)
-            stmt = (
-                select(BatchJobModel)
-                .where(*filters)
-                .order_by(BatchJobModel.created_at_iso.desc())
-                .limit(eff_limit)
-                .offset(eff_offset)
-            )
-            rows = list(db.scalars(stmt).all())
+            if clean_status:
+                filters.append(BatchJobModel.status == clean_status)
+            if eff_sort_by == "total_rows":
+                order_col = BatchJobModel.total_rows.desc() if reverse else BatchJobModel.total_rows.asc()
+                stmt = (
+                    select(BatchJobModel)
+                    .where(*filters)
+                    .order_by(order_col, BatchJobModel.created_at_iso.desc())
+                )
+            elif eff_sort_by == "status":
+                order_col = BatchJobModel.status.desc() if reverse else BatchJobModel.status.asc()
+                stmt = (
+                    select(BatchJobModel)
+                    .where(*filters)
+                    .order_by(order_col, BatchJobModel.created_at_iso.desc())
+                )
+            else:
+                order_col = (
+                    BatchJobModel.created_at_iso.desc()
+                    if reverse
+                    else BatchJobModel.created_at_iso.asc()
+                )
+                stmt = select(BatchJobModel).where(*filters).order_by(order_col)
+
+            if clean_q:
+                all_rows = list(db.scalars(stmt).all())
+                filtered = [
+                    r
+                    for r in all_rows
+                    if clean_q in str(r.batch_id or "").lower()
+                    or clean_q in str(r.title or "").lower()
+                    or clean_q in str(r.source_filename or "").lower()
+                ]
+                total = len(filtered)
+                rows = filtered[eff_offset : eff_offset + eff_limit]
+            else:
+                total = int(db.scalar(select(func.count()).select_from(BatchJobModel).where(*filters)) or 0)
+                rows = list(db.scalars(stmt.limit(eff_limit).offset(eff_offset)).all())
         return rows, total
 
     def list_batch_items(
@@ -2091,6 +2243,341 @@ class BackendStateStore:
             },
         }
 
+    # ---------- W23 · 全局站内通知与数据字典 ----------
+
+    def create_notification(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        category: str,
+        title: str,
+        content: str,
+        related_type: str = "task",
+        related_id: str | None = None,
+        now: datetime | None = None,
+    ) -> UserNotificationModel:
+        now_iso = _ensure_utc(now).isoformat()
+        row = UserNotificationModel(
+            notification_id=f"ntf_{secrets.token_hex(12)}",
+            tenant_id=tenant_id.strip()[:64],
+            user_id=user_id.strip()[:64],
+            category=category.strip()[:24],
+            title=str(title or "")[:160],
+            content=str(content or ""),
+            related_type=str(related_type or "task")[:32],
+            related_id=(str(related_id).strip()[:64] if related_id else None),
+            is_read=False,
+            read_at_iso=None,
+            created_at_iso=now_iso,
+        )
+        with self._lock, self._session_factory() as db:
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def create_notifications_bulk(
+        self,
+        *,
+        tenant_id: str,
+        user_ids: Sequence[str],
+        category: str,
+        title: str,
+        content: str,
+        related_type: str = "task",
+        related_id: str | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        clean_tid = tenant_id.strip()[:64]
+        unique_uids = list(dict.fromkeys(str(uid).strip()[:64] for uid in user_ids if str(uid).strip()))
+        if not clean_tid or not unique_uids:
+            return 0
+        now_iso = _ensure_utc(now).isoformat()
+        rows = [
+            UserNotificationModel(
+                notification_id=f"ntf_{secrets.token_hex(12)}",
+                tenant_id=clean_tid,
+                user_id=uid,
+                category=category.strip()[:24],
+                title=str(title or "")[:160],
+                content=str(content or ""),
+                related_type=str(related_type or "task")[:32],
+                related_id=(str(related_id).strip()[:64] if related_id else None),
+                is_read=False,
+                read_at_iso=None,
+                created_at_iso=now_iso,
+            )
+            for uid in unique_uids
+        ]
+        with self._lock, self._session_factory() as db:
+            db.add_all(rows)
+            db.commit()
+        return len(rows)
+
+    def list_notifications(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        category: str | None = None,
+        unread_only: bool = False,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        clean_cat = str(category or "").strip() or None
+        eff_limit = max(1, min(100, int(limit)))
+        eff_offset = max(0, int(offset))
+
+        with self._lock, self._session_factory() as db:
+            base_conds: list[Any] = [
+                UserNotificationModel.tenant_id == clean_tid,
+                UserNotificationModel.user_id == clean_uid,
+            ]
+            unread_count = int(
+                db.scalar(
+                    select(func.count())
+                    .select_from(UserNotificationModel)
+                    .where(*base_conds, UserNotificationModel.is_read.is_(False))
+                )
+                or 0
+            )
+            query_conds = list(base_conds)
+            if clean_cat:
+                query_conds.append(UserNotificationModel.category == clean_cat)
+            if unread_only:
+                query_conds.append(UserNotificationModel.is_read.is_(False))
+            total = int(
+                db.scalar(select(func.count()).select_from(UserNotificationModel).where(*query_conds)) or 0
+            )
+            rows = list(
+                db.scalars(
+                    select(UserNotificationModel)
+                    .where(*query_conds)
+                    .order_by(
+                        UserNotificationModel.created_at_iso.desc(),
+                        UserNotificationModel.notification_id.desc(),
+                    )
+                    .offset(eff_offset)
+                    .limit(eff_limit)
+                ).all()
+            )
+        return {
+            "unread_count": unread_count,
+            "total": total,
+            "items": [
+                {
+                    "notification_id": r.notification_id,
+                    "tenant_id": r.tenant_id,
+                    "user_id": r.user_id,
+                    "category": r.category,
+                    "title": r.title,
+                    "content": r.content,
+                    "related_type": r.related_type,
+                    "related_id": r.related_id,
+                    "is_read": bool(r.is_read),
+                    "read_at_iso": str(r.read_at_iso) if r.read_at_iso else None,
+                    "created_at_iso": str(r.created_at_iso),
+                }
+                for r in rows
+            ],
+        }
+
+    def mark_notification_read(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        notification_id: str,
+        now: datetime | None = None,
+    ) -> UserNotificationModel:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        clean_nid = notification_id.strip()
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserNotificationModel, clean_nid)
+            if row is None or row.tenant_id != clean_tid or row.user_id != clean_uid:
+                raise KeyError(f"Notification {clean_nid!r} not found")
+            if not row.is_read:
+                row.is_read = True
+                row.read_at_iso = now_iso
+                db.commit()
+                db.refresh(row)
+            return row
+
+    def mark_all_notifications_read(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        category: str | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        clean_cat = str(category or "").strip() or None
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            conds: list[Any] = [
+                UserNotificationModel.tenant_id == clean_tid,
+                UserNotificationModel.user_id == clean_uid,
+                UserNotificationModel.is_read.is_(False),
+            ]
+            if clean_cat:
+                conds.append(UserNotificationModel.category == clean_cat)
+            res = db.execute(
+                update(UserNotificationModel)
+                .where(*conds)
+                .values(is_read=True, read_at_iso=now_iso)
+            )
+            db.commit()
+            return int(res.rowcount or 0)
+
+    def list_dictionaries(
+        self,
+        tenant_id: str,
+        *,
+        dict_type: str | None = None,
+        include_disabled: bool = False,
+    ) -> list[TenantDictionaryModel]:
+        clean_tid = tenant_id.strip()
+        clean_type = str(dict_type or "").strip() or None
+        with self._lock, self._session_factory() as db:
+            conds: list[Any] = [TenantDictionaryModel.tenant_id == clean_tid]
+            if clean_type:
+                conds.append(TenantDictionaryModel.dict_type == clean_type)
+            if not include_disabled:
+                conds.append(TenantDictionaryModel.enabled.is_(True))
+            return list(
+                db.scalars(
+                    select(TenantDictionaryModel)
+                    .where(*conds)
+                    .order_by(
+                        TenantDictionaryModel.sort_order.asc(),
+                        TenantDictionaryModel.code.asc(),
+                    )
+                ).all()
+            )
+
+    def create_dictionary(
+        self,
+        *,
+        tenant_id: str,
+        dict_type: str,
+        code: str,
+        label: str,
+        sort_order: int = 0,
+        enabled: bool = True,
+        created_by: str = "",
+        now: datetime | None = None,
+    ) -> TenantDictionaryModel:
+        clean_tid = tenant_id.strip()
+        clean_type = dict_type.strip()
+        clean_code = code.strip()
+        clean_label = label.strip()
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            dup = db.scalar(
+                select(TenantDictionaryModel).where(
+                    TenantDictionaryModel.tenant_id == clean_tid,
+                    TenantDictionaryModel.dict_type == clean_type,
+                    TenantDictionaryModel.code == clean_code,
+                )
+            )
+            if dup is not None:
+                raise ValueError(f"字典编码 {clean_code!r} 在分类 {clean_type!r} 下已存在")
+            row = TenantDictionaryModel(
+                dict_id=f"dict_{secrets.token_hex(10)}",
+                tenant_id=clean_tid,
+                dict_type=clean_type,
+                code=clean_code,
+                label=clean_label,
+                sort_order=int(sort_order),
+                enabled=bool(enabled),
+                created_by=created_by.strip()[:64],
+                created_at_iso=now_iso,
+                updated_at_iso=now_iso,
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def update_dictionary(
+        self,
+        *,
+        tenant_id: str,
+        dict_id: str,
+        label: str | None = None,
+        sort_order: int | None = None,
+        enabled: bool | None = None,
+        now: datetime | None = None,
+    ) -> TenantDictionaryModel:
+        clean_tid = tenant_id.strip()
+        clean_did = dict_id.strip()
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(TenantDictionaryModel, clean_did)
+            if row is None or row.tenant_id != clean_tid:
+                raise KeyError(f"Dictionary {clean_did!r} not found")
+            if label is not None:
+                row.label = label.strip()[:64]
+            if sort_order is not None:
+                row.sort_order = int(sort_order)
+            if enabled is not None:
+                row.enabled = bool(enabled)
+            row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def toggle_dictionary(
+        self,
+        *,
+        tenant_id: str,
+        dict_id: str,
+        enabled: bool | None = None,
+        now: datetime | None = None,
+    ) -> TenantDictionaryModel:
+        clean_tid = tenant_id.strip()
+        clean_did = dict_id.strip()
+        now_iso = _ensure_utc(now).isoformat()
+        with self._lock, self._session_factory() as db:
+            row = db.get(TenantDictionaryModel, clean_did)
+            if row is None or row.tenant_id != clean_tid:
+                raise KeyError(f"Dictionary {clean_did!r} not found")
+            row.enabled = (not bool(row.enabled)) if enabled is None else bool(enabled)
+            row.updated_at_iso = now_iso
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def has_enabled_dictionary_code(
+        self,
+        *,
+        tenant_id: str,
+        dict_type: str,
+        code: str,
+    ) -> bool:
+        clean_tid = tenant_id.strip()
+        clean_type = dict_type.strip()
+        clean_code = code.strip()
+        if not clean_tid or not clean_type or not clean_code:
+            return False
+        with self._lock, self._session_factory() as db:
+            row = db.scalar(
+                select(TenantDictionaryModel).where(
+                    TenantDictionaryModel.tenant_id == clean_tid,
+                    TenantDictionaryModel.dict_type == clean_type,
+                    TenantDictionaryModel.code == clean_code,
+                    TenantDictionaryModel.enabled.is_(True),
+                )
+            )
+            return row is not None
+
 
 class TenantAuditGateway:
     """强制绑定 tenant_id 的审计写链/读链与三库事实源投影回填统一网关。"""
@@ -2340,6 +2827,7 @@ class TenantAuditGateway:
         to_dt: datetime | None = None,
         task_id: str | None = None,
         event_kind: str | None = None,
+        q: str | None = None,
         allowed_task_ids: set[str] | None = None,
         exclude_security_alerts: bool = False,
     ) -> tuple[tuple[AuditChainEntry, ...], int | None, bool]:
@@ -2354,6 +2842,7 @@ class TenantAuditGateway:
         has_time_filter = (from_utc is not None) or (to_utc is not None)
         eff_task_id = task_id.strip() if task_id and task_id.strip() else None
         eff_event_kind = event_kind.strip() if event_kind and event_kind.strip() else None
+        clean_q = str(q or "").strip().lower()
 
         # W13.4：own 模式下显式探测「不属于本人发起」的任务（含他租户任务）时，沿用 W12 跨租户探测口径——
         # 返回 200 空且不写 SECURITY_ALERT，但必须留一条「无标识」warning（绝不输出被探测的 task_id / tenant_id）。
@@ -2411,6 +2900,11 @@ class TenantAuditGateway:
                     if not isinstance(payload_obj, Mapping):
                         continue
                     if str(payload_obj.get("tenant_id") or "").strip() != clean_tid:
+                        continue
+
+                if clean_q:
+                    hay = f"{entry.task_id} {entry.target_url} {entry.event_kind.value} {entry.actor_id}".lower()
+                    if clean_q not in hay:
                         continue
 
                 matched.append(entry)

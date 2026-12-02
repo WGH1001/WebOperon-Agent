@@ -897,11 +897,55 @@ class BatchManager:
             raise TenantIsolationViolationError(f"跨租户越权导出批量审计报告 {job.batch_id!r}")
         assert_owner_or_admin(user, job.created_by, resource_label="批量审计报告导出", resource_id=job.batch_id)
 
+    def _notify_batch_status_best_effort(
+        self,
+        job: BatchJobModel | None,
+        *,
+        prev_status: str = "",
+        now: datetime | None = None,
+    ) -> None:
+        if job is None:
+            return
+        cur_status = str(job.status or "")
+        if cur_status == prev_status:
+            return
+        if cur_status not in ("COMPLETED", "PARTIAL_FAILED", "FAILED", "CANCELLED", "PENDING_BUDGET"):
+            return
+        title_map = {
+            "COMPLETED": "批量任务已全部完成",
+            "PARTIAL_FAILED": "批量任务已结束（含部分失败）",
+            "FAILED": "批量任务执行失败",
+            "CANCELLED": "批量任务已取消",
+            "PENDING_BUDGET": "批量任务触发预算暂停",
+        }
+        title = title_map[cur_status]
+        label_clean, _ = sanitize_text(str(job.title or job.source_filename or job.batch_id))
+        label = label_clean[:80]
+        content, _ = sanitize_text(
+            f"批量任务「{label}」({job.batch_id}) 状态变更为 {cur_status}："
+            f"完成 {job.completed_rows}/{job.total_rows}，失败 {job.failed_rows}。"
+        )
+        with suppress(Exception):
+            self.state_store.create_notification(
+                tenant_id=job.tenant_id,
+                user_id=job.created_by,
+                category="system",
+                title=title,
+                content=content,
+                related_type="batch",
+                related_id=job.batch_id,
+                now=now,
+            )
+
     def list_batches_for_user(
         self,
         *,
         user: AuthenticatedUser,
         scope: Literal["own", "all"] = "own",
+        q: str | None = None,
+        status: str | None = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[BatchJobSummaryResponse], int]:
@@ -910,6 +954,10 @@ class BatchManager:
         rows, total = self.state_store.list_batch_jobs(
             user.tenant_id,
             created_by=created_filter,
+            q=q,
+            status_filter=status,
+            sort_by=sort_by,
+            sort_order=sort_order,
             limit=limit,
             offset=offset,
         )
@@ -1189,6 +1237,7 @@ class BatchManager:
             },
             now=now_utc,
         )
+        self._notify_batch_status_best_effort(updated, prev_status=str(job.status or ""), now=now_utc)
         items, total_items = self.state_store.list_batch_items(batch_id, tenant_id=user.tenant_id, limit=200, offset=0)
         return to_batch_job_detail(
             updated,
@@ -1236,7 +1285,9 @@ class BatchManager:
             batch_user = self._build_batch_user(job)
         except BatchCreatorInactiveError as exc:
             # W13.4.1：创建人停用/不存在即中止该行执行，行级失败不可自动重试，并写审计留档。
-            self.state_store.update_batch_item_and_recompute(
+            prev_job = self.state_store.get_batch_job(job.batch_id)
+            prev_st = str(prev_job.status or "") if prev_job is not None else ""
+            _, updated_job = self.state_store.update_batch_item_and_recompute(
                 item.item_id,
                 status="FAILED",
                 suspended_kind="",
@@ -1259,6 +1310,7 @@ class BatchManager:
                 },
                 now=now_utc,
             )
+            self._notify_batch_status_best_effort(updated_job, prev_status=prev_st, now=now_utc)
             return self.state_store.get_batch_item_by_row(job.batch_id, item.row_index, tenant_id=job.tenant_id)
         amt_cols = tuple(_load_json_list(job.amount_columns_json))
         qty_cols = tuple(_load_json_list(job.quantity_columns_json))
@@ -1316,7 +1368,9 @@ class BatchManager:
                     )
         except TaskConflictError as exc:
             err_code = str(exc.error_code or "EXECUTION_FAILED")
-            self.state_store.update_batch_item_and_recompute(
+            prev_job = self.state_store.get_batch_job(job.batch_id)
+            prev_st = str(prev_job.status or "") if prev_job is not None else ""
+            _, updated_job = self.state_store.update_batch_item_and_recompute(
                 item.item_id,
                 status="FAILED",
                 suspended_kind="",
@@ -1325,9 +1379,12 @@ class BatchManager:
                 error_retryable=(err_code not in _NON_RETRYABLE_ERROR_CODES),
                 now=now_utc,
             )
+            self._notify_batch_status_best_effort(updated_job, prev_status=prev_st, now=now_utc)
         except Exception as exc:
             err_code = "VISION_BYOK_REQUIRED" if "VISION_BYOK_REQUIRED" in str(exc) else "EXECUTION_FAILED"
-            self.state_store.update_batch_item_and_recompute(
+            prev_job = self.state_store.get_batch_job(job.batch_id)
+            prev_st = str(prev_job.status or "") if prev_job is not None else ""
+            _, updated_job = self.state_store.update_batch_item_and_recompute(
                 item.item_id,
                 status="FAILED",
                 suspended_kind="",
@@ -1336,6 +1393,7 @@ class BatchManager:
                 error_retryable=(err_code not in _NON_RETRYABLE_ERROR_CODES),
                 now=now_utc,
             )
+            self._notify_batch_status_best_effort(updated_job, prev_status=prev_st, now=now_utc)
 
         return self.state_store.get_batch_item_by_row(job.batch_id, item.row_index, tenant_id=job.tenant_id)
 
@@ -1438,6 +1496,8 @@ class BatchManager:
         item = self.state_store.find_batch_item_by_task_id(task_id)
         if item is None:
             return
+        prev_job = self.state_store.get_batch_job(item.batch_id)
+        prev_job_status = str(prev_job.status or "") if prev_job is not None else ""
         task_row = self.state_store.get_task(task_id)
         ledger = self.state_store.get_task_cost_ledger(task_id)
 
@@ -1578,11 +1638,12 @@ class BatchManager:
         # 批次预算熔断检查：达上限且仍有待开始行时转 PENDING_BUDGET
         budget_cap = self._effective_batch_budget(job)
         if _quant_cost(job.platform_cost_rmb) >= budget_cap and job.pending_rows > 0:
-            self.state_store.recompute_batch_job_aggregates(
+            job = self.state_store.recompute_batch_job_aggregates(
                 job.batch_id,
                 force_status="PENDING_BUDGET",
                 now=now,
             )
+        self._notify_batch_status_best_effort(job, prev_status=prev_job_status, now=now)
 
     def reconcile_interrupted_batches(self, *, now: datetime | None = None) -> list[str]:
         """进程重启恢复残留 RUNNING 行，并清理超 TTL 的 L3 停靠行。"""
@@ -1638,11 +1699,13 @@ class BatchManager:
                 budget_cap = self._effective_batch_budget(job)
                 if _quant_cost(job.platform_cost_rmb) >= budget_cap:
                     if job.pending_rows > 0:
-                        self.state_store.recompute_batch_job_aggregates(
+                        prev_st = str(job.status or "")
+                        bud_job = self.state_store.recompute_batch_job_aggregates(
                             job.batch_id,
                             force_status="PENDING_BUDGET",
                             now=now_utc,
                         )
+                        self._notify_batch_status_best_effort(bud_job, prev_status=prev_st, now=now_utc)
                     continue
 
                 while avail > 0:

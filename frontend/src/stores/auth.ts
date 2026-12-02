@@ -1,6 +1,8 @@
 import { computed, ref } from 'vue';
-import { defineStore } from 'pinia';
+import { defineStore, getActivePinia } from 'pinia';
 import { ApiClient } from '../api/client';
+import { useBrandingStore } from './branding';
+import { useNotificationStore } from './notifications';
 import type {
   CaptchaResponse,
   ChangePasswordRequest,
@@ -76,6 +78,10 @@ export const useAuthStore = defineStore('auth', () => {
     token.value = null;
     user.value = null;
     writeSession(null);
+    if (getActivePinia()) {
+      useNotificationStore().resetNotifications();
+      useBrandingStore().resetTenantBranding();
+    }
   }
 
   const client = new ApiClient(
@@ -117,6 +123,9 @@ export const useAuthStore = defineStore('auth', () => {
       captchaRequired.value = Boolean(res.captcha_required);
       agreementRequired.value = Boolean(res.agreement_required);
       agreementVersion.value = res.agreement_version || 'v1.0';
+      if (getActivePinia()) {
+        useBrandingStore().applyPublicBranding(res.branding ?? null);
+      }
     } catch {
       loginOptions.value = null;
       captchaRequired.value = false;

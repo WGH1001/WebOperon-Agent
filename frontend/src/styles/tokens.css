@@ -48,6 +48,92 @@
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
+/* 深色专业风 */
+:root[data-theme='dark'] {
+  --bg-app: #0b1120;
+  --bg-card: #111827;
+  --bg-panel: #1e293b;
+  --bg-table-head: #1e293b;
+  --bg-input: #0f172a;
+  --border-subtle: #334155;
+  --border-strong: #475569;
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+
+  --accent-sky: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-border: rgba(96, 165, 250, 0.35);
+  --accent-text: #93c5fd;
+
+  --ok-emerald: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.16);
+  --ok-border: rgba(74, 222, 128, 0.35);
+  --ok-text: #86efac;
+
+  --warn-amber: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.16);
+  --warn-border: rgba(251, 191, 36, 0.35);
+  --warn-text: #fcd34d;
+
+  --danger-rose: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --danger-border: rgba(248, 113, 113, 0.35);
+  --danger-text: #fca5a5;
+
+  --ai-violet: #a78bfa;
+  --violet-soft: rgba(167, 139, 250, 0.16);
+  --violet-border: rgba(196, 181, 253, 0.35);
+  --violet-text: #c4b5fd;
+
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+/* 商务蓝绿主题 */
+:root[data-theme='slate'] {
+  --bg-app: #f0f5f7;
+  --bg-card: #ffffff;
+  --bg-panel: #f4f8fa;
+  --bg-table-head: #e6eff4;
+  --bg-input: #ffffff;
+  --border-subtle: #d0dfe8;
+  --border-strong: #9fb8c7;
+
+  --text-primary: #0f2936;
+  --text-secondary: #284b5c;
+  --text-muted: #587584;
+
+  --accent-sky: #0f766e;
+  --accent-hover: #0d9488;
+  --accent-soft: #ecfeff;
+  --accent-border: #a5f3fc;
+  --accent-text: #0e7490;
+
+  --ok-emerald: #059669;
+  --ok-soft: #ecfdf5;
+  --ok-border: #a7f3d0;
+  --ok-text: #047857;
+
+  --warn-amber: #d97706;
+  --warn-soft: #fffbeb;
+  --warn-border: #fde68a;
+  --warn-text: #b45309;
+
+  --danger-rose: #dc2626;
+  --danger-soft: #fef2f2;
+  --danger-border: #fecaca;
+  --danger-text: #b91c1c;
+
+  --ai-violet: #6d28d9;
+  --violet-soft: #f5f3ff;
+  --violet-border: #ddd6fe;
+  --violet-text: #5b21b6;
+
+  --shadow-card: 0 1px 3px rgba(15, 41, 54, 0.08);
+}
+
 *,
 *::before,
 *::after {

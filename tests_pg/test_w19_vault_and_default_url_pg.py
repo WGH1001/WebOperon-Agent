@@ -59,7 +59,7 @@ def test_w19_pg_01_vault_crud_default_start_url_and_21_table_invariant(
 
     eng = create_engine(pg_test_url, future=True)
     try:
-        # 1) Keep 22 PG tables invariant + verify new columns exist
+        # 1) Keep 24 PG tables invariant + verify new columns exist
         with eng.connect() as conn:
             tables = conn.execute(
                 text(
@@ -69,7 +69,7 @@ def test_w19_pg_01_vault_crud_default_start_url_and_21_table_invariant(
                     "AND table_type = 'BASE TABLE'"
                 )
             ).fetchall()
-            assert len({r[0] for r in tables}) == 22
+            assert len({r[0] for r in tables}) == 24
             cols = {
                 (r[0], r[1], r[2])
                 for r in conn.execute(

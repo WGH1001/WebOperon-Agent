@@ -8,13 +8,24 @@ import type {
   ChangePasswordResponse,
   CreateUserRequest,
   CredentialOption,
+  DictionaryType,
   DistilledScriptSummary,
   LoginOptionsResponse,
+  NotificationCategory,
+  NotificationItem,
+  NotificationListResponse,
   QueryScope,
   StreamTicketResponse,
+  TaskListQuery,
   TaskSummary,
+  TenantBranding,
+  TenantBrandingUpdateRequest,
+  TenantDictionaryCreateRequest,
+  TenantDictionaryItem,
+  TenantDictionaryUpdateRequest,
   TenantPolicy,
   TenantPolicyUpdateRequest,
+  TenantUserListQuery,
   TierMode,
   TokenResponse,
   UpdateUserRequest,
@@ -61,6 +72,7 @@ export interface CreateTaskFormPayload {
   start_url: string;
   credential_id: string;
   tier: TierMode;
+  category_code?: string;
   files: File[];
   script_id?: string;
   script_params?: Record<string, string>;
@@ -201,8 +213,15 @@ export class ApiClient {
     return this.requestJson<CredentialOption[]>(`/api/v1/tasks/credential-options${query}`);
   }
 
-  listTasks(statusFilter?: string, scope?: QueryScope): Promise<TaskSummary[]> {
-    const query = buildQuery({ status_filter: statusFilter, scope });
+  listTasks(statusFilter?: string, scope?: QueryScope, params?: TaskListQuery): Promise<TaskSummary[]> {
+    const query = buildQuery({
+      status_filter: statusFilter || params?.status_filter,
+      scope: scope || params?.scope,
+      q: params?.q,
+      category_code: params?.category_code,
+      sort_by: params?.sort_by,
+      sort_order: params?.sort_order,
+    });
     return this.requestJson<TaskSummary[]>(`/api/v1/tasks${query}`);
   }
 
@@ -222,8 +241,17 @@ export class ApiClient {
     });
   }
 
-  listTenantUsers(): Promise<UserProfile[]> {
-    return this.requestJson<UserProfile[]>('/api/v1/tenant/users');
+  listTenantUsers(params?: TenantUserListQuery): Promise<UserProfile[]> {
+    const query = buildQuery({
+      q: params?.q,
+      role: params?.role || undefined,
+      active:
+        params?.active === null || params?.active === undefined ? undefined : String(params.active),
+      department_code: params?.department_code,
+      sort_by: params?.sort_by,
+      sort_order: params?.sort_order,
+    });
+    return this.requestJson<UserProfile[]>(`/api/v1/tenant/users${query}`);
   }
 
   createTenantUser(payload: CreateUserRequest): Promise<UserProfile> {
@@ -261,6 +289,9 @@ export class ApiClient {
     fd.append('start_url', payload.start_url);
     fd.append('credential_id', payload.credential_id);
     fd.append('tier', payload.tier);
+    if (payload.category_code) {
+      fd.append('category_code', payload.category_code);
+    }
     fd.append('wait_for_initial_pause', payload.wait_for_initial_pause === true ? 'true' : 'false');
     if (payload.script_id) {
       fd.append('script_id', payload.script_id);
@@ -351,6 +382,96 @@ export class ApiClient {
       {
         method: 'POST',
         body: JSON.stringify({ decision, comment }),
+      },
+    );
+  }
+
+  getTenantBranding(): Promise<TenantBranding> {
+    return this.requestJson<TenantBranding>('/api/v1/tenant/branding');
+  }
+
+  updateTenantBranding(payload: TenantBrandingUpdateRequest): Promise<TenantBranding> {
+    return this.requestJson<TenantBranding>('/api/v1/tenant/branding', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  uploadTenantBrandingLogo(file: File): Promise<TenantBranding> {
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    return this.requestJson<TenantBranding>('/api/v1/tenant/branding/logo', {
+      method: 'POST',
+      body: fd,
+    });
+  }
+
+  listNotifications(params?: {
+    category?: NotificationCategory;
+    unread_only?: boolean;
+    limit?: number;
+    offset?: number;
+  }): Promise<NotificationListResponse> {
+    const query = buildQuery({
+      category: params?.category,
+      unread_only: params?.unread_only ? 'true' : undefined,
+      limit: params?.limit !== undefined ? String(params.limit) : undefined,
+      offset: params?.offset !== undefined ? String(params.offset) : undefined,
+    });
+    return this.requestJson<NotificationListResponse>(`/api/v1/notifications${query}`);
+  }
+
+  markNotificationRead(notificationId: string): Promise<NotificationItem> {
+    return this.requestJson<NotificationItem>(
+      `/api/v1/notifications/${encodeURIComponent(notificationId)}/read`,
+      { method: 'POST' },
+    );
+  }
+
+  markAllNotificationsRead(category?: NotificationCategory): Promise<{ status: string; updated: number }> {
+    return this.requestJson<{ status: string; updated: number }>('/api/v1/notifications/read-all', {
+      method: 'POST',
+      body: JSON.stringify(category ? { category } : {}),
+    });
+  }
+
+  listTenantDictionaries(
+    dictType?: DictionaryType,
+    includeDisabled = false,
+  ): Promise<TenantDictionaryItem[]> {
+    const query = buildQuery({
+      dict_type: dictType,
+      include_disabled: includeDisabled ? 'true' : undefined,
+    });
+    return this.requestJson<TenantDictionaryItem[]>(`/api/v1/tenant/dictionaries${query}`);
+  }
+
+  createTenantDictionary(payload: TenantDictionaryCreateRequest): Promise<TenantDictionaryItem> {
+    return this.requestJson<TenantDictionaryItem>('/api/v1/tenant/dictionaries', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateTenantDictionary(
+    dictId: string,
+    payload: TenantDictionaryUpdateRequest,
+  ): Promise<TenantDictionaryItem> {
+    return this.requestJson<TenantDictionaryItem>(
+      `/api/v1/tenant/dictionaries/${encodeURIComponent(dictId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  toggleTenantDictionary(dictId: string, enabled?: boolean): Promise<TenantDictionaryItem> {
+    return this.requestJson<TenantDictionaryItem>(
+      `/api/v1/tenant/dictionaries/${encodeURIComponent(dictId)}/toggle`,
+      {
+        method: 'POST',
+        body: JSON.stringify(enabled === undefined ? {} : { enabled }),
       },
     );
   }
