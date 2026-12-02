@@ -525,7 +525,11 @@ def register_analytics_routes(app: FastAPI) -> None:
                     authorization_id=cred.authorization_id,
                     login_url_pattern=cred.login_url_pattern,
                     allowed_roles=list(cred.allowed_roles),
-                    authorization_status=_compute_authorization_status(auth_row, now_utc=now_utc),
+                    authorization_status=(
+                        "REVOKED"
+                        if bool(getattr(cred, "revoked", False))
+                        else _compute_authorization_status(auth_row, now_utc=now_utc)
+                    ),
                 )
             )
 

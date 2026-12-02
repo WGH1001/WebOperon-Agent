@@ -131,6 +131,16 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
                 "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE"
             )
         )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.backend_allowlist_profiles ADD COLUMN IF NOT EXISTS default_start_url TEXT NOT NULL DEFAULT ''"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE vault.vault_credentials ADD COLUMN IF NOT EXISTS revoked BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
     ensure_append_only_triggers(engine)
     pg_script_backend = PostgresScriptBackend(database_url=database_url)
     pg_script_backend.close()
@@ -452,7 +462,8 @@ def migrate_sqlite_to_pg(
                 (
                     "tenant_id", "profile_id", "name", "track", "enabled", "authorization_id",
                     "valid_until", "allowed_hosts_json", "auth_redirect_hosts_json",
-                    "path_prefixes_json", "created_by", "updated_by", "created_at_iso", "updated_at_iso",
+                    "path_prefixes_json", "default_start_url", "created_by", "updated_by",
+                    "created_at_iso", "updated_at_iso",
                 ),
                 ("tenant_id", "profile_id"),
                 lambda r: {
@@ -466,6 +477,7 @@ def migrate_sqlite_to_pg(
                     "allowed_hosts_json": str(r.get("allowed_hosts_json") or "[]"),
                     "auth_redirect_hosts_json": str(r.get("auth_redirect_hosts_json") or "[]"),
                     "path_prefixes_json": str(r.get("path_prefixes_json") or '["/"]'),
+                    "default_start_url": str(r.get("default_start_url") or ""),
                     "created_by": str(r.get("created_by") or ""),
                     "updated_by": str(r.get("updated_by") or ""),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
@@ -633,11 +645,12 @@ def migrate_sqlite_to_pg(
                 "vault_credentials",
                 (
                     "credential_id", "display_name", "allowlist_profile_id", "authorization_id",
-                    "login_url_pattern", "allowed_roles_json", "created_at_iso", "updated_at_iso",
+                    "login_url_pattern", "allowed_roles_json", "revoked", "created_at_iso", "updated_at_iso",
                 ),
                 ("credential_id",),
                 lambda r: {
                     **r,
+                    "revoked": bool(r.get("revoked", False)),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                     "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),
                 },

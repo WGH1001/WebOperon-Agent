@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import AllowlistManagementPanel from '../components/AllowlistManagementPanel.vue';
 import AuditTimelinePanel from '../components/AuditTimelinePanel.vue';
 import TopNavShell from '../components/TopNavShell.vue';
+import VaultManagementPanel from '../components/VaultManagementPanel.vue';
 import VaultSummaryPanel from '../components/VaultSummaryPanel.vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
@@ -14,6 +15,7 @@ const router = useRouter();
 const isAdmin = computed(() => auth.role === 'ADMIN');
 
 const activeTab = ref<'allowlist' | 'audit' | 'vault'>(isAdmin.value ? 'allowlist' : 'audit');
+const vaultRefreshSeq = ref(0);
 
 watch(
   isAdmin,
@@ -43,7 +45,7 @@ async function handleLogout(): Promise<void> {
           </p>
         </div>
         <span class="badge badge-sky" data-testid="compliance-mode-badge">
-          {{ isAdmin ? '登录账号只读托管 · 允许访问的网站仅管理员可维护' : '安全记录只读模式' }}
+          {{ isAdmin ? '登录账号摘要只读 · 管理员可维护' : '安全记录只读模式' }}
         </span>
       </div>
 
@@ -80,7 +82,8 @@ async function handleLogout(): Promise<void> {
 
       <AllowlistManagementPanel v-if="isAdmin" v-show="activeTab === 'allowlist'" />
       <AuditTimelinePanel v-show="activeTab === 'audit'" />
-      <VaultSummaryPanel v-show="activeTab === 'vault'" :show-allowlist="!isAdmin" />
+      <VaultManagementPanel v-if="isAdmin" v-show="activeTab === 'vault'" @changed="vaultRefreshSeq += 1" />
+      <VaultSummaryPanel v-show="activeTab === 'vault'" :show-allowlist="!isAdmin" :refresh-seq="vaultRefreshSeq" />
     </main>
   </div>
 </template>

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
@@ -283,8 +284,20 @@ class TenantAllowlistProfileCreateRequest(BaseModel):
     allowed_hosts: list[AllowlistHostRule] = Field(min_length=1, max_length=20)
     auth_redirect_hosts: list[AllowlistHostRule] = Field(default_factory=list, max_length=20)
     path_prefixes: list[str] = Field(default_factory=lambda: ["/"], min_length=1, max_length=10)
+    default_start_url: str = Field(default="", max_length=512)
     authorization_id: str | None = Field(default=None, min_length=3, max_length=64)
     grantee_role: RoleKind = "ADMIN"
+
+    @field_validator("default_start_url")
+    @classmethod
+    def _validate_default_start_url(cls, val: str) -> str:
+        clean = str(val or "").strip()
+        if not clean:
+            return ""
+        parsed = urlsplit(clean)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("default_start_url 必须为合法的 http:// 或 https:// 网址")
+        return clean
 
     @field_validator("path_prefixes")
     @classmethod
@@ -360,6 +373,50 @@ class RotateCredentialRequest(BaseModel):
     username: str | None = None
     password: str | None = None
     extra_fields: dict[str, str] = Field(default_factory=dict)
+
+
+class TenantVaultCredentialCreateRequest(BaseModel):
+    """W19 · ADMIN 只写不读托管账号录入请求（强制口令再验证，全部秘密 SecretStr）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr
+    credential_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{2,63}$")
+    display_name: str = Field(min_length=1, max_length=128)
+    allowlist_profile_id: str = Field(min_length=1, max_length=64)
+    authorization_id: str | None = Field(default=None, min_length=3, max_length=64)
+    login_url_pattern: str = Field(default="/login", min_length=1, max_length=256)
+    username: SecretStr
+    password: SecretStr
+    extra_fields: dict[str, SecretStr] = Field(default_factory=dict)
+    allowed_roles: list[RoleKind] = Field(default_factory=lambda: ["USER", "ADMIN"], min_length=1, max_length=2)
+    valid_days: int = Field(default=365, ge=1, le=3650)
+
+    @field_validator("username", "password")
+    @classmethod
+    def _validate_non_empty_secret(cls, val: SecretStr) -> SecretStr:
+        if not val.get_secret_value().strip():
+            raise ValueError("账号或密码不能为空")
+        return val
+
+
+class TenantVaultCredentialRotateRequest(BaseModel):
+    """W19 · ADMIN 轮换托管账号密码/字段请求（强制口令再验证，零明文回显）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr
+    username: SecretStr | None = None
+    password: SecretStr | None = None
+    extra_fields: dict[str, SecretStr] = Field(default_factory=dict)
+
+
+class TenantVaultCredentialRevokeRequest(BaseModel):
+    """W19 · ADMIN 停用托管账号请求（强制口令再验证）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr
 
 
 class CredentialSummaryResponse(BaseModel):

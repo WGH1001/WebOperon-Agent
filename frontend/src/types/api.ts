@@ -110,6 +110,7 @@ export interface AllowlistProfile {
   source?: 'builtin' | 'tenant';
   editable?: boolean;
   tenant_id?: string | null;
+  default_start_url?: string;
   allowed_hosts?: AllowlistHostRule[];
   auth_redirect_hosts?: AllowlistHostRule[];
 }
@@ -417,6 +418,39 @@ export interface VaultSummaryResponse {
   tenant_id: string;
   total_count: number;
   credentials: VaultCredentialSummaryItem[];
+}
+
+export interface TenantVaultCredentialSummary {
+  credential_id: string;
+  tenant_id: string;
+  display_name: string;
+  allowlist_profile_id: string;
+  authorization_id: string;
+  login_url_pattern: string;
+  allowed_roles: string[];
+  field_names: string[];
+  placeholders: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TenantVaultCredentialCreatePayload {
+  current_password: string;
+  credential_id: string;
+  display_name: string;
+  allowlist_profile_id: string;
+  authorization_id?: string | null;
+  login_url_pattern?: string;
+  username: string;
+  password: string;
+  allowed_roles?: RoleKind[];
+  valid_days?: number;
+}
+
+export interface TenantVaultCredentialRotatePayload {
+  current_password: string;
+  username?: string | null;
+  password?: string | null;
 }
 
 export interface CatalogModelItem {

@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import Boolean, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, select
+from sqlalchemy import Boolean, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from core.db_engine import (
@@ -83,6 +83,7 @@ class VaultCredentialSummary:
     placeholders: dict[str, str]
     created_at: str
     updated_at: str
+    revoked: bool = False
 
 
 @dataclass(frozen=True)
@@ -131,6 +132,7 @@ class VaultCredentialModel(_Base):
     )
     login_url_pattern: Mapped[str] = mapped_column(String(256), nullable=False)
     allowed_roles_json: Mapped[str] = mapped_column(Text, nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
@@ -328,7 +330,24 @@ class CredentialVault:
         )
         ensure_schema_exists(self._engine, "vault")
         _Base.metadata.create_all(self._engine)
+        self._ensure_w19_columns()
         self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False, future=True)
+
+    def _ensure_w19_columns(self) -> None:
+        with self._lock, self._engine.begin() as conn:
+            if conn.dialect.name == "sqlite":
+                cols = {
+                    str(r[1])
+                    for r in conn.execute(text("PRAGMA table_info(vault_credentials)")).fetchall()
+                }
+                if "revoked" not in cols:
+                    conn.execute(
+                        text("ALTER TABLE vault_credentials ADD COLUMN revoked BOOLEAN NOT NULL DEFAULT 0")
+                    )
+            else:
+                conn.execute(
+                    text("ALTER TABLE vault.vault_credentials ADD COLUMN IF NOT EXISTS revoked BOOLEAN NOT NULL DEFAULT FALSE")
+                )
 
     @staticmethod
     def generate_master_key() -> str:
@@ -433,6 +452,7 @@ class CredentialVault:
             placeholders=placeholders,
             created_at=row.created_at_iso,
             updated_at=row.updated_at_iso,
+            revoked=bool(row.revoked),
         )
 
     def register_authorization(
@@ -473,6 +493,16 @@ class CredentialVault:
             db.add(row)
             db.commit()
             return self._to_auth_spec(row)
+
+    def has_active_authorization(self, authorization_id: str, *, now: datetime | None = None) -> bool:
+        now_dt = _ensure_aware(now) if now is not None else datetime.now(timezone.utc)
+        with self._lock, self._session_factory() as db:
+            row = db.get(AuthorizationRecordModel, authorization_id)
+            if row is None or bool(row.revoked):
+                return False
+            vf = _ensure_aware(datetime.fromisoformat(row.valid_from_iso))
+            vu = _ensure_aware(datetime.fromisoformat(row.valid_until_iso))
+            return vf <= now_dt <= vu
 
     def revoke_authorization(self, authorization_id: str, *, actor_role: str = "ADMIN") -> None:
         with self._lock, self._session_factory() as db:
@@ -596,6 +626,8 @@ class CredentialVault:
             cred = db.get(VaultCredentialModel, credential_id)
             if cred is None:
                 raise KeyError(f"Unknown credential {credential_id!r}")
+            if bool(cred.revoked):
+                raise ValueError(f"Credential {credential_id!r} has been revoked")
             existing_by_name = {f.field_name: f for f in cred.secret_fields}
             for fname, fval in updates.items():
                 nonce, ct = self._encrypt_field(
@@ -707,6 +739,91 @@ class CredentialVault:
             rows = list(db.scalars(stmt).all())
             return [self._to_cred_summary(r) for r in rows]
 
+    def set_credential_revoked(
+        self,
+        credential_id: str,
+        revoked: bool,
+        *,
+        actor_role: str = "ADMIN",
+        task_id: str = "admin-revoke",
+    ) -> VaultCredentialSummary:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._session_factory() as db:
+            cred = db.get(VaultCredentialModel, credential_id)
+            if cred is None:
+                raise KeyError(f"Unknown credential {credential_id!r}")
+            cred.revoked = bool(revoked)
+            cred.updated_at_iso = now_iso
+            self._append_audit(
+                db,
+                task_id=task_id,
+                actor_role=actor_role,
+                credential_id=credential_id,
+                authorization_id=cred.authorization_id,
+                target_url=cred.login_url_pattern,
+                action="revoke_credential" if revoked else "restore_credential",
+                outcome="success",
+                reason="Credential revoked state updated by administrator",
+            )
+            db.commit()
+            db.refresh(cred)
+            return self._to_cred_summary(cred)
+
+    def delete_credential(self, credential_id: str) -> bool:
+        """审计失败回滚专用：删除未成功审计的托管凭据记录。"""
+        with self._lock, self._session_factory() as db:
+            cred = db.get(VaultCredentialModel, credential_id)
+            if cred is None:
+                return False
+            db.delete(cred)
+            db.commit()
+            return True
+
+    def snapshot_encrypted_fields(self, credential_id: str) -> tuple[str, list[dict[str, Any]]]:
+        """仅抓取密文字节与 nonce 快照（不解密任何明文），供审计失败回滚。"""
+        with self._lock, self._session_factory() as db:
+            cred = db.get(VaultCredentialModel, credential_id)
+            if cred is None:
+                raise KeyError(f"Unknown credential {credential_id!r}")
+            snaps = [
+                {
+                    "field_name": f.field_name,
+                    "ciphertext": bytes(f.ciphertext),
+                    "nonce": bytes(f.nonce),
+                    "key_id": f.key_id,
+                    "updated_at_iso": f.updated_at_iso,
+                }
+                for f in cred.secret_fields
+            ]
+            return cred.updated_at_iso, snaps
+
+    def restore_encrypted_fields(
+        self,
+        credential_id: str,
+        *,
+        updated_at_iso: str,
+        fields: Sequence[Mapping[str, Any]],
+    ) -> None:
+        with self._lock, self._session_factory() as db:
+            cred = db.get(VaultCredentialModel, credential_id)
+            if cred is None:
+                raise KeyError(f"Unknown credential {credential_id!r}")
+            cred.secret_fields.clear()
+            db.flush()
+            for item in fields:
+                cred.secret_fields.append(
+                    VaultSecretFieldModel(
+                        credential_id=credential_id,
+                        field_name=str(item["field_name"]),
+                        ciphertext=bytes(item["ciphertext"]),
+                        nonce=bytes(item["nonce"]),
+                        key_id=str(item["key_id"]),
+                        updated_at_iso=str(item["updated_at_iso"]),
+                    )
+                )
+            cred.updated_at_iso = updated_at_iso
+            db.commit()
+
     def resolve_secret_for_injection(
         self,
         credential_id: str,
@@ -770,6 +887,9 @@ class CredentialVault:
                 )
                 db.commit()
                 return VaultAuthorizationError(msg)
+
+            if bool(cred.revoked):
+                raise _deny(f"Credential {credential_id!r} has been revoked")
 
             if auth.revoked:
                 raise _deny(f"Authorization {auth.authorization_id!r} has been revoked")

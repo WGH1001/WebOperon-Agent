@@ -2,8 +2,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Version-v1.0.0-blue?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/Tests-SQLite%20186%20%2F%20PG16%2032-success?style=flat-square&logo=pytest" alt="Tests" />
-  <img src="https://img.shields.io/badge/Frontend-16%20Files%20%2F%2068%20Cases-4FC08D?style=flat-square&logo=vuedotjs" alt="Frontend" />
+  <img src="https://img.shields.io/badge/Tests-SQLite%20195%20%2F%20PG16%2033-success?style=flat-square&logo=pytest" alt="Tests" />
+  <img src="https://img.shields.io/badge/Frontend-19%20Files%20%2F%2080%20Cases-4FC08D?style=flat-square&logo=vuedotjs" alt="Frontend" />
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-0.165-009688?style=flat-square&logo=fastapi" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs" alt="Vue" />
@@ -13,7 +13,7 @@
 
 > **面向无开放 API 的企业外部/内部 Web 系统，提供「任务下发 + 操作直播 + 人工放行」三画面人机协同执行平台。**
 
-**V1.0.0 · SQLite 186 / PG16 32 自动化测试全绿 · Vue 3.5 + FastAPI + PostgreSQL 16 · Docker 五容器部署（Nginx + app + browser-farm + PostgreSQL 16 + Redis 预留）· LLM-First 感知 + 确定性沙盒 + 报错回灌自愈**
+**V1.0.0 · SQLite 195 / PG16 33 自动化测试全绿 · Vue 3.5 + FastAPI + PostgreSQL 16 · Docker 五容器部署（`weboperon-nginx` / `weboperon-app` / `weboperon-browser-farm` / `weboperon-postgres` / `weboperon-redis`，统一 `TZ=Asia/Shanghai`）· LLM-First 感知 + 确定性沙盒 + 报错回灌自愈**
 
 ---
 
@@ -74,10 +74,11 @@ WebOperon-Agent/
 ├── backend/         # FastAPI 多租户服务、任务/批次管理、SSE/WS、模型配置
 ├── frontend/        # Vue 3 驾驶舱（任务、直播、审批、蒸馏、成本、合规、批量、模型配置）
 ├── range/           # 内置高仿真离线靶场（登录滑块、非标下拉、Excel 上传、L3 提交与回执）
-├── tests/           # SQLite 离线全量回归（186 项）
-├── tests_pg/        # PostgreSQL 16 实库回归（32 项）
-├── deploy/          # Dockerfile、Nginx、离线安装与打包脚本
-├── docs/cards/      # W01~W16 串行任务卡与验收记录
+├── tests/           # SQLite 离线全量回归（195 项）
+├── tests_pg/        # PostgreSQL 16 实库回归（33 项）
+├── deploy/          # Nginx、运维控制 ctl.sh、离线安装与打包脚本
+├── docs/cards/      # W01~W20 串行任务卡与验收记录
+├── Dockerfile       # 统一多阶段构建（frontend-builder / browser-farm / app / nginx，TZ=Asia/Shanghai）
 ├── docker-compose.yml / docker-compose.prod.yml
 └── README.md / AGENTS.md / HANDOVER.md / INTERFACE.md
 ```
@@ -140,20 +141,20 @@ npm run dev
 ```powershell
 # SQLite 全量离线回归（含内置靶场，Windows 需 NO_PROXY 回环）
 $env:NO_PROXY="127.0.0.1,localhost"
-.venv\Scripts\python.exe -m pytest tests/ -q --tb=short      # 186 passed
+.venv\Scripts\python.exe -m pytest tests/ -q --tb=short      # 195 passed
 
 # PostgreSQL 16 实库回归
 $env:WEBOPERON_TEST_DATABASE_URL="postgresql+psycopg://<user>:<password>@127.0.0.1:15433/weboperon_test"
-.venv\Scripts\python.exe -m pytest tests_pg/ -q --tb=short   # 32 passed
+.venv\Scripts\python.exe -m pytest tests_pg/ -q --tb=short   # 33 passed
 
 # 前端
 cd frontend
 npx vue-tsc --noEmit                                          # 0 错误
-npx vitest run                                                # 16 files / 68 passed
+npx vitest run                                                # 19 files / 80 passed
 npx vite build                                                # 生产构建
 ```
 
-离线包：`bash deploy/scripts/build_offline_bundle.sh` 产出 `linux/amd64` 三卷 + `SHA256SUMS`（`dist/` 不入库）。
+日常运维控制：`bash deploy/ctl.sh {status|logs|restart|up|down|backup|health}`；离线包：`bash deploy/scripts/build_offline_bundle.sh` 产出 `linux/amd64` 三卷 + `SHA256SUMS`（`dist/` 不入库）。
 
 ---
 

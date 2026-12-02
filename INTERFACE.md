@@ -567,4 +567,27 @@
   - `ApiClient.clarifyTask(taskId, answers, files: File[] = [])`（`frontend/src/api/client.ts`）与 `cockpit.submitClarification(taskId, answers, files: File[] = [])`（`frontend/src/stores/cockpit.ts`）：无附件时继续发送 `application/json`，仅当 `files.length > 0` 时切换 `FormData` 上传；`TaskSubmitPanel.vue` 切换站点时自动清空不匹配的 `selectedCredentialId` 并于高级选项摘要显示当前账号绑定状态，同时为补充信息面板提供独立的 `[data-testid="clarify-form-error"]` 错误区与前置非空校验；
   - `frontend/src/utils/formatters.ts`：统一提供 `formatLocalDateTime` / `formatLocalDate`（兼容 UTC `Z`、`+00:00`、带时区偏移与无偏移 ISO 字符串统一转本地 `YYYY-MM-DD HH:mm:ss`）、全站状态/事件/角色/档位普通话辞典（原英文代码保留于 `title` 提示）、`suggestStartUrlFromProfile` 与 `parseTargetUrlToAllowlistRule`（仅允许 `http://` / `https://`）；
   - `frontend/src/utils/hiddenTasks.ts`：按 `weboperon.hidden_tasks.<tenant_id>.<user_id>` 惰性读写浏览器 `localStorage` 本地隐藏终态任务清单（绝不请求后端删改审计链）。
-- **验收状态（W18 已验收待提交）**：前置全量 SQLite `191 passed` / PG16 `32 passed`；补缺后受影响定向重跑 `tests/test_w18_clarify_attachments.py` `1 passed`、前端 `18 files / 76 passed` / `vue-tsc` 0 / `vite build` 通过；前端禁用词机检 `FILES_SCANNED=31 TOTAL_HITS=0`；W14 R1–R10 与 PG 封板零 `skip`/`xfail`。
+- **验收状态（W18 已入库 `911d1fb`）**：前置全量 SQLite `191 passed` / PG16 `32 passed`；补缺后定向 `tests/test_w18_clarify_attachments.py` `1 passed`、前端 `18 files / 76 passed` / `vue-tsc` 0 / `vite build` 通过；前端禁用词机检 `FILES_SCANNED=31 TOTAL_HITS=0`；W14 R1–R10 与 PG 封板零 `skip`/`xfail`。
+
+## 47. W19 托管登录账号只写管理、默认起始网址与容器部署对齐契约（W19）
+
+> 本卡为 V1.0.0 封板后维护态演进；**不改变**六项冻结安全语义，PG 保持 **21** 张表不变（仅幂等补列 `backend.backend_allowlist_profiles.default_start_url` 与 `vault.vault_credentials.revoked`）。
+
+- **网站默认起始网址（`default_start_url`）**：
+  - `AllowlistProfile`（`core/domain_allowlist.py`）与 `TenantAllowlistProfileCreateRequest`（`backend/models.py`）新增可选 `default_start_url: str = ""`（`http://` / `https://` 校验，且写入前经 `_validate_profile_default_start_url` 复核必须命中当前规则的域名/端口/路径前缀，否则 `422`）；
+  - `BackendStateStore._ensure_w19_columns()`（`backend/state_store.py`）对既有 SQLite/PG16 表幂等执行 `ALTER TABLE ... ADD COLUMN [IF NOT EXISTS] default_start_url TEXT NOT NULL DEFAULT ''`，`scripts/migrate_sqlite_to_pg.py` 同步迁出该列；
+  - `GET /api/v1/allowlist/profiles` 返回 `default_start_url`；前端 `suggestStartUrlFromProfile()`（`frontend/src/utils/formatters.ts`）优先带出非空 `default_start_url`，留空时回落 `allowed_hosts[0]` 推算，`parseTargetUrlToAllowlistRule()` 增返 `normalizedUrl` 供 `AllowlistManagementPanel.vue` 一键解析回填。
+- **ADMIN 只写不读 Vault 管理端点（`backend/app.py`、`core/credential_vault.py`、`core/audit_models.py`）**：
+  - 新增 `AuditEventKind`：`VAULT_CREDENTIAL_CREATED`、`VAULT_CREDENTIAL_ROTATED`、`VAULT_CREDENTIAL_REVOKED`、`VAULT_CREDENTIAL_REAUTH_FAILED`；
+  - `CredentialVault._ensure_w19_columns()` 幂等增加 `vault.vault_credentials.revoked` 列（默认 `False`，同步更新 `scripts/migrate_sqlite_to_pg.py`）；被停用账号禁止轮换、拒绝 `resolve_secret_for_injection()` 盲填注入，并在 `GET /api/v1/tasks/credential-options` 中自动剔除、`GET /api/v1/vault/summary` 中展示 `authorization_status="REVOKED"`；
+  - `POST /api/v1/tenant/vault/credentials`、`POST /api/v1/tenant/vault/credentials/{credential_id}/rotate`、`POST /api/v1/tenant/vault/credentials/{credential_id}/revoke`：
+    - 强制校验 `PERM_VAULT_MANAGE` + `PERM_TENANT_MANAGE`（`USER` 一律 `403`）、跨租户 `403` + `SECURITY_ALERT`；
+    - 复用统一 `_verify_vault_reauth()`（基于 `ctx.vault_reauth_limiter`：60s 内 5 次口令失败后返回 `429` + `SECURITY_ALERT`，单次口令错误返回 `401` + `VAULT_CREDENTIAL_REAUTH_FAILED`）；
+    - 新增时全部秘密字段（`username` / `password` / `extra_fields` / `current_password`）均为 `SecretStr`；未填 `authorization_id` 时优先复用目标网站下本租户有效授权，不存在则自动签发一条有效授权；响应体仅返回 `CredentialSummaryResponse`（不含明文），所有写操作强制记录严苛审计（`AuditPersistenceError` 触发创建/轮换密文快照/停用状态全量回滚并返 `503`）。
+- **前端组件与 401 会话保护（`frontend/src/`）**：
+  - 新增仅 `ADMIN` 挂载的 `VaultManagementPanel.vue`（严格遵循 W18 12 组普通话术语，禁用词 `0` 命中，提交后即时清空密码输入且永不回显）；`VaultSummaryPanel.vue` 保持严格只读托管（新增 `refreshSeq` prop 刷新摘要）；`ComplianceView.vue` 将 `VaultManagementPanel` 与 `VaultSummaryPanel` 联动挂载于「托管登录账号」页签；`AuditTimelinePanel.vue` 追加 4 类 `VAULT_CREDENTIAL_*` 过滤选项；
+  - `requestAnalyticsJson()`（`frontend/src/api/analytics.ts`）对 `/api/v1/tenant/vault/` 口令再验证 `401` 豁免清退管理员会话。
+- **容器与部署对齐（`Dockerfile`、`docker-compose*.yml`、`deploy/`）**：
+  - 新增根目录统一多阶段 `Dockerfile`（`frontend-builder`、`browser-farm`、`app`、`nginx`，安装 `tzdata` 并设 `TZ=Asia/Shanghai`、非 root uid `10001`，同步 `deploy/Dockerfile.*`）；
+  - `docker-compose.yml` 与 `docker-compose.prod.yml` 为五服务显式声明短名 `container_name`（`weboperon-postgres`、`weboperon-redis`、`weboperon-browser-farm`、`weboperon-app`、`weboperon-nginx`）并注入 `TZ=${TZ:-Asia/Shanghai}`；`.env.example`、`deploy/.env.docker.dev.example`、`deploy/.env.docker.example` 补齐 `TZ=Asia/Shanghai`；新增运维控制脚本 `deploy/ctl.sh`（支持 `status|logs|restart|up|down|backup|health`）。
+- **验收状态（W19 已验收）**：SQLite `195 passed` / PG16 `33 passed` / 前端 `19 files / 80 passed` / `vue-tsc` 0 / `vite build` 通过 / 禁用词 `TOTAL_HITS=0` / `docker compose config` 0。

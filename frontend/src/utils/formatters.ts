@@ -268,6 +268,10 @@ const AUDIT_EVENT_LABELS: Record<string, string> = {
   ALLOWLIST_PROFILE_DISABLED: '停用允许访问的网站',
   ALLOWLIST_PROFILE_ENABLED: '启用允许访问的网站',
   ALLOWLIST_PROFILE_REAUTH_FAILED: '修改允许访问网站时口令校验失败',
+  VAULT_CREDENTIAL_CREATED: '新建托管登录账号',
+  VAULT_CREDENTIAL_ROTATED: '更新托管登录账号密码',
+  VAULT_CREDENTIAL_REVOKED: '停用托管登录账号',
+  VAULT_CREDENTIAL_REAUTH_FAILED: '维护托管登录账号时口令校验失败',
 };
 
 export function formatAuditEventKind(kind: string | null | undefined): string {
@@ -397,7 +401,14 @@ export function formatConnState(state: string | null | undefined): string {
 }
 
 export function suggestStartUrlFromProfile(profile: AllowlistProfile | null | undefined): string {
-  if (!profile || !profile.allowed_hosts || profile.allowed_hosts.length === 0) {
+  if (!profile) {
+    return '';
+  }
+  const configured = String(profile.default_start_url ?? '').trim();
+  if (configured) {
+    return configured;
+  }
+  if (!profile.allowed_hosts || profile.allowed_hosts.length === 0) {
     return '';
   }
   const first = profile.allowed_hosts[0];
@@ -426,6 +437,7 @@ export interface ParsedAllowlistUrlResult {
   portsText: string;
   allowAnyPort: boolean;
   pathPrefix: string;
+  normalizedUrl: string;
   suggestedProfileId: string;
   suggestedName: string;
 }
@@ -464,6 +476,7 @@ export function parseTargetUrlToAllowlistRule(rawInput: string): ParsedAllowlist
     portsText: parsed.port || '',
     allowAnyPort: false,
     pathPrefix: '/',
+    normalizedUrl: parsed.href,
     suggestedProfileId,
     suggestedName: `${pattern} 业务系统`,
   };

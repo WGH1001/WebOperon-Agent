@@ -11,7 +11,7 @@ from pathlib import Path
 import threading
 from typing import Any, Mapping, Sequence
 
-from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, func, select, update
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, func, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -188,6 +188,7 @@ class BackendAllowlistProfileModel(_StateBase):
     allowed_hosts_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     auth_redirect_hosts_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     path_prefixes_json: Mapped[str] = mapped_column(Text, nullable=False, default='["/"]')
+    default_start_url: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
@@ -334,8 +335,27 @@ class BackendStateStore:
 
         ensure_schema_exists(self._engine, "backend")
         _StateBase.metadata.create_all(self._engine)
+        self._ensure_w19_columns()
         self._migrate_legacy_roles()
         self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False, future=True)
+
+    def _ensure_w19_columns(self) -> None:
+        with self._lock, self._engine.begin() as conn:
+            if conn.dialect.name == "sqlite":
+                cols = {
+                    str(r[1])
+                    for r in conn.execute(text("PRAGMA table_info(backend_allowlist_profiles)")).fetchall()
+                }
+                if "default_start_url" not in cols:
+                    conn.execute(
+                        text("ALTER TABLE backend_allowlist_profiles ADD COLUMN default_start_url TEXT NOT NULL DEFAULT ''")
+                    )
+            else:
+                conn.execute(
+                    text(
+                        "ALTER TABLE backend.backend_allowlist_profiles ADD COLUMN IF NOT EXISTS default_start_url TEXT NOT NULL DEFAULT ''"
+                    )
+                )
 
     def _migrate_legacy_roles(self) -> None:
         with self._lock, self._engine.begin() as conn:
@@ -581,6 +601,7 @@ class BackendStateStore:
         allowed_hosts: Sequence[Mapping[str, Any]],
         auth_redirect_hosts: Sequence[Mapping[str, Any]],
         path_prefixes: Sequence[str],
+        default_start_url: str = "",
         actor_user_id: str,
         now: datetime | None = None,
     ) -> BackendAllowlistProfileModel:
@@ -593,6 +614,7 @@ class BackendStateStore:
         allowed_json = json.dumps([dict(x) for x in allowed_hosts], ensure_ascii=False)
         redirect_json = json.dumps([dict(x) for x in auth_redirect_hosts], ensure_ascii=False)
         path_json = json.dumps([str(x) for x in path_prefixes], ensure_ascii=False)
+        clean_start_url = (default_start_url or "").strip()
         with self._lock, self._session_factory() as db:
             row = db.get(BackendAllowlistProfileModel, (clean_tid, clean_pid))
             if row is None:
@@ -607,6 +629,7 @@ class BackendStateStore:
                     allowed_hosts_json=allowed_json,
                     auth_redirect_hosts_json=redirect_json,
                     path_prefixes_json=path_json,
+                    default_start_url=clean_start_url,
                     created_by=actor_user_id.strip(),
                     updated_by=actor_user_id.strip(),
                     created_at_iso=now_iso,
@@ -622,6 +645,7 @@ class BackendStateStore:
                 row.allowed_hosts_json = allowed_json
                 row.auth_redirect_hosts_json = redirect_json
                 row.path_prefixes_json = path_json
+                row.default_start_url = clean_start_url
                 row.updated_by = actor_user_id.strip()
                 row.updated_at_iso = now_iso
             db.commit()
@@ -687,6 +711,26 @@ class BackendStateStore:
                 .order_by(BackendAuthorizationModel.created_at_iso.asc())
             )
             return list(db.scalars(stmt).all())
+
+    def list_active_authorizations_for_profile(
+        self,
+        tenant_id: str,
+        allowlist_profile_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> list[BackendAuthorizationModel]:
+        now_dt = _ensure_utc(now)
+        clean_pid = allowlist_profile_id.strip()
+        rows = self.list_authorizations_for_tenant(tenant_id)
+        active_rows: list[BackendAuthorizationModel] = []
+        for r in reversed(rows):
+            if r.allowlist_profile_id != clean_pid or bool(r.revoked):
+                continue
+            vf = _ensure_utc(datetime.fromisoformat(str(r.valid_from_iso)))
+            vu = _ensure_utc(datetime.fromisoformat(str(r.valid_until_iso)))
+            if vf <= now_dt <= vu:
+                active_rows.append(r)
+        return active_rows
 
     def filter_vault_audit_logs_for_tenant(
         self,

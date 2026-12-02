@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { onMounted, ref, watch } from 'vue';
 import { fetchAllowlistProfiles, fetchVaultSummary } from '../api/analytics';
 import type { AllowlistProfile, VaultAuthorizationStatus, VaultSummaryResponse } from '../types/api';
 import {
@@ -9,8 +9,9 @@ import {
   formatVaultAuthStatus,
 } from '../utils/formatters';
 
-const props = withDefaults(defineProps<{ showAllowlist?: boolean }>(), {
+const props = withDefaults(defineProps<{ showAllowlist?: boolean; refreshSeq?: number }>(), {
   showAllowlist: true,
+  refreshSeq: 0,
 });
 
 const loading = ref(false);
@@ -54,6 +55,13 @@ async function loadVaultAndAllowlist(): Promise<void> {
     loading.value = false;
   }
 }
+
+watch(
+  () => props.refreshSeq,
+  () => {
+    void loadVaultAndAllowlist();
+  },
+);
 
 onMounted(() => {
   void loadVaultAndAllowlist();

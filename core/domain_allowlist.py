@@ -39,6 +39,7 @@ class AllowlistProfile:
     allowed_hosts: tuple[HostRule, ...]
     auth_redirect_hosts: tuple[HostRule, ...] = ()
     path_prefixes: tuple[str, ...] = ("/",)
+    default_start_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -180,6 +181,7 @@ class DomainAllowlistGuard:
                 allowed_hosts=_parse_host_rules(pdata.get("allowed_hosts")),
                 auth_redirect_hosts=_parse_host_rules(pdata.get("auth_redirect_hosts")),
                 path_prefixes=tuple(str(x) for x in (pdata.get("path_prefixes") or ("/",))),
+                default_start_url=str(pdata.get("default_start_url") or "").strip(),
             )
         return loaded
 

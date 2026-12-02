@@ -62,6 +62,9 @@ from backend.models import (
     TenantAllowlistProfileCreateRequest,
     TenantAllowlistProfileDisableRequest,
     TenantCustomModelItemResponse,
+    TenantVaultCredentialCreateRequest,
+    TenantVaultCredentialRevokeRequest,
+    TenantVaultCredentialRotateRequest,
     TenantModelCatalogResponse,
     TenantModelConfigEffectiveResponse,
     TenantModelConfigResponse,
@@ -134,8 +137,18 @@ from core.audit_chain_store import AuditChainStore
 from core.audit_frame_store import AuditFrameStore
 from core.audit_models import AuditEventKind, FrameStatusKind
 from core.browser_pool import AsyncBrowserPool
-from core.credential_vault import CredentialVault, is_vault_role_allowed, mask_api_key
-from core.domain_allowlist import DomainAllowlistGuard, DomainNotAllowedError
+from core.credential_vault import (
+    CredentialVault,
+    VaultAuthorizationError,
+    is_vault_role_allowed,
+    mask_api_key,
+)
+from core.domain_allowlist import (
+    AllowlistProfile,
+    DomainAllowlistGuard,
+    DomainNotAllowedError,
+    HostRule,
+)
 from core.executor_models import FieldExpectation
 from core.llm_gateway import (
     CustomBaseUrlValidationError,
@@ -380,6 +393,7 @@ class BackendContext:
         self.llm_gateway = llm_gateway or orchestrator.llm_gateway
         self.probe_rate_limiter = _ProbeRateLimiter()
         self.allowlist_reauth_limiter = _ReauthFailureLimiter()
+        self.vault_reauth_limiter = _ReauthFailureLimiter()
         self.model_probe_fn = model_probe_fn or _default_model_probe
 
 
@@ -544,6 +558,7 @@ def _allowlist_profile_snapshot(row: Any) -> dict[str, Any]:
         "allowed_hosts": _load(row.allowed_hosts_json),
         "auth_redirect_hosts": _load(row.auth_redirect_hosts_json),
         "path_prefixes": _load(row.path_prefixes_json),
+        "default_start_url": str(getattr(row, "default_start_url", "") or ""),
     }
 
 
@@ -553,6 +568,54 @@ def _allowlist_profile_response(row: Any) -> dict[str, Any]:
     snap["editable"] = True
     snap["tenant_id"] = row.tenant_id
     return snap
+
+
+def _validate_profile_default_start_url(
+    profile_id: str,
+    req: TenantAllowlistProfileCreateRequest,
+    *,
+    valid_until: datetime,
+    now: datetime,
+) -> None:
+    clean_url = (req.default_start_url or "").strip()
+    if not clean_url:
+        return
+    temp_profile = AllowlistProfile(
+        profile_id=profile_id,
+        name=req.name.strip() or profile_id,
+        track=req.track,
+        enabled=True,
+        authorization_id="AUTH-DEFAULT-URL-CHECK",
+        valid_until=valid_until,
+        allowed_hosts=tuple(
+            HostRule(
+                pattern=r.pattern.strip().lower(),
+                ports=tuple(r.ports),
+                allow_any_port=bool(r.allow_any_port),
+                schemes=tuple(r.schemes),
+            )
+            for r in req.allowed_hosts
+        ),
+        auth_redirect_hosts=tuple(
+            HostRule(
+                pattern=r.pattern.strip().lower(),
+                ports=tuple(r.ports),
+                allow_any_port=bool(r.allow_any_port),
+                schemes=tuple(r.schemes),
+            )
+            for r in req.auth_redirect_hosts
+        ),
+        path_prefixes=tuple(req.path_prefixes),
+        default_start_url=clean_url,
+    )
+    temp_guard = DomainAllowlistGuard(profiles=(temp_profile,))
+    try:
+        temp_guard.assert_allowed(clean_url, profile_id=profile_id, context="navigation", now=now)
+    except DomainNotAllowedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"默认起始网址未命中当前允许访问的域名或路径规则: {exc.decision.reason}",
+        ) from None
 
 
 def _audit_allowlist_event(
@@ -608,6 +671,7 @@ def _restore_allowlist_profile_snapshot(
         allowed_hosts=list(before["allowed_hosts"]),
         auth_redirect_hosts=list(before["auth_redirect_hosts"]),
         path_prefixes=list(before["path_prefixes"]),
+        default_start_url=str(before.get("default_start_url") or ""),
         actor_user_id=actor_user_id,
         now=now,
     )
@@ -656,6 +720,63 @@ def _rollback_created_allowlist_profile(
         )
 
 
+def _vault_admin_task_id(tenant_id: str, credential_id: str) -> str:
+    return f"admin-vault:{tenant_id}:{credential_id}"
+
+
+def _audit_vault_event(
+    ctx: "BackendContext",
+    user: AuthenticatedUser,
+    event_kind: AuditEventKind,
+    credential_id: str,
+    payload: dict[str, Any],
+    *,
+    forbidden_secrets: tuple[str, ...] = (),
+    now: datetime | None = None,
+) -> None:
+    ctx.task_manager._append_audit_strict(
+        tenant_id=user.tenant_id,
+        task_id=_vault_admin_task_id(user.tenant_id, credential_id),
+        step_index=0,
+        actor_role=user.role,
+        actor_id=user.user_id,
+        event_kind=event_kind,
+        target_url="",
+        payload=payload,
+        forbidden_secrets=forbidden_secrets,
+        created_at=now,
+    )
+
+
+def _verify_sensitive_reauth(
+    ctx: "BackendContext",
+    user: AuthenticatedUser,
+    current_password: str,
+    *,
+    limiter: _ReauthFailureLimiter,
+    audit_fn: Callable[[AuditEventKind, dict[str, Any]], None],
+    rate_limit_reason: str,
+    rate_limit_detail: str,
+    reauth_failed_event: AuditEventKind,
+) -> None:
+    key = f"{user.tenant_id}:{user.user_id}"
+    if limiter.exceeded(key):
+        audit_fn(AuditEventKind.SECURITY_ALERT, {"reason": rate_limit_reason})
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=rate_limit_detail,
+        )
+    try:
+        ctx.auth_store.authenticate_user(user.tenant_id, user.username, current_password)
+    except AuthenticationError:
+        limiter.record_failure(key)
+        audit_fn(reauth_failed_event, {"reason": "REAUTH_FAILED"})
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="当前登录口令再验证失败",
+        ) from None
+
+
 def _verify_allowlist_reauth(
     ctx: "BackendContext",
     user: AuthenticatedUser,
@@ -664,36 +785,36 @@ def _verify_allowlist_reauth(
     *,
     now: datetime | None = None,
 ) -> None:
-    key = f"{user.tenant_id}:{user.user_id}"
-    if ctx.allowlist_reauth_limiter.exceeded(key):
-        _audit_allowlist_event(
-            ctx,
-            user,
-            AuditEventKind.SECURITY_ALERT,
-            profile_id,
-            {"reason": "ALLOWLIST_PROFILE_REAUTH_RATE_LIMITED"},
-            now=now,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="白名单写操作口令再验证失败次数过多，请 60 秒后重试",
-        )
-    try:
-        ctx.auth_store.authenticate_user(user.tenant_id, user.username, current_password)
-    except AuthenticationError:
-        ctx.allowlist_reauth_limiter.record_failure(key)
-        _audit_allowlist_event(
-            ctx,
-            user,
-            AuditEventKind.ALLOWLIST_PROFILE_REAUTH_FAILED,
-            profile_id,
-            {"reason": "REAUTH_FAILED"},
-            now=now,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="当前登录口令再验证失败",
-        ) from None
+    _verify_sensitive_reauth(
+        ctx,
+        user,
+        current_password,
+        limiter=ctx.allowlist_reauth_limiter,
+        audit_fn=lambda kind, payload: _audit_allowlist_event(ctx, user, kind, profile_id, payload, now=now),
+        rate_limit_reason="ALLOWLIST_PROFILE_REAUTH_RATE_LIMITED",
+        rate_limit_detail="白名单写操作口令再验证失败次数过多，请 60 秒后重试",
+        reauth_failed_event=AuditEventKind.ALLOWLIST_PROFILE_REAUTH_FAILED,
+    )
+
+
+def _verify_vault_reauth(
+    ctx: "BackendContext",
+    user: AuthenticatedUser,
+    current_password: str,
+    credential_id: str,
+    *,
+    now: datetime | None = None,
+) -> None:
+    _verify_sensitive_reauth(
+        ctx,
+        user,
+        current_password,
+        limiter=ctx.vault_reauth_limiter,
+        audit_fn=lambda kind, payload: _audit_vault_event(ctx, user, kind, credential_id, payload, now=now),
+        rate_limit_reason="VAULT_CREDENTIAL_REAUTH_RATE_LIMITED",
+        rate_limit_detail="托管账号写操作口令再验证失败次数过多，请 60 秒后重试",
+        reauth_failed_event=AuditEventKind.VAULT_CREDENTIAL_REAUTH_FAILED,
+    )
 
 
 def create_backend_app(
@@ -1266,6 +1387,7 @@ def create_backend_app(
         if other is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="白名单模板 ID 不可用")
         valid_until = now + timedelta(days=req.valid_days)
+        _validate_profile_default_start_url(profile_id, req, valid_until=valid_until, now=now)
         explicit_auth_id = (req.authorization_id or "").strip()
         auto_authorization_id: str | None = None
         if explicit_auth_id:
@@ -1304,6 +1426,7 @@ def create_backend_app(
             allowed_hosts=[rule.model_dump() for rule in req.allowed_hosts],
             auth_redirect_hosts=[rule.model_dump() for rule in req.auth_redirect_hosts],
             path_prefixes=req.path_prefixes,
+            default_start_url=req.default_start_url,
             actor_user_id=user.user_id,
             now=now,
         )
@@ -1350,6 +1473,8 @@ def create_backend_app(
         if explicit_auth_id and explicit_auth_id != row.authorization_id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="不允许更换既有模板的授权 ID")
         before = _allowlist_profile_snapshot(row)
+        valid_until_next = now + timedelta(days=req.valid_days)
+        _validate_profile_default_start_url(clean_pid, req, valid_until=valid_until_next, now=now)
         updated = ctx.state_store.upsert_allowlist_profile(
             tenant_id=user.tenant_id,
             profile_id=clean_pid,
@@ -1357,10 +1482,11 @@ def create_backend_app(
             track=req.track,
             enabled=bool(row.enabled),
             authorization_id=row.authorization_id,
-            valid_until=now + timedelta(days=req.valid_days),
+            valid_until=valid_until_next,
             allowed_hosts=[rule.model_dump() for rule in req.allowed_hosts],
             auth_redirect_hosts=[rule.model_dump() for rule in req.auth_redirect_hosts],
             path_prefixes=req.path_prefixes,
+            default_start_url=req.default_start_url,
             actor_user_id=user.user_id,
             now=now,
         )
@@ -1684,6 +1810,318 @@ def create_backend_app(
             updated_at=c.updated_at,
         )
 
+    def _to_tenant_credential_summary(c: Any, tenant_id: str) -> CredentialSummaryResponse:
+        return CredentialSummaryResponse(
+            credential_id=c.credential_id,
+            tenant_id=tenant_id,
+            display_name=c.display_name,
+            allowlist_profile_id=c.allowlist_profile_id,
+            authorization_id=c.authorization_id,
+            login_url_pattern=c.login_url_pattern,
+            allowed_roles=list(c.allowed_roles),
+            field_names=list(c.field_names),
+            placeholders=dict(c.placeholders),
+            created_at=c.created_at,
+            updated_at=c.updated_at,
+        )
+
+    @app.post(
+        "/api/v1/tenant/vault/credentials",
+        response_model=CredentialSummaryResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_tenant_vault_credential(
+        req: TenantVaultCredentialCreateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        assert_permission(user, PERM_TENANT_MANAGE)
+        ctx = _get_ctx(request)
+        now = datetime.now(UTC)
+        clean_cid = req.credential_id.strip()
+        clean_pid = req.allowlist_profile_id.strip()
+        _verify_vault_reauth(ctx, user, req.current_password.get_secret_value(), clean_cid, now=now)
+
+        builtin_profiles = {p.profile_id: p for p in ctx.browser_pool.allowlist_guard.list_profiles()}
+        if clean_pid in builtin_profiles:
+            prof = builtin_profiles[clean_pid]
+            if not prof.enabled or prof.valid_until <= now:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="所选网站规则已停用或已过期")
+        else:
+            tenant_prof = ctx.state_store.get_allowlist_profile(user.tenant_id, clean_pid)
+            if tenant_prof is None:
+                other = ctx.state_store.get_allowlist_profile_any_tenant(clean_pid)
+                if other is not None:
+                    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="跨租户网站规则不可用")
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标网站规则不存在")
+            valid_until = datetime.fromisoformat(str(tenant_prof.valid_until))
+            if valid_until.tzinfo is None:
+                valid_until = valid_until.replace(tzinfo=UTC)
+            if not bool(tenant_prof.enabled) or valid_until <= now:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="所选网站规则已停用或已过期")
+
+        explicit_auth_id = (req.authorization_id or "").strip()
+        auto_authorization_id: str | None = None
+        if explicit_auth_id:
+            auth = ctx.state_store.get_authorization_for_tenant(explicit_auth_id, tenant_id=user.tenant_id)
+            if auth is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="指定电子授权不存在或不属于本租户")
+            if auth.allowlist_profile_id != clean_pid:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="电子授权与所选网站规则不匹配")
+            if auth.revoked or auth.valid_until <= now or not ctx.vault.has_active_authorization(explicit_auth_id, now=now):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="指定电子授权已吊销或已过期")
+            authorization_id = explicit_auth_id
+        else:
+            active_auths = ctx.state_store.list_active_authorizations_for_profile(
+                user.tenant_id,
+                clean_pid,
+                now=now,
+            )
+            matched_auth_id = next(
+                (a.authorization_id for a in active_auths if ctx.vault.has_active_authorization(a.authorization_id, now=now)),
+                "",
+            )
+            if matched_auth_id:
+                authorization_id = matched_auth_id
+            else:
+                authorization_id = f"AUTH-VLT-{clean_pid.upper()[:16]}-{secrets.token_hex(4)}"
+                grantee_role = "ADMIN" if set(req.allowed_roles) == {"ADMIN"} else "USER"
+                ctx.task_manager.register_tenant_authorization(
+                    tenant_id=user.tenant_id,
+                    authorization_id=authorization_id,
+                    grantor_name=user.display_name or user.username,
+                    grantee_role=grantee_role,
+                    allowlist_profile_id=clean_pid,
+                    allowed_actions=("login", "declare"),
+                    max_single_amount_yuan=None,
+                    valid_from=now - timedelta(minutes=5),
+                    valid_until=now + timedelta(days=req.valid_days),
+                    now=now,
+                )
+                auto_authorization_id = authorization_id
+
+        extra_plain = {
+            str(k).strip(): v.get_secret_value()
+            for k, v in req.extra_fields.items()
+            if str(k).strip()
+        }
+        forbidden_tuple = tuple(
+            s
+            for s in (req.username.get_secret_value(), req.password.get_secret_value(), *extra_plain.values())
+            if len(s) >= 4
+        )
+        try:
+            c = ctx.task_manager.register_tenant_credential(
+                tenant_id=user.tenant_id,
+                credential_id=clean_cid,
+                display_name=req.display_name,
+                allowlist_profile_id=clean_pid,
+                authorization_id=authorization_id,
+                login_url_pattern=req.login_url_pattern,
+                username=req.username.get_secret_value(),
+                password=req.password.get_secret_value(),
+                extra_fields=extra_plain or None,
+                allowed_roles=req.allowed_roles,
+                actor_role=user.role,
+                now=now,
+            )
+        except TenantIsolationViolationError as exc:
+            if auto_authorization_id:
+                _revoke_auto_created_allowlist_authorization(
+                    ctx, tenant_id=user.tenant_id, authorization_id=auto_authorization_id
+                )
+            raise _handle_tenant_violation(ctx, user.tenant_id, user.user_id, user.role, exc)
+        except (ValueError, VaultAuthorizationError) as exc:
+            if auto_authorization_id:
+                _revoke_auto_created_allowlist_authorization(
+                    ctx, tenant_id=user.tenant_id, authorization_id=auto_authorization_id
+                )
+            code = status.HTTP_409_CONFLICT if "already exists" in str(exc) else status.HTTP_400_BAD_REQUEST
+            raise HTTPException(status_code=code, detail=str(exc)) from None
+
+        try:
+            _audit_vault_event(
+                ctx,
+                user,
+                AuditEventKind.VAULT_CREDENTIAL_CREATED,
+                clean_cid,
+                {
+                    "credential_id": c.credential_id,
+                    "display_name": c.display_name,
+                    "allowlist_profile_id": c.allowlist_profile_id,
+                    "authorization_id": c.authorization_id,
+                    "field_names": list(c.field_names),
+                    "allowed_roles": list(c.allowed_roles),
+                },
+                forbidden_secrets=forbidden_tuple,
+                now=now,
+            )
+        except AuditPersistenceError as exc:
+            try:
+                ctx.state_store.delete_vault_resource_binding(
+                    resource_type="credential", resource_id=clean_cid, tenant_id=user.tenant_id
+                )
+            except Exception:
+                _LOGGER.exception("Vault rollback: failed to delete credential binding %s", clean_cid)
+            try:
+                ctx.vault.delete_credential(clean_cid)
+            except Exception:
+                _LOGGER.exception("Vault rollback: failed to delete credential %s", clean_cid)
+            if auto_authorization_id:
+                _revoke_auto_created_allowlist_authorization(
+                    ctx, tenant_id=user.tenant_id, authorization_id=auto_authorization_id
+                )
+            return _audit_persistence_failed_response(exc)
+        return _to_tenant_credential_summary(c, user.tenant_id)
+
+    @app.post(
+        "/api/v1/tenant/vault/credentials/{credential_id}/rotate",
+        response_model=CredentialSummaryResponse,
+    )
+    def rotate_tenant_vault_credential(
+        credential_id: str,
+        req: TenantVaultCredentialRotateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        assert_permission(user, PERM_TENANT_MANAGE)
+        ctx = _get_ctx(request)
+        now = datetime.now(UTC)
+        clean_cid = credential_id.strip()
+        _verify_vault_reauth(ctx, user, req.current_password.get_secret_value(), clean_cid, now=now)
+
+        owner_tenant = ctx.state_store.get_resource_tenant("credential", clean_cid)
+        if owner_tenant is not None and owner_tenant != user.tenant_id:
+            raise _handle_tenant_violation(
+                ctx,
+                user.tenant_id,
+                user.user_id,
+                user.role,
+                TenantIsolationViolationError(f"跨租户轮换托管账号 {clean_cid!r}"),
+            )
+        if owner_tenant is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="托管登录账号不存在")
+
+        try:
+            cur_summary = ctx.vault.get_credential_summary(clean_cid)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="托管登录账号不存在") from None
+        if cur_summary.revoked:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该托管登录账号已停用，无法轮换")
+
+        username_val = req.username.get_secret_value() if req.username is not None and req.username.get_secret_value().strip() else None
+        password_val = req.password.get_secret_value() if req.password is not None and req.password.get_secret_value() else None
+        extra_plain = {
+            str(k).strip(): v.get_secret_value()
+            for k, v in req.extra_fields.items()
+            if str(k).strip() and v.get_secret_value()
+        }
+        if username_val is None and password_val is None and not extra_plain:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="请至少填写一项需要更新的账号、密码或字段")
+
+        forbidden_tuple = tuple(
+            s
+            for s in (username_val or "", password_val or "", *extra_plain.values())
+            if len(s) >= 4
+        )
+        before_updated_at, before_fields = ctx.vault.snapshot_encrypted_fields(clean_cid)
+        c = ctx.vault.rotate_credential(
+            clean_cid,
+            username=username_val,
+            password=password_val,
+            extra_fields=extra_plain or None,
+            actor_role=user.role,
+            task_id=_vault_admin_task_id(user.tenant_id, clean_cid),
+        )
+        rotated_fields = sorted(
+            [
+                *(["username"] if username_val is not None else []),
+                *(["password"] if password_val is not None else []),
+                *extra_plain.keys(),
+            ]
+        )
+        try:
+            _audit_vault_event(
+                ctx,
+                user,
+                AuditEventKind.VAULT_CREDENTIAL_ROTATED,
+                clean_cid,
+                {"credential_id": clean_cid, "rotated_fields": rotated_fields},
+                forbidden_secrets=forbidden_tuple,
+                now=now,
+            )
+        except AuditPersistenceError as exc:
+            try:
+                ctx.vault.restore_encrypted_fields(
+                    clean_cid, updated_at_iso=before_updated_at, fields=before_fields
+                )
+            except Exception:
+                _LOGGER.exception("Vault rollback: failed to restore rotated fields for %s", clean_cid)
+            return _audit_persistence_failed_response(exc)
+        return _to_tenant_credential_summary(c, user.tenant_id)
+
+    @app.post("/api/v1/tenant/vault/credentials/{credential_id}/revoke")
+    def revoke_tenant_vault_credential(
+        credential_id: str,
+        req: TenantVaultCredentialRevokeRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_VAULT_MANAGE)
+        assert_permission(user, PERM_TENANT_MANAGE)
+        ctx = _get_ctx(request)
+        now = datetime.now(UTC)
+        clean_cid = credential_id.strip()
+        _verify_vault_reauth(ctx, user, req.current_password.get_secret_value(), clean_cid, now=now)
+
+        owner_tenant = ctx.state_store.get_resource_tenant("credential", clean_cid)
+        if owner_tenant is not None and owner_tenant != user.tenant_id:
+            raise _handle_tenant_violation(
+                ctx,
+                user.tenant_id,
+                user.user_id,
+                user.role,
+                TenantIsolationViolationError(f"跨租户停用托管账号 {clean_cid!r}"),
+            )
+        if owner_tenant is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="托管登录账号不存在")
+
+        try:
+            before_summary = ctx.vault.get_credential_summary(clean_cid)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="托管登录账号不存在") from None
+
+        was_revoked = bool(before_summary.revoked)
+        ctx.vault.set_credential_revoked(
+            clean_cid,
+            True,
+            actor_role=user.role,
+            task_id=_vault_admin_task_id(user.tenant_id, clean_cid),
+        )
+        try:
+            _audit_vault_event(
+                ctx,
+                user,
+                AuditEventKind.VAULT_CREDENTIAL_REVOKED,
+                clean_cid,
+                {"credential_id": clean_cid, "before_revoked": was_revoked, "after_revoked": True},
+                now=now,
+            )
+        except AuditPersistenceError as exc:
+            try:
+                ctx.vault.set_credential_revoked(
+                    clean_cid,
+                    was_revoked,
+                    actor_role=user.role,
+                    task_id=_vault_admin_task_id(user.tenant_id, clean_cid),
+                )
+            except Exception:
+                _LOGGER.exception("Vault rollback: failed to restore revoked state for %s", clean_cid)
+            return _audit_persistence_failed_response(exc)
+        return {"credential_id": clean_cid, "revoked": True}
+
     # ---------- 任务全生命周期 ----------
 
     @app.get("/api/v1/tasks/credential-options", response_model=list[CredentialOptionResponse])
@@ -1702,6 +2140,8 @@ def create_backend_app(
         all_creds = cur_ctx.vault.list_credentials(profile_id=profile_id)
         options: list[CredentialOptionResponse] = []
         for cred in all_creds:
+            if bool(getattr(cred, "revoked", False)):
+                continue
             if cur_ctx.state_store.get_resource_tenant("credential", cred.credential_id) != user.tenant_id:
                 continue
             if not is_vault_role_allowed(user.role, cred.allowed_roles):

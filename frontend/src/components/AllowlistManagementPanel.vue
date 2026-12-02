@@ -44,6 +44,7 @@ const form = reactive({
   grantee_role: 'ADMIN' as 'USER' | 'ADMIN',
   current_password: '',
   path_prefixes: '/',
+  default_start_url: '',
 });
 
 const hostRules = ref<HostRuleDraft[]>([emptyRule()]);
@@ -110,6 +111,7 @@ function resetForm(): void {
   form.grantee_role = 'ADMIN';
   form.current_password = '';
   form.path_prefixes = '/';
+  form.default_start_url = '';
   hostRules.value = [emptyRule()];
   redirectRules.value = [emptyRule()];
   editingId.value = '';
@@ -136,6 +138,7 @@ function applyQuickUrlParse(): void {
       },
     ];
     form.path_prefixes = parsed.pathPrefix;
+    form.default_start_url = parsed.normalizedUrl;
     if (!editingId.value && !form.profile_id.trim()) {
       form.profile_id = parsed.suggestedProfileId;
     }
@@ -171,6 +174,7 @@ function copyFromBuiltin(): void {
   hostRules.value = fromRules(source.allowed_hosts);
   redirectRules.value = fromRules(source.auth_redirect_hosts);
   form.path_prefixes = (source.path_prefixes || ['/']).join(',');
+  form.default_start_url = source.default_start_url || '';
   if (!form.name) {
     form.name = `${source.name}（租户副本）`;
   }
@@ -189,6 +193,7 @@ function startEdit(profile: AllowlistProfile): void {
   const days = Math.max(1, Math.min(365, Math.ceil((validUntil - Date.now()) / 86400000)));
   form.valid_days = Number.isFinite(days) ? days : 30;
   form.path_prefixes = (profile.path_prefixes || ['/']).join(',');
+  form.default_start_url = profile.default_start_url || '';
   hostRules.value = fromRules(profile.allowed_hosts);
   redirectRules.value = fromRules(profile.auth_redirect_hosts);
   errorMsg.value = '';
@@ -224,6 +229,7 @@ async function saveProfile(): Promise<void> {
         .split(',')
         .map((x) => x.trim())
         .filter(Boolean),
+      default_start_url: form.default_start_url.trim(),
       authorization_id: form.authorization_id.trim() || null,
       grantee_role: form.grantee_role,
     };
@@ -409,6 +415,17 @@ onMounted(() => {
         <div class="field-row">
           <label class="field-label" for="allowlist-paths">允许访问路径前缀（逗号分隔）</label>
           <input id="allowlist-paths" v-model="form.path_prefixes" class="input-control mono" data-testid="allowlist-paths-input" />
+        </div>
+
+        <div class="field-row">
+          <label class="field-label" for="allowlist-default-start-url">默认起始网址（可选）</label>
+          <input
+            id="allowlist-default-start-url"
+            v-model="form.default_start_url"
+            class="input-control mono"
+            placeholder="如 http://192.168.0.110:8000/login"
+            data-testid="allowlist-default-start-url-input"
+          />
         </div>
 
         <div class="field-row span-2">

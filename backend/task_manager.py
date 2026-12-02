@@ -855,6 +855,7 @@ class BackendTaskManager:
             allowed_hosts=self._host_rules_from_json(str(row.allowed_hosts_json)),
             auth_redirect_hosts=self._host_rules_from_json(str(row.auth_redirect_hosts_json)),
             path_prefixes=tuple(str(x) for x in (json.loads(row.path_prefixes_json or '["/"]') or ("/",))),
+            default_start_url=str(getattr(row, "default_start_url", "") or "").strip(),
         )
 
     def _builtin_allowlist_ids(self) -> set[str]:
@@ -924,6 +925,7 @@ class BackendTaskManager:
                     "source": "builtin",
                     "editable": False,
                     "tenant_id": None,
+                    "default_start_url": p.default_start_url,
                 }
             )
         for row in self.state_store.list_allowlist_profiles(tenant_id, include_disabled=True):
@@ -958,6 +960,7 @@ class BackendTaskManager:
                     "source": "tenant",
                     "editable": True,
                     "tenant_id": row.tenant_id,
+                    "default_start_url": p.default_start_url,
                 }
             )
         return out

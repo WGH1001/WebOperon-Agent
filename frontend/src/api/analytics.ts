@@ -10,6 +10,9 @@ import type {
   DistilledScriptVersionDetail,
   QueryScope,
   TenantCostStatus,
+  TenantVaultCredentialCreatePayload,
+  TenantVaultCredentialRotatePayload,
+  TenantVaultCredentialSummary,
   TierPolicyResponse,
   VaultSummaryResponse,
 } from '../types/api';
@@ -99,8 +102,12 @@ async function requestAnalyticsJson<T>(path: string, init: RequestInit = {}): Pr
   }
 
   const resp = await fetch(path, { ...init, headers });
-  // 白名单写操作的口令再验证失败返回 401，但不应清除当前 ADMIN 会话（仅提示再验证失败）。
-  if (resp.status === 401 && !path.startsWith('/api/v1/tenant/allowlist/')) {
+  // 网站规则与托管账号写操作的口令再验证失败返回 401，但不应清除当前管理员会话（仅提示再验证失败）。
+  if (
+    resp.status === 401 &&
+    !path.startsWith('/api/v1/tenant/allowlist/') &&
+    !path.startsWith('/api/v1/tenant/vault/')
+  ) {
     auth.clearSession();
   }
 
@@ -286,6 +293,7 @@ export interface TenantAllowlistProfileWritePayload {
   allowed_hosts: AllowlistHostRule[];
   auth_redirect_hosts: AllowlistHostRule[];
   path_prefixes: string[];
+  default_start_url?: string;
   authorization_id?: string | null;
   grantee_role?: 'USER' | 'ADMIN';
 }
@@ -345,6 +353,35 @@ export function checkAllowlistUrl(
     method: 'POST',
     body: JSON.stringify({ profile_id: profileId, url, context }),
   });
+}
+
+export function createTenantVaultCredential(
+  payload: TenantVaultCredentialCreatePayload,
+): Promise<TenantVaultCredentialSummary> {
+  return requestAnalyticsJson<TenantVaultCredentialSummary>('/api/v1/tenant/vault/credentials', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function rotateTenantVaultCredential(
+  credentialId: string,
+  payload: TenantVaultCredentialRotatePayload,
+): Promise<TenantVaultCredentialSummary> {
+  return requestAnalyticsJson<TenantVaultCredentialSummary>(
+    `/api/v1/tenant/vault/credentials/${encodeURIComponent(credentialId)}/rotate`,
+    { method: 'POST', body: JSON.stringify(payload) },
+  );
+}
+
+export function revokeTenantVaultCredential(
+  credentialId: string,
+  currentPassword: string,
+): Promise<{ credential_id: string; revoked: boolean }> {
+  return requestAnalyticsJson<{ credential_id: string; revoked: boolean }>(
+    `/api/v1/tenant/vault/credentials/${encodeURIComponent(credentialId)}/revoke`,
+    { method: 'POST', body: JSON.stringify({ current_password: currentPassword }) },
+  );
 }
 
 export async function fetchAuditFrameBlobUrl(taskId: string, frameId: string): Promise<string> {
