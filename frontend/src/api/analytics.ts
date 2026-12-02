@@ -8,6 +8,7 @@ import type {
   CostSeriesResponse,
   DistilledScriptSummary,
   DistilledScriptVersionDetail,
+  HttpTrafficLogListResponse,
   QueryScope,
   TenantCostStatus,
   TenantVaultCredentialCreatePayload,
@@ -416,4 +417,43 @@ export async function fetchAuditFrameBlobUrl(taskId: string, frameId: string): P
   }
   const blob = await resp.blob();
   return URL.createObjectURL(blob);
+}
+
+export interface TrafficLogQueryParams {
+  path_prefix?: string;
+  method?: string;
+  status_code?: number;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export function fetchTrafficLogs(params?: TrafficLogQueryParams): Promise<HttpTrafficLogListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.path_prefix) {
+    qs.set('path_prefix', params.path_prefix);
+  }
+  if (params?.method) {
+    qs.set('method', params.method);
+  }
+  if (params?.status_code !== undefined) {
+    qs.set('status_code', String(params.status_code));
+  }
+  if (params?.from) {
+    qs.set('from', params.from);
+  }
+  if (params?.to) {
+    qs.set('to', params.to);
+  }
+  if (params?.limit !== undefined) {
+    qs.set('limit', String(params.limit));
+  }
+  if (params?.offset !== undefined) {
+    qs.set('offset', String(params.offset));
+  }
+  const encoded = qs.toString();
+  return requestAnalyticsJson<HttpTrafficLogListResponse>(
+    `/api/v1/audit/traffic-logs${encoded ? `?${encoded}` : ''}`,
+  );
 }

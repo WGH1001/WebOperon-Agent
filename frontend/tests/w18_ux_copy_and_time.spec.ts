@@ -5,11 +5,13 @@ import * as analyticsApi from '../src/api/analytics';
 import * as batchModelsApi from '../src/api/batch_and_models';
 import AllowlistManagementPanel from '../src/components/AllowlistManagementPanel.vue';
 import AuditTimelinePanel from '../src/components/AuditTimelinePanel.vue';
+import ChangePasswordModal from '../src/components/ChangePasswordModal.vue';
 import ExecutionTimeline from '../src/components/ExecutionTimeline.vue';
 import L3ApprovalPanel from '../src/components/L3ApprovalPanel.vue';
 import LiveCanvasPanel from '../src/components/LiveCanvasPanel.vue';
 import TaskSubmitPanel from '../src/components/TaskSubmitPanel.vue';
 import TopNavShell from '../src/components/TopNavShell.vue';
+import TrafficLogPanel from '../src/components/TrafficLogPanel.vue';
 import VaultSummaryPanel from '../src/components/VaultSummaryPanel.vue';
 import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
@@ -634,14 +636,42 @@ describe('W18 · 本地时间统一、交互优化与全站普通话收敛回归
       limit: 20,
       offset: 0,
     });
+    vi.spyOn(analyticsApi, 'fetchTrafficLogs').mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          log_id: 'tlog_w18_1',
+          tenant_id: 'tenant_a',
+          user_id: 'op_w18',
+          actor_role: 'USER',
+          method: 'GET',
+          path: '/api/v1/tasks',
+          query_redacted: '',
+          status_code: 200,
+          latency_ms: 12,
+          client_ip: '127.0.0.1',
+          request_bytes: 0,
+          response_bytes: 256,
+          created_at_iso: '2026-12-01T08:00:00Z',
+        },
+      ],
+      summary: {
+        total_requests: 1,
+        error_requests: 0,
+        avg_latency_ms: 12.0,
+        total_response_bytes: 256,
+      },
+    });
 
     const wraps = [
       mount(TopNavShell, { global: { plugins: [router] } }),
+      mount(ChangePasswordModal),
       mount(TaskSubmitPanel),
       mount(ExecutionTimeline),
       mount(L3ApprovalPanel),
       mount(AllowlistManagementPanel),
       mount(AuditTimelinePanel),
+      mount(TrafficLogPanel),
       mount(VaultSummaryPanel),
       mount(ModelConfigView, { global: { plugins: [router] } }),
     ];

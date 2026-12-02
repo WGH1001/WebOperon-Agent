@@ -3,6 +3,9 @@ import type {
   ApprovalDecisionResponse,
   ApprovalDetail,
   ApprovalSummary,
+  CaptchaResponse,
+  ChangePasswordRequest,
+  ChangePasswordResponse,
   CreateUserRequest,
   CredentialOption,
   DistilledScriptSummary,
@@ -88,7 +91,12 @@ export class ApiClient {
       headers,
     });
 
-    if (resp.status === 401 && path !== '/api/v1/auth/login' && path !== '/api/v1/auth/demo-login') {
+    if (
+      resp.status === 401 &&
+      path !== '/api/v1/auth/login' &&
+      path !== '/api/v1/auth/demo-login' &&
+      path !== '/api/v1/auth/change-password'
+    ) {
       this.onUnauthorized();
     }
 
@@ -114,19 +122,51 @@ export class ApiClient {
     return parsed as T;
   }
 
-  login(tenantId: string, username: string, password: string): Promise<TokenResponse> {
+  login(
+    tenantId: string,
+    username: string,
+    password: string,
+    options?: {
+      captcha_id?: string;
+      captcha_code?: string;
+      agreement_accepted?: boolean;
+    },
+  ): Promise<TokenResponse> {
+    const body: Record<string, unknown> = {
+      tenant_id: tenantId,
+      username,
+      password,
+    };
+    if (options?.captcha_id !== undefined) {
+      body.captcha_id = options.captcha_id;
+    }
+    if (options?.captcha_code !== undefined) {
+      body.captcha_code = options.captcha_code;
+    }
+    if (options?.agreement_accepted !== undefined) {
+      body.agreement_accepted = options.agreement_accepted;
+    }
     return this.requestJson<TokenResponse>('/api/v1/auth/login', {
       method: 'POST',
-      body: JSON.stringify({
-        tenant_id: tenantId,
-        username,
-        password,
-      }),
+      body: JSON.stringify(body),
     });
   }
 
-  getLoginOptions(): Promise<LoginOptionsResponse> {
-    return this.requestJson<LoginOptionsResponse>('/api/v1/auth/login-options');
+  getLoginOptions(tenantId?: string): Promise<LoginOptionsResponse> {
+    const cleanTid = String(tenantId ?? '').trim();
+    const qs = cleanTid ? `?tenant_id=${encodeURIComponent(cleanTid)}` : '';
+    return this.requestJson<LoginOptionsResponse>(`/api/v1/auth/login-options${qs}`);
+  }
+
+  getCaptcha(): Promise<CaptchaResponse> {
+    return this.requestJson<CaptchaResponse>('/api/v1/auth/captcha');
+  }
+
+  changePassword(payload: ChangePasswordRequest): Promise<ChangePasswordResponse> {
+    return this.requestJson<ChangePasswordResponse>('/api/v1/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   }
 
   demoLogin(username: string): Promise<TokenResponse> {

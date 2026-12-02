@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 import { formatRoleLabel } from '../utils/formatters';
+import ChangePasswordModal from './ChangePasswordModal.vue';
 
 const emit = defineEmits<{
   (e: 'logout'): void;
@@ -11,6 +12,7 @@ const emit = defineEmits<{
 const auth = useAuthStore();
 const route = useRoute();
 const router = useRouter();
+const showChangePassword = ref(false);
 
 const roleBadgeText = computed(() => formatRoleLabel(auth.user?.role));
 
@@ -109,11 +111,21 @@ function navigateTab(path: string): void {
       >
         {{ auth.user.tenant_id }} · {{ roleBadgeText }}
       </span>
+      <button
+        v-if="auth.user"
+        type="button"
+        class="btn btn-sm"
+        data-testid="open-change-password-btn"
+        @click="showChangePassword = true"
+      >
+        修改密码
+      </button>
       <button type="button" class="btn btn-sm" data-testid="logout-btn" @click="emit('logout')">
         退出
       </button>
     </div>
   </header>
+  <ChangePasswordModal v-if="showChangePassword" @close="showChangePassword = false" />
 </template>
 
 <style scoped>

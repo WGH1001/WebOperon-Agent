@@ -39,6 +39,31 @@ class AuthenticationError(PermissionError):
     """Token/密码/作用域流票据无效、篡改或过期。"""
 
 
+class PasswordPolicyViolationError(ValueError):
+    """密码不满足租户复杂度策略时抛出（对应 HTTP 400 PASSWORD_POLICY_VIOLATION）。"""
+
+
+def validate_password_against_policy(password: str, tenant: "TenantModel | None") -> None:
+    """按租户密码策略统一校验密码强度，不满足时抛出 PasswordPolicyViolationError。"""
+    raw = str(password or "")
+    min_len = max(8, min(32, int(getattr(tenant, "password_min_length", 8) or 8)))
+    missing: list[str] = []
+    if len(raw) < min_len:
+        missing.append(f"长度至少 {min_len} 位")
+    if bool(getattr(tenant, "password_require_upper", False)) and not any(ch.isupper() for ch in raw):
+        missing.append("至少包含 1 个大写字母")
+    if bool(getattr(tenant, "password_require_lower", False)) and not any(ch.islower() for ch in raw):
+        missing.append("至少包含 1 个小写字母")
+    if bool(getattr(tenant, "password_require_digit", False)) and not any(ch.isdigit() for ch in raw):
+        missing.append("至少包含 1 个数字")
+    if bool(getattr(tenant, "password_require_special", False)) and not any(
+        (not ch.isalnum()) and (not ch.isspace()) for ch in raw
+    ):
+        missing.append("至少包含 1 个特殊字符")
+    if missing:
+        raise PasswordPolicyViolationError("密码不符合安全策略：" + "；".join(missing))
+
+
 class _AuthBase(DeclarativeBase):
     pass
 
@@ -55,6 +80,13 @@ class TenantModel(_AuthBase):
     )
     strict_admin_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     allow_user_byok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    login_captcha_required: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
+    login_agreement_required: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
+    password_min_length: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
+    password_require_upper: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    password_require_lower: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    password_require_digit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    password_require_special: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
@@ -304,6 +336,17 @@ class AuthStore:
                                 "ALTER TABLE tenants ADD COLUMN allow_user_byok BOOLEAN NOT NULL DEFAULT 1"
                             )
                         )
+                    for col_name, ddl in (
+                        ("login_captcha_required", "BOOLEAN"),
+                        ("login_agreement_required", "BOOLEAN"),
+                        ("password_min_length", "INTEGER NOT NULL DEFAULT 8"),
+                        ("password_require_upper", "BOOLEAN NOT NULL DEFAULT 0"),
+                        ("password_require_lower", "BOOLEAN NOT NULL DEFAULT 0"),
+                        ("password_require_digit", "BOOLEAN NOT NULL DEFAULT 0"),
+                        ("password_require_special", "BOOLEAN NOT NULL DEFAULT 0"),
+                    ):
+                        if col_name not in cols:
+                            conn.execute(text(f"ALTER TABLE tenants ADD COLUMN {col_name} {ddl}"))
                     for cfg_tbl in ("tenant_model_configs", "user_model_configs"):
                         cfg_cols = {
                             str(r[1])
@@ -326,6 +369,20 @@ class AuthStore:
                             "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE"
                         )
                     )
+                    for col_name, ddl in (
+                        ("login_captcha_required", "BOOLEAN"),
+                        ("login_agreement_required", "BOOLEAN"),
+                        ("password_min_length", "INTEGER NOT NULL DEFAULT 8"),
+                        ("password_require_upper", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                        ("password_require_lower", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                        ("password_require_digit", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                        ("password_require_special", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                    ):
+                        conn.execute(
+                            text(
+                                f"ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS {col_name} {ddl}"
+                            )
+                        )
                     conn.execute(
                         text(
                             "ALTER TABLE backend.tenant_model_configs ADD COLUMN IF NOT EXISTS default_max_total_tokens INTEGER"
@@ -390,6 +447,13 @@ class AuthStore:
                 db.refresh(row)
             return row
 
+    def get_tenant_or_none(self, tenant_id: str) -> TenantModel | None:
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_tid:
+            return None
+        with self._lock, self._session_factory() as db:
+            return db.get(TenantModel, clean_tid)
+
     def get_tenant_policy(self, tenant_id: str) -> TenantModel:
         with self._lock, self._session_factory() as db:
             row = db.get(TenantModel, tenant_id)
@@ -406,8 +470,19 @@ class AuthStore:
         clear_threshold: bool = False,
         strict_admin_approval: bool | None = None,
         allow_user_byok: bool | None = None,
+        login_captcha_required: bool | None = None,
+        set_login_captcha: bool = False,
+        login_agreement_required: bool | None = None,
+        set_login_agreement: bool = False,
+        password_min_length: int | None = None,
+        password_require_upper: bool | None = None,
+        password_require_lower: bool | None = None,
+        password_require_digit: bool | None = None,
+        password_require_special: bool | None = None,
         now: datetime | None = None,
     ) -> TenantModel:
+        if password_min_length is not None and not (8 <= int(password_min_length) <= 32):
+            raise ValueError("password_min_length 必须在 8 至 32 之间")
         now_iso = _ensure_utc(now).isoformat()
         with self._lock, self._session_factory() as db:
             row = db.get(TenantModel, tenant_id)
@@ -425,6 +500,20 @@ class AuthStore:
                 row.strict_admin_approval = bool(strict_admin_approval)
             if allow_user_byok is not None:
                 row.allow_user_byok = bool(allow_user_byok)
+            if set_login_captcha or login_captcha_required is not None:
+                row.login_captcha_required = login_captcha_required
+            if set_login_agreement or login_agreement_required is not None:
+                row.login_agreement_required = login_agreement_required
+            if password_min_length is not None:
+                row.password_min_length = int(password_min_length)
+            if password_require_upper is not None:
+                row.password_require_upper = bool(password_require_upper)
+            if password_require_lower is not None:
+                row.password_require_lower = bool(password_require_lower)
+            if password_require_digit is not None:
+                row.password_require_digit = bool(password_require_digit)
+            if password_require_special is not None:
+                row.password_require_special = bool(password_require_special)
             row.updated_at_iso = now_iso
             db.commit()
             db.refresh(row)
@@ -446,21 +535,20 @@ class AuthStore:
         clean_uname = username.strip()
         eff_role = normalize_role(role)
         uid = user_id or f"usr_{secrets.token_hex(8)}"
-        pw_hash = hash_password_scrypt(password)
         with self._lock, self._session_factory() as db:
-            if db.get(TenantModel, clean_tid) is None:
-                db.add(
-                    TenantModel(
-                        tenant_id=clean_tid,
-                        name=clean_tid,
-                        dual_review_enabled=False,
-                        dual_review_amount_threshold_yuan=None,
-                        strict_admin_approval=False,
-                        allow_user_byok=True,
-                        created_at_iso=now_iso,
-                        updated_at_iso=now_iso,
-                    )
+            tenant_row = db.get(TenantModel, clean_tid)
+            if tenant_row is None:
+                tenant_row = TenantModel(
+                    tenant_id=clean_tid,
+                    name=clean_tid,
+                    dual_review_enabled=False,
+                    dual_review_amount_threshold_yuan=None,
+                    strict_admin_approval=False,
+                    allow_user_byok=True,
+                    created_at_iso=now_iso,
+                    updated_at_iso=now_iso,
                 )
+                db.add(tenant_row)
             existing = db.scalar(
                 select(UserModel).where(
                     UserModel.tenant_id == clean_tid,
@@ -469,6 +557,8 @@ class AuthStore:
             )
             if existing is not None:
                 raise ValueError(f"User {clean_uname!r} already exists in tenant {clean_tid!r}")
+            validate_password_against_policy(password, tenant_row)
+            pw_hash = hash_password_scrypt(password)
             user = UserModel(
                 user_id=uid,
                 tenant_id=clean_tid,
@@ -532,19 +622,110 @@ class AuthStore:
         user_id: str,
         password: str,
     ) -> UserModel:
-        if not password or len(password) < 8:
-            raise ValueError("密码不能为空且长度至少 8 位")
         clean_tid = tenant_id.strip()
         clean_uid = user_id.strip()
-        pw_hash = hash_password_scrypt(password)
         with self._lock, self._session_factory() as db:
             row = db.get(UserModel, clean_uid)
             if row is None or row.tenant_id != clean_tid:
                 raise KeyError(f"User {clean_uid!r} not found in tenant {clean_tid!r}")
-            row.password_hash = pw_hash
+            tenant_row = db.get(TenantModel, clean_tid)
+            validate_password_against_policy(password, tenant_row)
+            row.password_hash = hash_password_scrypt(password)
             db.commit()
             db.refresh(row)
             return row
+
+    def change_own_password(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        new_password: str,
+    ) -> tuple[UserModel, str]:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModel, clean_uid)
+            if row is None or row.tenant_id != clean_tid:
+                raise KeyError(f"User {clean_uid!r} not found in tenant {clean_tid!r}")
+            tenant_row = db.get(TenantModel, clean_tid)
+            validate_password_against_policy(new_password, tenant_row)
+            old_hash = row.password_hash
+            row.password_hash = hash_password_scrypt(new_password)
+            db.commit()
+            db.refresh(row)
+            return row, old_hash
+
+    def get_user_for_tenant(self, *, tenant_id: str, user_id: str) -> UserModel | None:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModel, clean_uid)
+            if row is None or row.tenant_id != clean_tid:
+                return None
+            return row
+
+    def delete_user(self, *, tenant_id: str, user_id: str) -> None:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModel, clean_uid)
+            if row is not None and row.tenant_id == clean_tid:
+                db.delete(row)
+                db.commit()
+
+    def restore_user_snapshot(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        active: bool,
+        role: str,
+        display_name: str,
+    ) -> None:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModel, clean_uid)
+            if row is not None and row.tenant_id == clean_tid:
+                row.active = bool(active)
+                row.role = str(role)
+                row.display_name = str(display_name)
+                db.commit()
+
+    def restore_user_password_hash(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        password_hash: str,
+    ) -> None:
+        clean_tid = tenant_id.strip()
+        clean_uid = user_id.strip()
+        with self._lock, self._session_factory() as db:
+            row = db.get(UserModel, clean_uid)
+            if row is not None and row.tenant_id == clean_tid:
+                row.password_hash = password_hash
+                db.commit()
+
+    def restore_tenant_policy_snapshot(self, tenant_id: str, snapshot: dict[str, Any]) -> None:
+        with self._lock, self._session_factory() as db:
+            row = db.get(TenantModel, tenant_id.strip())
+            if row is not None:
+                row.dual_review_enabled = bool(snapshot.get("dual_review_enabled", False))
+                row.dual_review_amount_threshold_yuan = snapshot.get("dual_review_amount_threshold_yuan")
+                row.strict_admin_approval = bool(snapshot.get("strict_admin_approval", False))
+                row.allow_user_byok = bool(snapshot.get("allow_user_byok", True))
+                row.login_captcha_required = snapshot.get("login_captcha_required")
+                row.login_agreement_required = snapshot.get("login_agreement_required")
+                row.password_min_length = int(snapshot.get("password_min_length", 8) or 8)
+                row.password_require_upper = bool(snapshot.get("password_require_upper", False))
+                row.password_require_lower = bool(snapshot.get("password_require_lower", False))
+                row.password_require_digit = bool(snapshot.get("password_require_digit", False))
+                row.password_require_special = bool(snapshot.get("password_require_special", False))
+                if snapshot.get("updated_at_iso"):
+                    row.updated_at_iso = str(snapshot["updated_at_iso"])
+                db.commit()
 
     def reset_user_password(
         self,

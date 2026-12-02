@@ -124,6 +124,22 @@ class LoginRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=64)
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
+    captcha_id: str | None = Field(default=None, max_length=64)
+    captcha_code: str | None = Field(default=None, max_length=16)
+    agreement_accepted: bool | None = None
+
+
+class CaptchaResponse(BaseModel):
+    captcha_id: str
+    image_base64: str
+    expires_in_sec: int = 180
+
+
+class ChangePasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr = Field(min_length=1, max_length=256)
+    new_password: SecretStr = Field(min_length=1, max_length=256)
 
 
 class DemoAccountOptionResponse(BaseModel):
@@ -136,6 +152,9 @@ class LoginOptionsResponse(BaseModel):
     demo_login_enabled: bool
     tenant_id: str
     accounts: list[DemoAccountOptionResponse]
+    captcha_required: bool | None = None
+    agreement_required: bool | None = None
+    agreement_version: str | None = None
 
 
 class DemoLoginRequest(BaseModel):
@@ -182,6 +201,15 @@ class TenantPolicyResponse(BaseModel):
     dual_review_amount_threshold_yuan: str | None = None
     strict_admin_approval: bool = False
     allow_user_byok: bool = True
+    login_captcha_required: bool | None = None
+    login_agreement_required: bool | None = None
+    effective_login_captcha_required: bool = False
+    effective_login_agreement_required: bool = False
+    password_min_length: int = 8
+    password_require_upper: bool = False
+    password_require_lower: bool = False
+    password_require_digit: bool = False
+    password_require_special: bool = False
     updated_at_iso: str
 
 
@@ -192,6 +220,13 @@ class TenantPolicyUpdateRequest(BaseModel):
     dual_review_amount_threshold_yuan: str | int | Decimal | None = None
     strict_admin_approval: bool | None = None
     allow_user_byok: bool | None = None
+    login_captcha_required: bool | None = None
+    login_agreement_required: bool | None = None
+    password_min_length: int | None = Field(default=None, ge=8, le=32)
+    password_require_upper: bool | None = None
+    password_require_lower: bool | None = None
+    password_require_digit: bool | None = None
+    password_require_special: bool | None = None
 
     @field_validator("dual_review_amount_threshold_yuan", mode="before")
     @classmethod
@@ -219,7 +254,7 @@ class UpdateUserRequest(BaseModel):
 class ResetUserPasswordRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    new_password: str = Field(min_length=8, max_length=256)
+    new_password: SecretStr = Field(min_length=8, max_length=256)
 
 
 class AllowlistCheckRequest(BaseModel):
@@ -1221,4 +1256,33 @@ class ParkedSnapshotResponse(BaseModel):
     roi_image_base64: str = ""
     created_at_iso: str
     expires_at_iso: str
+
+
+class HttpTrafficLogItemResponse(BaseModel):
+    log_id: str
+    tenant_id: str
+    user_id: str | None = None
+    actor_role: str | None = None
+    method: str
+    path: str
+    query_redacted: str = ""
+    status_code: int
+    latency_ms: int
+    client_ip: str = ""
+    request_bytes: int = 0
+    response_bytes: int = 0
+    created_at_iso: str
+
+
+class HttpTrafficLogSummaryResponse(BaseModel):
+    total_requests: int = 0
+    error_requests: int = 0
+    avg_latency_ms: float = 0.0
+    total_response_bytes: int = 0
+
+
+class HttpTrafficLogListResponse(BaseModel):
+    total: int
+    items: list[HttpTrafficLogItemResponse]
+    summary: HttpTrafficLogSummaryResponse
 

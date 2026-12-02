@@ -1,7 +1,14 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { ApiClient } from '../api/client';
-import type { LoginOptionsResponse, RoleKind, UserProfile } from '../types/api';
+import type {
+  CaptchaResponse,
+  ChangePasswordRequest,
+  ChangePasswordResponse,
+  LoginOptionsResponse,
+  RoleKind,
+  UserProfile,
+} from '../types/api';
 
 const SESSION_KEY = 'weboperon.auth.session';
 
@@ -47,6 +54,9 @@ export const useAuthStore = defineStore('auth', () => {
   const authError = ref<string>('');
   const loading = ref<boolean>(false);
   const loginOptions = ref<LoginOptionsResponse | null>(null);
+  const captchaRequired = ref<boolean>(false);
+  const agreementRequired = ref<boolean>(false);
+  const agreementVersion = ref<string>('v1.0');
 
   const isAuthenticated = computed(() => Boolean(token.value && user.value));
   const role = computed<RoleKind | null>(() => user.value?.role ?? null);
@@ -75,11 +85,20 @@ export const useAuthStore = defineStore('auth', () => {
     },
   );
 
-  async function login(tenantId: string, username: string, password: string): Promise<void> {
+  async function login(
+    tenantId: string,
+    username: string,
+    password: string,
+    options?: {
+      captcha_id?: string;
+      captcha_code?: string;
+      agreement_accepted?: boolean;
+    },
+  ): Promise<void> {
     loading.value = true;
     authError.value = '';
     try {
-      const res = await client.login(tenantId.trim(), username.trim(), password);
+      const res = await client.login(tenantId.trim(), username.trim(), password, options);
       token.value = res.access_token;
       user.value = res.user;
       writeSession({ token: res.access_token, user: res.user });
@@ -91,12 +110,27 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  async function loadLoginOptions(): Promise<void> {
+  async function loadLoginOptions(tenantId?: string): Promise<void> {
     try {
-      loginOptions.value = await client.getLoginOptions();
+      const res = await client.getLoginOptions(tenantId);
+      loginOptions.value = res;
+      captchaRequired.value = Boolean(res.captcha_required);
+      agreementRequired.value = Boolean(res.agreement_required);
+      agreementVersion.value = res.agreement_version || 'v1.0';
     } catch {
       loginOptions.value = null;
+      captchaRequired.value = false;
+      agreementRequired.value = false;
+      agreementVersion.value = 'v1.0';
     }
+  }
+
+  async function fetchCaptcha(): Promise<CaptchaResponse> {
+    return client.getCaptcha();
+  }
+
+  async function changePassword(payload: ChangePasswordRequest): Promise<ChangePasswordResponse> {
+    return client.changePassword(payload);
   }
 
   async function demoLogin(username: string): Promise<void> {
@@ -138,6 +172,9 @@ export const useAuthStore = defineStore('auth', () => {
     authError,
     loading,
     loginOptions,
+    captchaRequired,
+    agreementRequired,
+    agreementVersion,
     isAuthenticated,
     role,
     isAdmin,
@@ -153,6 +190,8 @@ export const useAuthStore = defineStore('auth', () => {
     client,
     login,
     loadLoginOptions,
+    fetchCaptcha,
+    changePassword,
     demoLogin,
     refreshProfile,
     logout,

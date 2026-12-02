@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import AllowlistManagementPanel from '../components/AllowlistManagementPanel.vue';
 import AuditTimelinePanel from '../components/AuditTimelinePanel.vue';
 import TopNavShell from '../components/TopNavShell.vue';
+import TrafficLogPanel from '../components/TrafficLogPanel.vue';
 import VaultManagementPanel from '../components/VaultManagementPanel.vue';
 import VaultSummaryPanel from '../components/VaultSummaryPanel.vue';
 import { useAuthStore } from '../stores/auth';
@@ -14,13 +15,13 @@ const cockpit = useCockpitStore();
 const router = useRouter();
 const isAdmin = computed(() => auth.role === 'ADMIN');
 
-const activeTab = ref<'allowlist' | 'audit' | 'vault'>(isAdmin.value ? 'allowlist' : 'audit');
+const activeTab = ref<'allowlist' | 'audit' | 'vault' | 'traffic'>(isAdmin.value ? 'allowlist' : 'audit');
 const vaultRefreshSeq = ref(0);
 
 watch(
   isAdmin,
   (adminVal) => {
-    if (!adminVal && activeTab.value === 'allowlist') {
+    if (!adminVal && (activeTab.value === 'allowlist' || activeTab.value === 'traffic')) {
       activeTab.value = 'audit';
     }
   },
@@ -78,12 +79,23 @@ async function handleLogout(): Promise<void> {
         >
           {{ isAdmin ? '托管登录账号' : '托管登录账号与网站' }}
         </button>
+        <button
+          v-if="isAdmin"
+          type="button"
+          class="btn"
+          :class="{ 'btn-primary': activeTab === 'traffic' }"
+          data-testid="compliance-tab-traffic"
+          @click="activeTab = 'traffic'"
+        >
+          接口流量日志
+        </button>
       </div>
 
       <AllowlistManagementPanel v-if="isAdmin" v-show="activeTab === 'allowlist'" />
       <AuditTimelinePanel v-show="activeTab === 'audit'" />
       <VaultManagementPanel v-if="isAdmin" v-show="activeTab === 'vault'" @changed="vaultRefreshSeq += 1" />
       <VaultSummaryPanel v-show="activeTab === 'vault'" :show-allowlist="!isAdmin" :refresh-seq="vaultRefreshSeq" />
+      <TrafficLogPanel v-if="isAdmin && activeTab === 'traffic'" />
     </main>
   </div>
 </template>

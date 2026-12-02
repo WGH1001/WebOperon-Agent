@@ -118,6 +118,11 @@ class AppSettings(BaseModel):
     demo_login_tenant_id: str = Field(default="tenant_a")
     demo_login_password: SecretStr = Field(default_factory=lambda: SecretStr(""))
 
+    # W22 · 账户安全增强（代码默认 False 保既有回归，容器模板默认开启）与流量日志上限
+    login_captcha_required: bool = Field(default=False)
+    login_agreement_required: bool = Field(default=False)
+    traffic_log_max_rows: int = Field(default=50000, ge=100, le=5000000)
+
     @model_validator(mode="after")
     def _validate_demo_login(self) -> "AppSettings":
         if self.demo_login_enabled:
@@ -230,6 +235,9 @@ class AppSettings(BaseModel):
                 else str(src.get("DEMO_LOGIN_TENANT_ID")).strip()
             ),
             demo_login_password=SecretStr(src.get("DEMO_LOGIN_PASSWORD") or ""),
+            login_captcha_required=_parse_bool(src.get("LOGIN_CAPTCHA_REQUIRED"), False),
+            login_agreement_required=_parse_bool(src.get("LOGIN_AGREEMENT_REQUIRED"), False),
+            traffic_log_max_rows=int((src.get("TRAFFIC_LOG_MAX_ROWS") or "50000").strip()),
         )
 
     @staticmethod

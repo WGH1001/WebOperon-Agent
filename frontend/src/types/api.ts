@@ -9,6 +9,15 @@ export interface TenantPolicy {
   dual_review_amount_threshold_yuan: string | null;
   strict_admin_approval: boolean;
   allow_user_byok: boolean;
+  login_captcha_required?: boolean | null;
+  login_agreement_required?: boolean | null;
+  effective_login_captcha_required?: boolean;
+  effective_login_agreement_required?: boolean;
+  password_min_length?: number;
+  password_require_upper?: boolean;
+  password_require_lower?: boolean;
+  password_require_digit?: boolean;
+  password_require_special?: boolean;
   updated_at_iso: string;
 }
 
@@ -17,6 +26,13 @@ export interface TenantPolicyUpdateRequest {
   dual_review_amount_threshold_yuan?: string | null;
   strict_admin_approval?: boolean;
   allow_user_byok?: boolean;
+  login_captcha_required?: boolean | null;
+  login_agreement_required?: boolean | null;
+  password_min_length?: number;
+  password_require_upper?: boolean;
+  password_require_lower?: boolean;
+  password_require_digit?: boolean;
+  password_require_special?: boolean;
 }
 
 export interface CreateUserRequest {
@@ -77,6 +93,35 @@ export interface LoginOptionsResponse {
   demo_login_enabled: boolean;
   tenant_id: string;
   accounts: DemoAccountOption[];
+  captcha_required?: boolean;
+  agreement_required?: boolean;
+  agreement_version?: string;
+}
+
+export interface LoginRequest {
+  tenant_id: string;
+  username: string;
+  password: string;
+  captcha_id?: string;
+  captcha_code?: string;
+  agreement_accepted?: boolean;
+}
+
+export interface CaptchaResponse {
+  captcha_id: string;
+  image_base64: string;
+  expires_in_sec: number;
+}
+
+export interface ChangePasswordRequest {
+  current_password: string;
+  new_password: string;
+}
+
+export interface ChangePasswordResponse {
+  status: string;
+  user_id: string;
+  username: string;
 }
 
 export interface StreamTicketResponse {
@@ -773,5 +818,34 @@ export interface ParkedSnapshotResponse {
   roi_image_base64: string;
   created_at_iso: string;
   expires_at_iso: string;
+}
+
+export interface HttpTrafficLogItem {
+  log_id: string;
+  tenant_id: string;
+  user_id: string | null;
+  actor_role: string | null;
+  method: string;
+  path: string;
+  query_redacted: string;
+  status_code: number;
+  latency_ms: number;
+  client_ip: string;
+  request_bytes: number;
+  response_bytes: number;
+  created_at_iso: string;
+}
+
+export interface HttpTrafficLogSummary {
+  total_requests: number;
+  error_requests: number;
+  avg_latency_ms: number;
+  total_response_bytes: number;
+}
+
+export interface HttpTrafficLogListResponse {
+  total: number;
+  items: HttpTrafficLogItem[];
+  summary: HttpTrafficLogSummary;
 }
 

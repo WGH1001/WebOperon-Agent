@@ -2,9 +2,12 @@
 """W08 · 企业级多租户 FastAPI 后端应用装配与全量 REST / SSE / WebSocket 路由。"""
 from __future__ import annotations
 
+import base64
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+import io
+import ipaddress
 import json
 import logging
 from pathlib import Path
@@ -13,17 +16,19 @@ import secrets
 import shutil
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import parse_qsl, quote_plus
 
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from PIL import Image, ImageDraw, ImageFont
 from pydantic import ValidationError
 from sqlalchemy import text
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from backend.analytics import register_analytics_routes
-from backend.auth_store import AuthenticationError, AuthStore
+from backend.auth_store import AuthenticationError, AuthStore, PasswordPolicyViolationError
 from backend.batch_manager import BatchManager, BatchValidationError
 from backend.live_stream import LiveStreamHub
 from backend.models import (
@@ -36,7 +41,9 @@ from backend.models import (
     BatchListResponse,
     BatchResumeRequest,
     CancelTaskRequest,
+    CaptchaResponse,
     CatalogModelItemResponse,
+    ChangePasswordRequest,
     ClarifyTaskRequest,
     CreateAuthorizationRequest,
     CreateCredentialRequest,
@@ -48,6 +55,7 @@ from backend.models import (
     DemoLoginRequest,
     DistillScriptRequest,
     ExportFormat,
+    HttpTrafficLogListResponse,
     LoginOptionsResponse,
     LoginRequest,
     ResetUserPasswordRequest,
@@ -371,6 +379,215 @@ class _ReauthFailureLimiter:
         with self._lock:
             self._hits.setdefault(key, []).append(now)
 
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._hits.pop(key, None)
+
+
+_CAPTCHA_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+_SENSITIVE_QUERY_KEYS = ("token", "ticket", "key", "password", "passwd", "pwd", "secret", "authorization")
+
+
+def _extract_client_ip(headers: Mapping[str, str] | Sequence[tuple[bytes, bytes]], client_host: str | None) -> str:
+    host = str(client_host or "").strip()
+    trusted_proxy = False
+    if host in {"", "testclient", "localhost"}:
+        trusted_proxy = True
+    else:
+        with suppress(ValueError):
+            ip_obj = ipaddress.ip_address(host.split("%", 1)[0])
+            trusted_proxy = bool(ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local)
+    if trusted_proxy:
+        xff_val = ""
+        if isinstance(headers, Mapping):
+            xff_val = str(headers.get("x-forwarded-for") or headers.get("X-Forwarded-For") or "")
+        else:
+            for hk, hv in headers:
+                if hk.lower() == b"x-forwarded-for":
+                    xff_val = hv.decode("latin-1")
+                    break
+        if xff_val.strip():
+            first_hop = xff_val.split(",", 1)[0].strip()
+            if first_hop:
+                return first_hop[:64]
+    return (host or "unknown")[:64]
+
+
+def _redact_query_string(raw_qs: str) -> str:
+    clean = str(raw_qs or "").strip()
+    if not clean:
+        return ""
+    parts: list[str] = []
+    for k, v in parse_qsl(clean, keep_blank_values=True):
+        kl = k.lower().strip()
+        if kl == "pass" or any(tok in kl for tok in _SENSITIVE_QUERY_KEYS):
+            parts.append(f"{quote_plus(k)}=***")
+        else:
+            parts.append(f"{quote_plus(k)}={quote_plus(v)}")
+    return "&".join(parts)[:512]
+
+
+class _CaptchaChallengeStore:
+    """W22 · 进程内有界图形验证码生成器与一次性消费核验器（复用 Pillow）。"""
+
+    def __init__(self, *, max_entries: int = 2000, ttl_sec: int = 180) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._ttl_sec = ttl_sec
+        self._challenges: dict[str, tuple[str, float]] = {}
+
+    @staticmethod
+    def _render_png_base64(code: str) -> str:
+        width, height = 140, 48
+        img = Image.new("RGB", (width, height), (244, 247, 252))
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.load_default(size=26)
+        except TypeError:
+            font = ImageFont.load_default()
+        for _ in range(5):
+            x1 = secrets.randbelow(width)
+            y1 = secrets.randbelow(height)
+            x2 = secrets.randbelow(width)
+            y2 = secrets.randbelow(height)
+            color = (120 + secrets.randbelow(80), 140 + secrets.randbelow(80), 170 + secrets.randbelow(60))
+            draw.line((x1, y1, x2, y2), fill=color, width=1)
+        for _ in range(45):
+            px = secrets.randbelow(width)
+            py = secrets.randbelow(height)
+            color = (100 + secrets.randbelow(100), 120 + secrets.randbelow(100), 150 + secrets.randbelow(90))
+            draw.point((px, py), fill=color)
+        for idx, ch in enumerate(code):
+            x = 14 + idx * 29 + secrets.randbelow(6)
+            y = 7 + secrets.randbelow(8)
+            fg = (15 + secrets.randbelow(45), 35 + secrets.randbelow(55), 85 + secrets.randbelow(90))
+            draw.text((x, y), ch, fill=fg, font=font)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def issue(self, *, now_mono: float | None = None) -> tuple[str, str, int]:
+        now = time.monotonic() if now_mono is None else now_mono
+        code = "".join(secrets.choice(_CAPTCHA_ALPHABET) for _ in range(4))
+        captcha_id = f"cap_{secrets.token_hex(12)}"
+        image_b64 = self._render_png_base64(code)
+        with self._lock:
+            expired = [k for k, (_, exp) in self._challenges.items() if exp <= now]
+            for k in expired:
+                self._challenges.pop(k, None)
+            while len(self._challenges) >= self._max_entries:
+                oldest_key = next(iter(self._challenges))
+                self._challenges.pop(oldest_key, None)
+            self._challenges[captcha_id] = (code, now + float(self._ttl_sec))
+        return captcha_id, image_b64, self._ttl_sec
+
+    def verify_and_consume(
+        self,
+        captcha_id: str | None,
+        captcha_code: str | None,
+        *,
+        now_mono: float | None = None,
+    ) -> bool:
+        clean_id = str(captcha_id or "").strip()
+        clean_code = str(captcha_code or "").strip().upper()
+        if not clean_id or not clean_code:
+            if clean_id:
+                with self._lock:
+                    self._challenges.pop(clean_id, None)
+            return False
+        now = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            entry = self._challenges.pop(clean_id, None)
+        if entry is None:
+            return False
+        expected, exp = entry
+        if now > exp:
+            return False
+        return secrets.compare_digest(expected, clean_code)
+
+
+class _HttpTrafficLogASGI:
+    """W22 · 纯 ASGI HTTP 流量脱敏日志中间件（零 BaseHTTPMiddleware、零读体、跳过 /health 与 SSE 长连接）。"""
+
+    def __init__(self, app: Any, *, state_store: BackendStateStore, max_rows: int = 50000) -> None:
+        self.app = app
+        self.state_store = state_store
+        self.max_rows = max(100, int(max_rows))
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "/")
+        if not path.startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+        raw_qs_bytes = scope.get("query_string") or b""
+        raw_qs = raw_qs_bytes.decode("latin-1") if isinstance(raw_qs_bytes, (bytes, bytearray)) else str(raw_qs_bytes)
+        if path.endswith("/events"):
+            qs_map = {k.lower(): v.lower() for k, v in parse_qsl(raw_qs, keep_blank_values=True)}
+            if qs_map.get("once") not in {"true", "1"}:
+                await self.app(scope, receive, send)
+                return
+
+        state_dict = scope.setdefault("state", {})
+        started = time.monotonic()
+        status_code = 500
+        header_req_bytes: int | None = None
+        for hk, hv in scope.get("headers") or ():
+            if hk.lower() == b"content-length":
+                with suppress(ValueError):
+                    header_req_bytes = max(0, int(hv.decode("latin-1").strip()))
+                break
+        streamed_req_bytes = 0
+        response_bytes = 0
+
+        async def _wrapped_receive() -> dict[str, Any]:
+            nonlocal streamed_req_bytes
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                streamed_req_bytes += len(msg.get("body") or b"")
+            return msg
+
+        async def _wrapped_send(msg: dict[str, Any]) -> None:
+            nonlocal status_code, response_bytes
+            msg_type = msg.get("type")
+            if msg_type == "http.response.start":
+                status_code = int(msg.get("status") or 200)
+            elif msg_type == "http.response.body":
+                response_bytes += len(msg.get("body") or b"")
+            await send(msg)
+
+        try:
+            await self.app(scope, _wrapped_receive, _wrapped_send)
+        finally:
+            latency_ms = max(0, int((time.monotonic() - started) * 1000))
+            req_bytes = header_req_bytes if header_req_bytes is not None else streamed_req_bytes
+            client_info = scope.get("client")
+            client_host = client_info[0] if isinstance(client_info, (tuple, list)) and client_info else None
+            client_ip = _extract_client_ip(scope.get("headers") or (), client_host)
+            final_state = scope.get("state") or state_dict or {}
+            tenant_id = str(final_state.get("traffic_tenant_id") or "")
+            user_id = final_state.get("traffic_user_id")
+            actor_role = final_state.get("traffic_actor_role")
+            try:
+                self.state_store.record_http_traffic_log(
+                    tenant_id=tenant_id,
+                    user_id=(str(user_id) if user_id else None),
+                    actor_role=(str(actor_role) if actor_role else None),
+                    method=str(scope.get("method") or "GET"),
+                    path=path,
+                    query_redacted=_redact_query_string(raw_qs),
+                    status_code=status_code,
+                    latency_ms=latency_ms,
+                    client_ip=client_ip,
+                    request_bytes=req_bytes,
+                    response_bytes=response_bytes,
+                    max_rows=self.max_rows,
+                )
+            except Exception as exc:
+                _LOGGER.warning("HTTP traffic log persistence skipped: %s", exc)
+
 
 class BackendContext:
     """集中持有后端全部运行时实例与共享句柄，便于测试与运维注入。"""
@@ -417,6 +634,9 @@ class BackendContext:
         self.probe_rate_limiter = _ProbeRateLimiter()
         self.allowlist_reauth_limiter = _ReauthFailureLimiter()
         self.vault_reauth_limiter = _ReauthFailureLimiter()
+        self.captcha_rate_limiter = _ProbeRateLimiter()
+        self.change_password_limiter = _ReauthFailureLimiter()
+        self.captcha_store = _CaptchaChallengeStore()
         self.model_probe_fn = model_probe_fn or _default_model_probe
 
 
@@ -699,6 +919,102 @@ def _audit_persistence_failed_response(exc: AuditPersistenceError) -> JSONRespon
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
     )
+
+
+def _auth_admin_task_id(tenant_id: str, target_id: str) -> str:
+    return f"admin-auth:{tenant_id}:{target_id}"
+
+
+def _audit_auth_admin_event(
+    ctx: "BackendContext",
+    user: AuthenticatedUser,
+    event_kind: AuditEventKind,
+    target_id: str,
+    payload: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> None:
+    ctx.task_manager._append_audit_strict(
+        tenant_id=user.tenant_id,
+        task_id=_auth_admin_task_id(user.tenant_id, target_id),
+        step_index=0,
+        actor_role=user.role,
+        actor_id=user.user_id,
+        event_kind=event_kind,
+        target_url="",
+        payload=payload,
+        forbidden_secrets=(),
+        created_at=now,
+    )
+
+
+def _tenant_policy_snapshot(pol: Any) -> dict[str, Any]:
+    return {
+        "dual_review_enabled": bool(pol.dual_review_enabled),
+        "dual_review_amount_threshold_yuan": pol.dual_review_amount_threshold_yuan,
+        "strict_admin_approval": bool(getattr(pol, "strict_admin_approval", False)),
+        "allow_user_byok": bool(getattr(pol, "allow_user_byok", True)),
+        "login_captcha_required": getattr(pol, "login_captcha_required", None),
+        "login_agreement_required": getattr(pol, "login_agreement_required", None),
+        "password_min_length": int(getattr(pol, "password_min_length", 8) or 8),
+        "password_require_upper": bool(getattr(pol, "password_require_upper", False)),
+        "password_require_lower": bool(getattr(pol, "password_require_lower", False)),
+        "password_require_digit": bool(getattr(pol, "password_require_digit", False)),
+        "password_require_special": bool(getattr(pol, "password_require_special", False)),
+        "updated_at_iso": str(getattr(pol, "updated_at_iso", "") or ""),
+    }
+
+
+def _resolve_login_switches(cfg: AppSettings, tenant_row: Any | None) -> tuple[bool, bool]:
+    eff_captcha = (
+        bool(tenant_row.login_captcha_required)
+        if tenant_row is not None and getattr(tenant_row, "login_captcha_required", None) is not None
+        else bool(cfg.login_captcha_required)
+    )
+    eff_agreement = (
+        bool(tenant_row.login_agreement_required)
+        if tenant_row is not None and getattr(tenant_row, "login_agreement_required", None) is not None
+        else bool(cfg.login_agreement_required)
+    )
+    return eff_captcha, eff_agreement
+
+
+def _tenant_policy_response(pol: Any, cfg: AppSettings) -> TenantPolicyResponse:
+    eff_captcha, eff_agreement = _resolve_login_switches(cfg, pol)
+    return TenantPolicyResponse(
+        tenant_id=pol.tenant_id,
+        name=pol.name,
+        dual_review_enabled=pol.dual_review_enabled,
+        dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
+        strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
+        allow_user_byok=bool(getattr(pol, "allow_user_byok", True)),
+        login_captcha_required=getattr(pol, "login_captcha_required", None),
+        login_agreement_required=getattr(pol, "login_agreement_required", None),
+        effective_login_captcha_required=eff_captcha,
+        effective_login_agreement_required=eff_agreement,
+        password_min_length=int(getattr(pol, "password_min_length", 8) or 8),
+        password_require_upper=bool(getattr(pol, "password_require_upper", False)),
+        password_require_lower=bool(getattr(pol, "password_require_lower", False)),
+        password_require_digit=bool(getattr(pol, "password_require_digit", False)),
+        password_require_special=bool(getattr(pol, "password_require_special", False)),
+        updated_at_iso=pol.updated_at_iso,
+    )
+
+
+def _parse_optional_iso_utc(raw: str | None, *, param_name: str) -> datetime | None:
+    if raw is None or not str(raw).strip():
+        return None
+    clean = str(raw).strip()
+    if clean.endswith("Z"):
+        clean = clean[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(clean)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"查询参数 {param_name} 必须为合法 ISO-8601 时间: {raw!r}",
+        ) from None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
 def _restore_allowlist_profile_snapshot(
@@ -1065,12 +1381,29 @@ def create_backend_app(
         )
 
     app.add_middleware(
+        _HttpTrafficLogASGI,
+        state_store=state_store,
+        max_rows=cfg.traffic_log_max_rows,
+    )
+    app.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.cors_allowed_origins),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    def _authenticate_bearer_with_traffic_state(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> AuthenticatedUser:
+        user = authenticate_bearer_request(request, authorization=authorization)
+        request.state.traffic_tenant_id = user.tenant_id
+        request.state.traffic_user_id = user.user_id
+        request.state.traffic_actor_role = user.role
+        return user
+
+    app.dependency_overrides[authenticate_bearer_request] = _authenticate_bearer_with_traffic_state
 
     # ---------- 系统与健康 ----------
 
@@ -1108,13 +1441,54 @@ def create_backend_app(
 
     # ---------- 认证与 60s 可续连流票据 ----------
 
-    @app.post("/api/v1/auth/login", response_model=TokenResponse)
-    def auth_login(req: LoginRequest, request: Request) -> TokenResponse:
+    @app.get("/api/v1/auth/captcha", response_model=CaptchaResponse)
+    def auth_captcha(request: Request) -> Any:
         cur_ctx = _get_ctx(request)
+        client_host = request.client.host if request.client is not None else None
+        client_ip = _extract_client_ip(request.headers, client_host)
+        if not cur_ctx.captcha_rate_limiter.allow(f"cap:{client_ip}", 30):
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"error_code": "RATE_LIMITED", "detail": "获取图形验证码过于频繁，请稍后再试"},
+            )
+        captcha_id, image_base64, expires_in_sec = cur_ctx.captcha_store.issue()
+        return CaptchaResponse(
+            captcha_id=captcha_id,
+            image_base64=image_base64,
+            expires_in_sec=expires_in_sec,
+        )
+
+    @app.post("/api/v1/auth/login", response_model=TokenResponse)
+    def auth_login(req: LoginRequest, request: Request) -> Any:
+        cur_ctx = _get_ctx(request)
+        cfg = cur_ctx.settings
+        tenant_row = cur_ctx.auth_store.get_tenant_or_none(req.tenant_id)
+        eff_captcha, eff_agreement = _resolve_login_switches(cfg, tenant_row)
+        if eff_agreement and req.agreement_accepted is not True:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error_code": "AGREEMENT_REQUIRED",
+                    "detail": "请先阅读并同意《用户服务协议》与《隐私保护条例》",
+                },
+            )
+        has_explicit_captcha = (req.captcha_id is not None) or (req.captcha_code is not None)
+        if eff_captcha or has_explicit_captcha:
+            if not cur_ctx.captcha_store.verify_and_consume(req.captcha_id, req.captcha_code):
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "error_code": "CAPTCHA_INVALID",
+                        "detail": "图形验证码错误或已过期，请刷新后重试",
+                    },
+                )
         try:
             user_row = cur_ctx.auth_store.authenticate_user(req.tenant_id, req.username, req.password)
         except AuthenticationError as exc:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from None
+        request.state.traffic_tenant_id = user_row.tenant_id
+        request.state.traffic_user_id = user_row.user_id
+        request.state.traffic_actor_role = user_row.role
         token, exp_iso = cur_ctx.auth_store.issue_access_token(user_row)
         return TokenResponse(
             access_token=token,
@@ -1129,12 +1503,37 @@ def create_backend_app(
             ),
         )
 
-    @app.get("/api/v1/auth/login-options", response_model=LoginOptionsResponse)
-    def auth_login_options(request: Request) -> LoginOptionsResponse:
+    @app.get(
+        "/api/v1/auth/login-options",
+        response_model=LoginOptionsResponse,
+        response_model_exclude_none=True,
+    )
+    def auth_login_options(
+        request: Request,
+        tenant_id: str | None = Query(default=None),
+    ) -> LoginOptionsResponse:
         cur_ctx = _get_ctx(request)
         cfg = cur_ctx.settings
+        lookup_tid = (tenant_id if tenant_id is not None else cfg.demo_login_tenant_id).strip()
+        tenant_row = cur_ctx.auth_store.get_tenant_or_none(lookup_tid) if lookup_tid else None
+        eff_captcha, eff_agreement = _resolve_login_switches(cfg, tenant_row)
+        include_security = (tenant_id is not None) or eff_captcha or eff_agreement
+        sec_kwargs: dict[str, Any] = (
+            {
+                "captcha_required": eff_captcha,
+                "agreement_required": eff_agreement,
+                "agreement_version": "v1.0",
+            }
+            if include_security
+            else {}
+        )
         if not cfg.demo_login_enabled or len(cfg.demo_login_password.get_secret_value()) < 8:
-            return LoginOptionsResponse(demo_login_enabled=False, tenant_id="", accounts=[])
+            return LoginOptionsResponse(
+                demo_login_enabled=False,
+                tenant_id="",
+                accounts=[],
+                **sec_kwargs,
+            )
         return LoginOptionsResponse(
             demo_login_enabled=True,
             tenant_id=cfg.demo_login_tenant_id.strip(),
@@ -1146,6 +1545,7 @@ def create_backend_app(
                 )
                 for uname, role, label in DEMO_LOGIN_ACCOUNTS
             ],
+            **sec_kwargs,
         )
 
     @app.post("/api/v1/auth/demo-login", response_model=TokenResponse)
@@ -1166,6 +1566,9 @@ def create_backend_app(
         except AuthenticationError:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="演示账号未就绪或密码不匹配") from None
 
+        request.state.traffic_tenant_id = user_row.tenant_id
+        request.state.traffic_user_id = user_row.user_id
+        request.state.traffic_actor_role = user_row.role
         token, exp_iso = cur_ctx.auth_store.issue_access_token(user_row)
         client_host = request.client.host if request.client is not None else "unknown"
         _LOGGER.warning("DEMO_LOGIN tenant=%s username=%s client=%s", user_row.tenant_id, user_row.username, client_host)
@@ -1181,6 +1584,80 @@ def create_backend_app(
                 active=user_row.active,
             ),
         )
+
+    @app.post("/api/v1/auth/change-password")
+    def auth_change_password(
+        req: ChangePasswordRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        cur_ctx = _get_ctx(request)
+        cur_pw = req.current_password.get_secret_value()
+        new_pw = req.new_password.get_secret_value()
+        key = f"{user.tenant_id}:{user.user_id}"
+        if cur_ctx.change_password_limiter.exceeded(key):
+            _audit_auth_admin_event(
+                cur_ctx,
+                user,
+                AuditEventKind.SECURITY_ALERT,
+                user.user_id,
+                {"reason": "CHANGE_PASSWORD_RATE_LIMITED", "target_user_id": user.user_id},
+            )
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={
+                    "error_code": "REAUTH_RATE_LIMITED",
+                    "detail": "原密码验证失败次数过多，请 60 秒后重试",
+                },
+            )
+        try:
+            cur_ctx.auth_store.authenticate_user(user.tenant_id, user.username, cur_pw)
+        except AuthenticationError:
+            cur_ctx.change_password_limiter.record_failure(key)
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"error_code": "INVALID_CURRENT_PASSWORD", "detail": "当前密码不正确"},
+            )
+        cur_ctx.change_password_limiter.clear(key)
+        if new_pw == cur_pw:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error_code": "PASSWORD_POLICY_VIOLATION",
+                    "detail": "新密码不能与当前密码相同",
+                },
+            )
+        try:
+            row, old_hash = cur_ctx.auth_store.change_own_password(
+                tenant_id=user.tenant_id,
+                user_id=user.user_id,
+                new_password=new_pw,
+            )
+        except PasswordPolicyViolationError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error_code": "PASSWORD_POLICY_VIOLATION", "detail": str(exc)},
+            )
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在") from None
+
+        try:
+            _audit_auth_admin_event(
+                cur_ctx,
+                user,
+                AuditEventKind.USER_PASSWORD_CHANGED,
+                row.user_id,
+                {"target_user_id": row.user_id, "username": row.username},
+            )
+        except AuditPersistenceError as exc:
+            with suppress(Exception):
+                cur_ctx.auth_store.restore_user_password_hash(
+                    tenant_id=user.tenant_id,
+                    user_id=row.user_id,
+                    password_hash=old_hash,
+                )
+            return _audit_persistence_failed_response(exc)
+        return {"status": "ok", "user_id": row.user_id, "username": row.username}
 
     @app.get("/api/v1/auth/me", response_model=UserProfileResponse)
     def auth_me(user=Depends(authenticate_bearer_request)) -> UserProfileResponse:
@@ -1231,42 +1708,52 @@ def create_backend_app(
     @app.get("/api/v1/tenant/policy", response_model=TenantPolicyResponse)
     def get_tenant_policy(request: Request, user=Depends(authenticate_bearer_request)) -> TenantPolicyResponse:
         assert_permission(user, PERM_TASK_READ)
-        pol = _get_ctx(request).auth_store.get_tenant_policy(user.tenant_id)
-        return TenantPolicyResponse(
-            tenant_id=pol.tenant_id,
-            name=pol.name,
-            dual_review_enabled=pol.dual_review_enabled,
-            dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
-            strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
-            allow_user_byok=bool(getattr(pol, "allow_user_byok", True)),
-            updated_at_iso=pol.updated_at_iso,
-        )
+        cur_ctx = _get_ctx(request)
+        pol = cur_ctx.auth_store.get_tenant_policy(user.tenant_id)
+        return _tenant_policy_response(pol, cur_ctx.settings)
 
     @app.patch("/api/v1/tenant/policy", response_model=TenantPolicyResponse)
     def update_tenant_policy(
         req: TenantPolicyUpdateRequest,
         request: Request,
         user=Depends(authenticate_bearer_request),
-    ) -> TenantPolicyResponse:
+    ) -> Any:
         assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        before_pol = cur_ctx.auth_store.get_tenant_policy(user.tenant_id)
+        before_snap = _tenant_policy_snapshot(before_pol)
         clear_thresh = "dual_review_amount_threshold_yuan" in req.model_fields_set and req.dual_review_amount_threshold_yuan is None
-        pol = _get_ctx(request).auth_store.update_tenant_policy(
+        pol = cur_ctx.auth_store.update_tenant_policy(
             user.tenant_id,
             dual_review_enabled=req.dual_review_enabled,
             dual_review_amount_threshold_yuan=req.dual_review_amount_threshold_yuan,  # type: ignore[arg-type]
             clear_threshold=clear_thresh,
             strict_admin_approval=req.strict_admin_approval,
             allow_user_byok=req.allow_user_byok,
+            login_captcha_required=req.login_captcha_required,
+            set_login_captcha=("login_captcha_required" in req.model_fields_set),
+            login_agreement_required=req.login_agreement_required,
+            set_login_agreement=("login_agreement_required" in req.model_fields_set),
+            password_min_length=req.password_min_length,
+            password_require_upper=req.password_require_upper,
+            password_require_lower=req.password_require_lower,
+            password_require_digit=req.password_require_digit,
+            password_require_special=req.password_require_special,
         )
-        return TenantPolicyResponse(
-            tenant_id=pol.tenant_id,
-            name=pol.name,
-            dual_review_enabled=pol.dual_review_enabled,
-            dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
-            strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
-            allow_user_byok=bool(getattr(pol, "allow_user_byok", True)),
-            updated_at_iso=pol.updated_at_iso,
-        )
+        after_snap = _tenant_policy_snapshot(pol)
+        try:
+            _audit_auth_admin_event(
+                cur_ctx,
+                user,
+                AuditEventKind.TENANT_POLICY_UPDATED,
+                user.tenant_id,
+                {"before": before_snap, "after": after_snap},
+            )
+        except AuditPersistenceError as exc:
+            with suppress(Exception):
+                cur_ctx.auth_store.restore_tenant_policy_snapshot(user.tenant_id, before_snap)
+            return _audit_persistence_failed_response(exc)
+        return _tenant_policy_response(pol, cur_ctx.settings)
 
     @app.get("/api/v1/tenant/users", response_model=list[UserProfileResponse])
     def list_tenant_users(request: Request, user=Depends(authenticate_bearer_request)) -> list[UserProfileResponse]:
@@ -1289,18 +1776,41 @@ def create_backend_app(
         req: CreateUserRequest,
         request: Request,
         user=Depends(authenticate_bearer_request),
-    ) -> UserProfileResponse:
+    ) -> Any:
         assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
         try:
-            row = _get_ctx(request).auth_store.create_user(
+            row = cur_ctx.auth_store.create_user(
                 tenant_id=user.tenant_id,
                 username=req.username,
                 password=req.password,
                 role=req.role,
                 display_name=req.display_name,
             )
+        except PasswordPolicyViolationError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error_code": "PASSWORD_POLICY_VIOLATION", "detail": str(exc)},
+            )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        try:
+            _audit_auth_admin_event(
+                cur_ctx,
+                user,
+                AuditEventKind.USER_CREATED,
+                row.user_id,
+                {
+                    "target_user_id": row.user_id,
+                    "username": row.username,
+                    "role": row.role,
+                    "display_name": row.display_name,
+                },
+            )
+        except AuditPersistenceError as exc:
+            with suppress(Exception):
+                cur_ctx.auth_store.delete_user(tenant_id=user.tenant_id, user_id=row.user_id)
+            return _audit_persistence_failed_response(exc)
         return UserProfileResponse(
             user_id=row.user_id,
             username=row.username,
@@ -1316,10 +1826,21 @@ def create_backend_app(
         req: UpdateUserRequest,
         request: Request,
         user=Depends(authenticate_bearer_request),
-    ) -> UserProfileResponse:
+    ) -> Any:
         assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        before_row = cur_ctx.auth_store.get_user_for_tenant(tenant_id=user.tenant_id, user_id=user_id)
+        before_snap = (
+            {
+                "active": bool(before_row.active),
+                "role": str(before_row.role),
+                "display_name": str(before_row.display_name),
+            }
+            if before_row is not None
+            else None
+        )
         try:
-            row = _get_ctx(request).auth_store.update_user(
+            row = cur_ctx.auth_store.update_user(
                 tenant_id=user.tenant_id,
                 user_id=user_id,
                 active=req.active,
@@ -1330,6 +1851,35 @@ def create_backend_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在") from None
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        after_snap = {
+            "active": bool(row.active),
+            "role": str(row.role),
+            "display_name": str(row.display_name),
+        }
+        try:
+            _audit_auth_admin_event(
+                cur_ctx,
+                user,
+                AuditEventKind.USER_UPDATED,
+                row.user_id,
+                {
+                    "target_user_id": row.user_id,
+                    "username": row.username,
+                    "before": before_snap,
+                    "after": after_snap,
+                },
+            )
+        except AuditPersistenceError as exc:
+            if before_snap is not None:
+                with suppress(Exception):
+                    cur_ctx.auth_store.restore_user_snapshot(
+                        tenant_id=user.tenant_id,
+                        user_id=row.user_id,
+                        active=bool(before_snap["active"]),
+                        role=str(before_snap["role"]),
+                        display_name=str(before_snap["display_name"]),
+                    )
+            return _audit_persistence_failed_response(exc)
         return UserProfileResponse(
             user_id=row.user_id,
             username=row.username,
@@ -1345,18 +1895,43 @@ def create_backend_app(
         req: ResetUserPasswordRequest,
         request: Request,
         user=Depends(authenticate_bearer_request),
-    ) -> UserProfileResponse:
+    ) -> Any:
         assert_permission(user, PERM_TENANT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        before_row = cur_ctx.auth_store.get_user_for_tenant(tenant_id=user.tenant_id, user_id=user_id)
+        before_hash = before_row.password_hash if before_row is not None else None
         try:
-            row = _get_ctx(request).auth_store.reset_user_password_by_id(
+            row = cur_ctx.auth_store.reset_user_password_by_id(
                 tenant_id=user.tenant_id,
                 user_id=user_id,
-                password=req.new_password,
+                password=req.new_password.get_secret_value(),
             )
         except KeyError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在") from None
+        except PasswordPolicyViolationError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error_code": "PASSWORD_POLICY_VIOLATION", "detail": str(exc)},
+            )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+        try:
+            _audit_auth_admin_event(
+                cur_ctx,
+                user,
+                AuditEventKind.USER_PASSWORD_RESET,
+                row.user_id,
+                {"target_user_id": row.user_id, "username": row.username},
+            )
+        except AuditPersistenceError as exc:
+            if before_hash:
+                with suppress(Exception):
+                    cur_ctx.auth_store.restore_user_password_hash(
+                        tenant_id=user.tenant_id,
+                        user_id=row.user_id,
+                        password_hash=before_hash,
+                    )
+            return _audit_persistence_failed_response(exc)
         return UserProfileResponse(
             user_id=row.user_id,
             username=row.username,
@@ -2616,6 +3191,9 @@ def create_backend_app(
             authorization=authorization,
             ticket=ticket,
         )
+        request.state.traffic_tenant_id = user.tenant_id
+        request.state.traffic_user_id = user.user_id
+        request.state.traffic_actor_role = user.role
         assert_permission(user, PERM_TASK_READ)
         cur_ctx = _get_ctx(request)
         try:
@@ -4489,5 +5067,36 @@ def create_backend_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"error_code": "PDF_RENDERER_UNAVAILABLE", "detail": str(exc)},
             )
+
+    @app.get("/api/v1/audit/traffic-logs", response_model=HttpTrafficLogListResponse)
+    def list_audit_traffic_logs(
+        request: Request,
+        path_prefix: str | None = Query(default=None),
+        method: str | None = Query(default=None),
+        status_code: int | None = Query(default=None, ge=100, le=599),
+        from_raw: str | None = Query(default=None, alias="from"),
+        to_raw: str | None = Query(default=None, alias="to"),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TENANT_MANAGE)
+        from_dt = _parse_optional_iso_utc(from_raw, param_name="from")
+        to_dt = _parse_optional_iso_utc(to_raw, param_name="to")
+        if from_dt is not None and to_dt is not None and from_dt > to_dt:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="查询时间窗口非法：from 不能晚于 to",
+            )
+        return _get_ctx(request).state_store.query_http_traffic_logs(
+            tenant_id=user.tenant_id,
+            path_prefix=path_prefix,
+            method=method,
+            status_code=status_code,
+            from_dt=from_dt,
+            to_dt=to_dt,
+            limit=limit,
+            offset=offset,
+        )
 
     return app

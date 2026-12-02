@@ -131,6 +131,18 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
                 "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE"
             )
         )
+        for col_name, ddl in (
+            ("login_captcha_required", "BOOLEAN"),
+            ("login_agreement_required", "BOOLEAN"),
+            ("password_min_length", "INTEGER NOT NULL DEFAULT 8"),
+            ("password_require_upper", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("password_require_lower", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("password_require_digit", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("password_require_special", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ):
+            conn.execute(
+                text(f"ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS {col_name} {ddl}")
+            )
         conn.execute(
             text(
                 "ALTER TABLE backend.backend_allowlist_profiles ADD COLUMN IF NOT EXISTS default_start_url TEXT NOT NULL DEFAULT ''"
@@ -243,6 +255,7 @@ def migrate_sqlite_to_pg(
                                 backend.tenant_vault_bindings, backend.frame_task_bindings,
                                 backend.backend_authorizations, backend.task_cost_ledgers,
                                 backend.batch_jobs, backend.batch_items,
+                                backend.http_traffic_logs,
                                 audit.audit_chain_entries,
                                 vault.vault_secret_fields, vault.vault_credentials,
                                 vault.authorization_records, vault.vault_access_audit,
@@ -270,6 +283,10 @@ def migrate_sqlite_to_pg(
                     "tenant_id", "name", "dual_review_enabled",
                     "dual_review_amount_threshold_yuan", "strict_admin_approval",
                     "allow_user_byok",
+                    "login_captcha_required", "login_agreement_required",
+                    "password_min_length", "password_require_upper",
+                    "password_require_lower", "password_require_digit",
+                    "password_require_special",
                     "created_at_iso", "updated_at_iso",
                 ),
                 ("tenant_id",),
@@ -280,6 +297,21 @@ def migrate_sqlite_to_pg(
                     "dual_review_amount_threshold_yuan": _parse_decimal(r["dual_review_amount_threshold_yuan"]),
                     "strict_admin_approval": bool(r.get("strict_admin_approval", False)),
                     "allow_user_byok": bool(r["allow_user_byok"]) if r.get("allow_user_byok") is not None else True,
+                    "login_captcha_required": (
+                        bool(r["login_captcha_required"])
+                        if r.get("login_captcha_required") is not None
+                        else None
+                    ),
+                    "login_agreement_required": (
+                        bool(r["login_agreement_required"])
+                        if r.get("login_agreement_required") is not None
+                        else None
+                    ),
+                    "password_min_length": int(r.get("password_min_length") or 8),
+                    "password_require_upper": bool(r.get("password_require_upper", False)),
+                    "password_require_lower": bool(r.get("password_require_lower", False)),
+                    "password_require_digit": bool(r.get("password_require_digit", False)),
+                    "password_require_special": bool(r.get("password_require_special", False)),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                     "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),
                 },
@@ -581,6 +613,30 @@ def migrate_sqlite_to_pg(
                     "is_offpeak_routed": bool(r.get("is_offpeak_routed", False)),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                     "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),
+                },
+            ),
+            (
+                "http_traffic_logs",
+                (
+                    "log_id", "tenant_id", "user_id", "actor_role", "method", "path",
+                    "query_redacted", "status_code", "latency_ms", "client_ip",
+                    "request_bytes", "response_bytes", "created_at_iso",
+                ),
+                ("log_id",),
+                lambda r: {
+                    "log_id": r["log_id"],
+                    "tenant_id": str(r.get("tenant_id") or ""),
+                    "user_id": r.get("user_id"),
+                    "actor_role": r.get("actor_role"),
+                    "method": str(r.get("method") or "GET"),
+                    "path": str(r.get("path") or "/"),
+                    "query_redacted": str(r.get("query_redacted") or ""),
+                    "status_code": int(r["status_code"]),
+                    "latency_ms": int(r.get("latency_ms") or 0),
+                    "client_ip": str(r.get("client_ip") or ""),
+                    "request_bytes": int(r.get("request_bytes") or 0),
+                    "response_bytes": int(r.get("response_bytes") or 0),
+                    "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                 },
             ),
         ]

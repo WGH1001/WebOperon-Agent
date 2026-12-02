@@ -275,6 +275,11 @@ const AUDIT_EVENT_LABELS: Record<string, string> = {
   VAULT_CREDENTIAL_ROTATED: '更新托管登录账号密码',
   VAULT_CREDENTIAL_REVOKED: '停用托管登录账号',
   VAULT_CREDENTIAL_REAUTH_FAILED: '维护托管登录账号时口令校验失败',
+  USER_CREATED: '新增账号',
+  USER_UPDATED: '更新账号权限',
+  USER_PASSWORD_RESET: '管理员重置密码',
+  USER_PASSWORD_CHANGED: '自助修改密码',
+  TENANT_POLICY_UPDATED: '更新租户安全策略',
 };
 
 export function formatAuditEventKind(kind: string | null | undefined): string {

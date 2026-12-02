@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
@@ -14,18 +14,89 @@ const username = ref('op1');
 const password = ref('');
 const errorMsg = ref('');
 
+const captchaId = ref('');
+const captchaImageBase64 = ref('');
+const captchaCode = ref('');
+const captchaLoading = ref(false);
+const agreementAccepted = ref(false);
+const showAgreementModal = ref<'service' | 'privacy' | null>(null);
+
+const captchaImageUrl = computed(() =>
+  captchaImageBase64.value ? `data:image/png;base64,${captchaImageBase64.value}` : '',
+);
+
+async function refreshCaptcha(): Promise<void> {
+  if (!auth.captchaRequired || captchaLoading.value) {
+    return;
+  }
+  captchaLoading.value = true;
+  try {
+    const cap = await auth.fetchCaptcha();
+    captchaId.value = cap.captcha_id;
+    captchaImageBase64.value = cap.image_base64;
+    captchaCode.value = '';
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '加载图形验证码失败';
+  } finally {
+    captchaLoading.value = false;
+  }
+}
+
+watch(
+  () => auth.captchaRequired,
+  (required) => {
+    if (required) {
+      void refreshCaptcha();
+    } else {
+      captchaId.value = '';
+      captchaImageBase64.value = '';
+      captchaCode.value = '';
+    }
+  },
+);
+
 onMounted(() => {
   void auth.loadLoginOptions();
 });
 
+async function handleTenantChange(): Promise<void> {
+  const clean = tenantId.value.trim();
+  if (!clean) {
+    return;
+  }
+  await auth.loadLoginOptions(clean);
+  if (auth.captchaRequired && !captchaImageBase64.value) {
+    await refreshCaptcha();
+  }
+}
+
 async function handleLogin(): Promise<void> {
   errorMsg.value = '';
+  if (auth.agreementRequired && !agreementAccepted.value) {
+    errorMsg.value = '请先阅读并同意《用户服务协议》与《隐私保护条例》';
+    return;
+  }
+  if (auth.captchaRequired && !captchaCode.value.trim()) {
+    errorMsg.value = '请输入图形验证码';
+    return;
+  }
   try {
-    await auth.login(tenantId.value, username.value, password.value);
+    const options =
+      auth.captchaRequired || auth.agreementRequired
+        ? {
+            captcha_id: auth.captchaRequired ? captchaId.value : undefined,
+            captcha_code: auth.captchaRequired ? captchaCode.value.trim() : undefined,
+            agreement_accepted: auth.agreementRequired ? agreementAccepted.value : undefined,
+          }
+        : undefined;
+    await auth.login(tenantId.value, username.value, password.value, options);
     cockpit.resetWorkspace();
     await router.push('/');
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '登录认证失败';
+    if (auth.captchaRequired) {
+      void refreshCaptcha();
+    }
   }
 }
 
@@ -59,6 +130,7 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
             class="input-control mono"
             data-testid="login-tenant-input"
             required
+            @blur="handleTenantChange"
           />
         </div>
 
@@ -85,6 +157,62 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
             required
           />
         </div>
+
+        <div v-if="auth.captchaRequired" class="captcha-block" data-testid="login-captcha-block">
+          <label class="field-label" for="captcha-input">图形验证码</label>
+          <div class="captcha-row">
+            <input
+              id="captcha-input"
+              v-model="captchaCode"
+              type="text"
+              class="input-control mono"
+              placeholder="请输入右侧字符"
+              data-testid="captcha-code-input"
+              maxlength="8"
+              required
+            />
+            <button
+              type="button"
+              class="captcha-refresh-btn"
+              data-testid="refresh-captcha-btn"
+              title="点击刷新验证码"
+              @click="refreshCaptcha"
+            >
+              <img
+                v-if="captchaImageUrl"
+                :src="captchaImageUrl"
+                alt="图形验证码"
+                class="captcha-img"
+                data-testid="captcha-image"
+              />
+              <span v-else class="captcha-loading">{{ captchaLoading ? '加载中...' : '刷新' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <label v-if="auth.agreementRequired" class="agreement-row" data-testid="login-agreement-row">
+          <input v-model="agreementAccepted" type="checkbox" data-testid="agreement-checkbox" />
+          <span>
+            我已阅读并同意
+            <button
+              type="button"
+              class="link-btn"
+              data-testid="open-service-agreement-btn"
+              @click.prevent="showAgreementModal = 'service'"
+            >
+              《用户服务协议》
+            </button>
+            与
+            <button
+              type="button"
+              class="link-btn"
+              data-testid="open-privacy-policy-btn"
+              @click.prevent="showAgreementModal = 'privacy'"
+            >
+              《隐私保护条例》
+            </button>
+          </span>
+        </label>
 
         <div v-if="errorMsg" class="login-error" data-testid="login-error-box">
           {{ errorMsg }}
@@ -129,6 +257,45 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
         </div>
       </section>
     </section>
+
+    <div
+      v-if="showAgreementModal"
+      class="agreement-backdrop"
+      role="dialog"
+      aria-modal="true"
+      data-testid="agreement-modal"
+    >
+      <section class="panel-card agreement-dialog">
+        <div class="agreement-head">
+          <h2 class="agreement-title">
+            {{ showAgreementModal === 'service' ? '《用户服务协议》' : '《隐私保护条例》' }}（{{ auth.agreementVersion }}）
+          </h2>
+          <button type="button" class="btn btn-sm" data-testid="close-agreement-modal-btn" @click="showAgreementModal = null">
+            关闭
+          </button>
+        </div>
+        <div v-if="showAgreementModal === 'service'" class="agreement-body">
+          <p>1. 本平台仅供授权租户人员开展合规的网页自动化执行与人工复核工作，严禁未经授权访问第三方站点或尝试绕过安全校验。</p>
+          <p>2. 不可逆业务提交操作均须经人工核对金额、表单字段并确认放行后方可继续执行。</p>
+          <p>3. 您的全部操作行为及接口调用记录将按租户隔离保存于不可篡改安全日志中，用于合规追溯。</p>
+        </div>
+        <div v-else class="agreement-body">
+          <p>1. 您的登录口令采用高强度单向散列存储，目标系统账号密码采用加密托管且不向界面及模型回传明文。</p>
+          <p>2. 任务执行过程中的截图留存与接口流量日志均自动对敏感参数和输入字段实施脱敏遮罩保护。</p>
+          <p>3. 不同租户之间的业务数据、模型配置与操作日志严格隔离存储与访问。</p>
+        </div>
+        <div class="agreement-foot">
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            data-testid="accept-agreement-modal-btn"
+            @click="agreementAccepted = true; showAgreementModal = null"
+          >
+            我已阅读并同意
+          </button>
+        </div>
+      </section>
+    </div>
   </main>
 </template>
 
@@ -239,5 +406,108 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
 .demo-card-role {
   align-self: flex-start;
   margin-top: 2px;
+}
+
+.captcha-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.captcha-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.captcha-refresh-btn {
+  flex-shrink: 0;
+  padding: 0;
+  width: 140px;
+  height: 40px;
+  border: 1px solid var(--border-subtle, #cbd5e1);
+  border-radius: 6px;
+  background: #f8fafc;
+  cursor: pointer;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.captcha-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.captcha-loading {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.agreement-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary, #475569);
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--accent-sky, #2563eb);
+  cursor: pointer;
+  font-size: inherit;
+  text-decoration: underline;
+}
+
+.agreement-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.agreement-dialog {
+  width: 100%;
+  max-width: 460px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.agreement-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.agreement-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.agreement-body {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary, #334155);
+}
+
+.agreement-body p {
+  margin: 0 0 8px;
+}
+
+.agreement-foot {
+  display: flex;
+  justify-content: flex-end;
 }
 </style>

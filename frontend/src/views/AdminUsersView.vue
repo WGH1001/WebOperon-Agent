@@ -32,15 +32,47 @@ const resetPassword = ref('');
 const resetting = ref(false);
 const policySaving = ref(false);
 
+const loginCaptchaRequired = ref(false);
+const loginAgreementRequired = ref(false);
+const pwMinLength = ref(8);
+const pwRequireUpper = ref(false);
+const pwRequireLower = ref(false);
+const pwRequireDigit = ref(false);
+const pwRequireSpecial = ref(false);
+
 const adminCount = computed(() => users.value.filter((u) => u.role === 'ADMIN' && u.active).length);
+
+const passwordPolicyHint = computed(() => {
+  const parts = [`至少 ${Math.max(8, Math.min(32, Number(pwMinLength.value) || 8))} 位`];
+  if (pwRequireUpper.value) parts.push('含大写字母');
+  if (pwRequireLower.value) parts.push('含小写字母');
+  if (pwRequireDigit.value) parts.push('含数字');
+  if (pwRequireSpecial.value) parts.push('含特殊字符');
+  return parts.join('、');
+});
 
 const createDisabled = computed(
   () =>
     !auth.canManageTenant ||
     creating.value ||
     createForm.username.trim().length < 2 ||
-    createForm.password.length < 8,
+    createForm.password.length < pwMinLength.value,
 );
+
+function syncPolicyRefs(pol: TenantPolicy | null): void {
+  if (!pol) {
+    return;
+  }
+  loginCaptchaRequired.value = Boolean(pol.login_captcha_required ?? pol.effective_login_captcha_required ?? false);
+  loginAgreementRequired.value = Boolean(
+    pol.login_agreement_required ?? pol.effective_login_agreement_required ?? false,
+  );
+  pwMinLength.value = Math.max(8, Math.min(32, Number(pol.password_min_length ?? 8)));
+  pwRequireUpper.value = Boolean(pol.password_require_upper ?? false);
+  pwRequireLower.value = Boolean(pol.password_require_lower ?? false);
+  pwRequireDigit.value = Boolean(pol.password_require_digit ?? false);
+  pwRequireSpecial.value = Boolean(pol.password_require_special ?? false);
+}
 
 async function loadAll(): Promise<void> {
   loading.value = true;
@@ -49,6 +81,7 @@ async function loadAll(): Promise<void> {
     const [list, pol] = await Promise.all([auth.client.listTenantUsers(), auth.client.getTenantPolicy()]);
     users.value = list;
     policy.value = pol;
+    syncPolicyRefs(pol);
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载用户与策略失败';
   } finally {
@@ -132,8 +165,8 @@ async function handleResetPassword(): Promise<void> {
   if (!auth.canManageTenant || !resetTarget.value || resetting.value) {
     return;
   }
-  if (resetPassword.value.length < 8) {
-    errorMsg.value = '新密码至少 8 位';
+  if (resetPassword.value.length < pwMinLength.value) {
+    errorMsg.value = `新密码至少 ${pwMinLength.value} 位`;
     return;
   }
   resetting.value = true;
@@ -179,11 +212,40 @@ async function saveAllowUserByokPolicy(next: boolean): Promise<void> {
   successMsg.value = '';
   try {
     policy.value = await auth.client.updateTenantPolicy({ allow_user_byok: next });
+    syncPolicyRefs(policy.value);
     successMsg.value = next
       ? '已允许普通用户配置个人模型与自定义密钥'
       : '已关闭普通用户自定义模型配置：普通用户将统一继承系统管理员全局默认';
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '更新策略失败';
+  } finally {
+    policySaving.value = false;
+  }
+}
+
+async function saveSecurityAndPasswordPolicy(): Promise<void> {
+  if (!auth.canManageTenant || policySaving.value) {
+    return;
+  }
+  const minLen = Math.max(8, Math.min(32, Number(pwMinLength.value) || 8));
+  pwMinLength.value = minLen;
+  policySaving.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    policy.value = await auth.client.updateTenantPolicy({
+      login_captcha_required: loginCaptchaRequired.value,
+      login_agreement_required: loginAgreementRequired.value,
+      password_min_length: minLen,
+      password_require_upper: pwRequireUpper.value,
+      password_require_lower: pwRequireLower.value,
+      password_require_digit: pwRequireDigit.value,
+      password_require_special: pwRequireSpecial.value,
+    });
+    syncPolicyRefs(policy.value);
+    successMsg.value = '登录安全与密码复杂度策略已更新';
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '保存安全策略失败';
   } finally {
     policySaving.value = false;
   }
@@ -244,7 +306,7 @@ onMounted(() => {
             />
           </div>
           <div class="field-row">
-            <label class="field-label" for="new-password">初始密码（至少 8 位）</label>
+            <label class="field-label" for="new-password">初始密码（{{ passwordPolicyHint }}）</label>
             <input
               id="new-password"
               v-model="createForm.password"
@@ -342,6 +404,62 @@ onMounted(() => {
             </button>
           </div>
         </div>
+        <div class="policy-row policy-row-divider" data-testid="security-password-policy-row">
+          <div class="security-policy-body">
+            <strong>登录安全与密码复杂度策略</strong>
+            <p class="field-hint">
+              配置租户登录页图形验证码、用户协议勾选，以及建号、重置和自助修改密码时的口令复杂度要求（当前：{{ passwordPolicyHint }}）。
+            </p>
+            <div class="security-checks-grid">
+              <label class="check-item">
+                <input v-model="loginCaptchaRequired" type="checkbox" data-testid="policy-login-captcha" />
+                <span>开启登录图形验证码</span>
+              </label>
+              <label class="check-item">
+                <input v-model="loginAgreementRequired" type="checkbox" data-testid="policy-login-agreement" />
+                <span>开启用户协议勾选</span>
+              </label>
+              <label class="check-item">
+                <span>密码最小长度</span>
+                <input
+                  v-model.number="pwMinLength"
+                  type="number"
+                  min="8"
+                  max="32"
+                  class="input-control len-input"
+                  data-testid="policy-password-min-length"
+                />
+              </label>
+              <label class="check-item">
+                <input v-model="pwRequireUpper" type="checkbox" data-testid="policy-pw-upper" />
+                <span>必须含大写字母</span>
+              </label>
+              <label class="check-item">
+                <input v-model="pwRequireLower" type="checkbox" data-testid="policy-pw-lower" />
+                <span>必须含小写字母</span>
+              </label>
+              <label class="check-item">
+                <input v-model="pwRequireDigit" type="checkbox" data-testid="policy-pw-digit" />
+                <span>必须含数字</span>
+              </label>
+              <label class="check-item">
+                <input v-model="pwRequireSpecial" type="checkbox" data-testid="policy-pw-special" />
+                <span>必须含特殊字符</span>
+              </label>
+            </div>
+          </div>
+          <div class="policy-actions">
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="policySaving"
+              data-testid="save-security-policy-btn"
+              @click="saveSecurityAndPasswordPolicy"
+            >
+              {{ policySaving ? '保存中...' : '保存安全策略' }}
+            </button>
+          </div>
+        </div>
       </section>
 
       <section class="panel-card" data-testid="admin-users-panel">
@@ -412,7 +530,7 @@ onMounted(() => {
         <h2 class="panel-title">重置密码：{{ resetTarget.username }}</h2>
         <form class="form-grid" @submit.prevent="handleResetPassword">
           <div class="field-row">
-            <label class="field-label" for="reset-password">新密码（至少 8 位，不回显）</label>
+            <label class="field-label" for="reset-password">新密码（{{ passwordPolicyHint }}，不回显）</label>
             <input
               id="reset-password"
               v-model="resetPassword"
@@ -512,5 +630,29 @@ onMounted(() => {
   border: 1px solid var(--ok-border);
   color: var(--ok-text);
   font-size: 13px;
+}
+
+.security-policy-body {
+  flex: 1 1 420px;
+}
+
+.security-checks-grid {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+}
+
+.check-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.len-input {
+  width: 68px;
+  padding: 3px 6px;
 }
 </style>

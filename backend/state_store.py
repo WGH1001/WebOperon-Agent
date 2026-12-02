@@ -8,10 +8,11 @@ from decimal import Decimal, ROUND_HALF_UP
 import json
 import logging
 from pathlib import Path
+import secrets
 import threading
 from typing import Any, Mapping, Sequence
 
-from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, func, select, text, update
+from sqlalchemy import Boolean, Integer, String, Text, UniqueConstraint, case, delete, func, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -291,6 +292,27 @@ class BatchItemModel(_StateBase):
     is_offpeak_routed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
+
+
+class HttpTrafficLogModel(_StateBase):
+    """W22 · HTTP 接口流量脱敏日志表（按租户隔离，支持 FIFO 裁剪）。"""
+
+    __tablename__ = "http_traffic_logs"
+    __table_args__ = {"schema": "backend"}
+
+    log_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False, default="")
+    user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    actor_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    method: Mapped[str] = mapped_column(String(12), nullable=False)
+    path: Mapped[str] = mapped_column(String(256), index=True, nullable=False)
+    query_redacted: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    status_code: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    client_ip: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    request_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    response_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), index=True, nullable=False)
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -1914,6 +1936,160 @@ class BackendStateStore:
             db.commit()
             db.refresh(job)
             return job, reset_count
+
+    def record_http_traffic_log(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str | None,
+        actor_role: str | None,
+        method: str,
+        path: str,
+        query_redacted: str,
+        status_code: int,
+        latency_ms: int,
+        client_ip: str,
+        request_bytes: int,
+        response_bytes: int,
+        max_rows: int = 50000,
+        now: datetime | None = None,
+    ) -> str:
+        log_id = f"tlog_{secrets.token_hex(12)}"
+        now_iso = _ensure_utc(now).isoformat()
+        cap = max(1, int(max_rows))
+        row = HttpTrafficLogModel(
+            log_id=log_id,
+            tenant_id=str(tenant_id or "").strip()[:64],
+            user_id=(str(user_id).strip()[:64] if user_id else None),
+            actor_role=(str(actor_role).strip()[:32] if actor_role else None),
+            method=str(method or "GET").upper()[:12],
+            path=str(path or "/")[:256],
+            query_redacted=str(query_redacted or "")[:512],
+            status_code=int(status_code),
+            latency_ms=max(0, int(latency_ms)),
+            client_ip=str(client_ip or "")[:64],
+            request_bytes=max(0, int(request_bytes)),
+            response_bytes=max(0, int(response_bytes)),
+            created_at_iso=now_iso,
+        )
+        with self._lock, self._session_factory() as db:
+            db.add(row)
+            db.flush()
+            total_cnt = int(db.scalar(select(func.count()).select_from(HttpTrafficLogModel)) or 0)
+            if total_cnt > cap:
+                excess = total_cnt - cap
+                old_ids = list(
+                    db.scalars(
+                        select(HttpTrafficLogModel.log_id)
+                        .order_by(
+                            HttpTrafficLogModel.created_at_iso.asc(),
+                            HttpTrafficLogModel.log_id.asc(),
+                        )
+                        .limit(excess)
+                    ).all()
+                )
+                if old_ids:
+                    db.execute(
+                        delete(HttpTrafficLogModel).where(HttpTrafficLogModel.log_id.in_(old_ids))
+                    )
+            db.commit()
+        return log_id
+
+    def query_http_traffic_logs(
+        self,
+        *,
+        tenant_id: str,
+        path_prefix: str | None = None,
+        method: str | None = None,
+        status_code: int | None = None,
+        from_dt: datetime | None = None,
+        to_dt: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_tid:
+            return {
+                "total": 0,
+                "items": [],
+                "summary": {
+                    "total_requests": 0,
+                    "error_requests": 0,
+                    "avg_latency_ms": 0.0,
+                    "total_response_bytes": 0,
+                },
+            }
+        conditions: list[Any] = [HttpTrafficLogModel.tenant_id == clean_tid]
+        clean_prefix = str(path_prefix or "").strip()
+        if clean_prefix:
+            conditions.append(HttpTrafficLogModel.path.startswith(clean_prefix, autoescape=True))
+        clean_method = str(method or "").strip().upper()
+        if clean_method:
+            conditions.append(HttpTrafficLogModel.method == clean_method)
+        if status_code is not None:
+            conditions.append(HttpTrafficLogModel.status_code == int(status_code))
+        if from_dt is not None:
+            conditions.append(HttpTrafficLogModel.created_at_iso >= _ensure_utc(from_dt))  # type: ignore[arg-type]
+        if to_dt is not None:
+            conditions.append(HttpTrafficLogModel.created_at_iso <= _ensure_utc(to_dt))  # type: ignore[arg-type]
+
+        eff_limit = max(1, min(200, int(limit)))
+        eff_offset = max(0, int(offset))
+
+        with self._lock, self._session_factory() as db:
+            agg_row = db.execute(
+                select(
+                    func.count(HttpTrafficLogModel.log_id),
+                    func.coalesce(func.avg(HttpTrafficLogModel.latency_ms), 0.0),
+                    func.coalesce(func.sum(HttpTrafficLogModel.response_bytes), 0),
+                    func.sum(case((HttpTrafficLogModel.status_code >= 400, 1), else_=0)),
+                ).where(*conditions)
+            ).one()
+            total_requests = int(agg_row[0] or 0)
+            avg_latency_ms = round(float(agg_row[1] or 0.0), 1)
+            total_response_bytes = int(agg_row[2] or 0)
+            error_requests = int(agg_row[3] or 0)
+
+            rows = list(
+                db.scalars(
+                    select(HttpTrafficLogModel)
+                    .where(*conditions)
+                    .order_by(
+                        HttpTrafficLogModel.created_at_iso.desc(),
+                        HttpTrafficLogModel.log_id.desc(),
+                    )
+                    .offset(eff_offset)
+                    .limit(eff_limit)
+                ).all()
+            )
+
+        return {
+            "total": total_requests,
+            "items": [
+                {
+                    "log_id": r.log_id,
+                    "tenant_id": r.tenant_id,
+                    "user_id": r.user_id,
+                    "actor_role": r.actor_role,
+                    "method": r.method,
+                    "path": r.path,
+                    "query_redacted": r.query_redacted,
+                    "status_code": int(r.status_code),
+                    "latency_ms": int(r.latency_ms),
+                    "client_ip": r.client_ip,
+                    "request_bytes": int(r.request_bytes),
+                    "response_bytes": int(r.response_bytes),
+                    "created_at_iso": str(r.created_at_iso),
+                }
+                for r in rows
+            ],
+            "summary": {
+                "total_requests": total_requests,
+                "error_requests": error_requests,
+                "avg_latency_ms": avg_latency_ms,
+                "total_response_bytes": total_response_bytes,
+            },
+        }
 
 
 class TenantAuditGateway:
