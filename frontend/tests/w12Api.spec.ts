@@ -96,7 +96,10 @@ describe('W12 API helpers, Decimal safety, 7-tab nav visibility (6 business + ad
       for (const tab of businessTabs) {
         expect(wrap.find(`[data-testid="${tab}"]`).exists(), `${role} should see ${tab}`).toBe(true);
       }
-      expect(wrap.find('[data-testid="user-role-badge"]').text()).toContain(role);
+      expect(wrap.find('[data-testid="user-role-badge"]').text()).toContain(
+        role === 'ADMIN' ? '系统管理员' : '普通用户',
+      );
+      expect(wrap.find('[data-testid="user-role-badge"]').attributes('title')).toContain(role);
 
       // cost / compliance / batch / model-config 已移除 meta.allowedRoles：任何登录用户可进
       for (const path of ['/cost', '/compliance', '/batch', '/model-config']) {
@@ -113,7 +116,7 @@ describe('W12 API helpers, Decimal safety, 7-tab nav visibility (6 business + ad
     await router.push('/cockpit');
     const adminWrap = mount(TopNavShell, { global: { plugins: [router] } });
     expect(adminWrap.find('[data-testid="tab-admin-users"]').exists()).toBe(true);
-    expect(adminWrap.find('[data-testid="tab-admin-users"]').text()).toContain('管理 · 用户与策略');
+    expect(adminWrap.find('[data-testid="tab-admin-users"]').text()).toContain('用户与策略');
     await router.push('/admin/users');
     expect(router.currentRoute.value.name).toBe('admin-users');
 

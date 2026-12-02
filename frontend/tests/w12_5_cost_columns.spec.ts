@@ -176,7 +176,8 @@ describe('W12.5 CostView two-column cost split & three-state semantics', () => {
 
     expect(wrap.find('[data-testid="cost-total-rmb"]').text()).toBe('¥0.0000');
     expect(wrap.find('[data-testid="cost-tenant-rmb"]').text()).toBe('¥1.2345');
-    expect(wrap.find('[data-testid="cost-tenant-source"]').text()).toContain('SELF_REPORTED');
+    expect(wrap.find('[data-testid="cost-tenant-source"]').text()).toContain('自填单价估算');
+    expect(wrap.find('[data-testid="cost-tenant-source"]').attributes('title')).toBe('SELF_REPORTED');
     // USER 不渲染 ADMIN 专用 scope 切换器
     expect(wrap.find('[data-testid="cost-scope-switch"]').exists()).toBe(false);
   });

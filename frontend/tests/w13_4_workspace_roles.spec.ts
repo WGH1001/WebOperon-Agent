@@ -343,7 +343,8 @@ describe('W13.4 two-role workspace: tabs, scope switches, model config read-only
 
     const wrap = mount(L3ApprovalPanel);
     expect(wrap.find('[data-testid="self-approval-warning"]').exists()).toBe(true);
-    expect(wrap.find('[data-testid="self-approval-warning"]').text()).toContain('SELF_APPROVAL');
+    expect(wrap.find('[data-testid="self-approval-warning"]').text()).toContain('本人自批');
+    expect(wrap.find('[data-testid="self-approval-warning"]').attributes('title')).toContain('SELF_APPROVAL');
     expect(wrap.find('[data-testid="same-initiator-guard"]').exists()).toBe(false);
     expect((wrap.find('[data-testid="approve-btn"]').element as HTMLButtonElement).disabled).toBe(false);
 

@@ -3,11 +3,23 @@ import { computed, reactive, ref, watch } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import type { TierMode } from '../types/api';
+import {
+  formatAllowlistTrack,
+  formatLocalDateTime,
+  formatTaskStatus,
+  formatTierMode,
+  isTerminalTaskStatus,
+  suggestStartUrlFromProfile,
+} from '../utils/formatters';
 
 const ALLOWED_EXT = ['.xlsx', '.pdf', '.docx'];
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
+
+const activeLeftTab = ref<'create' | 'tasks'>('create');
+const taskStatusFilter = ref<'all' | 'active' | 'waiting' | 'terminal'>('all');
+const showHiddenTasks = ref(false);
 
 const instruction = ref('');
 const selectedCredentialId = ref('');
@@ -15,20 +27,69 @@ const selectedProfileId = ref('builtin_range');
 const selectedScriptId = ref('');
 const scriptParamsText = ref('{}');
 const startUrl = ref('');
+const lastAutoStartUrl = ref('');
 const tier = ref<TierMode>('balanced');
 const selectedFiles = ref<File[]>([]);
+const attachmentInputRef = ref<HTMLInputElement | null>(null);
 const attachmentConfirmed = ref(true);
 const formError = ref('');
+const clarifyError = ref('');
 const submitting = ref(false);
 
 const clarificationAnswers = reactive<Record<string, string>>({});
 const freeClarifyText = ref('');
+const clarifyFiles = ref<File[]>([]);
+const clarifyInputRef = ref<HTMLInputElement | null>(null);
+
+watch(
+  () => cockpit.activeTaskId,
+  () => {
+    clarifyError.value = '';
+    clarifyFiles.value = [];
+    freeClarifyText.value = '';
+    resetFileInputDom(clarifyInputRef.value);
+  },
+);
 
 const tierOptions: Array<{ value: TierMode; label: string; desc: string }> = [
-  { value: 'fast', label: 'fast · 极速经济', desc: '常规步 0 视觉，仅异常求助' },
-  { value: 'balanced', label: 'balanced · 均衡双模（默认）', desc: 'AXTree 主导 + 按需局部 ROI' },
-  { value: 'precision', label: 'precision · 高精度攻坚', desc: '高频全屏+ROI 联合视觉校准' },
+  { value: 'fast', label: '极速省费', desc: '常规步不看图，仅异常时辅助看图' },
+  { value: 'balanced', label: '均衡模式（默认）', desc: '文本结构主导 + 按需局部看图' },
+  { value: 'precision', label: '高精度看图', desc: '高频全屏与局部联合看图校准' },
 ];
+
+function resetFileInputDom(el: HTMLInputElement | null): void {
+  if (el) {
+    el.value = '';
+  }
+}
+
+function fileKey(file: File): string {
+  return `${file.name}::${file.size}::${file.lastModified}`;
+}
+
+function mergeAcceptedFiles(current: File[], fileList: FileList | null): { files: File[]; error: string } {
+  if (!fileList || fileList.length === 0) {
+    return { files: current, error: '' };
+  }
+  const existingKeys = new Set(current.map(fileKey));
+  const next = [...current];
+  for (const file of Array.from(fileList)) {
+    const lower = file.name.toLowerCase();
+    const ok = ALLOWED_EXT.some((ext) => lower.endsWith(ext));
+    if (!ok) {
+      return {
+        files: current,
+        error: `不支持的附件格式：${file.name}（仅允许 .xlsx / .pdf / .docx）`,
+      };
+    }
+    const key = fileKey(file);
+    if (!existingKeys.has(key)) {
+      existingKeys.add(key);
+      next.push(file);
+    }
+  }
+  return { files: next, error: '' };
+}
 
 watch(
   () => cockpit.credentialOptions,
@@ -62,11 +123,13 @@ watch(
   () => cockpit.rerunDraft,
   (draft) => {
     if (!draft) return;
+    activeLeftTab.value = 'create';
     instruction.value = draft.instruction;
     selectedProfileId.value = draft.profile_id;
     selectedCredentialId.value = draft.credential_id;
     tier.value = draft.tier;
     selectedFiles.value = [];
+    resetFileInputDom(attachmentInputRef.value);
     attachmentConfirmed.value = false;
   },
 );
@@ -99,6 +162,19 @@ const matchedProfile = computed(() =>
   cockpit.allowlistProfiles.find((p) => p.profile_id === selectedProfileId.value),
 );
 
+watch(
+  matchedProfile,
+  (prof) => {
+    const suggested = suggestStartUrlFromProfile(prof);
+    const current = startUrl.value.trim();
+    if (!current || current === lastAutoStartUrl.value) {
+      startUrl.value = suggested;
+      lastAutoStartUrl.value = suggested;
+    }
+  },
+  { immediate: true },
+);
+
 const publishedScripts = computed(() =>
   (cockpit.scripts || []).filter(
     (s) =>
@@ -119,11 +195,30 @@ watch(selectedScriptId, (sid) => {
 });
 
 watch(selectedProfileId, (profId) => {
-  if (!selectedScriptId.value) return;
-  const current = (cockpit.scripts || []).find((s) => s.script_id === selectedScriptId.value);
-  if (!current || (profId && current.profile_id !== profId)) {
-    selectedScriptId.value = '';
+  if (selectedScriptId.value) {
+    const current = (cockpit.scripts || []).find((s) => s.script_id === selectedScriptId.value);
+    if (!current || (profId && current.profile_id !== profId)) {
+      selectedScriptId.value = '';
+    }
   }
+  if (selectedCredentialId.value && cockpit.credentialOptions.length > 0) {
+    const matchedCred = cockpit.credentialOptions.find(
+      (c) => c.credential_id === selectedCredentialId.value,
+    );
+    if (!matchedCred || (profId && matchedCred.allowlist_profile_id !== profId)) {
+      selectedCredentialId.value = '';
+    }
+  }
+});
+
+const selectedCredentialSummary = computed(() => {
+  if (!selectedCredentialId.value) {
+    return '未绑定登录账号';
+  }
+  const matched = cockpit.credentialOptions.find(
+    (c) => c.credential_id === selectedCredentialId.value,
+  );
+  return matched ? `已选登录账号：${matched.display_name}` : `已选登录账号：${selectedCredentialId.value}`;
 });
 
 const canSubmitForm = computed(() => {
@@ -133,31 +228,47 @@ const canSubmitForm = computed(() => {
   return true;
 });
 
-function validateAndSetFiles(fileList: FileList | null): void {
+function onFileChange(evt: Event): void {
+  const target = evt.target as HTMLInputElement;
   formError.value = '';
-  if (!fileList) {
-    selectedFiles.value = [];
+  const merged = mergeAcceptedFiles(selectedFiles.value, target.files);
+  resetFileInputDom(target);
+  if (merged.error) {
+    formError.value = merged.error;
     return;
   }
-  const accepted: File[] = [];
-  for (const file of Array.from(fileList)) {
-    const lower = file.name.toLowerCase();
-    const ok = ALLOWED_EXT.some((ext) => lower.endsWith(ext));
-    if (!ok) {
-      formError.value = `不支持的附件格式：${file.name}（仅允许 .xlsx / .pdf / .docx）`;
-      return;
-    }
-    accepted.push(file);
-  }
-  selectedFiles.value = accepted;
-  if (accepted.length > 0) {
+  selectedFiles.value = merged.files;
+  if (merged.files.length > 0) {
     attachmentConfirmed.value = true;
   }
 }
 
-function onFileChange(evt: Event): void {
+function removeSelectedFile(idx: number): void {
+  selectedFiles.value = selectedFiles.value.filter((_, i) => i !== idx);
+  resetFileInputDom(attachmentInputRef.value);
+}
+
+function clearSelectedFiles(): void {
+  selectedFiles.value = [];
+  resetFileInputDom(attachmentInputRef.value);
+}
+
+function onClarifyFileChange(evt: Event): void {
   const target = evt.target as HTMLInputElement;
-  validateAndSetFiles(target.files);
+  clarifyError.value = '';
+  const merged = mergeAcceptedFiles(clarifyFiles.value, target.files);
+  resetFileInputDom(target);
+  if (merged.error) {
+    clarifyError.value = merged.error;
+    return;
+  }
+  clarifyFiles.value = merged.files;
+}
+
+function removeClarifyFile(idx: number): void {
+  clarifyError.value = '';
+  clarifyFiles.value = clarifyFiles.value.filter((_, i) => i !== idx);
+  resetFileInputDom(clarifyInputRef.value);
 }
 
 async function handleCreateTask(): Promise<void> {
@@ -169,7 +280,7 @@ async function handleCreateTask(): Promise<void> {
     try {
       const obj = JSON.parse(rawParams) as unknown;
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-        formError.value = '剧本参数必须为合法 JSON 对象（键值对）';
+        formError.value = '操作模板参数必须为合法 JSON 对象（键值对）';
         return;
       }
       for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
@@ -178,7 +289,7 @@ async function handleCreateTask(): Promise<void> {
         }
       }
     } catch {
-      formError.value = '剧本参数 JSON 解析失败，请检查引号与括号格式';
+      formError.value = '操作模板参数 JSON 解析失败，请检查引号与括号格式';
       return;
     }
   }
@@ -199,6 +310,7 @@ async function handleCreateTask(): Promise<void> {
         : {}),
     });
     selectedFiles.value = [];
+    resetFileInputDom(attachmentInputRef.value);
     attachmentConfirmed.value = true;
   } catch (err) {
     formError.value = err instanceof Error ? err.message : '下发任务失败';
@@ -210,20 +322,42 @@ async function handleCreateTask(): Promise<void> {
 async function handleClarify(): Promise<void> {
   const task = cockpit.activeTask;
   if (!task || !auth.canCreateTask) return;
-  formError.value = '';
+  clarifyError.value = '';
   try {
     const questions = task.clarification_questions || [];
+    const extraFiles = clarifyFiles.value;
     if (questions.length > 0) {
       const payload: Record<string, string> = {};
       for (const q of questions) {
         payload[q] = (clarificationAnswers[q] || '').trim();
       }
-      await cockpit.submitClarification(task.task_id, payload);
+      const hasText = Object.values(payload).some((v) => v.length > 0);
+      if (!hasText && extraFiles.length === 0) {
+        clarifyError.value = '请至少填写补充说明或上传至少一个附件';
+        return;
+      }
+      if (extraFiles.length > 0) {
+        await cockpit.submitClarification(task.task_id, payload, extraFiles);
+      } else {
+        await cockpit.submitClarification(task.task_id, payload);
+      }
     } else {
-      await cockpit.submitClarification(task.task_id, freeClarifyText.value.trim());
+      const freeText = freeClarifyText.value.trim();
+      if (!freeText && extraFiles.length === 0) {
+        clarifyError.value = '请至少填写补充说明或上传至少一个附件';
+        return;
+      }
+      if (extraFiles.length > 0) {
+        await cockpit.submitClarification(task.task_id, freeText, extraFiles);
+      } else {
+        await cockpit.submitClarification(task.task_id, freeText);
+      }
     }
+    clarifyFiles.value = [];
+    freeClarifyText.value = '';
+    resetFileInputDom(clarifyInputRef.value);
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '提交澄清失败';
+    clarifyError.value = err instanceof Error ? err.message : '提交补充信息失败';
   }
 }
 
@@ -238,8 +372,6 @@ const isCancellable = computed(() => {
   );
 });
 
-// W13.4：USER 只能操作本人发起的任务，ADMIN 可操作全租户任务（后端 owner 校验兜底）
-// 归属信息缺省时对 USER 一律 fail-closed（不显示操作入口），避免前端放行无归属的历史任务
 const canOperateActiveTask = computed(() => {
   const task = cockpit.activeTask;
   if (!task || !auth.canCreateTask) return false;
@@ -249,8 +381,56 @@ const canOperateActiveTask = computed(() => {
 });
 
 const queueTitle = computed(() =>
-  cockpit.effectiveTaskScope === 'all' ? '本租户全部任务' : '我的任务',
+  cockpit.effectiveTaskScope === 'all' ? '全租户任务' : '我的任务',
 );
+
+const hiddenSet = computed(() => new Set(cockpit.hiddenTaskIds));
+
+const hiddenCountInList = computed(() =>
+  cockpit.tasks.filter((t) => hiddenSet.value.has(t.task_id)).length,
+);
+
+watch(hiddenCountInList, (cnt) => {
+  if (cnt === 0 && showHiddenTasks.value) {
+    showHiddenTasks.value = false;
+  }
+});
+
+const filteredTasks = computed(() =>
+  cockpit.tasks.filter((t) => {
+    if (!showHiddenTasks.value && hiddenSet.value.has(t.task_id)) {
+      return false;
+    }
+    if (taskStatusFilter.value === 'active') {
+      return t.status === 'PENDING' || t.status === 'RUNNING';
+    }
+    if (taskStatusFilter.value === 'waiting') {
+      return (
+        t.status === 'NEEDS_CLARIFICATION' ||
+        t.status === 'WAITING_HUMAN_TAKEOVER' ||
+        t.status === 'PENDING_HUMAN_APPROVAL'
+      );
+    }
+    if (taskStatusFilter.value === 'terminal') {
+      return isTerminalTaskStatus(t.status);
+    }
+    return true;
+  }),
+);
+
+function taskStatusBadgeClass(status: string): string {
+  if (status === 'COMPLETED') return 'badge-ok';
+  if (status === 'FAILED' || status === 'CIRCUIT_BROKEN') return 'badge-danger';
+  if (
+    status === 'NEEDS_CLARIFICATION' ||
+    status === 'WAITING_HUMAN_TAKEOVER' ||
+    status === 'PENDING_HUMAN_APPROVAL' ||
+    status === 'NEEDS_RERUN'
+  ) {
+    return 'badge-warn';
+  }
+  return 'badge-sky';
+}
 
 function switchScope(next: 'own' | 'all'): void {
   void cockpit.setTaskScope(next);
@@ -260,191 +440,249 @@ function switchScope(next: 'own' | 'all'): void {
 <template>
   <aside class="panel-card left-pane" data-testid="screen-task-submit">
     <div class="section-head">
-      <h2 class="section-title">画面一 · 任务下发与澄清</h2>
-      <span class="badge badge-sky">左栏控制台</span>
+      <h2 class="section-title">任务下发与列表</h2>
+      <div class="left-tabs" role="tablist">
+        <button
+          type="button"
+          class="btn btn-xs"
+          :class="{ 'btn-primary': activeLeftTab === 'create' }"
+          data-testid="left-tab-create"
+          @click="activeLeftTab = 'create'"
+        >
+          新建任务
+        </button>
+        <button
+          type="button"
+          class="btn btn-xs"
+          :class="{ 'btn-primary': activeLeftTab === 'tasks' }"
+          data-testid="left-tab-tasks"
+          @click="activeLeftTab = 'tasks'"
+        >
+          任务列表 ({{ filteredTasks.length }})
+        </button>
+      </div>
     </div>
 
-    <div v-if="!auth.canCreateTask" class="sub-panel readonly-notice" data-testid="create-task-role-guard">
-      当前角色仅可查看（{{ auth.role }}）：无权下发或取消任务，仅可观测任务队列与实时画面。
-    </div>
-
-    <form v-else class="submit-form" @submit.prevent="handleCreateTask">
-      <div v-if="cockpit.rerunDraft?.requiresAttachmentReconfirm" class="rerun-alert" data-testid="rerun-attachment-alert">
-        <div>
-          <strong>已回填重跑参数（来源 {{ cockpit.rerunDraft.sourceTaskId }}）：</strong>
-          服务器不复用历史磁盘附件，请重新选择或确认本次无需附件后再下发。
-        </div>
-        <label class="confirm-check">
-          <input v-model="attachmentConfirmed" type="checkbox" data-testid="rerun-confirm-checkbox" />
-          <span>我已确认新任务所需附件状态</span>
-        </label>
+    <div v-show="activeLeftTab === 'create'" class="tab-panel-body">
+      <div v-if="!auth.canCreateTask" class="sub-panel readonly-notice" data-testid="create-task-role-guard">
+        当前角色仅可查看：无权下发或取消任务，仅可观测任务列表与实时画面。
       </div>
 
-      <div>
-        <label class="field-label" for="cred-select">目标系统托管凭证（只读摘要，零明文）</label>
-        <select
-          id="cred-select"
-          v-model="selectedCredentialId"
-          class="select-control"
-          data-testid="credential-select"
-        >
-          <option value="">（不绑定 Vault 凭证）</option>
-          <option
-            v-for="opt in cockpit.credentialOptions"
-            :key="opt.credential_id"
-            :value="opt.credential_id"
-          >
-            {{ opt.display_name }} [{{ opt.allowlist_profile_id }}]
-          </option>
-        </select>
-      </div>
-
-      <div>
-        <label class="field-label" for="profile-select">域名白名单模板</label>
-        <select
-          id="profile-select"
-          v-model="selectedProfileId"
-          class="select-control"
-          data-testid="profile-select"
-        >
-          <option
-            v-for="prof in enabledProfiles"
-            :key="prof.profile_id"
-            :value="prof.profile_id"
-          >
-            {{ prof.profile_id }} · {{ prof.name }}{{ prof.source === 'tenant' ? '（租户）' : '（内置）' }}
-          </option>
-        </select>
-        <div v-if="matchedProfile" class="profile-meta mono">
-          轨道: {{ matchedProfile.track }} | 授权: {{ matchedProfile.authorization_id }}
-        </div>
-      </div>
-
-      <div>
-        <label class="field-label" for="script-select">已发布确定性剧本（可选，0-Token 混合回放）</label>
-        <select
-          id="script-select"
-          v-model="selectedScriptId"
-          class="select-control"
-          data-testid="script-select"
-        >
-          <option value="">（自由规划执行 · LLM-First）</option>
-          <option
-            v-for="sc in publishedScripts"
-            :key="sc.script_id"
-            :value="sc.script_id"
-          >
-            {{ sc.name || sc.script_id }} (v{{ sc.published_version }} · {{ sc.profile_id }})
-          </option>
-        </select>
-      </div>
-
-      <div v-if="selectedScriptId">
-        <label class="field-label" for="script-params-input">
-          剧本运行参数 JSON（script_params）
-        </label>
-        <textarea
-          id="script-params-input"
-          v-model="scriptParamsText"
-          rows="2"
-          class="textarea-control mono"
-          placeholder='{"applicant_name": "张三"}'
-          data-testid="script-params-input"
-        />
-        <div
-          v-if="selectedScriptMeta && selectedScriptMeta.required_params.length > 0"
-          class="profile-meta mono"
-          data-testid="script-required-params-hint"
-        >
-          声明参数：{{ selectedScriptMeta.required_params.map((p) => p.field_key).join(', ') }}
-        </div>
-      </div>
-
-      <div>
-        <label class="field-label" for="start-url-input">起始 URL（留空使用模板默认入口）</label>
-        <input
-          id="start-url-input"
-          v-model="startUrl"
-          type="url"
-          class="input-control mono"
-          placeholder="http://127.0.0.1:18900/"
-          data-testid="start-url-input"
-        />
-      </div>
-
-      <div>
-        <label class="field-label" for="instruction-input">自然语言任务指令</label>
-        <textarea
-          id="instruction-input"
-          v-model="instruction"
-          rows="3"
-          class="textarea-control"
-          placeholder="例如：登录测试靶场，上传附件明细并提交专项费用申报"
-          data-testid="instruction-input"
-        />
-      </div>
-
-      <div>
-        <span class="field-label">降级预算档位（TierMode）</span>
-        <div class="tier-list">
-          <label
-            v-for="opt in tierOptions"
-            :key="opt.value"
-            class="tier-option"
-            :class="{ 'tier-selected': tier === opt.value }"
-          >
-            <input
-              v-model="tier"
-              type="radio"
-              name="tier-mode"
-              :value="opt.value"
-              :data-testid="`tier-radio-${opt.value}`"
-            />
-            <div>
-              <div class="tier-name mono">{{ opt.label }}</div>
-              <div class="tier-desc">{{ opt.desc }}</div>
-            </div>
+      <form v-else class="submit-form" @submit.prevent="handleCreateTask">
+        <div v-if="cockpit.rerunDraft?.requiresAttachmentReconfirm" class="rerun-alert" data-testid="rerun-attachment-alert">
+          <div>
+            <strong>已回填重跑参数（来源 {{ cockpit.rerunDraft.sourceTaskId }}）：</strong>
+            服务器不复用历史磁盘附件，请重新添加或确认本次无需附件后再下发。
+          </div>
+          <label class="confirm-check">
+            <input v-model="attachmentConfirmed" type="checkbox" data-testid="rerun-confirm-checkbox" />
+            <span>我已确认新任务所需附件状态</span>
           </label>
         </div>
-      </div>
 
-      <div>
-        <label class="field-label" for="attachment-input">
-          业务附件（仅限 .xlsx / .pdf / .docx）
-        </label>
-        <input
-          id="attachment-input"
-          type="file"
-          multiple
-          accept=".xlsx,.pdf,.docx"
-          class="input-control"
-          data-testid="attachment-input"
-          @change="onFileChange"
-        />
-        <div v-if="selectedFiles.length > 0" class="file-list mono">
-          已选 {{ selectedFiles.length }} 份：{{ selectedFiles.map((f) => f.name).join(', ') }}
+        <div>
+          <label class="field-label" for="profile-select">允许访问的网站</label>
+          <select
+            id="profile-select"
+            v-model="selectedProfileId"
+            class="select-control"
+            data-testid="profile-select"
+          >
+            <option
+              v-for="prof in enabledProfiles"
+              :key="prof.profile_id"
+              :value="prof.profile_id"
+            >
+              {{ prof.name }}（{{ prof.profile_id }} · {{ prof.source === 'tenant' ? '租户' : '内置' }}）
+            </option>
+          </select>
+          <div v-if="matchedProfile" class="profile-meta" :title="`授权编号：${matchedProfile.authorization_id}`">
+            类型：{{ formatAllowlistTrack(matchedProfile.track) }} · 授权：{{ matchedProfile.authorization_id }}
+          </div>
         </div>
-      </div>
 
-      <div v-if="formError" class="error-box" data-testid="submit-form-error">{{ formError }}</div>
+        <div>
+          <label class="field-label" for="start-url-input">起始网址（已按所选网站自动带出，可修改）</label>
+          <input
+            id="start-url-input"
+            v-model="startUrl"
+            type="url"
+            class="input-control mono"
+            placeholder="留空则使用默认入口，或输入目标网址"
+            data-testid="start-url-input"
+          />
+        </div>
 
-      <button
-        type="submit"
-        class="btn btn-primary submit-btn"
-        :disabled="!canSubmitForm"
-        data-testid="submit-task-btn"
-      >
-        {{ submitting ? '任务调度启动中...' : '下发执行任务' }}
-      </button>
-    </form>
+        <div>
+          <label class="field-label" for="instruction-input">任务说明</label>
+          <textarea
+            id="instruction-input"
+            v-model="instruction"
+            rows="3"
+            class="textarea-control"
+            placeholder="例如：打开系统登录并进入填报页，上传表格附件并填写申报金额"
+            data-testid="instruction-input"
+          />
+        </div>
 
-    <!-- 缺参挂起原地澄清 -->
+        <div>
+          <div class="attach-head">
+            <label class="field-label" for="attachment-input">
+              业务附件（可跨文件夹多次添加，仅限 .xlsx / .pdf / .docx）
+            </label>
+            <button
+              v-if="selectedFiles.length > 0"
+              type="button"
+              class="btn btn-xs"
+              data-testid="clear-files-btn"
+              @click="clearSelectedFiles"
+            >
+              清空 ({{ selectedFiles.length }})
+            </button>
+          </div>
+          <input
+            ref="attachmentInputRef"
+            id="attachment-input"
+            type="file"
+            multiple
+            accept=".xlsx,.pdf,.docx"
+            class="input-control"
+            data-testid="attachment-input"
+            @change="onFileChange"
+          />
+          <div v-if="selectedFiles.length > 0" class="file-chip-list">
+            <span
+              v-for="(f, idx) in selectedFiles"
+              :key="`${f.name}-${f.size}-${f.lastModified}`"
+              class="file-chip"
+              :data-testid="`selected-file-chip-${idx}`"
+            >
+              <span class="file-chip-name mono">{{ f.name }}</span>
+              <button
+                type="button"
+                class="chip-remove-btn"
+                title="移除此文件"
+                :data-testid="`remove-file-btn-${idx}`"
+                @click="removeSelectedFile(idx)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+        </div>
+
+        <details class="sub-panel advanced-options" data-testid="advanced-options-details">
+          <summary class="advanced-summary" data-testid="advanced-options-summary">
+            <span>高级选项（{{ selectedCredentialSummary }} · 操作模板 · 执行档位：{{ formatTierMode(tier) }}）</span>
+          </summary>
+
+          <div class="advanced-body">
+            <div>
+              <label class="field-label" for="cred-select">托管登录账号（可选，不填则由页面引导登录）</label>
+              <select
+                id="cred-select"
+                v-model="selectedCredentialId"
+                class="select-control"
+                data-testid="credential-select"
+              >
+                <option value="">（不绑定托管登录账号）</option>
+                <option
+                  v-for="opt in cockpit.credentialOptions"
+                  :key="opt.credential_id"
+                  :value="opt.credential_id"
+                >
+                  {{ opt.display_name }} [{{ opt.allowlist_profile_id }}]
+                </option>
+              </select>
+            </div>
+
+            <div>
+              <label class="field-label" for="script-select">已发布操作模板（可选，免模型按模板回放）</label>
+              <select
+                id="script-select"
+                v-model="selectedScriptId"
+                class="select-control"
+                data-testid="script-select"
+              >
+                <option value="">（智能自由规划执行）</option>
+                <option
+                  v-for="sc in publishedScripts"
+                  :key="sc.script_id"
+                  :value="sc.script_id"
+                >
+                  {{ sc.name || sc.script_id }} (v{{ sc.published_version }} · {{ sc.profile_id }})
+                </option>
+              </select>
+            </div>
+
+            <div v-if="selectedScriptId">
+              <label class="field-label" for="script-params-input">
+                操作模板参数（JSON 键值对）
+              </label>
+              <textarea
+                id="script-params-input"
+                v-model="scriptParamsText"
+                rows="2"
+                class="textarea-control mono"
+                placeholder='{"applicant_name": "张三"}'
+                data-testid="script-params-input"
+              />
+              <div
+                v-if="selectedScriptMeta && selectedScriptMeta.required_params.length > 0"
+                class="profile-meta mono"
+                data-testid="script-required-params-hint"
+              >
+                声明参数：{{ selectedScriptMeta.required_params.map((p) => p.field_key).join(', ') }}
+              </div>
+            </div>
+
+            <div>
+              <span class="field-label">执行与看图预算档位</span>
+              <div class="tier-list">
+                <label
+                  v-for="opt in tierOptions"
+                  :key="opt.value"
+                  class="tier-option"
+                  :class="{ 'tier-selected': tier === opt.value }"
+                  :title="opt.value"
+                >
+                  <input
+                    v-model="tier"
+                    type="radio"
+                    name="tier-mode"
+                    :value="opt.value"
+                    :data-testid="`tier-radio-${opt.value}`"
+                  />
+                  <div>
+                    <div class="tier-name">{{ opt.label }}</div>
+                    <div class="tier-desc">{{ opt.desc }}</div>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div v-if="formError" class="error-box" data-testid="submit-form-error">{{ formError }}</div>
+
+        <button
+          type="submit"
+          class="btn btn-primary submit-btn"
+          :disabled="!canSubmitForm"
+          data-testid="submit-task-btn"
+        >
+          {{ submitting ? '正在启动任务...' : '下发执行任务' }}
+        </button>
+      </form>
+    </div>
+
+    <!-- 缺参挂起原地澄清与补传附件（无论停留在哪个页签均可操作） -->
     <section
       v-if="cockpit.activeTask?.status === 'NEEDS_CLARIFICATION' && canOperateActiveTask"
       class="sub-panel clarify-box"
       data-testid="clarification-panel"
     >
-      <div class="clarify-title">任务挂起待澄清（NEEDS_CLARIFICATION）</div>
+      <div class="clarify-title" title="NEEDS_CLARIFICATION">任务等待补充信息后继续执行</div>
       <div v-for="q in cockpit.activeTask.clarification_questions" :key="q" class="clarify-item">
         <label class="field-label">{{ q }}</label>
         <input
@@ -452,7 +690,7 @@ function switchScope(next: 'own' | 'all'): void {
           type="text"
           class="input-control"
           :data-testid="`clarify-input-${q}`"
-          placeholder="请输入补充参数值"
+          placeholder="请输入补充信息"
         />
       </div>
       <div v-if="(cockpit.activeTask.clarification_questions || []).length === 0">
@@ -464,17 +702,52 @@ function switchScope(next: 'own' | 'all'): void {
           placeholder="请输入补充说明"
         />
       </div>
+      <div>
+        <label class="field-label" for="clarify-attachment-input">
+          补充上传附件（可选，支持 .xlsx / .pdf / .docx）
+        </label>
+        <input
+          ref="clarifyInputRef"
+          id="clarify-attachment-input"
+          type="file"
+          multiple
+          accept=".xlsx,.pdf,.docx"
+          class="input-control"
+          data-testid="clarify-attachment-input"
+          @change="onClarifyFileChange"
+        />
+        <div v-if="clarifyFiles.length > 0" class="file-chip-list">
+          <span
+            v-for="(cf, idx) in clarifyFiles"
+            :key="`${cf.name}-${cf.size}-${cf.lastModified}`"
+            class="file-chip"
+            :data-testid="`clarify-file-chip-${idx}`"
+          >
+            <span class="file-chip-name mono">{{ cf.name }}</span>
+            <button
+              type="button"
+              class="chip-remove-btn"
+              title="移除补充文件"
+              :data-testid="`remove-clarify-file-btn-${idx}`"
+              @click="removeClarifyFile(idx)"
+            >
+              ×
+            </button>
+          </span>
+        </div>
+      </div>
+      <div v-if="clarifyError" class="error-box" data-testid="clarify-form-error">{{ clarifyError }}</div>
       <button
         type="button"
         class="btn btn-success"
         data-testid="clarify-submit-btn"
         @click="handleClarify"
       >
-        提交澄清继续执行
+        提交补充信息并继续
       </button>
     </section>
 
-    <!-- 当前任务快捷运维动作 -->
+    <!-- 当前任务快捷操作 -->
     <div v-if="cockpit.activeTask && auth.canCreateTask && !canOperateActiveTask" class="sub-panel readonly-notice" data-testid="task-owner-guard">
       当前任务由其他用户发起，仅可查看。
     </div>
@@ -499,10 +772,10 @@ function switchScope(next: 'own' | 'all'): void {
       </button>
     </div>
 
-    <!-- 同租户任务列表 -->
-    <section class="task-queue">
+    <!-- 任务列表页签 -->
+    <section v-show="activeLeftTab === 'tasks'" class="task-queue-section">
       <div class="queue-head">
-        <div class="field-label">{{ queueTitle }}（{{ cockpit.tasks.length }}）</div>
+        <div class="field-label">{{ queueTitle }}（{{ filteredTasks.length }}/{{ cockpit.tasks.length }}）</div>
         <div v-if="auth.role === 'ADMIN'" class="scope-switch" role="group" aria-label="任务视图范围" data-testid="task-scope-switch">
           <button
             type="button"
@@ -524,30 +797,150 @@ function switchScope(next: 'own' | 'all'): void {
           </button>
         </div>
       </div>
-      <div v-if="cockpit.tasks.length === 0" class="empty-tip">暂无任务记录</div>
-      <button
-        v-for="item in cockpit.tasks"
-        :key="item.task_id"
-        type="button"
-        class="task-row"
-        :class="{ 'task-row-active': cockpit.activeTaskId === item.task_id }"
-        :data-testid="`task-item-${item.task_id}`"
-        @click="cockpit.selectTask(item.task_id)"
-      >
-        <div class="task-row-top">
-          <span class="mono task-id">{{ item.task_id }}</span>
-          <span class="badge badge-sky">{{ item.status }}</span>
+
+      <div class="queue-toolbar">
+        <div class="filter-pills">
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': taskStatusFilter === 'all' }"
+            data-testid="task-filter-all"
+            @click="taskStatusFilter = 'all'"
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': taskStatusFilter === 'active' }"
+            data-testid="task-filter-active"
+            @click="taskStatusFilter = 'active'"
+          >
+            执行中
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': taskStatusFilter === 'waiting' }"
+            data-testid="task-filter-waiting"
+            @click="taskStatusFilter = 'waiting'"
+          >
+            待处理
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': taskStatusFilter === 'terminal' }"
+            data-testid="task-filter-terminal"
+            @click="taskStatusFilter = 'terminal'"
+          >
+            已结束
+          </button>
         </div>
-        <div class="task-inst">{{ item.instruction }}</div>
-        <div class="task-meta mono">
-          {{ item.tier }} | 步数 {{ item.steps_used }} | ¥{{ item.total_cost_rmb }}
+
+        <div class="hide-controls">
+          <button
+            type="button"
+            class="btn btn-xs"
+            title="仅在当前账号浏览列表本地隐藏，不会删除防篡改操作记录"
+            data-testid="hide-terminal-tasks-btn"
+            @click="cockpit.hideAllTerminalTasks(); showHiddenTasks = false"
+          >
+            隐藏已结束
+          </button>
+          <button
+            v-if="hiddenCountInList > 0"
+            type="button"
+            class="btn btn-xs"
+            data-testid="toggle-hidden-tasks-btn"
+            @click="showHiddenTasks = !showHiddenTasks"
+          >
+            {{ showHiddenTasks ? '收起已隐藏' : `显示已隐藏 (${hiddenCountInList})` }}
+          </button>
         </div>
-      </button>
+      </div>
+
+      <div class="task-queue">
+        <div v-if="filteredTasks.length === 0" class="empty-tip">暂无符合条件的任务记录</div>
+        <div
+          v-for="item in filteredTasks"
+          :key="item.task_id"
+          role="button"
+          tabindex="0"
+          class="task-row"
+          :class="{ 'task-row-active': cockpit.activeTaskId === item.task_id }"
+          :data-testid="`task-item-${item.task_id}`"
+          @click="cockpit.selectTask(item.task_id)"
+          @keydown.enter.self="cockpit.selectTask(item.task_id)"
+        >
+          <div class="task-row-top">
+            <span class="mono task-id">{{ item.task_id }}</span>
+            <span class="badge" :class="taskStatusBadgeClass(item.status)" :title="item.status">
+              {{ formatTaskStatus(item.status) }}
+            </span>
+          </div>
+          <div class="task-inst" :title="item.instruction">{{ item.instruction }}</div>
+          <div class="task-meta">
+            <span>{{ formatTierMode(item.tier) }} · {{ item.steps_used }} 步 · ¥{{ item.total_cost_rmb }}</span>
+            <span :title="item.updated_at_iso">{{ formatLocalDateTime(item.updated_at_iso) }}</span>
+          </div>
+          <div v-if="isTerminalTaskStatus(item.status)" class="task-row-ops">
+            <button
+              v-if="hiddenSet.has(item.task_id)"
+              type="button"
+              class="btn btn-xs"
+              :data-testid="`unhide-task-btn-${item.task_id}`"
+              @click.stop="cockpit.unhideTask(item.task_id)"
+            >
+              恢复显示
+            </button>
+            <button
+              v-else
+              type="button"
+              class="btn btn-xs"
+              title="仅从列表隐藏，防篡改操作记录永久保留"
+              :data-testid="`hide-task-btn-${item.task_id}`"
+              @click.stop="cockpit.hideTask(item.task_id)"
+            >
+              隐藏
+            </button>
+          </div>
+        </div>
+      </div>
     </section>
   </aside>
 </template>
 
 <style scoped>
+.left-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.section-title {
+  margin: 0;
+  font-size: 14px;
+}
+
+.left-tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.tab-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .queue-head {
   display: flex;
   justify-content: space-between;
@@ -555,8 +948,18 @@ function switchScope(next: 'own' | 'all'): void {
   gap: 8px;
 }
 
+.queue-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.filter-pills,
+.hide-controls,
 .scope-switch {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -565,31 +968,76 @@ function switchScope(next: 'own' | 'all'): void {
   font-size: 11px;
 }
 
-.left-pane {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.section-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.section-title {
-  margin: 0;
-  font-size: 14px;
-}
-
 .submit-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 
-.profile-meta,
-.file-list {
+.attach-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.file-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  font-size: 11px;
+  max-width: 100%;
+}
+
+.file-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 210px;
+}
+
+.chip-remove-btn {
+  border: none;
+  background: transparent;
+  color: var(--danger-text);
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.advanced-options {
+  padding: 8px 10px;
+}
+
+.advanced-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 9px;
+}
+
+.profile-meta {
   margin-top: 4px;
   font-size: 11px;
   color: var(--text-muted);
@@ -605,7 +1053,7 @@ function switchScope(next: 'own' | 'all'): void {
   display: flex;
   gap: 8px;
   align-items: flex-start;
-  padding: 7px 9px;
+  padding: 6px 8px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-panel);
@@ -684,11 +1132,17 @@ function switchScope(next: 'own' | 'all'): void {
   padding: 9px 12px;
 }
 
+.task-queue-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .task-queue {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 280px;
+  max-height: 480px;
   overflow-y: auto;
 }
 
@@ -730,7 +1184,16 @@ function switchScope(next: 'own' | 'all'): void {
 }
 
 .task-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.task-row-ops {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 2px;
 }
 </style>

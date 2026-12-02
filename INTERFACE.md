@@ -550,4 +550,21 @@
   - `SSEEvent.format_sse_frame()` 输出 JSON 载荷固定包含 `"timestamp_iso"`；`BackendTaskManager` 异步完成与 L3 放行收口审计/状态时间戳在未注入固定 `now` 时实时采样 `datetime.now(UTC)`。
   - `LLMGateway.describe_effective_tenant_config()` 在读取态捕获 `CustomBaseUrlValidationError`（如代理 Fake-IP）并回落目录描述，`PUT`/探活/`resolve_route()` 仍严格执行 SSRF 阻断；BYOK 路由超时读取运行期环境变量 `LLM_BYOK_TIMEOUT_SEC`（默认 `180` 秒）；附件与 Zip 解压体积上限读取运行期 `MAX_UPLOAD_FILE_MB`（默认 `20` MB）。
   - `ExecutionTimeline.vue` 对齐 `step_trace`、`heal_feedback`、`l3_approval_required`、`l3_approval_resolved`、`plan_ready`、`task_status`、`task_completed` 实际载荷字段。
-- **验收状态（W17 已验收待提交）**：SQLite `190 passed` / PG16 `32 passed` / 前端 `17 files / 69 passed` / `vue-tsc` 0 / `vite build` 通过；W14 R1–R10 与 PG 封板零 `skip`/`xfail`。
+- **验收状态（W17 已入库 `079703d`）**：SQLite `190 passed` / PG16 `32 passed` / 前端 `17 files / 69 passed` / `vue-tsc` 0 / `vite build` 通过；W14 R1–R10 与 PG 封板零 `skip`/`xfail`。
+
+## 46. W18 澄清挂起多模态附件兼容与前端本地化契约（W18）
+
+> 本卡为 V1.0.0 封板后的体验与可用性迭代；**不改变** L3、`Decimal`、Vault 盲填、Domain Allowlist、验证码零绕过、归属/租户隔离六项冻结安全语义，不增删数据库表或列，不改动既有后端 REST 返回字段名与状态枚举值。
+
+- **双模澄清端点 `POST /api/v1/tasks/{task_id}/clarify`（`backend/app.py`）**：
+  - 当 `Content-Type` 为 `application/json` 时：保持原有严格校验路径（`ClarifyTaskRequest.model_validate`、`extra="forbid"`），同时经 `has_effective_clarification_answers` 校验非空；若 `answers` 为空字符串、空 dict 或全部 value 均为空白，直接返回 `422` 并保持 `NEEDS_CLARIFICATION` 与活会话；
+  - 当 `Content-Type` 包含 `multipart/form-data` 时：支持表单字段 `answers`（普通文本或 JSON 对象字符串）与可选多文件字段 `files`（允许仅上传附件且 `answers` 为空；若 `has_effective_clarification_answers(answers)` 为假且无有效附件则返回 `422`）；复用统一助手 `_save_uploaded_task_files(files, *, upload_root, max_upload_file_mb)` 执行文件名清洗、扩展名白名单校验（`400`）、单文件体积上限校验（`413`）、重名后缀区分及路径穿越防护，落盘子目录位于 `{upload_dir}/{tenant_id}/upl_clr_<hex>`，校验失败或执行异常路径统一 `shutil.rmtree` 清理临时目录。
+- **内部编排签名向后兼容扩展（新增关键字默认空/None 参数，零改数据库结构）**：
+  - `BackendStateStore.update_task(..., attachment_paths: Sequence[str] | None = None, now: datetime | None = None)`（`backend/state_store.py`）：提供 `attachment_paths` 时同步更新 `backend_tasks.attachment_paths_json`；
+  - `BackendTaskManager.submit_clarification(..., extra_attachments: Sequence[Path | str] = (), now: datetime | None = None)`（`backend/task_manager.py`）：在写入 `RUNNING` 前先经 `has_effective_clarification_answers` 拦截空澄清（抛 `TaskConflictError(status_code=422, error_code="EMPTY_CLARIFICATION")`）并仅执行**单遍** `orchestrator._prepare_attachments` 预解析 `extra_attachments`（遇 `AttachmentParseError` 映射为 `400` 且保留 `NEEDS_CLARIFICATION` 与活会话）；解析通过后合并追加至 `attachment_paths_json`，并向编排器透传 `preparsed_extra_attachments`；
+  - `AgentOrchestrator.resume_after_clarification(..., extra_attachments: Sequence[Path | str] = (), preparsed_extra_attachments: tuple[Sequence[str], Sequence[AttachmentSummary]] | None = None, ...)`（`core/task_planner.py`）与 `HybridReplayRunner.resume_after_clarification(..., extra_attachments: Sequence[Path | str] = (), preparsed_extra_attachments: ... = None, ...)`（`core/hybrid_replay.py`）：优先复用 `preparsed_extra_attachments` 合并进 `state.attachment_paths` 与 `state.attachments` 后重新规划续跑，避免大文件二次解析。
+- **前端工具与客户端契约（`frontend/src/`）**：
+  - `ApiClient.clarifyTask(taskId, answers, files: File[] = [])`（`frontend/src/api/client.ts`）与 `cockpit.submitClarification(taskId, answers, files: File[] = [])`（`frontend/src/stores/cockpit.ts`）：无附件时继续发送 `application/json`，仅当 `files.length > 0` 时切换 `FormData` 上传；`TaskSubmitPanel.vue` 切换站点时自动清空不匹配的 `selectedCredentialId` 并于高级选项摘要显示当前账号绑定状态，同时为补充信息面板提供独立的 `[data-testid="clarify-form-error"]` 错误区与前置非空校验；
+  - `frontend/src/utils/formatters.ts`：统一提供 `formatLocalDateTime` / `formatLocalDate`（兼容 UTC `Z`、`+00:00`、带时区偏移与无偏移 ISO 字符串统一转本地 `YYYY-MM-DD HH:mm:ss`）、全站状态/事件/角色/档位普通话辞典（原英文代码保留于 `title` 提示）、`suggestStartUrlFromProfile` 与 `parseTargetUrlToAllowlistRule`（仅允许 `http://` / `https://`）；
+  - `frontend/src/utils/hiddenTasks.ts`：按 `weboperon.hidden_tasks.<tenant_id>.<user_id>` 惰性读写浏览器 `localStorage` 本地隐藏终态任务清单（绝不请求后端删改审计链）。
+- **验收状态（W18 已验收待提交）**：前置全量 SQLite `191 passed` / PG16 `32 passed`；补缺后受影响定向重跑 `tests/test_w18_clarify_attachments.py` `1 passed`、前端 `18 files / 76 passed` / `vue-tsc` 0 / `vite build` 通过；前端禁用词机检 `FILES_SCANNED=31 TOTAL_HITS=0`；W14 R1–R10 与 PG 封板零 `skip`/`xfail`。

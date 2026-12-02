@@ -144,6 +144,18 @@ function buildRangeQuery(params?: AnalyticsRangeParams, extra?: Record<string, s
   return encoded ? `?${encoded}` : '';
 }
 
+export function distillScriptFromTask(payload: {
+  task_id: string;
+  script_id: string;
+  name?: string;
+  allow_business_vault_fields?: boolean;
+}): Promise<DistilledScriptVersionDetail> {
+  return requestAnalyticsJson<DistilledScriptVersionDetail>('/api/v1/scripts/distill', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export function fetchScripts(profileId?: string, scope?: QueryScope): Promise<DistilledScriptSummary[]> {
   const qs = new URLSearchParams();
   if (profileId) {
@@ -349,7 +361,7 @@ export async function fetchAuditFrameBlobUrl(taskId: string, frameId: string): P
     auth.clearSession();
   }
   if (!resp.ok) {
-    let detail = `加载脱敏帧失败 (${resp.status})`;
+    let detail = `加载脱敏画面失败 (${resp.status})`;
     let errorCode = '';
     try {
       const parsed = (await resp.json()) as Record<string, unknown>;

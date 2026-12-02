@@ -110,7 +110,8 @@ describe('W12 CostView · Decimal string costs, dual-mode ratios & backend tier 
     expect(wrap.find('[data-testid="cost-series-table"]').text()).toContain('¥0.0600');
     expect(wrap.find('[data-testid="cost-series-table"]').text()).toContain('¥0.0400');
     expect(wrap.find('[data-testid="tier-policy-table"]').text()).toContain('¥0.2500');
-    expect(wrap.find('[data-testid="tier-policy-table"]').text()).toContain('roi_only');
+    expect(wrap.find('[data-testid="tier-policy-table"]').text()).toContain('仅异常局部看图');
+    expect(wrap.find('[data-testid="tier-policy-table"] [title="roi_only"]').exists()).toBe(true);
 
     // USER 不渲染 ADMIN 专用 scope 切换器；汇总按 scope=own 查询
     expect(wrap.find('[data-testid="cost-scope-switch"]').exists()).toBe(false);

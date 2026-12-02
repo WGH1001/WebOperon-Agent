@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import AllowlistManagementPanel from '../components/AllowlistManagementPanel.vue';
 import AuditTimelinePanel from '../components/AuditTimelinePanel.vue';
@@ -12,6 +12,17 @@ const auth = useAuthStore();
 const cockpit = useCockpitStore();
 const router = useRouter();
 const isAdmin = computed(() => auth.role === 'ADMIN');
+
+const activeTab = ref<'allowlist' | 'audit' | 'vault'>(isAdmin.value ? 'allowlist' : 'audit');
+
+watch(
+  isAdmin,
+  (adminVal) => {
+    if (!adminVal && activeTab.value === 'allowlist') {
+      activeTab.value = 'audit';
+    }
+  },
+);
 
 async function handleLogout(): Promise<void> {
   cockpit.resetWorkspace();
@@ -26,19 +37,58 @@ async function handleLogout(): Promise<void> {
     <main class="view-container">
       <div class="view-header-row">
         <div>
-          <h1 class="view-title">合规授权与 Vault 审计台</h1>
+          <h1 class="view-title">安全授权与防篡改操作记录</h1>
           <p class="view-subtitle">
-            合规审计工作台（USER 看本人任务范围，ADMIN 可切全租户）：Credential Vault 脱敏摘要 + 域名白名单 + 不可篡改审计时间轴与脱敏截图核验
+            管理允许访问的网站、查看加密托管的登录账号摘要，以及检索防篡改操作记录与脱敏截图
           </p>
         </div>
         <span class="badge badge-sky" data-testid="compliance-mode-badge">
-          Vault 严格只读 · 白名单仅 ADMIN 可维护
+          {{ isAdmin ? '登录账号只读托管 · 允许访问的网站仅管理员可维护' : '安全记录只读模式' }}
         </span>
       </div>
 
-      <AllowlistManagementPanel v-if="isAdmin" />
-      <VaultSummaryPanel :show-allowlist="!isAdmin" />
-      <AuditTimelinePanel />
+      <div class="subtabs-bar" role="tablist" data-testid="compliance-subtabs">
+        <button
+          v-if="isAdmin"
+          type="button"
+          class="btn"
+          :class="{ 'btn-primary': activeTab === 'allowlist' }"
+          data-testid="compliance-tab-allowlist"
+          @click="activeTab = 'allowlist'"
+        >
+          允许访问的网站
+        </button>
+        <button
+          type="button"
+          class="btn"
+          :class="{ 'btn-primary': activeTab === 'audit' }"
+          data-testid="compliance-tab-audit"
+          @click="activeTab = 'audit'"
+        >
+          防篡改操作记录
+        </button>
+        <button
+          type="button"
+          class="btn"
+          :class="{ 'btn-primary': activeTab === 'vault' }"
+          data-testid="compliance-tab-vault"
+          @click="activeTab = 'vault'"
+        >
+          {{ isAdmin ? '托管登录账号' : '托管登录账号与网站' }}
+        </button>
+      </div>
+
+      <AllowlistManagementPanel v-if="isAdmin" v-show="activeTab === 'allowlist'" />
+      <AuditTimelinePanel v-show="activeTab === 'audit'" />
+      <VaultSummaryPanel v-show="activeTab === 'vault'" :show-allowlist="!isAdmin" />
     </main>
   </div>
 </template>
+
+<style scoped>
+.subtabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+</style>

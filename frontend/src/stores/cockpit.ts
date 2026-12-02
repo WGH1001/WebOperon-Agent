@@ -18,6 +18,8 @@ import type {
   TenantPolicy,
   TierMode,
 } from '../types/api';
+import { isTerminalTaskStatus } from '../utils/formatters';
+import { loadHiddenTaskIds, saveHiddenTaskIds } from '../utils/hiddenTasks';
 import { canSendTakeoverControl } from '../utils/takeoverInput';
 import { useAuthStore } from './auth';
 
@@ -70,6 +72,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   // W13.4：ADMIN 可切换 own/all 视图；USER 恒为 own
   const taskScope = ref<QueryScope>('own');
   const tenantPolicy = ref<TenantPolicy | null>(null);
+  const hiddenTaskIds = ref<string[]>([]);
 
   let sseClient: TaskSSEClient | null = null;
   let wsClient: TaskLiveWSClient | null = null;
@@ -125,6 +128,39 @@ export const useCockpitStore = defineStore('cockpit', () => {
     streamNotice.value = '';
   }
 
+  function syncHiddenTasksFromStorage(): void {
+    hiddenTaskIds.value = loadHiddenTaskIds(auth.user?.tenant_id, auth.user?.user_id);
+  }
+
+  function persistHiddenTasks(next: string[]): void {
+    const unique = Array.from(new Set(next.map((x) => x.trim()).filter(Boolean)));
+    hiddenTaskIds.value = unique;
+    saveHiddenTaskIds(auth.user?.tenant_id, auth.user?.user_id, unique);
+  }
+
+  function hideTask(taskId: string): void {
+    const target = tasks.value.find((t) => t.task_id === taskId);
+    if (target && !isTerminalTaskStatus(target.status)) {
+      return;
+    }
+    persistHiddenTasks([...hiddenTaskIds.value, taskId]);
+  }
+
+  function hideAllTerminalTasks(): void {
+    const termIds = tasks.value
+      .filter((t) => isTerminalTaskStatus(t.status))
+      .map((t) => t.task_id);
+    persistHiddenTasks([...hiddenTaskIds.value, ...termIds]);
+  }
+
+  function unhideTask(taskId: string): void {
+    persistHiddenTasks(hiddenTaskIds.value.filter((id) => id !== taskId));
+  }
+
+  function clearHiddenTasks(): void {
+    persistHiddenTasks([]);
+  }
+
   // W13.4.1：登出/换号时彻底清空工作台状态，防止跨账号串数据或拿旧 task_id 请求后端误写 SECURITY_ALERT。
   function resetWorkspace(): void {
     cleanupStreams();
@@ -144,9 +180,11 @@ export const useCockpitStore = defineStore('cockpit', () => {
     scripts.value = [];
     credentialOptions.value = [];
     allowlistProfiles.value = [];
+    hiddenTaskIds.value = [];
   }
 
   async function loadInitialWorkspace(): Promise<void> {
+    syncHiddenTasksFromStorage();
     const calls: Promise<unknown>[] = [
       auth.client.listAllowlistProfiles().then((res) => {
         allowlistProfiles.value = res;
@@ -231,6 +269,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
   async function selectTask(taskId: string): Promise<void> {
     cleanupStreams();
     resetMemoryTelemetry();
+    approvalNotice.value = '';
+    approvalError.value = '';
+    approvalLockedStale.value = false;
     activeTaskId.value = taskId;
     activeTask.value = await auth.client.getTask(taskId);
 
@@ -357,8 +398,12 @@ export const useCockpitStore = defineStore('cockpit', () => {
     return task;
   }
 
-  async function submitClarification(taskId: string, answers: Record<string, string> | string): Promise<void> {
-    const updated = await auth.client.clarifyTask(taskId, answers);
+  async function submitClarification(
+    taskId: string,
+    answers: Record<string, string> | string,
+    files: File[] = [],
+  ): Promise<void> {
+    const updated = await auth.client.clarifyTask(taskId, answers, files);
     activeTask.value = updated;
     await refreshTasks();
   }
@@ -402,10 +447,10 @@ export const useCockpitStore = defineStore('cockpit', () => {
         res.approval.status === 'AWAITING_SECOND_APPROVER' ||
         res.approval.approval_stage === 'AWAITING_SECOND_APPROVER'
       ) {
-        approvalNotice.value = '一审签章已记录，等待第二位不同审批官完成双人复核会签。';
+        approvalNotice.value = '首次确认已记录，等待第二位不同审批官完成二次复核会签。';
       } else {
         approvalNotice.value =
-          decision === 'APPROVE' ? 'L3 人工放行签章已完成并触发终局执行。' : '已驳回本次动作并回灌大模型重新规划。';
+          decision === 'APPROVE' ? '提交前人工确认已同意并触发后续执行。' : '已拒绝本次动作并交由系统重新规划。';
       }
       await refreshPendingApprovals();
       if (activeApprovalId.value) {
@@ -419,7 +464,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
           err.newApprovalId
         ) {
           approvalNotice.value =
-            '页面状态已变化或挑战单超时，系统已自动重新拍照签发新核验单，请审视最新 ROI 截图与 Decimal 对账表后再次签章。';
+            '页面状态已变化或确认单超时，系统已自动重新拍照签发新确认单，请核对最新局部截图与金额对账表后再次确认。';
           await refreshPendingApprovals();
           await selectApproval(err.newApprovalId);
           return;
@@ -435,7 +480,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
           return;
         }
       }
-      approvalError.value = err instanceof Error ? err.message : '审批签章提交失败';
+      approvalError.value = err instanceof Error ? err.message : '提交前人工确认提交失败';
     } finally {
       approvalSubmitting.value = false;
     }
@@ -467,9 +512,15 @@ export const useCockpitStore = defineStore('cockpit', () => {
     taskScope,
     effectiveTaskScope,
     tenantPolicy,
+    hiddenTaskIds,
     isTakeoverUnlocked,
     loadTenantPolicy,
     setTaskScope,
+    syncHiddenTasksFromStorage,
+    hideTask,
+    hideAllTerminalTasks,
+    unhideTask,
+    clearHiddenTasks,
     loadInitialWorkspace,
     refreshTasks,
     refreshActiveTask,

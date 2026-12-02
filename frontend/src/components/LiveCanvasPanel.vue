@@ -3,6 +3,12 @@ import { computed, ref } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import type { LiveViewMode } from '../types/api';
+import {
+  formatConnState,
+  formatRoleLabel,
+  formatTaskStatus,
+  isTerminalTaskStatus,
+} from '../utils/formatters';
 import { HumanDragCollector, scaleClientToViewport } from '../utils/takeoverInput';
 
 const auth = useAuthStore();
@@ -13,10 +19,10 @@ const dragCollector = new HumanDragCollector();
 const activePointerDownPos = ref<{ x: number; y: number } | null>(null);
 const takeoverTypeText = ref('');
 
-const viewModes: Array<{ value: LiveViewMode; label: string }> = [
-  { value: 'clean', label: 'Clean 实时画面' },
-  { value: 'som', label: 'SoM 标注视图' },
-  { value: 'axtree', label: 'AXTree 脱敏结构' },
+const viewModes: Array<{ value: LiveViewMode; label: string; tip: string }> = [
+  { value: 'clean', label: '纯净画面', tip: 'Clean 实时脱敏网页画面' },
+  { value: 'som', label: '元素标注', tip: 'SoM 可交互控件编号视图' },
+  { value: 'axtree', label: '页面结构', tip: 'AXTree 脱敏无障碍结构快照' },
 ];
 
 const statusBadgeClass = computed(() => {
@@ -37,6 +43,10 @@ const frameDataUrl = computed(() => {
   const mime = f.image_mime || 'image/jpeg';
   return `data:${mime};base64,${f.image_base64}`;
 });
+
+const isActiveTaskTerminal = computed(() =>
+  isTerminalTaskStatus(cockpit.activeTask?.status),
+);
 
 function getMappedCoords(evt: PointerEvent | WheelEvent): { x: number; y: number } {
   const el = surfaceRef.value;
@@ -96,26 +106,48 @@ function handleSendText(): void {
   <section class="panel-card live-pane" data-testid="screen-live-canvas">
     <div class="live-head">
       <div>
-        <h2 class="section-title">画面二 · 实时操作直播与「只透传」接管</h2>
+        <div class="title-conn-row">
+          <h2 class="section-title">实时操作画面与人工接管</h2>
+          <span
+            class="badge badge-sky"
+            data-testid="sse-status-pill"
+            :title="`实时进度推送通道 (SSE): ${cockpit.sseState}`"
+          >
+            进度：{{ formatConnState(cockpit.sseState) }}
+          </span>
+          <span
+            class="badge badge-violet"
+            data-testid="ws-status-pill"
+            :title="`实时画面通道 (WebSocket): ${cockpit.wsState}`"
+          >
+            画面：{{ formatConnState(cockpit.wsState) }}
+          </span>
+        </div>
         <div v-if="cockpit.activeTask" class="task-summary-bar">
           <span class="mono">{{ cockpit.activeTask.task_id }}</span>
-          <span class="badge" :class="statusBadgeClass" data-testid="active-task-status">
-            {{ cockpit.activeTask.status }}
+          <span
+            class="badge"
+            :class="statusBadgeClass"
+            data-testid="active-task-status"
+            :title="cockpit.activeTask.status"
+          >
+            {{ formatTaskStatus(cockpit.activeTask.status) }}
           </span>
           <span class="mono meta-text">
-            步数 {{ cockpit.activeTask.steps_used }} | 视觉 {{ cockpit.activeTask.vision_calls_used }} |
-            成本 ¥{{ cockpit.activeTask.total_cost_rmb }}
+            已执行 {{ cockpit.activeTask.steps_used }} 步 | 看图 {{ cockpit.activeTask.vision_calls_used }} 次 |
+            费用 ¥{{ cockpit.activeTask.total_cost_rmb }}
           </span>
         </div>
       </div>
 
-      <div class="view-mode-group" role="group" aria-label="三视图切换">
+      <div class="view-mode-group" role="group" aria-label="画面模式切换">
         <button
           v-for="m in viewModes"
           :key="m.value"
           type="button"
-          class="btn"
+          class="btn btn-sm"
           :class="{ 'btn-primary': cockpit.viewMode === m.value }"
+          :title="m.tip"
           :data-testid="`view-mode-${m.value}`"
           @click="cockpit.changeViewMode(m.value)"
         >
@@ -138,10 +170,10 @@ function handleSendText(): void {
       data-testid="takeover-gate-banner"
     >
       <template v-if="cockpit.isTakeoverUnlocked">
-        <span>人工接管已解锁：请在下方画布按真人操作拖曳滑块/输入验证码（前端零计算、零插值、原样透传）</span>
+        <span>人工接管已解锁：请在下方画布按真人方式拖曳滑块或输入验证内容（前端原样透传）</span>
         <button
           type="button"
-          class="btn btn-success"
+          class="btn btn-success btn-sm"
           data-testid="complete-takeover-btn"
           @click="cockpit.activeTask && cockpit.submitTakeoverComplete(cockpit.activeTask.task_id)"
         >
@@ -149,22 +181,22 @@ function handleSendText(): void {
         </button>
       </template>
       <template v-else>
-        <span>
-          画布只读观测锁定（USER 仅可接管本人发起、ADMIN 可接管全部，且任务须处于 WAITING_HUMAN_TAKEOVER 时解锁；当前身份 {{ auth.role }}）
+        <span :title="`任务状态：${cockpit.activeTask?.status ?? '-'} · 当前角色：${auth.role ?? '-'}`">
+          画布当前只读查看（当任务等待人工接管时，发起人或系统管理员可操作接管；当前身份：{{ formatRoleLabel(auth.role) }}）
         </span>
       </template>
     </div>
 
-    <!-- AXTree 纯内存脱敏视图 -->
+    <!-- 页面结构纯内存脱敏视图 -->
     <div v-if="cockpit.viewMode === 'axtree'" class="axtree-panel sub-panel" data-testid="axtree-viewer">
       <div class="axtree-head">
-        <span>AXTree 实时脱敏快照（严格只驻内存，绝不落本地磁盘存储）</span>
+        <span title="AXTree 实时脱敏快照，仅驻内存、不落本地存储">页面无障碍结构快照（仅驻内存，不写入本地缓存）</span>
         <span class="mono">{{ cockpit.latestFrame?.dom_hash || '-' }}</span>
       </div>
-      <pre class="axtree-pre mono">{{ cockpit.latestAxTreeCompact || '等待后端推送 AXTree 快照...' }}</pre>
+      <pre class="axtree-pre mono">{{ cockpit.latestAxTreeCompact || '等待后端推送页面结构快照...' }}</pre>
     </div>
 
-    <!-- Clean / SoM 直播画布 -->
+    <!-- 直播画布 -->
     <div
       v-else
       ref="surfaceRef"
@@ -185,24 +217,35 @@ function handleSendText(): void {
         draggable="false"
       />
       <div v-else class="canvas-placeholder">
-        <div v-if="cockpit.activeTask">正在等待后端推送首帧脱敏画面...</div>
-        <div v-else>请在左侧选择或下发任务以启动实时直播通道</div>
+        <template v-if="cockpit.activeTask && isActiveTaskTerminal">
+          <div class="terminal-title">
+            任务已结束（{{ formatTaskStatus(cockpit.activeTask.status) }}），实时画面通道已自动关闭
+          </div>
+          <div v-if="cockpit.activeTask.error_message" class="terminal-sub">
+            说明：{{ cockpit.activeTask.error_message }}
+          </div>
+          <div class="terminal-sub">
+            如需查看脱敏留存截图，请前往顶部「安全与记录」页检索回放。
+          </div>
+        </template>
+        <div v-else-if="cockpit.activeTask">正在等待后端推送首帧脱敏画面...</div>
+        <div v-else>请在左侧选择或下发任务以启动实时画面查看</div>
       </div>
 
       <div v-if="cockpit.latestFrame" class="frame-watermark mono">
-        <span>已由后端脱敏遮罩 {{ cockpit.latestFrame.masked_regions_count }} 处</span>
+        <span>已脱敏遮罩 {{ cockpit.latestFrame.masked_regions_count }} 处</span>
         <span>{{ cockpit.latestFrame.width }}×{{ cockpit.latestFrame.height }}</span>
         <span>{{ cockpit.latestFrame.url }}</span>
       </div>
     </div>
 
-    <!-- 人工键入辅助（仅接管解锁时可用，后端审计 CHAIN 脱敏记录） -->
+    <!-- 人工键入辅助 -->
     <div v-if="cockpit.isTakeoverUnlocked" class="takeover-keyboard sub-panel" data-testid="takeover-keyboard-box">
       <input
         v-model="takeoverTypeText"
         type="text"
         class="input-control"
-        placeholder="如需在目标输入框键入人工口令/验证码，请输入后点击发送透传（日志脱敏）"
+        placeholder="如需在目标输入框键入验证码或口令，请输入后点击发送"
         data-testid="takeover-text-input"
       />
       <button
@@ -216,7 +259,7 @@ function handleSendText(): void {
     </div>
 
     <div v-if="cockpit.activeTask?.receipt_summary && Object.keys(cockpit.activeTask.receipt_summary).length > 0" class="sub-panel receipt-panel" data-testid="task-receipt-panel">
-      <div class="field-label">终局完成回执摘要</div>
+      <div class="field-label">任务完成结果摘要</div>
       <div class="receipt-grid mono">
         <div v-for="(val, key) in cockpit.activeTask.receipt_summary" :key="key">
           {{ key }}: {{ val }}
@@ -241,8 +284,16 @@ function handleSendText(): void {
   gap: 8px;
 }
 
+.title-conn-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
 .section-title {
-  margin: 0 0 4px;
+  margin: 0;
   font-size: 14px;
 }
 
@@ -303,7 +354,7 @@ function handleSendText(): void {
 
 .canvas-surface {
   position: relative;
-  min-height: 320px;
+  min-height: 290px;
   background: var(--canvas-frame-bg);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -328,8 +379,21 @@ function handleSendText(): void {
 
 .canvas-placeholder {
   color: var(--canvas-watermark-text);
-  padding: 40px 16px;
+  padding: 36px 16px;
   text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.terminal-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.terminal-sub {
+  font-size: 12px;
+  opacity: 0.85;
 }
 
 .frame-watermark {
@@ -349,7 +413,7 @@ function handleSendText(): void {
 }
 
 .axtree-panel {
-  min-height: 320px;
+  min-height: 290px;
 }
 
 .axtree-head {

@@ -8,6 +8,11 @@ import {
 } from '../api/batch_and_models';
 import { useAuthStore } from '../stores/auth';
 import type { AuditTimelineEntry, ExportFormat } from '../types/api';
+import {
+  formatAuditEventKind,
+  formatLocalDateTime,
+  formatRoleLabel,
+} from '../utils/formatters';
 
 const auth = useAuthStore();
 
@@ -31,7 +36,6 @@ const EVENT_KIND_OPTIONS = [
   'ALLOWLIST_PROFILE_REAUTH_FAILED',
 ];
 
-// W13.4：ADMIN 可切换 own / all；USER 恒为 own，且看不到 SECURITY_ALERT 全量
 const isAdmin = computed(() => auth.role === 'ADMIN');
 const timelineScope = ref<'own' | 'all'>('own');
 const effectiveTimelineScope = computed<'own' | 'all'>(() => (isAdmin.value ? timelineScope.value : 'own'));
@@ -107,7 +111,7 @@ async function loadTimeline(beforeSeq: number | null = null): Promise<void> {
     appliedFrom.value = res.from;
     appliedTo.value = res.to;
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '加载审计时间轴失败';
+    errorMsg.value = err instanceof Error ? err.message : '加载防篡改操作记录失败';
   } finally {
     loading.value = false;
   }
@@ -125,7 +129,7 @@ async function openMaskedFrame(entry: AuditTimelineEntry): Promise<void> {
   try {
     previewUrl.value = await fetchAuditFrameBlobUrl(entry.task_id, entry.frame_id);
   } catch (err) {
-    previewError.value = err instanceof Error ? err.message : '无法加载脱敏审计帧';
+    previewError.value = err instanceof Error ? err.message : '无法加载脱敏画面';
   } finally {
     previewLoading.value = false;
   }
@@ -142,7 +146,7 @@ async function handleExportTaskReport(entry: AuditTimelineEntry, format: ExportF
     const { blob, filename } = await downloadTaskAuditReport(entry.task_id, format);
     triggerBlobDownload(blob, filename);
   } catch (err) {
-    exportError.value = err instanceof Error ? err.message : '导出审计报告失败';
+    exportError.value = err instanceof Error ? err.message : '导出记录文件失败';
   } finally {
     exportingKey.value = null;
   }
@@ -161,24 +165,24 @@ onBeforeUnmount(() => {
   <section class="panel-card" data-testid="audit-timeline-panel">
     <div class="panel-head">
       <div>
-        <h2 class="panel-title">租户不可篡改审计时间轴与脱敏帧回放</h2>
-        <p class="panel-desc">
-          严格按 UTC <code class="mono">created_at_ts</code> 检索；历史缺省时间戳条目在全量模式下回退显示
-          <code class="mono">created_at</code>
+        <h2 class="panel-title">防篡改操作记录与脱敏画面回放</h2>
+        <p class="panel-desc" title="按 UTC created_at_ts 检索；历史缺省时间戳条目回退显示 created_at">
+          只追加不可篡改记录，支持按任务编号、操作类型查询与导出留存证明
         </p>
       </div>
       <span
         :class="chainValid ? 'badge badge-ok' : 'badge badge-danger'"
         data-testid="chain-valid-badge"
+        :title="`完整性校验结果：valid=${chainValid}`"
       >
-        {{ chainValid ? '哈希链完整性：校验通过 (valid=true)' : '哈希链完整性：检测到异常 (valid=false)' }}
+        {{ chainValid ? '防篡改校验通过' : '防篡改校验异常' }}
       </span>
     </div>
 
     <form class="filter-bar" @submit.prevent="loadTimeline(null)">
       <div v-if="isAdmin" class="filter-item">
-        <label class="field-label">视图范围</label>
-        <div class="scope-switch" role="group" aria-label="审计视图范围" data-testid="audit-scope-switch">
+        <label class="field-label">查看范围</label>
+        <div class="scope-switch" role="group" aria-label="记录查看范围" data-testid="audit-scope-switch">
           <button
             type="button"
             class="btn btn-xs"
@@ -200,40 +204,40 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="filter-item">
-        <label class="field-label" for="audit-range-select">UTC 时间范围</label>
+        <label class="field-label" for="audit-range-select">时间范围</label>
         <select
           id="audit-range-select"
           v-model="rangePreset"
           class="select-control"
           data-testid="audit-range-select"
         >
-          <option value="all">全部时间（含历史记录）</option>
-          <option value="7d">最近 7 天 (UTC)</option>
-          <option value="30d">最近 30 天 (UTC)</option>
+          <option value="all">全部记录（含历史）</option>
+          <option value="7d">最近 7 天</option>
+          <option value="30d">最近 30 天</option>
         </select>
       </div>
       <div class="filter-item">
-        <label class="field-label" for="audit-task-input">任务 ID 过滤</label>
+        <label class="field-label" for="audit-task-input">任务编号过滤</label>
         <input
           id="audit-task-input"
           v-model="taskIdFilter"
           type="text"
           class="input-control mono"
-          placeholder="可选 task_id"
+          placeholder="可选：输入任务编号"
           data-testid="audit-task-filter"
         />
       </div>
       <div class="filter-item">
-        <label class="field-label" for="audit-kind-select">事件类型</label>
+        <label class="field-label" for="audit-kind-select">操作类型</label>
         <select
           id="audit-kind-select"
           v-model="eventKindFilter"
-          class="select-control mono"
+          class="select-control"
           data-testid="audit-kind-filter"
         >
-          <option value="">全部事件类型</option>
+          <option value="">全部操作类型</option>
           <option v-for="kind in EVENT_KIND_OPTIONS" :key="kind" :value="kind">
-            {{ kind }}
+            {{ formatAuditEventKind(kind) }}
           </option>
         </select>
       </div>
@@ -244,13 +248,13 @@ onBeforeUnmount(() => {
           :disabled="loading"
           data-testid="audit-search-btn"
         >
-          {{ loading ? '查询中...' : '查询时间轴' }}
+          {{ loading ? '查询中...' : '查询记录' }}
         </button>
       </div>
     </form>
 
-    <div v-if="appliedFrom || appliedTo" class="window-meta mono">
-      UTC 过滤窗: [{{ appliedFrom ?? '-∞' }}, {{ appliedTo ?? '+∞' }})
+    <div v-if="appliedFrom || appliedTo" class="window-meta mono" :title="`UTC 检索窗：[${appliedFrom ?? '-∞'}, ${appliedTo ?? '+∞'})`">
+      查询时段：{{ formatLocalDateTime(appliedFrom) }} ~ {{ formatLocalDateTime(appliedTo) }}
     </div>
     <div v-if="exportError" class="state-error" data-testid="audit-export-error">
       <span>{{ exportError }}</span>
@@ -262,34 +266,37 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else-if="loading && entries.length === 0" class="state-box" data-testid="audit-loading-box">
-      正在加载当前租户审计哈希链时间轴...
+      正在加载防篡改操作记录...
     </div>
 
     <div v-else-if="entries.length === 0" class="state-box" data-testid="audit-empty-box">
-      当前过滤条件下暂无审计留痕记录
+      当前筛选条件下暂无操作留痕记录
     </div>
 
     <div v-else class="table-scroll">
-      <table class="data-table" data-testid="audit-timeline-table">
+      <table class="data-table compact-table" data-testid="audit-timeline-table">
         <thead>
           <tr>
-            <th>Seq</th>
-            <th>UTC 时间 (created_at_ts / 回退)</th>
-            <th>事件类型</th>
-            <th>任务 ID / 步序</th>
-            <th>操作主体</th>
-            <th>目标 URL</th>
-            <th>记录哈希</th>
-            <th>脱敏帧</th>
-            <th>审计导出</th>
+            <th>序号</th>
+            <th>本地时间</th>
+            <th>操作类型</th>
+            <th>任务与步序</th>
+            <th>操作人</th>
+            <th>目标网址</th>
+            <th>校验摘要</th>
+            <th>脱敏画面</th>
+            <th>导出</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="entry in entries" :key="entry.seq">
-            <td class="mono">#{{ entry.seq }}</td>
-            <td class="mono">
-              <div :data-testid="`entry-time-${entry.seq}`">
-                {{ entry.created_at_ts ?? entry.created_at }}
+            <td class="mono nowrap">#{{ entry.seq }}</td>
+            <td class="mono nowrap">
+              <div
+                :data-testid="`entry-time-${entry.seq}`"
+                :title="entry.created_at_ts ?? entry.created_at"
+              >
+                {{ formatLocalDateTime(entry.created_at_ts ?? entry.created_at) }}
               </div>
               <span
                 v-if="entry.created_at_ts === null"
@@ -299,33 +306,40 @@ onBeforeUnmount(() => {
                 历史回退
               </span>
             </td>
-            <td>
-              <span class="badge badge-violet mono">{{ entry.event_kind }}</span>
+            <td class="nowrap">
+              <span class="badge badge-violet" :title="entry.event_kind">
+                {{ formatAuditEventKind(entry.event_kind) }}
+              </span>
             </td>
-            <td class="mono">
-              <div>{{ entry.task_id }}</div>
-              <span class="muted-text">step {{ entry.step_index }}</span>
+            <td class="mono task-step-cell">
+              <div class="ellipsis" :title="entry.task_id">{{ entry.task_id }}</div>
+              <span class="muted-text">第 {{ entry.step_index }} 步</span>
             </td>
-            <td class="mono">{{ entry.actor_role }} / {{ entry.actor_id }}</td>
-            <td class="mono wrap-url">{{ entry.target_url || '-' }}</td>
-            <td class="mono" :title="entry.entry_hash">{{ entry.entry_hash.slice(0, 12) }}...</td>
-            <td>
+            <td class="actor-cell">
+              <div>{{ formatRoleLabel(entry.actor_role) }}</div>
+              <div class="mono muted-text ellipsis" :title="entry.actor_id">{{ entry.actor_id }}</div>
+            </td>
+            <td class="mono url-cell">
+              <div class="ellipsis" :title="entry.target_url">{{ entry.target_url || '-' }}</div>
+            </td>
+            <td class="mono nowrap" :title="entry.entry_hash">{{ entry.entry_hash.slice(0, 8) }}...</td>
+            <td class="nowrap">
               <button
                 v-if="entry.frame_id"
                 type="button"
-                class="btn btn-sm"
+                class="btn btn-xs"
                 :data-testid="`view-frame-btn-${entry.seq}`"
                 @click="openMaskedFrame(entry)"
               >
-                查看脱敏帧
+                查看画面
               </button>
               <span v-else class="muted-text">-</span>
             </td>
             <td>
-              <div v-if="isExportableAuditTaskId(entry.task_id)" class="export-btn-group">
+              <div v-if="isExportableAuditTaskId(entry.task_id)" class="action-cell">
                 <button
                   type="button"
-                  class="btn btn-sm"
+                  class="btn btn-xs"
                   :disabled="exportingKey !== null"
                   :data-testid="`export-task-html-${entry.seq}`"
                   @click="handleExportTaskReport(entry, 'html')"
@@ -334,7 +348,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   type="button"
-                  class="btn btn-sm"
+                  class="btn btn-xs"
                   :disabled="exportingKey !== null"
                   :data-testid="`export-task-pdf-${entry.seq}`"
                   @click="handleExportTaskReport(entry, 'pdf')"
@@ -343,7 +357,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   type="button"
-                  class="btn btn-sm"
+                  class="btn btn-xs"
                   :disabled="exportingKey !== null"
                   :data-testid="`export-task-zip-${entry.seq}`"
                   @click="handleExportTaskReport(entry, 'zip')"
@@ -366,7 +380,7 @@ onBeforeUnmount(() => {
         data-testid="audit-next-page-btn"
         @click="loadTimeline(nextBeforeSeq)"
       >
-        加载更早记录 (before seq {{ nextBeforeSeq }})
+        加载更早记录（序号 {{ nextBeforeSeq }} 之前）
       </button>
     </div>
 
@@ -374,7 +388,7 @@ onBeforeUnmount(() => {
       <div class="frame-modal-card panel-card">
         <div class="frame-modal-head">
           <div>
-            <strong>脱敏审计截图回放</strong>
+            <strong>脱敏画面回放</strong>
             <div class="mono muted-text">{{ previewTaskId }} / {{ previewFrameId }}</div>
           </div>
           <button
@@ -386,14 +400,14 @@ onBeforeUnmount(() => {
             关闭
           </button>
         </div>
-        <div v-if="previewLoading" class="state-box">正在核验磁盘 SHA-256 并加载脱敏截图...</div>
+        <div v-if="previewLoading" class="state-box">正在核验文件完整性并加载脱敏截图...</div>
         <div v-else-if="previewError" class="state-error" data-testid="frame-preview-error">
           <span>{{ previewError }}</span>
         </div>
         <div v-else-if="previewUrl" class="frame-img-box">
           <img
             :src="previewUrl"
-            alt="服务端脱敏审计帧"
+            alt="服务端脱敏画面截图"
             class="frame-img"
             data-testid="frame-preview-img"
           />
@@ -432,13 +446,13 @@ onBeforeUnmount(() => {
 }
 
 .btn-xs {
-  padding: 2px 8px;
+  padding: 2px 7px;
   font-size: 11px;
 }
 
 .filter-bar {
   display: grid;
-  grid-template-columns: auto 200px 1fr 220px auto;
+  grid-template-columns: auto 150px 1fr 220px auto;
   gap: 10px;
   align-items: end;
   margin-bottom: 12px;
@@ -461,9 +475,31 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
 }
 
-.wrap-url {
-  max-width: 240px;
-  word-break: break-all;
+.compact-table th,
+.compact-table td {
+  padding: 7px 8px;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-step-cell {
+  max-width: 145px;
+}
+
+.actor-cell {
+  max-width: 125px;
+}
+
+.url-cell {
+  max-width: 165px;
 }
 
 .pager-row {
@@ -510,11 +546,5 @@ onBeforeUnmount(() => {
   max-width: 100%;
   max-height: 70vh;
   border-radius: 6px;
-}
-
-.export-btn-group {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
 }
 </style>

@@ -40,6 +40,19 @@ import type {
   ParkedSnapshotResponse,
   TierMode,
 } from '../types/api';
+import {
+  formatApprovalStage,
+  formatApprovalStatus,
+  formatBatchItemStatus,
+  formatBatchMode,
+  formatBatchSchedule,
+  formatBatchStatus,
+  formatCostSource,
+  formatCostStatus,
+  formatLocalDateTime,
+  formatSuspendedKind,
+  formatTierMode,
+} from '../utils/formatters';
 
 const TERMINAL_JOB_STATUSES = new Set(['COMPLETED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED', 'PENDING_BUDGET']);
 
@@ -47,13 +60,11 @@ const auth = useAuthStore();
 const cockpit = useCockpitStore();
 const router = useRouter();
 
-// W13.4 两角色：USER 与 ADMIN 均可创建批次、签批 L3；ADMIN 额外可管理全租户批次
 const isSignedInRole = computed(() => auth.role === 'USER' || auth.role === 'ADMIN');
 const isAdmin = computed(() => auth.role === 'ADMIN');
 const canCreateBatch = computed(() => isSignedInRole.value);
 const canDecideLiveApproval = computed(() => isSignedInRole.value);
 
-// ADMIN 可切换 own / all；USER 恒为 own（后端对 scope=all 返回 403）
 const batchScope = ref<'own' | 'all'>('own');
 const effectiveBatchScope = computed<'own' | 'all'>(() => (isAdmin.value ? batchScope.value : 'own'));
 
@@ -107,7 +118,6 @@ const liveApprovalModal = ref<ApprovalDetail | null>(null);
 const liveApprovalComment = ref('');
 const liveApprovalSubmitting = ref(false);
 
-// W13.4.1：鲜活 L3 弹窗与 L3ApprovalPanel 口径一致——ROI/Decimal 对账、自批提示与二审同人拦截。
 const liveIsInitiator = computed(() => {
   const modal = liveApprovalModal.value;
   if (!modal || !auth.user) {
@@ -196,7 +206,6 @@ const canManageSelectedBatch = computed(() => {
   if (!job || !auth.user) {
     return false;
   }
-  // ADMIN 可管理全租户批次；USER 仅可管理本人创建的批次（后端 _assert_can_manage_batch 兜底）
   if (isAdmin.value) {
     return true;
   }
@@ -272,7 +281,7 @@ function buildUploadFormData(includeExplicitMapping: boolean): FormData {
 
 async function runPreview(includeExplicitMapping: boolean): Promise<void> {
   if (!selectedFile.value) {
-    errorMsg.value = '请先选择 .csv 或 .xlsx 文件';
+    errorMsg.value = '请先选择 .csv 或 .xlsx 表格文件';
     return;
   }
   previewing.value = true;
@@ -284,7 +293,7 @@ async function runPreview(includeExplicitMapping: boolean): Promise<void> {
   } catch (err) {
     if (err instanceof ApiError && err.status === 422 && err.rawBody.detail && typeof err.rawBody.detail === 'object') {
       hydratePreview(err.rawBody.detail as unknown as BatchPreviewResponse, includeExplicitMapping);
-      errorMsg.value = '表格映射预览校验未通过，请查看下列错误明细并调整映射';
+      errorMsg.value = '表格映射预览校验未通过，请查看下列错误明细并调整列映射';
     } else {
       errorMsg.value = err instanceof Error ? err.message : '预览解析失败';
     }
@@ -317,7 +326,7 @@ async function handleCreateBatch(): Promise<void> {
     }
     const created = await createBatchJob(fd);
     selectedBatch.value = created;
-    successMsg.value = `批量任务 ${created.batch_id} 已创建 (${created.status})，编码 ${created.source_encoding}`;
+    successMsg.value = `批量任务 ${created.batch_id} 已创建（${formatBatchStatus(created.status)}），文件编码 ${created.source_encoding}`;
     await loadBatchesOnly();
     startPollingIfNeeded(created);
   } catch (err) {
@@ -344,7 +353,7 @@ async function refreshSelectedBatch(batchId: string): Promise<void> {
     await loadBatchesOnly();
     startPollingIfNeeded(detail);
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '加载批量详情失败';
+    errorMsg.value = err instanceof Error ? err.message : '加载批量任务详情失败';
     stopPolling();
   } finally {
     loadingDetail.value = false;
@@ -363,7 +372,7 @@ async function handleResume(): Promise<void> {
       max_cost_rmb: resumeMaxCost.value.trim() || null,
     });
     selectedBatch.value = detail;
-    successMsg.value = `批次 ${detail.batch_id} 已触发断点续跑 (${detail.status})`;
+    successMsg.value = `批次 ${detail.batch_id} 已触发断点续跑（${formatBatchStatus(detail.status)}）`;
     startPollingIfNeeded(detail);
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '断点续跑失败';
@@ -381,7 +390,7 @@ async function handleCancel(): Promise<void> {
   try {
     const detail = await cancelBatchJob(selectedBatch.value.batch_id);
     await refreshSelectedBatch(detail.batch_id);
-    successMsg.value = `批次 ${detail.batch_id} 已取消 (${detail.status})；若存在重放待签的鲜活 L3 审批，已同步作废并释放浏览器席位`;
+    successMsg.value = `批次 ${detail.batch_id} 已取消（${formatBatchStatus(detail.status)}）；若存在重放待确认的实时提交前确认单，已同步作废并释放浏览器席位`;
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '取消批次失败';
   } finally {
@@ -400,7 +409,7 @@ async function handleReplayItem(item: BatchItem): Promise<void> {
     successMsg.value = `第 ${item.row_index} 行已重放并重新提交核验`;
     await refreshSelectedBatch(selectedBatch.value.batch_id);
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '重放行失败';
+    errorMsg.value = err instanceof Error ? err.message : '重放单行失败';
   } finally {
     controlling.value = false;
   }
@@ -415,7 +424,7 @@ async function handleOpenParkedSnapshot(item: BatchItem): Promise<void> {
   try {
     parkedModal.value = await fetchParkedSnapshot(selectedBatch.value.batch_id, item.row_index);
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '加载停靠快照失败';
+    errorMsg.value = err instanceof Error ? err.message : '加载暂存快照失败';
   } finally {
     parkedLoading.value = false;
   }
@@ -431,7 +440,7 @@ async function handleOpenLiveApproval(aprSummary: ApprovalSummary): Promise<void
     liveApprovalModal.value = detail;
     liveApprovalComment.value = '';
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '加载鲜活审批单失败';
+    errorMsg.value = err instanceof Error ? err.message : '加载实时确认详情失败';
   }
 }
 
@@ -451,9 +460,9 @@ async function handleDecideLiveApproval(decision: 'APPROVE' | 'REJECT'): Promise
     if (selectedBatch.value) {
       await refreshSelectedBatch(selectedBatch.value.batch_id);
     }
-    successMsg.value = decision === 'APPROVE' ? '鲜活 L3 签批已放行' : '鲜活 L3 已驳回';
+    successMsg.value = decision === 'APPROVE' ? '提交前人工确认已同意执行' : '提交前人工确认已拒绝';
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '审批决策失败';
+    errorMsg.value = err instanceof Error ? err.message : '提交确认结果失败';
   } finally {
     liveApprovalSubmitting.value = false;
   }
@@ -468,7 +477,7 @@ async function handleExportBatch(format: ExportFormat): Promise<void> {
     const { blob, filename } = await downloadBatchAuditReport(selectedBatch.value.batch_id, format);
     triggerBlobDownload(blob, filename);
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '导出批量报告失败';
+    errorMsg.value = err instanceof Error ? err.message : '导出批量记录失败';
   }
 }
 
@@ -478,7 +487,7 @@ async function handleExportTask(taskId: string, format: ExportFormat): Promise<v
     const { blob, filename } = await downloadTaskAuditReport(taskId, format);
     triggerBlobDownload(blob, filename);
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '导出单任务报告失败';
+    errorMsg.value = err instanceof Error ? err.message : '导出单任务记录失败';
   }
 }
 
@@ -522,7 +531,7 @@ async function initPage(): Promise<void> {
       await refreshSelectedBatch(batches.value[0].batch_id);
     }
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '初始化批量工作台失败';
+    errorMsg.value = err instanceof Error ? err.message : '初始化批量任务页失败';
   } finally {
     loadingList.value = false;
   }
@@ -550,13 +559,17 @@ onBeforeUnmount(() => {
     <main class="view-container">
       <div class="view-header-row">
         <div>
-          <h1 class="view-title">批量队列、夜间调度与停靠复核台</h1>
+          <h1 class="view-title">批量任务、夜间调度与逐行复核</h1>
           <p class="view-subtitle">
-            支持 Excel/CSV 确定性解析、列映射两段式预览、script 0-Token 回放 / instruction 智能编排、夜间低谷半价与 L3 停靠重放
+            支持 Excel / CSV 表格解析、列映射预览、按操作模板或任务指令执行、夜间低谷执行与提交前人工确认重放
           </p>
         </div>
-        <span class="badge badge-sky" data-testid="batch-seat-policy-badge">
-          并发由 BROWSER_POOL_MAX_SESSIONS 与 BATCH_MAX_CONCURRENCY 联合约束
+        <span
+          class="badge badge-sky"
+          data-testid="batch-seat-policy-badge"
+          title="受 BROWSER_POOL_MAX_SESSIONS 与 BATCH_MAX_CONCURRENCY 共同控制"
+        >
+          并发席位由系统资源与批量并发上限共同控制
         </span>
       </div>
 
@@ -567,16 +580,15 @@ onBeforeUnmount(() => {
         <span>{{ successMsg }}</span>
       </div>
 
-      <!-- 创建与两段式列映射预览区（USER / ADMIN 均可创建） -->
       <section v-if="canCreateBatch" class="panel-card" data-testid="batch-creator-panel">
         <h2 class="panel-title">新建批量任务</h2>
         <div class="form-grid">
           <div class="field-row">
-            <label class="field-label" for="batch-title">任务标题</label>
-            <input id="batch-title" v-model="form.title" type="text" class="input-control" placeholder="可选批次名称" />
+            <label class="field-label" for="batch-title">批量任务标题</label>
+            <input id="batch-title" v-model="form.title" type="text" class="input-control" placeholder="可选，留空自动使用表格文件名" />
           </div>
           <div class="field-row">
-            <label class="field-label" for="batch-file">上传表格（.csv / .xlsx）</label>
+            <label class="field-label" for="batch-file">上传数据表格（.csv / .xlsx）</label>
             <input
               id="batch-file"
               type="file"
@@ -587,72 +599,72 @@ onBeforeUnmount(() => {
             />
           </div>
           <div class="field-row">
-            <label class="field-label" for="batch-exec-mode">执行模式</label>
+            <label class="field-label" for="batch-exec-mode">执行方式</label>
             <select
               id="batch-exec-mode"
               v-model="form.execution_mode"
               class="select-control"
               data-testid="batch-exec-mode-select"
             >
-              <option value="script">script · 0-Token 剧本回放</option>
-              <option value="instruction">instruction · LLM-First 自主执行</option>
+              <option value="script">按操作模板快速回放（免模型）</option>
+              <option value="instruction">按每行指令智能执行</option>
             </select>
           </div>
           <div class="field-row">
-            <label class="field-label" for="batch-sched-mode">调度时机</label>
+            <label class="field-label" for="batch-sched-mode">执行时间</label>
             <select
               id="batch-sched-mode"
               v-model="form.schedule_mode"
               class="select-control"
               data-testid="batch-schedule-mode-select"
             >
-              <option value="immediate">immediate · 立即调度</option>
-              <option value="offpeak">offpeak · 夜间低谷半价窗调度</option>
+              <option value="immediate">立即执行</option>
+              <option value="offpeak">仅夜间低谷执行（02:00–08:00）</option>
             </select>
           </div>
           <div class="field-row">
-            <label class="field-label" for="batch-profile">白名单站点（profile_id）</label>
+            <label class="field-label" for="batch-profile">允许访问的网站</label>
             <select
               id="batch-profile"
               v-model="form.profile_id"
-              class="select-control mono"
+              class="select-control"
               data-testid="batch-profile-select"
             >
               <option v-for="p in profiles" :key="p.profile_id" :value="p.profile_id">
-                {{ p.profile_id }} · {{ p.name }}
+                {{ p.name }}（{{ p.profile_id }}）
               </option>
             </select>
           </div>
           <div class="field-row">
-            <label class="field-label" for="batch-cred">Vault 凭证（可选）</label>
-            <select id="batch-cred" v-model="form.credential_id" class="select-control mono">
-              <option value="">不绑定登录凭证</option>
+            <label class="field-label" for="batch-cred">托管登录账号（可选）</label>
+            <select id="batch-cred" v-model="form.credential_id" class="select-control">
+              <option value="">不绑定托管登录账号</option>
               <option v-for="c in credentials" :key="c.credential_id" :value="c.credential_id">
-                {{ c.credential_id }} · {{ c.display_name }}
+                {{ c.display_name }}（{{ c.credential_id }}）
               </option>
             </select>
           </div>
           <div v-if="form.execution_mode === 'script'" class="field-row">
-            <label class="field-label" for="batch-script">已发布剧本（script_id）</label>
+            <label class="field-label" for="batch-script">已发布操作模板</label>
             <select
               id="batch-script"
               v-model="form.script_id"
-              class="select-control mono"
+              class="select-control"
               data-testid="batch-script-select"
             >
               <option v-for="s in scripts" :key="s.script_id" :value="s.script_id">
-                {{ s.script_id }} (v{{ s.published_version }}) · {{ s.name }}
+                {{ s.name || s.script_id }} (v{{ s.published_version }})
               </option>
             </select>
           </div>
           <div class="field-row">
-            <label class="field-label" for="batch-max-cost">批次平台预算上限（元，Decimal 4 位）</label>
+            <label class="field-label" for="batch-max-cost" title="支持 4 位小数高精度金额">批次总费用上限（元，可选）</label>
             <input
               id="batch-max-cost"
               v-model="form.max_cost_rmb"
               type="text"
               class="input-control mono"
-              placeholder="留空用平台上限"
+              placeholder="留空则使用平台默认上限"
               data-testid="batch-max-cost-input"
             />
           </div>
@@ -666,7 +678,7 @@ onBeforeUnmount(() => {
             data-testid="batch-preview-btn"
             @click="runPreview(false)"
           >
-            {{ previewing ? '解析预览中...' : '1. 预览表头与建议映射' }}
+            {{ previewing ? '解析预览中...' : '步骤 1 · 预览表头与建议映射' }}
           </button>
           <button
             v-if="previewResult"
@@ -676,7 +688,7 @@ onBeforeUnmount(() => {
             data-testid="batch-revalidate-btn"
             @click="runPreview(true)"
           >
-            2. 复验当前列映射
+            步骤 2 · 复验当前列映射
           </button>
           <button
             type="button"
@@ -685,18 +697,17 @@ onBeforeUnmount(() => {
             data-testid="batch-create-btn"
             @click="handleCreateBatch"
           >
-            {{ creating ? '创建中...' : '3. 确认并提交批量任务' }}
+            {{ creating ? '创建中...' : (previewResult ? '步骤 3 · 确认并提交批量任务' : '确认并提交批量任务') }}
           </button>
         </div>
 
-        <!-- 列映射预览面板 -->
         <div v-if="previewResult" class="preview-panel" data-testid="batch-preview-panel">
           <div class="preview-summary mono">
-            <span>文件={{ previewResult.source_filename }}</span>
-            <span>编码=<strong data-testid="preview-encoding">{{ previewResult.detected_encoding }}</strong></span>
-            <span>数据行数={{ previewResult.row_count }}</span>
+            <span>文件：{{ previewResult.source_filename }}</span>
+            <span>编码：<strong data-testid="preview-encoding">{{ previewResult.detected_encoding }}</strong></span>
+            <span>数据行数：{{ previewResult.row_count }}</span>
             <span :class="previewResult.valid ? 'badge badge-ok' : 'badge badge-warn'">
-              valid={{ previewResult.valid }}
+              {{ previewResult.valid ? '校验通过' : '存在异常' }}
             </span>
           </div>
 
@@ -707,70 +718,71 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="form.execution_mode === 'script' && previewResult.required_params.length > 0" class="mapping-box">
-            <div class="field-label">表头 → 脚本必填参数映射（仅精确同名自动建议，禁止模糊猜测）：</div>
-            <table class="data-table" data-testid="preview-mapping-table">
-              <thead>
-                <tr>
-                  <th>参数名（required_param）</th>
-                  <th>映射表头列</th>
-                  <th>状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="pk in previewResult.required_params" :key="pk">
-                  <td class="mono">{{ pk }}</td>
-                  <td>
-                    <select
-                      v-model="columnMapping[pk]"
-                      class="select-control mono"
-                      :data-testid="`mapping-select-${pk}`"
-                    >
-                      <option value="">-- 请选择表头列 --</option>
-                      <option v-for="h in previewResult.headers" :key="h" :value="h">{{ h }}</option>
-                    </select>
-                  </td>
-                  <td class="mono">
-                    <span v-if="columnMapping[pk]" class="badge badge-ok">已映射</span>
-                    <span v-else class="badge badge-danger">缺失</span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+            <div class="field-label">表格列名与模板参数对应关系（仅精确同名自动匹配）：</div>
+            <div class="table-scroll">
+              <table class="data-table" data-testid="preview-mapping-table">
+                <thead>
+                  <tr>
+                    <th>模板参数名</th>
+                    <th>对应表格列名</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="pk in previewResult.required_params" :key="pk">
+                    <td class="mono">{{ pk }}</td>
+                    <td>
+                      <select
+                        v-model="columnMapping[pk]"
+                        class="select-control mono"
+                        :data-testid="`mapping-select-${pk}`"
+                      >
+                        <option value="">-- 请选择表格列名 --</option>
+                        <option v-for="h in previewResult.headers" :key="h" :value="h">{{ h }}</option>
+                      </select>
+                    </td>
+                    <td>
+                      <span v-if="columnMapping[pk]" class="badge badge-ok">已对应</span>
+                      <span v-else class="badge badge-danger">缺失</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
 
           <div v-if="form.execution_mode === 'instruction'" class="two-col-grid">
             <div class="field-row">
-              <label class="field-label" for="inst-col-select">指令列（instruction_column）</label>
+              <label class="field-label" for="inst-col-select">指令内容所在列</label>
               <select
                 id="inst-col-select"
                 v-model="form.instruction_column"
                 class="select-control mono"
                 data-testid="instruction-column-select"
               >
-                <option value="">-- 可选或改用模板 --</option>
+                <option value="">-- 可选或改用指令模板 --</option>
                 <option v-for="h in previewResult.headers" :key="h" :value="h">{{ h }}</option>
               </select>
             </div>
             <div class="field-row">
-              <label class="field-label" for="inst-tpl-input">指令模板（纯 {header_name} 占位）</label>
+              <label class="field-label" for="inst-tpl-input">指令拼装模板（使用 {列名} 占位）</label>
               <input
                 id="inst-tpl-input"
                 v-model="form.instruction_template"
                 type="text"
                 class="input-control mono"
-                placeholder="如：替{company_name}提交{amount}元申请"
+                placeholder="例如：为 {company_name} 提交 {amount} 元申请"
                 data-testid="instruction-template-input"
               />
             </div>
           </div>
 
           <div class="unused-row mono" data-testid="preview-unused-headers">
-            未使用表头：{{ previewResult.unused_headers.length > 0 ? previewResult.unused_headers.join(', ') : '无' }}
+            未使用的表格列：{{ previewResult.unused_headers.length > 0 ? previewResult.unused_headers.join(', ') : '无' }}
           </div>
         </div>
       </section>
 
-      <!-- 批次列表与行详情工作台 -->
       <div class="batch-split">
         <section class="panel-card">
           <div class="list-head">
@@ -781,7 +793,7 @@ onBeforeUnmount(() => {
               v-if="isAdmin"
               class="scope-switch"
               role="group"
-              aria-label="批量任务视图范围"
+              aria-label="批量任务查看范围"
               data-testid="batch-scope-switch"
             >
               <button
@@ -808,45 +820,54 @@ onBeforeUnmount(() => {
           <div v-else-if="batches.length === 0" class="state-box" data-testid="batch-list-empty">
             暂无批量任务记录
           </div>
-          <table v-else class="data-table" data-testid="batch-list-table">
-            <thead>
-              <tr>
-                <th>批次 ID</th>
-                <th>模式/调度</th>
-                <th>编码</th>
-                <th>进度</th>
-                <th>状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="b in batches"
-                :key="b.batch_id"
-                :class="{ 'selected-row': selectedBatch?.batch_id === b.batch_id }"
-                :data-testid="`batch-row-${b.batch_id}`"
-                @click="refreshSelectedBatch(b.batch_id)"
-              >
-                <td class="mono">{{ b.batch_id }}</td>
-                <td class="mono">{{ b.execution_mode }} / {{ b.schedule_mode }}</td>
-                <td class="mono">{{ b.source_encoding }}</td>
-                <td class="mono">{{ b.completed_rows }}/{{ b.total_rows }}</td>
-                <td><span class="badge badge-sky mono">{{ b.status }}</span></td>
-              </tr>
-            </tbody>
-          </table>
+          <div v-else class="table-scroll">
+            <table class="data-table" data-testid="batch-list-table">
+              <thead>
+                <tr>
+                  <th>批次编号</th>
+                  <th>执行方式 / 时机</th>
+                  <th>编码</th>
+                  <th>进度</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="b in batches"
+                  :key="b.batch_id"
+                  :class="{ 'selected-row': selectedBatch?.batch_id === b.batch_id }"
+                  :data-testid="`batch-row-${b.batch_id}`"
+                  @click="refreshSelectedBatch(b.batch_id)"
+                >
+                  <td class="mono" :title="formatLocalDateTime(b.created_at_iso)">{{ b.batch_id }}</td>
+                  <td>
+                    <div>{{ formatBatchMode(b.execution_mode) }}</div>
+                    <div class="muted-text">{{ formatBatchSchedule(b.schedule_mode) }}</div>
+                  </td>
+                  <td class="mono">{{ b.source_encoding }}</td>
+                  <td class="mono">{{ b.completed_rows }}/{{ b.total_rows }}</td>
+                  <td>
+                    <span class="badge badge-sky" :title="b.status">
+                      {{ formatBatchStatus(b.status) }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </section>
 
         <section v-if="selectedBatch" class="panel-card" data-testid="batch-detail-panel">
           <div class="detail-head">
             <div>
               <h2 class="panel-title">批次详情 · {{ selectedBatch.batch_id }}</h2>
-              <div class="mono muted-text" data-testid="batch-detail-meta">
-                状态={{ selectedBatch.status }} | 编码={{ selectedBatch.source_encoding }} | 模式={{ selectedBatch.execution_mode }}
-                <span v-if="selectedBatch.script_id"> | 钉死剧本={{ selectedBatch.script_id }} v{{ selectedBatch.script_version }}</span>
+              <div class="muted-text" data-testid="batch-detail-meta">
+                状态：{{ formatBatchStatus(selectedBatch.status) }} | 编码：{{ selectedBatch.source_encoding }} | 方式：{{ formatBatchMode(selectedBatch.execution_mode) }} | 档位：{{ formatTierMode(selectedBatch.tier) }}
+                <span v-if="selectedBatch.script_id"> | 绑定模板：{{ selectedBatch.script_id }} v{{ selectedBatch.script_version }}</span>
               </div>
               <div class="mono muted-text" data-testid="batch-detail-cost">
-                平台累计=¥{{ selectedBatch.platform_cost_rmb }} / 上限=¥{{ selectedBatch.max_cost_rmb }} |
-                租户估算={{ selectedBatch.tenant_cost_rmb ? `¥${selectedBatch.tenant_cost_rmb} (${selectedBatch.tenant_cost_source})` : selectedBatch.tenant_cost_status }}
+                平台累计：¥{{ selectedBatch.platform_cost_rmb }} / 上限：¥{{ selectedBatch.max_cost_rmb }} |
+                自建估算：{{ selectedBatch.tenant_cost_rmb ? `¥${selectedBatch.tenant_cost_rmb} (${formatCostSource(selectedBatch.tenant_cost_source)})` : formatCostStatus(selectedBatch.tenant_cost_status) }}
               </div>
             </div>
             <div class="action-bar" style="margin-top: 0;">
@@ -883,9 +904,12 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="notice-box notice-warn" data-testid="takeover-seat-notice">
-            注意：人工接管（<code class="mono">TAKEOVER_HOLD</code>）行将保留浏览器会话并占用 1 个浏览器席位，直至人工完成或超时释放；
-            <code class="mono">L3_PARKED</code> 停靠行已立即归还席位并作废旧审批单。
+          <div
+            class="notice-box notice-warn"
+            data-testid="takeover-seat-notice"
+            title="TAKEOVER_HOLD 会保留浏览器席位，L3_PARKED 会立即释放席位"
+          >
+            说明：等待人工接管的行会暂时占用 1 个浏览器席位，直到人工完成接管后释放；暂存待确认行已自动归还席位并作废旧确认单，点击「重新执行并核验」可重新发起确认。
           </div>
 
           <div v-if="canManageSelectedBatch" class="control-bar">
@@ -898,7 +922,7 @@ onBeforeUnmount(() => {
               type="text"
               class="input-control mono"
               style="width: 150px;"
-              placeholder="调高上限 (元)"
+              placeholder="调高费用上限 (元)"
               data-testid="resume-max-cost-input"
             />
             <button
@@ -922,89 +946,97 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="loadingDetail && selectedBatch.items.length === 0" class="state-box">正在加载行明细...</div>
-          <table v-else class="data-table" data-testid="batch-items-table">
-            <thead>
-              <tr>
-                <th>行号</th>
-                <th>状态 / 停靠</th>
-                <th>任务 ID</th>
-                <th>错误码</th>
-                <th>成本（平台 / 租户）</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="item in selectedBatch.items" :key="item.item_id" :data-testid="`batch-item-row-${item.row_index}`">
-                <td class="mono">#{{ item.row_index }}</td>
-                <td class="mono">
-                  <span class="badge badge-sky">{{ item.status }}</span>
-                  <span v-if="item.suspended_kind" class="badge badge-warn">{{ item.suspended_kind }}</span>
-                  <span v-if="item.is_offpeak_routed" class="badge badge-ok">offpeak</span>
-                </td>
-                <td class="mono">{{ item.task_id || '-' }}</td>
-                <td class="mono">{{ item.error_code || '-' }}</td>
-                <td class="mono">¥{{ item.platform_cost_rmb }} / {{ item.tenant_cost_rmb ? `¥${item.tenant_cost_rmb}` : item.tenant_cost_status }}</td>
-                <td class="row-actions">
-                  <button
-                    v-if="item.parked_approval_id"
-                    type="button"
-                    class="btn btn-sm"
-                    :disabled="parkedLoading"
-                    :data-testid="`view-parked-btn-${item.row_index}`"
-                    @click="handleOpenParkedSnapshot(item)"
-                  >
-                    停靠快照
-                  </button>
-                  <button
-                    v-if="canManageSelectedBatch && !isBatchCancelled && ((item.status === 'SUSPENDED' && item.suspended_kind === 'L3_PARKED' && item.error_code !== 'PENDING_FRESH_L3_APPROVAL') || (item.status === 'FAILED' && item.error_retryable))"
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    :disabled="controlling"
-                    :data-testid="`replay-item-btn-${item.row_index}`"
-                    @click="handleReplayItem(item)"
-                  >
-                    重新执行并复核
-                  </button>
-                  <button
-                    v-if="canDecideLiveApproval && item.task_id && pendingApprovalByTaskId.has(item.task_id)"
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    :data-testid="`approve-live-item-btn-${item.row_index}`"
-                    @click="handleOpenLiveApproval(pendingApprovalByTaskId.get(item.task_id)!)"
-                  >
-                    鲜活 L3 签批
-                  </button>
-                  <span
-                    v-else-if="canDecideLiveApproval && item.suspended_kind === 'L3_PARKED'"
-                    class="muted-text"
-                    :data-testid="`parked-need-replay-hint-${item.row_index}`"
-                  >
-                    需重放后重新签批
-                  </span>
-                  <button
-                    v-if="canManageSelectedBatch && item.task_id"
-                    type="button"
-                    class="btn btn-sm"
-                    :data-testid="`export-item-html-btn-${item.row_index}`"
-                    @click="handleExportTask(item.task_id, 'html')"
-                  >
-                    导出任务
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+          <div v-else class="table-scroll">
+            <table class="data-table" data-testid="batch-items-table">
+              <thead>
+                <tr>
+                  <th>行号</th>
+                  <th>状态与暂停原因</th>
+                  <th>任务编号</th>
+                  <th>错误代码</th>
+                  <th>费用（平台 / 估算）</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in selectedBatch.items" :key="item.item_id" :data-testid="`batch-item-row-${item.row_index}`">
+                  <td class="mono">#{{ item.row_index }}</td>
+                  <td>
+                    <span class="badge badge-sky" :title="item.status">{{ formatBatchItemStatus(item.status) }}</span>
+                    <span v-if="item.suspended_kind" class="badge badge-warn" :title="item.suspended_kind">
+                      {{ formatSuspendedKind(item.suspended_kind) }}
+                    </span>
+                    <span v-if="item.is_offpeak_routed" class="badge badge-ok" title="offpeak">夜间半价</span>
+                  </td>
+                  <td class="mono" :title="formatLocalDateTime(item.updated_at_iso)">{{ item.task_id || '-' }}</td>
+                  <td class="mono">{{ item.error_code || '-' }}</td>
+                  <td class="mono">
+                    ¥{{ item.platform_cost_rmb }} / {{ item.tenant_cost_rmb ? `¥${item.tenant_cost_rmb}` : formatCostStatus(item.tenant_cost_status) }}
+                  </td>
+                  <td>
+                    <div class="action-cell">
+                      <button
+                        v-if="item.parked_approval_id"
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="parkedLoading"
+                        :data-testid="`view-parked-btn-${item.row_index}`"
+                        @click="handleOpenParkedSnapshot(item)"
+                      >
+                        暂存快照
+                      </button>
+                      <button
+                        v-if="canManageSelectedBatch && !isBatchCancelled && ((item.status === 'SUSPENDED' && item.suspended_kind === 'L3_PARKED' && item.error_code !== 'PENDING_FRESH_L3_APPROVAL') || (item.status === 'FAILED' && item.error_retryable))"
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        :disabled="controlling"
+                        :data-testid="`replay-item-btn-${item.row_index}`"
+                        @click="handleReplayItem(item)"
+                      >
+                        重新执行并核验
+                      </button>
+                      <button
+                        v-if="canDecideLiveApproval && item.task_id && pendingApprovalByTaskId.has(item.task_id)"
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        :data-testid="`approve-live-item-btn-${item.row_index}`"
+                        @click="handleOpenLiveApproval(pendingApprovalByTaskId.get(item.task_id)!)"
+                      >
+                        提交前人工确认
+                      </button>
+                      <span
+                        v-else-if="canDecideLiveApproval && item.suspended_kind === 'L3_PARKED'"
+                        class="muted-text"
+                        :data-testid="`parked-need-replay-hint-${item.row_index}`"
+                      >
+                        需重新执行后再确认
+                      </span>
+                      <button
+                        v-if="canManageSelectedBatch && item.task_id"
+                        type="button"
+                        class="btn btn-sm"
+                        :data-testid="`export-item-html-btn-${item.row_index}`"
+                        @click="handleExportTask(item.task_id, 'html')"
+                      >
+                        导出记录
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </section>
       </div>
 
-      <!-- 停靠快照只读展示弹窗（严禁出现批准签章按钮） -->
+      <!-- 暂存快照只读弹窗 -->
       <div v-if="parkedModal" class="modal-mask" data-testid="parked-snapshot-modal">
         <div class="modal-card panel-card">
           <div class="detail-head">
             <div>
-              <strong>停靠 L3 快照（只读 · 已作废）</strong>
-              <div class="mono muted-text">
-                行 #{{ parkedModal.row_index }} | 原审批单={{ parkedModal.parked_approval_id }} ({{ parkedModal.original_approval_status }})
+              <strong>暂存确认快照（只读 · 已作废）</strong>
+              <div class="mono muted-text" :title="parkedModal.created_at_iso">
+                行 #{{ parkedModal.row_index }} | 原确认单={{ parkedModal.parked_approval_id }}（{{ formatApprovalStatus(parkedModal.original_approval_status) }} / {{ parkedModal.original_approval_status }}） | 时间：{{ formatLocalDateTime(parkedModal.created_at_iso) }}
               </div>
             </div>
             <button
@@ -1017,56 +1049,56 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <p class="notice-box notice-warn" data-testid="parked-status-note">{{ parkedModal.status_note }}</p>
-          <div class="mono">目标控件：{{ parkedModal.target_label }} | URL：{{ parkedModal.page_url }}</div>
-          <table class="data-table">
-            <thead>
-              <tr><th>字段</th><th>期望值</th><th>页面实值</th><th>差值</th><th>状态</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="c in parkedModal.comparisons" :key="c.field_key">
-                <td>{{ c.label }} ({{ c.field_key }})</td>
-                <td class="mono">{{ c.expected_value }}</td>
-                <td class="mono">{{ c.actual_value }}</td>
-                <td class="mono">{{ c.diff_yuan ?? '-' }}</td>
-                <td class="mono">{{ c.matched ? '一致' : '不一致' }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <div class="mono">目标控件：{{ parkedModal.target_label }} | 页面：{{ parkedModal.page_url }}</div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr><th>字段</th><th>期望值</th><th>页面实值</th><th>差值</th><th>状态</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="c in parkedModal.comparisons" :key="c.field_key">
+                  <td>{{ c.label }} ({{ c.field_key }})</td>
+                  <td class="mono">{{ c.expected_value }}</td>
+                  <td class="mono">{{ c.actual_value }}</td>
+                  <td class="mono">{{ c.diff_yuan ?? '-' }}</td>
+                  <td>{{ c.matched ? '一致' : '不一致' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
-      <!-- 鲜活 L3 签批弹窗（USER / ADMIN 均可签批；自批受租户严格模式与双人复核约束） -->
+      <!-- 实时提交前人工确认弹窗 -->
       <div v-if="liveApprovalModal" class="modal-mask" data-testid="live-approval-modal">
         <div class="modal-card panel-card">
           <div class="detail-head">
-            <strong>鲜活 L3 审批签批 · {{ liveApprovalModal.approval_id }}</strong>
+            <strong>提交前人工确认 · {{ liveApprovalModal.approval_id }}</strong>
             <button type="button" class="btn btn-sm" @click="liveApprovalModal = null">关闭</button>
           </div>
           <div class="mono">目标：{{ liveApprovalModal.target_label }} | 页面：{{ liveApprovalModal.page_url }}</div>
-          <div class="mono muted-text">
-            状态：{{ liveApprovalModal.status }} | 阶段：{{ liveApprovalModal.approval_stage }}
+          <div class="muted-text" :title="liveApprovalModal.expires_at_iso">
+            状态：{{ formatApprovalStatus(liveApprovalModal.status) }} | 阶段：{{ formatApprovalStage(liveApprovalModal.approval_stage) }} | 有效期至：{{ formatLocalDateTime(liveApprovalModal.expires_at_iso) }}
             <template v-if="liveApprovalModal.first_approver_id">
-              | 一审签章人：{{ liveApprovalModal.first_approver_id }}
+              | 一审确认人：{{ liveApprovalModal.first_approver_id }}
             </template>
           </div>
 
-          <!-- 局部 ROI 核验截图 -->
           <div class="preview-panel">
-            <div class="field-label">局部 ROI 核验截图</div>
+            <div class="field-label" title="ROI 局部核验截图">操作位置局部核验截图</div>
             <img
               v-if="liveRoiDataUrl"
               :src="liveRoiDataUrl"
-              alt="鲜活 L3 动作局部 ROI 核验截图"
+              alt="操作位置局部核验截图"
               class="live-roi-img"
               data-testid="live-approval-roi-image"
             />
-            <div v-else class="muted-text">暂无 ROI 核验截图</div>
+            <div v-else class="muted-text">暂无局部核验截图</div>
           </div>
 
-          <!-- Decimal 逐字段反读对账表（零前端浮点运算） -->
           <div class="preview-panel">
             <div class="list-head">
-              <span class="field-label">Decimal 逐字段回读对账表</span>
+              <span class="field-label" title="Decimal 逐字段网页回读对账">金额与字段回读对账表</span>
               <span
                 class="badge mono"
                 :class="liveApprovalModal.reconciliation?.all_matched ? 'badge-ok' : 'badge-danger'"
@@ -1075,23 +1107,25 @@ onBeforeUnmount(() => {
                 (总差额 ¥{{ liveApprovalModal.reconciliation?.total_diff_yuan ?? '0.00' }})
               </span>
             </div>
-            <table class="data-table" data-testid="live-approval-reconciliation-table">
-              <thead>
-                <tr><th>字段</th><th>预期值</th><th>网页回读</th><th>差额</th></tr>
-              </thead>
-              <tbody>
-                <tr
-                  v-for="row in liveComparisons"
-                  :key="row.field_key"
-                  :class="{ 'row-mismatch': !row.matched }"
-                >
-                  <td>{{ row.label }}</td>
-                  <td class="mono">{{ row.expected_value }}</td>
-                  <td class="mono">{{ row.actual_value }}</td>
-                  <td class="mono">{{ row.diff_yuan ?? '-' }}</td>
-                </tr>
-              </tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="data-table" data-testid="live-approval-reconciliation-table">
+                <thead>
+                  <tr><th>字段</th><th>预期值</th><th>网页回读</th><th>差额</th></tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="row in liveComparisons"
+                    :key="row.field_key"
+                    :class="{ 'row-mismatch': !row.matched }"
+                  >
+                    <td>{{ row.label }}</td>
+                    <td class="mono">{{ row.expected_value }}</td>
+                    <td class="mono">{{ row.actual_value }}</td>
+                    <td class="mono">{{ row.diff_yuan ?? '-' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
 
           <div
@@ -1107,22 +1141,23 @@ onBeforeUnmount(() => {
             data-testid="live-approval-self-guard"
           >
             {{ liveStrictApproval
-              ? '当前租户要求他人审批：已开启严格审批模式，发起人不可放行本人发起的 L3 动作。'
-              : '当前任务启用双人复核，禁止发起人自批，必须由另一名用户完成审批。' }}
+              ? '当前租户已开启严格审批模式，发起人不可确认本人发起的高风险操作。'
+              : '当前任务启用双人复核，禁止发起人自批，必须由另一名用户完成确认。' }}
           </div>
           <div
             v-else-if="liveIsInitiator"
             class="notice-box notice-warn"
             data-testid="live-approval-self-warning"
+            title="事件类型：SELF_APPROVAL"
           >
-            你正在放行自己发起的不可逆操作，本次操作会写入审计链（SELF_APPROVAL）。请再次核对 ROI 截图与 Decimal 对账表。
+            当前为本人自批确认自己发起的高风险操作，同意后将记入防篡改操作记录；请再次核对局部截图与金额对账表。
           </div>
 
           <textarea
             v-model="liveApprovalComment"
             class="input-control"
             rows="2"
-            placeholder="请输入审批意见"
+            placeholder="请输入确认意见或拒绝原因"
             data-testid="live-approval-comment"
           />
           <div class="action-bar">
@@ -1133,7 +1168,7 @@ onBeforeUnmount(() => {
               data-testid="live-approval-approve-btn"
               @click="handleDecideLiveApproval('APPROVE')"
             >
-              签批放行
+              同意执行
             </button>
             <button
               type="button"
@@ -1142,7 +1177,7 @@ onBeforeUnmount(() => {
               data-testid="live-approval-reject-btn"
               @click="handleDecideLiveApproval('REJECT')"
             >
-              驳回
+              拒绝执行
             </button>
           </div>
         </div>
@@ -1157,6 +1192,13 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 12px;
+}
+
+@media (max-width: 900px) {
+  .form-grid,
+  .two-col-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .field-row {
@@ -1201,11 +1243,16 @@ onBeforeUnmount(() => {
   margin-top: 14px;
 }
 
+.batch-split > * {
+  min-width: 0;
+}
+
 .list-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  margin-bottom: 8px;
 }
 
 .scope-switch {
@@ -1264,12 +1311,6 @@ onBeforeUnmount(() => {
 .row-mismatch {
   background: var(--danger-soft);
   color: var(--danger-text);
-}
-
-.row-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .notice-box {

@@ -18,7 +18,9 @@ from typing import Any, Callable, Sequence
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import text
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from backend.analytics import register_analytics_routes
 from backend.auth_store import AuthenticationError, AuthStore
@@ -120,12 +122,14 @@ from backend.state_store import (
 from backend.task_manager import (
     BackendTaskManager,
     TaskConflictError,
+    has_effective_clarification_answers,
     resolve_effective_model_snapshot,
     to_approval_detail,
     to_approval_summary,
     to_task_summary,
 )
 from core.action_executor import ActionExecutor
+from core.attachment_parser import AttachmentParseError
 from core.audit_chain_store import AuditChainStore
 from core.audit_frame_store import AuditFrameStore
 from core.audit_models import AuditEventKind, FrameStatusKind
@@ -412,6 +416,51 @@ def _sanitize_upload_filename(raw_name: str | None) -> str:
     if not cleaned or cleaned in {".", ".."}:
         cleaned = f"upload_{secrets.token_hex(4)}.bin"
     return cleaned
+
+
+async def _save_uploaded_task_files(
+    files: Sequence[Any],
+    *,
+    upload_root: Path,
+    max_upload_file_mb: int,
+) -> list[Path]:
+    max_bytes = max_upload_file_mb * 1024 * 1024
+    saved_files: list[Path] = []
+    root_resolved = upload_root.resolve()
+    for up in files:
+        safe_name = _sanitize_upload_filename(getattr(up, "filename", None))
+        ext = Path(safe_name).suffix.lower()
+        if ext not in _ALLOWED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"不支持的附件扩展名 {ext!r}，仅允许 {sorted(_ALLOWED_UPLOAD_EXTENSIONS)}",
+            )
+        upload_root.mkdir(parents=True, exist_ok=True)
+        dest = (upload_root / safe_name).resolve()
+        if dest.parent != root_resolved:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="非法附件路径")
+        if dest.exists():
+            stem = Path(safe_name).stem
+            suffix = Path(safe_name).suffix
+            dup_idx = 2
+            while dest.exists():
+                dest = (upload_root / f"{stem}_{dup_idx}{suffix}").resolve()
+                dup_idx += 1
+        total_read = 0
+        with dest.open("wb") as out_fh:
+            while True:
+                chunk = await up.read(65536)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"附件 {safe_name} 超过上限 {max_upload_file_mb}MB",
+                    )
+                out_fh.write(chunk)
+        saved_files.append(dest)
+    return saved_files
 
 
 def _parse_json_str_list(raw: str) -> tuple[str, ...]:
@@ -1697,39 +1746,15 @@ def create_backend_app(
     ) -> Any:
         assert_permission(user, PERM_TASK_CREATE)
         cur_ctx = _get_ctx(request)
-        max_bytes = cur_ctx.settings.max_upload_file_mb * 1024 * 1024
         stage_id = f"upl_{secrets.token_hex(6)}"
         upload_root = Path(cur_ctx.settings.upload_dir) / user.tenant_id / stage_id
-        saved_files: list[Path] = []
 
         try:
-            for up in files:
-                safe_name = _sanitize_upload_filename(up.filename)
-                ext = Path(safe_name).suffix.lower()
-                if ext not in _ALLOWED_UPLOAD_EXTENSIONS:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"不支持的附件扩展名 {ext!r}，仅允许 {sorted(_ALLOWED_UPLOAD_EXTENSIONS)}",
-                    )
-                upload_root.mkdir(parents=True, exist_ok=True)
-                dest = (upload_root / safe_name).resolve()
-                if dest.parent != upload_root.resolve():
-                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="非法附件路径")
-                total_read = 0
-                with dest.open("wb") as out_fh:
-                    while True:
-                        chunk = await up.read(65536)
-                        if not chunk:
-                            break
-                        total_read += len(chunk)
-                        if total_read > max_bytes:
-                            raise HTTPException(
-                                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                                detail=f"附件 {safe_name} 超过上限 {cur_ctx.settings.max_upload_file_mb}MB",
-                            )
-                        out_fh.write(chunk)
-                saved_files.append(dest)
-
+            saved_files = await _save_uploaded_task_files(
+                files,
+                upload_root=upload_root,
+                max_upload_file_mb=cur_ctx.settings.max_upload_file_mb,
+            )
             parsed_amt_cols = _parse_json_str_list(amount_columns)
             parsed_qty_cols = _parse_json_str_list(quantity_columns)
             parsed_expected = _parse_expected_fields(extra_expected_fields)
@@ -1851,34 +1876,114 @@ def create_backend_app(
     @app.post("/api/v1/tasks/{task_id}/clarify")
     async def clarify_task(
         task_id: str,
-        req: ClarifyTaskRequest,
         request: Request,
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
         assert_permission(user, PERM_TASK_CLARIFY)
         cur_ctx = _get_ctx(request)
+        content_type = (request.headers.get("content-type") or "").lower()
+        upload_root: Path | None = None
+        saved_files: list[Path] = []
+        answers_val: str | dict[str, str]
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            raw_files = form.getlist("files")
+            files = [
+                item
+                for item in raw_files
+                if isinstance(item, (UploadFile, StarletteUploadFile))
+                and bool(str(getattr(item, "filename", "") or "").strip())
+            ]
+            answers_raw = str(form.get("answers") or "").strip()
+            answers_val = answers_raw
+            if answers_raw.startswith("{"):
+                try:
+                    parsed_answers = json.loads(answers_raw)
+                    if isinstance(parsed_answers, dict):
+                        answers_val = {str(k): str(v) for k, v in parsed_answers.items()}
+                except json.JSONDecodeError:
+                    answers_val = answers_raw
+            has_answers = has_effective_clarification_answers(answers_val)
+            if not has_answers and not files:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="请至少填写补充说明或上传至少一个附件",
+                )
+            if files:
+                upload_root = Path(cur_ctx.settings.upload_dir) / user.tenant_id / f"upl_clr_{secrets.token_hex(6)}"
+                try:
+                    saved_files = await _save_uploaded_task_files(
+                        files,
+                        upload_root=upload_root,
+                        max_upload_file_mb=cur_ctx.settings.max_upload_file_mb,
+                    )
+                except Exception:
+                    shutil.rmtree(upload_root, ignore_errors=True)
+                    raise
+        else:
+            try:
+                raw_body = await request.json()
+            except Exception:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="无效的 JSON 请求体",
+                ) from None
+            try:
+                req = ClarifyTaskRequest.model_validate(raw_body)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=json.loads(exc.json()),
+                ) from None
+            answers_val = req.answers
+            if not has_effective_clarification_answers(answers_val):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="请至少填写有效的补充说明",
+                )
+
+        def _cleanup_upload() -> None:
+            if upload_root is not None:
+                shutil.rmtree(upload_root, ignore_errors=True)
+
         try:
             summary = await cur_ctx.task_manager.submit_clarification(
                 user=user,
                 task_id=task_id,
-                answers=req.answers,
+                answers=answers_val,
+                extra_attachments=saved_files,
             )
         except KeyError:
+            _cleanup_upload()
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
         except TenantIsolationViolationError as exc:
+            _cleanup_upload()
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
         except PermissionError as exc:
+            _cleanup_upload()
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except AttachmentParseError as exc:
+            _cleanup_upload()
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
         except TaskConflictError as exc:
+            _cleanup_upload()
             return JSONResponse(
                 status_code=exc.status_code,
                 content={"error_code": exc.error_code, "detail": exc.detail, **exc.extra},
             )
         except AuditPersistenceError as exc:
+            _cleanup_upload()
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
             )
+        except HTTPException:
+            _cleanup_upload()
+            raise
+        except Exception:
+            _cleanup_upload()
+            raise
         return {"task": summary.model_dump()}
 
     @app.post("/api/v1/tasks/{task_id}/takeover/complete")

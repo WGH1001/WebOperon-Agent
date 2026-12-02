@@ -942,6 +942,7 @@ class BackendStateStore:
         steps_used: int | None = None,
         vision_calls_used: int | None = None,
         total_cost_rmb: Decimal | str | None = None,
+        attachment_paths: Sequence[str] | None = None,
         clarification_questions: Sequence[str] | None = None,
         receipt_summary: Mapping[str, str] | None = None,
         pending_approval_id: str | None = "__KEEP__",
@@ -967,6 +968,8 @@ class BackendStateStore:
             if total_cost_rmb is not None:
                 dec = total_cost_rmb if isinstance(total_cost_rmb, Decimal) else Decimal(str(total_cost_rmb))
                 row.total_cost_rmb = f"{dec:.4f}"
+            if attachment_paths is not None:
+                row.attachment_paths_json = json.dumps(list(attachment_paths), ensure_ascii=False)
             if clarification_questions is not None:
                 row.clarification_questions_json = json.dumps(list(clarification_questions), ensure_ascii=False)
             if receipt_summary is not None:

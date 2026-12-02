@@ -2,12 +2,13 @@
 import { computed, ref } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
+import { formatApprovalStage, formatLocalDateTime } from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
 
 const comment = ref('');
-const roiZoomed = ref(false);
+const lightboxOpen = ref(false);
 
 const detail = computed(() => cockpit.activeApprovalDetail);
 
@@ -24,7 +25,7 @@ const selfApprovalBlocked = computed(() => {
   return strictAdminApproval.value || Boolean(detail.value.dual_review_required);
 });
 
-// 双人复核二审同人拦截：一审签章人不得在二审阶段再次放行/驳回
+// 双人复核二审同人拦截：一审签章人不得在二审阶段再次确认/拒绝
 const isSecondStageSameApprover = computed(() => {
   if (!detail.value || !auth.user) return false;
   return (
@@ -69,8 +70,8 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
 <template>
   <aside class="panel-card approval-pane" data-testid="screen-l3-approval">
     <div class="section-head">
-      <h2 class="section-title">画面三 · L3 不可逆审批与放行</h2>
-      <span class="badge badge-danger">待批 {{ cockpit.pendingApprovals.length }}</span>
+      <h2 class="section-title">提交前人工确认</h2>
+      <span class="badge badge-danger">待确认 {{ cockpit.pendingApprovals.length }}</span>
     </div>
 
     <div v-if="cockpit.approvalNotice" class="notice-box" data-testid="approval-notice-banner">
@@ -80,10 +81,10 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
       {{ cockpit.approvalError }}
     </div>
 
-    <!-- 待审批队列 -->
+    <!-- 待确认队列 -->
     <div class="pending-list">
       <div v-if="cockpit.pendingApprovals.length === 0" class="empty-tip">
-        当前租户暂无待人工放行的 L3 动作
+        当前暂无等待提交前人工确认的操作
       </div>
       <button
         v-for="item in cockpit.pendingApprovals"
@@ -96,59 +97,69 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
       >
         <div class="approval-item-top">
           <span class="mono">{{ item.approval_id }}</span>
-          <span class="badge badge-warn">{{ item.approval_stage }}</span>
+          <span class="badge badge-warn" :title="item.approval_stage">
+            {{ formatApprovalStage(item.approval_stage) }}
+          </span>
         </div>
-        <div class="approval-target">{{ item.target_label || 'L3 不可逆提交动作' }}</div>
+        <div class="approval-target">{{ item.target_label || '提交前人工确认操作' }}</div>
       </button>
     </div>
 
-    <!-- 审批证据核验与签章 -->
+    <!-- 核验证据与确认按钮 -->
     <section v-if="detail" class="approval-detail" data-testid="approval-detail-panel">
       <div class="sub-panel meta-box">
-        <div><strong>动作目标：</strong>{{ detail.target_label }}</div>
+        <div><strong>操作目标：</strong>{{ detail.target_label }}</div>
         <div class="mono small-url">{{ detail.page_url }}</div>
+        <div class="meta-time" :title="detail.expires_at_iso">
+          有效期至：{{ formatLocalDateTime(detail.expires_at_iso) }}
+        </div>
         <div class="stage-row">
           <span class="badge badge-violet">
-            {{ detail.dual_review_required ? '双人复核会签模式' : '单人终审模式' }}
+            {{ detail.dual_review_required ? '双人复核模式' : '单人确认模式' }}
           </span>
-          <span class="badge badge-sky">{{ detail.approval_stage }}</span>
+          <span class="badge badge-sky" :title="detail.approval_stage">
+            {{ formatApprovalStage(detail.approval_stage) }}
+          </span>
           <span v-if="detail.reissued_from" class="badge badge-warn">
             重拍照继承自 {{ detail.reissued_from }}
           </span>
         </div>
         <div v-if="detail.first_approver_id" class="mono first-approver">
-          一审签章人：{{ detail.first_approver_id }}
+          一审确认人：{{ detail.first_approver_id }}
         </div>
       </div>
 
-      <!-- 局部 ROI 核验截图 -->
+      <!-- 局部核验截图 -->
       <div class="sub-panel roi-box">
         <div class="roi-head">
-          <span class="field-label">局部 ROI 核验截图</span>
+          <span class="field-label" title="ROI 局部核验截图">操作位置局部核验截图</span>
           <button
             v-if="roiDataUrl"
             type="button"
-            class="btn"
-            @click="roiZoomed = !roiZoomed"
+            class="btn btn-sm"
+            data-testid="roi-zoom-btn"
+            @click="lightboxOpen = true"
           >
-            {{ roiZoomed ? '还原视图' : '放大审视' }}
+            放大核验
           </button>
         </div>
         <img
           v-if="roiDataUrl"
           :src="roiDataUrl"
-          alt="L3 动作局部 ROI 核验截图"
+          alt="操作位置局部核验截图"
           class="roi-img"
-          :class="{ 'roi-zoomed': roiZoomed }"
           data-testid="l3-roi-image"
+          @click="lightboxOpen = true"
         />
-        <div v-else class="empty-tip">暂无 ROI 核验截图</div>
+        <div v-else class="empty-tip">暂无局部核验截图</div>
       </div>
 
-      <!-- Decimal 逐字段反读对账表（零前端浮点运算） -->
+      <!-- 高精度金额逐字段反读对账表 -->
       <div class="sub-panel">
         <div class="reconcile-head">
-          <span class="field-label">Decimal 逐字段回读对账表</span>
+          <span class="field-label" title="Decimal 逐字段网页回读对账（零前端浮点运算）">
+            金额与字段回读对账表
+          </span>
           <span
             class="badge mono"
             :class="detail.reconciliation?.all_matched ? 'badge-ok' : 'badge-danger'"
@@ -184,7 +195,7 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
       </div>
 
       <div v-if="!auth.canDecideApproval" class="sub-panel role-hint" data-testid="approval-role-guard">
-        当前角色仅可查看，无权执行放行/驳回签章（当前角色：{{ auth.role }}）。
+        当前身份仅可查看，无权执行同意或拒绝操作。
       </div>
 
       <div
@@ -199,24 +210,27 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
         v-else-if="isSameInitiator && strictAdminApproval"
         class="error-box"
         data-testid="same-initiator-guard"
+        :title="`发起人：${detail.initiator_id}`"
       >
-        当前租户要求他人审批：已开启严格审批模式，发起人不可放行本人发起的 L3 动作（initiator_id={{ detail.initiator_id }}）。
+        当前租户已开启严格审批模式，发起人不可确认本人发起的高风险操作。
       </div>
 
       <div
         v-else-if="isSameInitiator && detail.dual_review_required"
         class="error-box"
         data-testid="same-initiator-guard"
+        :title="`发起人：${detail.initiator_id}`"
       >
-        当前任务启用双人复核，禁止发起人自批，必须由另一名用户完成审批（initiator_id={{ detail.initiator_id }}）。
+        当前任务启用双人复核，禁止发起人自批，须由另一名用户完成确认。
       </div>
 
       <div
         v-else-if="isSameInitiator"
         class="warn-box"
         data-testid="self-approval-warning"
+        title="事件类型：SELF_APPROVAL"
       >
-        你正在放行自己发起的不可逆操作，本次操作会写入审计链（SELF_APPROVAL）。请再次核对 ROI 截图与 Decimal 对账表。
+        当前为本人自批确认自己发起的高风险操作，同意后将记入防篡改操作记录；请再次核对局部截图与金额对账表。
       </div>
 
       <div v-if="auth.canDecideApproval" class="decision-actions">
@@ -224,7 +238,7 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
           v-model="comment"
           rows="2"
           class="textarea-control"
-          placeholder="填写核验意见或驳回原因"
+          placeholder="填写核验意见或拒绝原因"
           data-testid="approval-comment-input"
         />
         <div class="decision-btns">
@@ -232,23 +246,40 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
             type="button"
             class="btn btn-success"
             :disabled="!canClickApprove"
+            title="APPROVE"
             data-testid="approve-btn"
             @click="handleDecision('APPROVE')"
           >
-            确认放行 (APPROVE)
+            同意执行
           </button>
           <button
             type="button"
             class="btn btn-danger"
             :disabled="!canClickReject"
+            title="REJECT"
             data-testid="reject-btn"
             @click="handleDecision('REJECT')"
           >
-            驳回修改 (REJECT)
+            拒绝执行
           </button>
         </div>
       </div>
     </section>
+
+    <div
+      v-if="lightboxOpen && roiDataUrl"
+      class="lightbox-backdrop"
+      data-testid="roi-lightbox-modal"
+      @click.self="lightboxOpen = false"
+    >
+      <div class="lightbox-card">
+        <div class="lightbox-head">
+          <strong>操作位置局部核验大图</strong>
+          <button type="button" class="btn btn-sm" @click="lightboxOpen = false">关闭</button>
+        </div>
+        <img :src="roiDataUrl" alt="操作位置局部核验大图" class="lightbox-img" />
+      </div>
+    </div>
   </aside>
 </template>
 
@@ -345,7 +376,8 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
   gap: 5px;
 }
 
-.small-url {
+.small-url,
+.meta-time {
   font-size: 11px;
   color: var(--text-muted);
   word-break: break-all;
@@ -376,11 +408,7 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
   display: block;
-}
-
-.roi-zoomed {
-  transform: scale(1.18);
-  transform-origin: center;
+  cursor: zoom-in;
 }
 
 .reconcile-table {
@@ -417,5 +445,43 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
 .role-hint {
   color: var(--text-muted);
   font-size: 12px;
+}
+
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.lightbox-card {
+  max-width: 90vw;
+  max-height: 90vh;
+  background: var(--bg-card);
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+}
+
+.lightbox-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.lightbox-img {
+  max-width: 84vw;
+  max-height: 76vh;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
 }
 </style>

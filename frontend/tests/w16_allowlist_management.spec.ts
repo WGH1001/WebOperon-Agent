@@ -94,7 +94,8 @@ describe('W16 allowlist tenant management · ADMIN panel, enabled filtering, pre
     expect(wrap.find('[data-testid="allowlist-builtin-table"]').text()).toContain('builtin_range');
     expect(wrap.find('[data-testid="allowlist-tenant-table"]').text()).toContain('demo_lan');
     expect(wrap.find('[data-testid="vault-summary-panel"] [data-testid="allowlist-profiles-table"]').exists()).toBe(false);
-    expect(wrap.text()).toContain('ALLOWLIST_PROFILE_ENABLED');
+    expect(wrap.find('option[value="ALLOWLIST_PROFILE_ENABLED"]').exists()).toBe(true);
+    expect(wrap.text()).toContain('启用允许访问的网站');
     wrap.unmount();
 
     // ADMIN 模式下 Vault 摘要只请求摘要，不再重复请求白名单
@@ -154,7 +155,8 @@ describe('W16 allowlist tenant management · ADMIN panel, enabled filtering, pre
     await wrap.find('[data-testid="allowlist-test-btn"]').trigger('click');
     await flushPromises();
     expect(checkSpy).toHaveBeenCalledWith('builtin_range', 'http://192.168.0.110:8000/login');
-    expect(wrap.find('[data-testid="allowlist-test-result"]').text()).toContain('allowed=true');
+    expect(wrap.find('[data-testid="allowlist-test-result"]').text()).toContain('允许访问');
+    expect(wrap.find('[data-testid="allowlist-test-result"]').attributes('title')).toContain('allowed=true');
     expect(fetchSpy).toHaveBeenCalled();
     wrap.unmount();
   });

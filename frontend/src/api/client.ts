@@ -237,12 +237,32 @@ export class ApiClient {
     return res.task;
   }
 
-  async clarifyTask(taskId: string, answers: Record<string, string> | string): Promise<TaskSummary> {
+  async clarifyTask(
+    taskId: string,
+    answers: Record<string, string> | string,
+    files: File[] = [],
+  ): Promise<TaskSummary> {
+    if (files.length === 0) {
+      const res = await this.requestJson<{ task: TaskSummary }>(
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/clarify`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ answers }),
+        },
+      );
+      return res.task;
+    }
+
+    const fd = new FormData();
+    fd.append('answers', typeof answers === 'string' ? answers : JSON.stringify(answers));
+    for (const file of files) {
+      fd.append('files', file, file.name);
+    }
     const res = await this.requestJson<{ task: TaskSummary }>(
       `/api/v1/tasks/${encodeURIComponent(taskId)}/clarify`,
       {
         method: 'POST',
-        body: JSON.stringify({ answers }),
+        body: fd,
       },
     );
     return res.task;

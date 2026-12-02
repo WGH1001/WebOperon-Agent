@@ -226,9 +226,11 @@ describe('W13.5 personal model config, admin per-user management & allow_user_by
     await wrap.find('[data-testid="probe-text-btn"]').trigger('click');
     await flushPromises();
     expect(probeSpy).toHaveBeenCalledTimes(1);
-    expect(wrap.find('[data-testid="probe-ok-badge"]').text()).toContain('true');
+    expect(wrap.find('[data-testid="probe-ok-badge"]').text()).toContain('连通正常');
+    expect(wrap.find('[data-testid="probe-ok-badge"]').attributes('title')).toBe('ok=true');
     expect(wrap.find('[data-testid="probe-latency"]').text()).toContain('23ms');
-    expect(wrap.find('[data-testid="probe-model-present"]').text()).toContain('true');
+    expect(wrap.find('[data-testid="probe-model-present"]').text()).toContain('列表已命中');
+    expect(wrap.find('[data-testid="probe-model-present"]').attributes('title')).toBe('model_present=true');
     expect(wrap.find('[data-testid="probe-models-list"]').text()).toContain('alice-llm');
     expect(wrap.find('[data-testid="probe-message"]').text()).toContain('ok');
   });

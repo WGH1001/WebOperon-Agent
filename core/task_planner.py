@@ -2078,6 +2078,8 @@ class AgentOrchestrator:
         answers: str | Mapping[str, str],
         *,
         extra_expected_fields: Sequence[FieldExpectation] = (),
+        extra_attachments: Sequence[Path | str] = (),
+        preparsed_extra_attachments: tuple[Sequence[str], Sequence[AttachmentSummary]] | None = None,
         actor_role: str = "USER",
         actor_id: str = "op-default",
         authorization: AuthorizationSpec | None = None,
@@ -2090,19 +2092,45 @@ class AgentOrchestrator:
         is_batch: bool = False,
         now_local: datetime | None = None,
     ) -> AgentRunState:
-        """用户补充澄清回答后重规划并无缝续跑任务闭环。"""
+        """用户补充澄清回答或补传附件后重规划并无缝续跑任务闭环。"""
         if state.status != "NEEDS_CLARIFICATION":
             raise ValueError(f"Expected status NEEDS_CLARIFICATION, got {state.status!r}")
         if isinstance(answers, Mapping):
-            formatted = json.dumps(dict(answers), ensure_ascii=False)
+            has_text = any(str(v).strip() for v in answers.values())
+            formatted = json.dumps(dict(answers), ensure_ascii=False) if has_text else ""
         else:
             formatted = str(answers).strip()
         if not formatted:
-            raise ValueError("Clarification answers cannot be empty")
+            source_paths = (
+                preparsed_extra_attachments[0]
+                if preparsed_extra_attachments is not None and preparsed_extra_attachments[0]
+                else extra_attachments
+            )
+            if source_paths:
+                formatted = f"已补充上传附件：{', '.join(Path(p).name for p in source_paths)}"
+            else:
+                raise ValueError("Clarification answers cannot be empty")
+
+        extra_norm_paths: tuple[str, ...] = ()
+        extra_summaries: tuple[AttachmentSummary, ...] = ()
+        if preparsed_extra_attachments is not None:
+            extra_norm_paths = tuple(str(p) for p in preparsed_extra_attachments[0])
+            extra_summaries = tuple(preparsed_extra_attachments[1])
+        elif extra_attachments:
+            extra_norm_paths, extra_summaries = self._prepare_attachments(
+                extra_attachments,
+                amount_columns=state.amount_columns,
+                quantity_columns=state.quantity_columns,
+            )
 
         merged_answers = (*state.clarification_answers, formatted)
         merged_expected = tuple(state.expected_fields) + tuple(extra_expected_fields)
-        updated = replace(state, clarification_answers=merged_answers)
+        updated = replace(
+            state,
+            clarification_answers=merged_answers,
+            attachment_paths=(*state.attachment_paths, *extra_norm_paths),
+            attachments=(*state.attachments, *extra_summaries),
+        )
         return await self._plan_and_start_or_clarify(
             session,
             updated,

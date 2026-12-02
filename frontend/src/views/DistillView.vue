@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import TopNavShell from '../components/TopNavShell.vue';
 import {
   approveScriptVersion,
+  distillScriptFromTask,
   fetchAnalyticsSummary,
   fetchScriptVersions,
   fetchScripts,
@@ -16,7 +17,9 @@ import type {
   AnalyticsSummary,
   DistilledScriptSummary,
   DistilledScriptVersionDetail,
+  TaskSummary,
 } from '../types/api';
+import { formatLocalDateTime, formatScriptStatus } from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -33,7 +36,14 @@ const versions = ref<DistilledScriptVersionDetail[]>([]);
 const analyticsSummary = ref<AnalyticsSummary | null>(null);
 const governanceComment = ref('');
 
-// W13.4 两角色：USER 与 ADMIN 均可治理自己范围内的剧本；ADMIN 额外可切全租户视图
+const showCreatePanel = ref(false);
+const completedTasks = ref<TaskSummary[]>([]);
+const loadingCompletedTasks = ref(false);
+const distillTaskId = ref('');
+const distillScriptId = ref('');
+const distillScriptName = ref('');
+const creatingTemplate = ref(false);
+
 const canManageScripts = computed(() => auth.canManageScripts);
 const isAdmin = computed(() => auth.role === 'ADMIN');
 
@@ -69,6 +79,73 @@ function statusBadgeClass(status: string): string {
   }
 }
 
+async function toggleCreatePanel(): Promise<void> {
+  showCreatePanel.value = !showCreatePanel.value;
+  if (!showCreatePanel.value) return;
+  loadingCompletedTasks.value = true;
+  try {
+    const all = await auth.client.listTasks('COMPLETED', effectiveScriptScope.value);
+    completedTasks.value = all;
+    if (!distillTaskId.value && all.length > 0) {
+      selectSourceTask(all[0]);
+    }
+  } catch {
+    completedTasks.value = [];
+  } finally {
+    loadingCompletedTasks.value = false;
+  }
+}
+
+function selectSourceTask(task: TaskSummary): void {
+  distillTaskId.value = task.task_id;
+  if (!distillScriptId.value) {
+    const clean = task.task_id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 24);
+    distillScriptId.value = `tpl_${clean}`;
+  }
+  if (!distillScriptName.value) {
+    distillScriptName.value = task.instruction.slice(0, 40) || '操作模板';
+  }
+}
+
+function onPickCompletedTask(evt: Event): void {
+  const tid = (evt.target as HTMLSelectElement).value;
+  const matched = completedTasks.value.find((t) => t.task_id === tid);
+  if (matched) {
+    distillTaskId.value = matched.task_id;
+    const clean = matched.task_id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 24);
+    distillScriptId.value = `tpl_${clean}`;
+    distillScriptName.value = matched.instruction.slice(0, 40) || '操作模板';
+  }
+}
+
+async function handleCreateTemplate(): Promise<void> {
+  if (!distillTaskId.value.trim() || !distillScriptId.value.trim()) {
+    errorMsg.value = '请填写来源任务编号与新模板编号';
+    return;
+  }
+  creatingTemplate.value = true;
+  errorMsg.value = '';
+  actionMsg.value = '';
+  try {
+    const created = await distillScriptFromTask({
+      task_id: distillTaskId.value.trim(),
+      script_id: distillScriptId.value.trim(),
+      name: distillScriptName.value.trim() || distillScriptId.value.trim(),
+    });
+    actionMsg.value = `已从成功任务生成操作模板 ${created.script_id} v${created.version}`;
+    selectedScriptId.value = created.script_id;
+    showCreatePanel.value = false;
+    distillTaskId.value = '';
+    distillScriptId.value = '';
+    distillScriptName.value = '';
+    await loadWorkspace();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '从成功操作生成模板失败';
+  } finally {
+    creatingTemplate.value = false;
+  }
+}
+
 async function loadVersions(scriptId: string): Promise<void> {
   if (!scriptId) {
     versions.value = [];
@@ -78,7 +155,7 @@ async function loadVersions(scriptId: string): Promise<void> {
   try {
     versions.value = await fetchScriptVersions(scriptId);
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '加载剧本版本明细失败';
+    errorMsg.value = err instanceof Error ? err.message : '加载操作模板版本明细失败';
   } finally {
     detailLoading.value = false;
   }
@@ -108,7 +185,7 @@ async function loadWorkspace(): Promise<void> {
       versions.value = [];
     }
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '加载蒸馏剧本列表失败';
+    errorMsg.value = err instanceof Error ? err.message : '加载操作模板列表失败';
   } finally {
     loading.value = false;
   }
@@ -142,13 +219,13 @@ async function handleReject(ver: DistilledScriptVersionDetail): Promise<void> {
     const updated = await rejectScriptVersion(
       ver.script_id,
       ver.version,
-      governanceComment.value.trim() || '管理员驳回提案',
+      governanceComment.value.trim() || '驳回修复建议',
     );
-    actionMsg.value = `已驳回提案 ${updated.script_id} v${updated.version}`;
+    actionMsg.value = `已驳回修复建议 ${updated.script_id} v${updated.version}`;
     governanceComment.value = '';
     await loadWorkspace();
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '驳回提案失败';
+    errorMsg.value = err instanceof Error ? err.message : '驳回修复建议失败';
   } finally {
     actionSubmitting.value = false;
   }
@@ -191,9 +268,9 @@ onMounted(() => {
     <main class="view-container">
       <div class="view-header-row">
         <div>
-          <h1 class="view-title">轨迹蒸馏与剧本版本治理台</h1>
+          <h1 class="view-title">操作模板与版本管理台</h1>
           <p class="view-subtitle">
-            基于语义定位（Role + AccessibleName + 状态断言）的可复用剧本仓库与 vNext 自愈提案审批
+            从成功操作生成可重复执行的操作模板，集中审批页面改版后生成的自动修复建议与版本回滚
           </p>
         </div>
         <div class="header-actions">
@@ -201,7 +278,7 @@ onMounted(() => {
             v-if="isAdmin"
             class="scope-switch"
             role="group"
-            aria-label="剧本视图范围"
+            aria-label="操作模板视图范围"
             data-testid="distill-scope-switch"
           >
             <button
@@ -224,52 +301,132 @@ onMounted(() => {
             </button>
           </div>
           <button
+            v-if="canManageScripts"
+            type="button"
+            class="btn btn-primary"
+            data-testid="distill-from-task-toggle"
+            @click="toggleCreatePanel"
+          >
+            {{ showCreatePanel ? '收起生成面板' : '+ 从成功操作生成模板' }}
+          </button>
+          <button
             type="button"
             class="btn"
             :disabled="loading"
             data-testid="distill-refresh-btn"
             @click="loadWorkspace"
           >
-            {{ loading ? '刷新中...' : '刷新剧本台' }}
+            {{ loading ? '刷新中...' : '刷新列表' }}
           </button>
         </div>
       </div>
 
+      <section
+        v-if="showCreatePanel && canManageScripts"
+        class="panel-card create-template-card"
+        data-testid="distill-from-task-panel"
+      >
+        <div class="sub-head">
+          <strong>从已完成任务生成操作模板</strong>
+          <span class="muted-text">自动提取操作路径与可填写参数，不保存任何密码明文</span>
+        </div>
+        <div class="create-grid">
+          <div v-if="completedTasks.length > 0">
+            <label class="field-label" for="distill-task-select">选择近期已完成任务</label>
+            <select
+              id="distill-task-select"
+              class="select-control"
+              :value="distillTaskId"
+              data-testid="distill-task-select"
+              @change="onPickCompletedTask"
+            >
+              <option v-for="t in completedTasks" :key="t.task_id" :value="t.task_id">
+                {{ t.task_id }} · {{ t.instruction.slice(0, 36) }}
+              </option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="distill-task-id-input">来源任务编号</label>
+            <input
+              id="distill-task-id-input"
+              v-model="distillTaskId"
+              type="text"
+              class="input-control mono"
+              :placeholder="loadingCompletedTasks ? '加载已完成任务中...' : '输入已完成的任务 ID'"
+              data-testid="distill-task-id-input"
+            />
+          </div>
+          <div>
+            <label class="field-label" for="distill-script-id-input">新模板编号（字母/数字/下划线）</label>
+            <input
+              id="distill-script-id-input"
+              v-model="distillScriptId"
+              type="text"
+              class="input-control mono"
+              placeholder="例如：tpl_expense_flow"
+              data-testid="distill-script-id-input"
+            />
+          </div>
+          <div>
+            <label class="field-label" for="distill-script-name-input">模板显示名称</label>
+            <input
+              id="distill-script-name-input"
+              v-model="distillScriptName"
+              type="text"
+              class="input-control"
+              placeholder="例如：月度费用报销模板"
+              data-testid="distill-script-name-input"
+            />
+          </div>
+        </div>
+        <div class="create-actions">
+          <button
+            type="button"
+            class="btn btn-success"
+            :disabled="creatingTemplate"
+            data-testid="distill-create-btn"
+            @click="handleCreateTemplate"
+          >
+            {{ creatingTemplate ? '生成中...' : '立即生成操作模板' }}
+          </button>
+        </div>
+      </section>
+
       <section class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-label">
-            <span>沉淀剧本总数</span>
+            <span>沉淀操作模板总数</span>
             <span class="badge badge-sky">当前存量</span>
           </div>
           <div class="kpi-value" data-testid="distill-kpi-total">{{ scripts.length }}</div>
-          <div class="kpi-sub">本租户所有已蒸馏剧本</div>
+          <div class="kpi-sub">本租户所有已生成的操作模板</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">
-            <span>已发布生效剧本</span>
-            <span class="badge badge-ok">PUBLISHED</span>
+            <span>已发布生效模板</span>
+            <span class="badge badge-ok" title="PUBLISHED">已发布</span>
           </div>
           <div class="kpi-value" data-testid="distill-kpi-published">{{ publishedCount }}</div>
-          <div class="kpi-sub">可直接参与 0-Token 混合回放</div>
+          <div class="kpi-sub">可直接参与免模型快速回放</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">
-            <span>待审自愈提案</span>
+            <span>待审自动修复建议</span>
             <span class="badge badge-warn">当前存量</span>
           </div>
           <div class="kpi-value" data-testid="distill-kpi-proposals">{{ pendingProposalCount }}</div>
-          <div class="kpi-sub">由站点变更原地 VLM 自愈聚合生成</div>
+          <div class="kpi-sub">网站改版后系统自动适应并生成的版本建议</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">
-            <span>近 7 天回放任务数</span>
-            <span class="badge badge-violet">UTC</span>
+            <span>近 7 天模板回放任务数</span>
+            <span class="badge badge-violet" title="按后端自然日窗口汇总">近 7 天</span>
           </div>
           <div class="kpi-value" data-testid="distill-kpi-replay">
             {{ analyticsSummary ? analyticsSummary.replay_task_count : '-' }}
           </div>
           <div class="kpi-sub">
-            来源：/api/v1/analytics/summary（{{ effectiveScriptScope === 'all' ? '全租户' : '本人任务' }}）
+            统计范围：{{ effectiveScriptScope === 'all' ? '全租户任务' : '本人任务' }}
           </div>
         </div>
       </section>
@@ -285,23 +442,23 @@ onMounted(() => {
       <section class="distill-split">
         <div class="panel-card">
           <div class="sub-head">
-            <strong>剧本资产清单</strong>
-            <span class="muted-text">点击行查看版本演化与提案 diff</span>
+            <strong>操作模板清单</strong>
+            <span class="muted-text">点击列表项查看版本演进与修复对比</span>
           </div>
           <div v-if="loading && scripts.length === 0" class="state-box" data-testid="distill-loading-box">
-            正在加载蒸馏剧本清单...
+            正在加载操作模板清单...
           </div>
           <div v-else-if="scripts.length === 0" class="state-box" data-testid="distill-empty-box">
-            当前租户尚无蒸馏剧本，请先完成任务执行后在后端触发蒸馏
+            当前暂无操作模板，可点击上方「+ 从成功操作生成模板」选取已完成任务生成
           </div>
           <div v-else class="table-scroll">
             <table class="data-table" data-testid="distill-scripts-table">
               <thead>
                 <tr>
-                  <th>剧本 ID / 名称</th>
-                  <th>白名单模板</th>
+                  <th>模板编号 / 名称</th>
+                  <th>关联网站规则</th>
                   <th>当前生效</th>
-                  <th>待审提案</th>
+                  <th>待审建议</th>
                   <th>最近更新</th>
                 </tr>
               </thead>
@@ -316,7 +473,7 @@ onMounted(() => {
                 >
                   <td>
                     <div class="mono"><strong>{{ sc.script_id }}</strong></div>
-                    <div class="muted-text">{{ sc.name || '未命名剧本' }}</div>
+                    <div class="muted-text">{{ sc.name || '未命名操作模板' }}</div>
                   </td>
                   <td class="mono">{{ sc.profile_id }}</td>
                   <td class="mono">
@@ -331,7 +488,9 @@ onMounted(() => {
                     </span>
                     <span v-else class="muted-text">-</span>
                   </td>
-                  <td class="mono">{{ sc.updated_at_iso }}</td>
+                  <td class="mono time-nowrap" :title="sc.updated_at_iso">
+                    {{ formatLocalDateTime(sc.updated_at_iso) }}
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -340,7 +499,7 @@ onMounted(() => {
 
         <div class="panel-card">
           <div class="sub-head">
-            <strong>版本链与自愈提案治理</strong>
+            <strong>版本链与修复建议审批</strong>
             <span v-if="selectedScript" class="mono muted-text">{{ selectedScript.script_id }}</span>
           </div>
 
@@ -351,14 +510,14 @@ onMounted(() => {
               v-model="governanceComment"
               type="text"
               class="input-control"
-              placeholder="例如：核验语义锚点无误后准予发布"
+              placeholder="例如：核对步骤无误后批准发布"
               data-testid="distill-comment-input"
             />
           </div>
 
-          <div v-if="detailLoading" class="state-box">正在核验版本 SHA-256 与加载轨迹步骤...</div>
+          <div v-if="detailLoading" class="state-box">正在核验版本完整性与加载操作步骤...</div>
           <div v-else-if="versions.length === 0" class="state-box">
-            请选择左侧剧本以查看不可变版本快照
+            请选择左侧操作模板以查看不可变版本快照
           </div>
           <div v-else class="version-list">
             <article
@@ -370,20 +529,22 @@ onMounted(() => {
               <div class="version-head">
                 <div class="version-title">
                   <strong class="mono">v{{ ver.version }}</strong>
-                  <span :class="statusBadgeClass(ver.status)" class="mono">{{ ver.status }}</span>
+                  <span :class="statusBadgeClass(ver.status)" :title="ver.status">
+                    {{ formatScriptStatus(ver.status) }}
+                  </span>
                   <span v-if="ver.parent_version" class="muted-text mono">
                     ← v{{ ver.parent_version }}
                   </span>
                 </div>
-                <span class="mono muted-text">出现 {{ ver.occurrence_count }} 次 · {{ ver.steps.length }} 步</span>
+                <span class="mono muted-text">命中 {{ ver.occurrence_count }} 次 · {{ ver.steps.length }} 步</span>
               </div>
 
-              <div class="mono meta-line">
-                SHA-256: {{ ver.content_sha256.slice(0, 16) }}... · 来源任务: {{ ver.source_task_id }}
+              <div class="mono meta-line" :title="`SHA-256: ${ver.content_sha256}`">
+                校验摘要: {{ ver.content_sha256.slice(0, 16) }}... · 来源任务: {{ ver.source_task_id }} · 更新: {{ formatLocalDateTime(ver.updated_at_iso) }}
               </div>
 
               <div v-if="ver.required_params.length > 0" class="param-row mono">
-                参数槽位：{{ ver.required_params.map((p) => p.field_key).join(', ') }}
+                可填参数：{{ ver.required_params.map((p) => p.field_key).join(', ') }}
               </div>
 
               <div v-if="canManageScripts" class="gov-actions">
@@ -405,7 +566,7 @@ onMounted(() => {
                   :data-testid="`reject-v${ver.version}-btn`"
                   @click="handleReject(ver)"
                 >
-                  驳回提案
+                  驳回建议
                 </button>
                 <button
                   v-if="ver.status === 'SUPERSEDED' || ver.status === 'ROLLED_BACK'"
@@ -444,6 +605,29 @@ onMounted(() => {
   flex-wrap: wrap;
 }
 
+.create-template-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.create-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 900px) {
+  .create-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.create-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .action-banner {
   padding: 10px 14px;
   border-radius: 8px;
@@ -456,7 +640,7 @@ onMounted(() => {
 
 .distill-split {
   display: grid;
-  grid-template-columns: 1.1fr 0.9fr;
+  grid-template-columns: 1.15fr 0.85fr;
   gap: 14px;
   align-items: start;
 }
@@ -485,6 +669,10 @@ onMounted(() => {
 
 .row-selected {
   background: var(--accent-soft);
+}
+
+.time-nowrap {
+  white-space: nowrap;
 }
 
 .comment-box {

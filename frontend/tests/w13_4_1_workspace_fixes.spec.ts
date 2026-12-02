@@ -436,7 +436,8 @@ describe('W13.4.1 workspace regression fixes and hardening', () => {
       'data:image/png;base64,iVBORw0K',
     );
     expect(wrap.find('[data-testid="live-approval-reconciliation-table"]').text()).toContain('1250.60');
-    expect(wrap.find('[data-testid="live-approval-self-warning"]').text()).toContain('SELF_APPROVAL');
+    expect(wrap.find('[data-testid="live-approval-self-warning"]').text()).toContain('本人自批');
+    expect(wrap.find('[data-testid="live-approval-self-warning"]').attributes('title')).toContain('SELF_APPROVAL');
     expect(
       (wrap.find('[data-testid="live-approval-approve-btn"]').element as HTMLButtonElement).disabled,
     ).toBe(false);
@@ -588,8 +589,10 @@ describe('W13.4.1 workspace regression fixes and hardening', () => {
 
     const wrap = mount(LoginView, { global: { plugins: [router] } });
     await flushPromises();
-    expect(wrap.find('[data-testid="demo-role-op1"]').text()).toBe('USER');
-    expect(wrap.find('[data-testid="demo-role-admin1"]').text()).toBe('ADMIN');
+    expect(wrap.find('[data-testid="demo-role-op1"]').text()).toBe('普通用户');
+    expect(wrap.find('[data-testid="demo-role-op1"]').attributes('title')).toBe('USER');
+    expect(wrap.find('[data-testid="demo-role-admin1"]').text()).toBe('系统管理员');
+    expect(wrap.find('[data-testid="demo-role-admin1"]').attributes('title')).toBe('ADMIN');
 
     const cockpit = useCockpitStore();
     const resetSpy = vi.spyOn(cockpit, 'resetWorkspace');

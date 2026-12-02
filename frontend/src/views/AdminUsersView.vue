@@ -5,6 +5,7 @@ import TopNavShell from '../components/TopNavShell.vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import type { RoleKind, TenantPolicy, UserProfile } from '../types/api';
+import { formatLocalDateTime, formatRoleLabel } from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -33,7 +34,6 @@ const policySaving = ref(false);
 
 const adminCount = computed(() => users.value.filter((u) => u.role === 'ADMIN' && u.active).length);
 
-// 新建表单禁用条件：无权限、提交中、用户名 < 2 或密码 < 8 位
 const createDisabled = computed(
   () =>
     !auth.canManageTenant ||
@@ -115,7 +115,7 @@ async function applyRoleChange(user: UserProfile, target: RoleKind, selectEl: HT
   successMsg.value = '';
   try {
     await auth.client.updateTenantUser(user.user_id, { role: target });
-    successMsg.value = `用户 ${user.username} 角色已更新为 ${target}`;
+    successMsg.value = `用户 ${user.username} 角色已更新为 ${formatRoleLabel(target)}`;
     await loadAll();
   } catch (err) {
     selectEl.value = user.role;
@@ -161,8 +161,8 @@ async function saveStrictPolicy(next: boolean): Promise<void> {
   try {
     policy.value = await auth.client.updateTenantPolicy({ strict_admin_approval: next });
     successMsg.value = next
-      ? '严格审批模式已开启：发起人不可自批，须由他人审批'
-      : '严格审批模式已关闭：发起人可自批，每次自批写入审计链（SELF_APPROVAL）';
+      ? '严格审批模式已开启：发起人不可自批，须由他人完成提交前人工确认'
+      : '严格审批模式已关闭：发起人可自批，每次自批写入防篡改操作记录';
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '更新策略失败';
   } finally {
@@ -180,8 +180,8 @@ async function saveAllowUserByokPolicy(next: boolean): Promise<void> {
   try {
     policy.value = await auth.client.updateTenantPolicy({ allow_user_byok: next });
     successMsg.value = next
-      ? '已允许普通用户配置个人模型与 BYOK 密钥'
-      : '已关闭普通用户自定义模型配置：普通用户将统一继承管理员全局默认（ADMIN 不受影响）';
+      ? '已允许普通用户配置个人模型与自定义密钥'
+      : '已关闭普通用户自定义模型配置：普通用户将统一继承系统管理员全局默认';
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '更新策略失败';
   } finally {
@@ -203,11 +203,13 @@ onMounted(() => {
 <template>
   <div class="view-shell" data-testid="admin-users-view">
     <TopNavShell @logout="handleLogout" />
-    <main class="view-page">
-      <div class="view-head">
+    <main class="view-container">
+      <div class="view-header-row">
         <div>
-          <h1 class="view-title">管理 · 用户与策略</h1>
-          <p class="view-sub">仅 ADMIN 可见：用户启停 / 改角色 / 重置密码与租户严格审批开关</p>
+          <h1 class="view-title">用户与租户策略管理</h1>
+          <p class="view-subtitle">
+            仅系统管理员可见：成员启停、角色调整、密码重置，以及租户级提交前确认与模型策略开关
+          </p>
         </div>
         <div class="head-actions">
           <button
@@ -253,9 +255,9 @@ onMounted(() => {
           </div>
           <div class="field-row">
             <label class="field-label" for="new-role">角色</label>
-            <select id="new-role" v-model="createForm.role" class="input-control" data-testid="admin-new-role">
-              <option value="USER">USER · 普通用户</option>
-              <option value="ADMIN">ADMIN · 管理员</option>
+            <select id="new-role" v-model="createForm.role" class="select-control" data-testid="admin-new-role">
+              <option value="USER">普通用户 (USER)</option>
+              <option value="ADMIN">系统管理员 (ADMIN)</option>
             </select>
           </div>
           <div class="field-row">
@@ -274,12 +276,17 @@ onMounted(() => {
       </section>
 
       <section class="panel-card" data-testid="admin-policy-panel">
-        <h2 class="panel-title">租户策略</h2>
+        <div class="policy-head">
+          <h2 class="panel-title">租户策略</h2>
+          <span v-if="policy?.updated_at_iso" class="muted-text mono" :title="policy.updated_at_iso">
+            更新于：{{ formatLocalDateTime(policy.updated_at_iso) }}
+          </span>
+        </div>
         <div class="policy-row">
           <div>
-            <strong>严格审批模式（strict_admin_approval）</strong>
-            <p class="field-hint">
-              开启后发起人不可自批 L3 不可逆动作，必须由他人审批；关闭时发起人可自批，但每次自批写入审计链（SELF_APPROVAL）。
+            <strong title="strict_admin_approval">严格审批模式</strong>
+            <p class="field-hint" title="开启后不可自批；关闭时每次自批均记入 SELF_APPROVAL 防篡改操作记录">
+              开启后发起人不可自批提交前高风险操作，必须由他人确认；关闭时发起人可自批，并如实写入防篡改操作记录。
             </p>
           </div>
           <div class="policy-actions">
@@ -307,9 +314,9 @@ onMounted(() => {
         </div>
         <div class="policy-row policy-row-divider" data-testid="allow-user-byok-policy-row">
           <div>
-            <strong>允许普通用户自带模型/Key（allow_user_byok）</strong>
-            <p class="field-hint">
-              开启后普通 USER 可配置个人模型与 BYOK 密钥并覆盖全局默认；关闭后普通 USER 的个人配置将全部回落至管理员全局默认（仍允许查看状态与清除既有密钥，ADMIN 不受影响）。
+            <strong title="allow_user_byok">允许普通用户自备模型与密钥</strong>
+            <p class="field-hint" title="allow_user_byok=false 时普通用户配置个人模型统一回落全局默认（BYOK 仅管理员生效）">
+              开启后普通用户可配置个人模型与接口密钥并覆盖全局默认；关闭后普通用户将统一继承系统管理员全局默认配置。
             </p>
           </div>
           <div class="policy-actions">
@@ -339,62 +346,66 @@ onMounted(() => {
 
       <section class="panel-card" data-testid="admin-users-panel">
         <h2 class="panel-title">用户列表（{{ users.length }}）</h2>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>用户名</th>
-              <th>角色</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="u in users" :key="u.user_id">
-              <td>
-                <span class="mono">{{ u.username }}</span>
-                <span v-if="u.user_id === auth.user?.user_id" class="field-hint">（当前账号）</span>
-                <div class="field-hint">{{ u.display_name }}</div>
-              </td>
-              <td>
-                <select
-                  class="input-control"
-                  :value="u.role"
-                  :disabled="u.user_id === auth.user?.user_id"
-                  :data-testid="`admin-role-${u.username}`"
-                  @change="changeRole(u, $event)"
-                >
-                  <option value="USER">USER</option>
-                  <option value="ADMIN">ADMIN</option>
-                </select>
-              </td>
-              <td :data-testid="`admin-status-${u.username}`">
-                {{ u.active ? '启用' : '已停用' }}
-                <span v-if="u.role === 'ADMIN' && u.active && adminCount <= 1" class="field-hint">
-                  · 最后一个 ADMIN
-                </span>
-              </td>
-              <td class="row-actions">
-                <button
-                  v-if="u.user_id !== auth.user?.user_id"
-                  type="button"
-                  class="btn btn-xs"
-                  :data-testid="`admin-toggle-active-${u.username}`"
-                  @click="toggleActive(u)"
-                >
-                  {{ u.active ? '停用' : '启用' }}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-xs"
-                  :data-testid="`admin-reset-open-${u.username}`"
-                  @click="openReset(u)"
-                >
-                  重置密码
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>用户名</th>
+                <th>角色</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="u in users" :key="u.user_id">
+                <td>
+                  <span class="mono">{{ u.username }}</span>
+                  <span v-if="u.user_id === auth.user?.user_id" class="field-hint">（当前账号）</span>
+                  <div class="field-hint">{{ u.display_name }}</div>
+                </td>
+                <td>
+                  <select
+                    class="select-control"
+                    :value="u.role"
+                    :disabled="u.user_id === auth.user?.user_id"
+                    :data-testid="`admin-role-${u.username}`"
+                    @change="changeRole(u, $event)"
+                  >
+                    <option value="USER">普通用户 (USER)</option>
+                    <option value="ADMIN">系统管理员 (ADMIN)</option>
+                  </select>
+                </td>
+                <td :data-testid="`admin-status-${u.username}`">
+                  {{ u.active ? '启用' : '已停用' }}
+                  <span v-if="u.role === 'ADMIN' && u.active && adminCount <= 1" class="field-hint">
+                    · 最后一个管理员
+                  </span>
+                </td>
+                <td>
+                  <div class="action-cell">
+                    <button
+                      v-if="u.user_id !== auth.user?.user_id"
+                      type="button"
+                      class="btn btn-xs"
+                      :data-testid="`admin-toggle-active-${u.username}`"
+                      @click="toggleActive(u)"
+                    >
+                      {{ u.active ? '停用' : '启用' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      :data-testid="`admin-reset-open-${u.username}`"
+                      @click="openReset(u)"
+                    >
+                      重置密码
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <section v-if="resetTarget" class="panel-card" data-testid="admin-reset-panel">
@@ -425,36 +436,29 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.view-page {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 16px 18px;
-}
-
-.view-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.view-title {
-  margin: 0;
-  font-size: 18px;
-  color: var(--text-primary);
-}
-
-.view-sub {
-  margin: 4px 0 0;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
 .head-actions {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+
+.panel-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.policy-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.muted-text {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .form-grid {
@@ -464,11 +468,24 @@ onMounted(() => {
   max-width: 520px;
 }
 
+.field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field-hint {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .policy-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 12px 16px;
 }
 
 .policy-row-divider {
@@ -480,25 +497,7 @@ onMounted(() => {
 .policy-actions {
   display: flex;
   gap: 8px;
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-
-.data-table th,
-.data-table td {
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--border-subtle);
-  text-align: left;
-  vertical-align: middle;
-}
-
-.row-actions {
-  display: flex;
-  gap: 6px;
+  flex-shrink: 0;
 }
 
 .btn-xs {
@@ -506,7 +505,12 @@ onMounted(() => {
   font-size: 11px;
 }
 
-.mono {
-  font-family: var(--font-mono, ui-monospace, monospace);
+.state-ok {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
+  font-size: 13px;
 }
 </style>

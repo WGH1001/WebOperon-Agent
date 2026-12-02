@@ -31,6 +31,7 @@ import type {
   TierMode,
   UserModelConfigResponse,
 } from '../types/api';
+import { formatLocalDateTime, formatRoleLabel, formatTierMode } from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -49,8 +50,9 @@ const catalog = ref<TenantModelCatalogResponse | null>(null);
 const tenantConfigData = ref<TenantModelConfigResponse | null>(null);
 const userConfigData = ref<UserModelConfigResponse | null>(null);
 const probeResult = ref<TenantModelProbeResponse | null>(null);
+const probeModelSearch = ref('');
+const probeFillTarget = ref<'text' | 'vision'>('text');
 
-// 管理员「按用户管理」状态
 const adminUsersLoading = ref(false);
 const adminUsersSaving = ref(false);
 const adminUsersList = ref<AdminUserModelConfigListResponse | null>(null);
@@ -100,6 +102,24 @@ function createEmptyDraft(): ModelConfigDraft {
 const form = reactive<ModelConfigDraft>(createEmptyDraft());
 const adminUserForm = reactive<ModelConfigDraft>(createEmptyDraft());
 
+const filteredProbeModels = computed(() => {
+  const models = probeResult.value?.models ?? [];
+  const q = probeModelSearch.value.trim().toLowerCase();
+  if (!q) return models;
+  return models.filter((m) => m.toLowerCase().includes(q));
+});
+
+function applyProbedModel(modelId: string): void {
+  if (!canEditMainForm.value) return;
+  if (probeFillTarget.value === 'vision') {
+    form.vision_model = modelId;
+    successMsg.value = `已将「${modelId}」填入视觉模型输入框`;
+  } else {
+    form.text_model = modelId;
+    successMsg.value = `已将「${modelId}」填入文本模型输入框`;
+  }
+}
+
 const activeStored = computed<TenantModelConfigStored | null>(() => {
   return isAdmin.value
     ? (tenantConfigData.value?.stored ?? null)
@@ -126,10 +146,7 @@ const canEditMainForm = computed(() => {
   return !userByokBlocked.value;
 });
 
-const canResetMainForm = computed(() => {
-  // USER 在 allow_user_byok=false 时仍允许 DELETE 清除既有个人 Key
-  return !saving.value;
-});
+const canResetMainForm = computed(() => !saving.value);
 
 const draftHasByokEndpoint = computed(() => {
   if (form.model_source !== 'BYOK') {
@@ -337,7 +354,7 @@ async function handleSaveAdminUser(): Promise<void> {
     });
     selectedAdminUserDetail.value = detail;
     syncDraftFromStored(adminUserForm, detail.stored);
-    successMsg.value = `用户 ${selectedAdminUser.value.username} 的个人模型配置已保存并写入审计链`;
+    successMsg.value = `用户 ${selectedAdminUser.value.username} 的个人模型配置已保存并记入防篡改操作记录`;
     await loadAdminUsersPage(adminUsersOffset.value);
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '保存用户模型配置失败';
@@ -381,7 +398,7 @@ interface EndpointPreset {
 const ENDPOINT_PRESETS: EndpointPreset[] = [
   {
     key: 'catalog',
-    label: '平台内置目录（系统默认 · 免 Key）',
+    label: '平台内置目录（系统默认 · 免密钥）',
     model_source: 'CATALOG',
     preferred_channel_env: '',
     custom_base_url: '',
@@ -471,8 +488,8 @@ function applyEndpointPreset(p: EndpointPreset): void {
   form.vision_model = p.vision_model;
   successMsg.value =
     p.model_source === 'CATALOG'
-      ? '已切换为平台内置目录（系统默认路由）'
-      : `已填充模板：${p.label}（仍需填写 API Key）`;
+      ? '已切换为平台内置目录（系统默认路线）'
+      : `已填充模板：${p.label}（请填写接入密钥）`;
   errorMsg.value = '';
 }
 
@@ -483,6 +500,7 @@ async function handleProbe(channelKind: 'text' | 'vision'): Promise<void> {
   probing.value = true;
   errorMsg.value = '';
   successMsg.value = '';
+  probeModelSearch.value = '';
   try {
     const payload = {
       preferred_channel_env: form.preferred_channel_env || null,
@@ -498,8 +516,9 @@ async function handleProbe(channelKind: 'text' | 'vision'): Promise<void> {
       ? await probeTenantModelConfig(payload)
       : await probeUserModelConfig(payload);
     probeResult.value = res;
+    probeFillTarget.value = channelKind;
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '模型探活失败';
+    errorMsg.value = err instanceof ApiError ? err.message : '模型连通性测试失败';
   } finally {
     probing.value = false;
   }
@@ -544,7 +563,7 @@ async function handleSave(): Promise<void> {
       });
       tenantConfigData.value = res;
       syncDraftFromStored(form, res.stored);
-      successMsg.value = '租户全局默认模型配置已保存并同步写入审计链';
+      successMsg.value = '租户全局默认模型配置已保存并记入防篡改操作记录';
     } else {
       const res = await updateUserModelConfig({
         enabled: form.enabled,
@@ -567,7 +586,7 @@ async function handleSave(): Promise<void> {
       });
       userConfigData.value = res;
       syncDraftFromStored(form, res.stored);
-      successMsg.value = '个人模型配置已保存并同步写入审计链';
+      successMsg.value = '个人模型配置已保存并记入防篡改操作记录';
     }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '保存模型配置失败';
@@ -589,13 +608,13 @@ async function handleReset(): Promise<void> {
       tenantConfigData.value = res;
       syncDraftFromStored(form, res.stored);
       probeResult.value = null;
-      successMsg.value = '已解绑全局默认自定义模型配置并回落系统默认路由';
+      successMsg.value = '已解绑全局默认自定义模型配置并恢复系统默认设置';
     } else {
       const res = await deleteUserModelConfig();
       userConfigData.value = res;
       syncDraftFromStored(form, res.stored);
       probeResult.value = null;
-      successMsg.value = '已清除个人模型配置与密钥，恢复继承管理员全局默认';
+      successMsg.value = '已清除个人模型配置与密钥，恢复继承系统管理员全局默认';
     }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '重置模型配置失败';
@@ -622,14 +641,14 @@ onMounted(() => {
       <div class="view-header-row">
         <div>
           <h1 class="view-title">
-            {{ isAdmin ? '租户模型与 BYOK 网关配置台' : '我的模型与 BYOK 配置' }}
+            {{ isAdmin ? '模型与网关配置台' : '我的模型配置' }}
           </h1>
           <p class="view-subtitle">
             <template v-if="isAdmin">
-              支持维护管理员全局默认模型配置与按用户查看/管理个人配置；包含平台目录模板、BYOK 端点、视觉数据流向披露与 /probe 连通性验证
+              维护全局默认模型与按用户管理个人配置；支持快捷填充模板、自定义模型接口（BYOK）、视觉数据去向提示与连通性测速
             </template>
             <template v-else>
-              配置仅在当前账号生效；未配置时自动继承管理员全局默认。API Key 加密落库且绝不明文回显
+              配置仅在当前账号生效；未设置时自动继承全局默认。接口密钥加密存储且永不明文回显
             </template>
           </p>
         </div>
@@ -639,8 +658,9 @@ onMounted(() => {
             v-if="catalog?.strict_inner_model_only"
             class="badge badge-danger"
             data-testid="strict-inner-lock-badge"
+            title="STRICT_INNER_MODEL_ONLY 已锁定 prod 内网通道"
           >
-            STRICT_INNER_MODEL_ONLY 已锁定 prod 内网通道
+            已锁定内网专用模型通道
           </span>
           <span
             v-if="!isAdmin && userConfigData && userConfigData.inheriting_tenant_default && !userByokBlocked"
@@ -653,15 +673,16 @@ onMounted(() => {
             v-if="!isAdmin && userConfigData && !userConfigData.inheriting_tenant_default && !userByokBlocked"
             class="badge badge-ok"
             data-testid="personal-config-active-badge"
+            title="来源：USER_CUSTOM"
           >
-            当前状态：个人配置已生效（USER_CUSTOM）
+            当前状态：个人配置已生效
           </span>
           <span
             v-if="apiKeyMasked && (!isAdmin || activeAdminTab === 'global')"
             class="badge badge-ok mono"
             data-testid="stored-key-masked"
           >
-            已存密钥: {{ apiKeyMasked }}
+            已存密钥：{{ apiKeyMasked }}
           </span>
         </div>
       </div>
@@ -691,9 +712,10 @@ onMounted(() => {
         v-if="userByokBlocked"
         class="notice-box notice-warn"
         data-testid="user-byok-disabled-notice"
+        title="allow_user_byok=false (USER_BYOK_DISABLED)"
       >
-        <strong>个人自定义模型配置已停用（USER_BYOK_DISABLED）：</strong>
-        管理员已关闭普通用户自带模型/Key 开关（allow_user_byok=false），当前整行个人配置不参与路由，统一继承租户全局默认；你仍可查看生效配置或点击下方按钮清除既有个人密钥。
+        <strong>个人自定义模型已停用：</strong>
+        系统管理员已关闭普通用户自定义模型配置开关，当前统一继承全局默认配置；你仍可查看生效配置或清除既有个人密钥。
       </div>
 
       <div v-if="errorMsg" class="state-error" data-testid="model-config-error">
@@ -707,7 +729,7 @@ onMounted(() => {
         正在加载模型目录与生效配置...
       </section>
 
-      <!-- ADMIN · 按用户管理子页签 -->
+      <!-- 按用户管理子页签 -->
       <section
         v-else-if="isAdmin && activeAdminTab === 'users'"
         class="admin-users-section"
@@ -717,10 +739,10 @@ onMounted(() => {
           <div class="subhead-row">
             <div>
               <h2 class="panel-title">
-                租户内用户个人模型配置（共 {{ adminUsersList?.total ?? 0 }} 人）
+                用户个人模型配置列表（共 {{ adminUsersList?.total ?? 0 }} 人）
               </h2>
               <p class="panel-desc">
-                仅展示脱敏密钥掩码与生效来源；单价字段仅 ADMIN 可维护，普通用户个人保存接口不可写入。
+                仅显示密钥脱敏尾号与生效来源；单价字段仅系统管理员可修改。
               </p>
             </div>
             <div class="header-badges">
@@ -728,8 +750,9 @@ onMounted(() => {
                 class="badge"
                 :class="adminUsersList?.allow_user_byok !== false ? 'badge-ok' : 'badge-danger'"
                 data-testid="admin-allow-user-byok-badge"
+                :title="`allow_user_byok=${adminUsersList?.allow_user_byok !== false ? 'true' : 'false'}`"
               >
-                allow_user_byok={{ adminUsersList?.allow_user_byok !== false ? 'true' : 'false' }}
+                {{ adminUsersList?.allow_user_byok !== false ? '允许个人自定义模型' : '已关闭个人自定义模型' }}
               </span>
               <button
                 type="button"
@@ -747,66 +770,74 @@ onMounted(() => {
             正在加载用户个人模型配置...
           </div>
 
-          <table v-else class="data-table" data-testid="admin-user-configs-table">
-            <thead>
-              <tr>
-                <th>用户</th>
-                <th>角色</th>
-                <th>配置状态</th>
-                <th>生效模型 / 来源</th>
-                <th>已存密钥掩码</th>
-                <th>自报单价（入/出）</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="item in adminUsersList?.items ?? []"
-                :key="item.user_id"
-                :data-testid="`admin-user-row-${item.user_id}`"
-              >
-                <td>
-                  <div class="mono">{{ item.username }}</div>
-                  <div class="muted-text">{{ item.display_name }} ({{ item.user_id }})</div>
-                </td>
-                <td class="mono">{{ item.role }}</td>
-                <td>
-                  <span v-if="item.user_byok_blocked" class="badge badge-danger">策略已禁用·继承默认</span>
-                  <span v-else-if="!item.inheriting_tenant_default" class="badge badge-ok">个人配置生效</span>
-                  <span v-else class="badge badge-sky">继承全局默认</span>
-                </td>
-                <td class="mono">
-                  <div>{{ item.effective.model_source }} / {{ item.effective.text_model }}</div>
-                  <div class="muted-text">
-                    vision={{ item.effective.vision_model }} ({{ item.effective.vision_route_source }})
-                  </div>
-                </td>
-                <td class="mono">{{ item.stored.api_key_masked || '未配置' }}</td>
-                <td class="mono">
-                  {{ item.stored.tenant_price_in_per_1k || '-' }} / {{ item.stored.tenant_price_out_per_1k || '-' }}
-                </td>
-                <td class="row-actions">
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    :data-testid="`admin-edit-user-cfg-${item.user_id}`"
-                    @click="openAdminUserEditor(item)"
-                  >
-                    管理配置
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-danger"
-                    :disabled="adminUsersSaving || !item.stored.configured"
-                    :data-testid="`admin-delete-user-cfg-${item.user_id}`"
-                    @click="handleDeleteAdminUser(item)"
-                  >
-                    清除
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+          <div v-else class="table-scroll">
+            <table class="data-table" data-testid="admin-user-configs-table">
+              <thead>
+                <tr>
+                  <th>用户</th>
+                  <th>角色</th>
+                  <th>配置状态</th>
+                  <th>生效模型 / 视觉路线</th>
+                  <th>已存密钥掩码</th>
+                  <th>自填单价（入/出）</th>
+                  <th>更新时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="item in adminUsersList?.items ?? []"
+                  :key="item.user_id"
+                  :data-testid="`admin-user-row-${item.user_id}`"
+                >
+                  <td>
+                    <div class="mono">{{ item.username }}</div>
+                    <div class="muted-text">{{ item.display_name }} ({{ item.user_id }})</div>
+                  </td>
+                  <td :title="item.role">{{ formatRoleLabel(item.role) }}</td>
+                  <td>
+                    <span v-if="item.user_byok_blocked" class="badge badge-danger">策略已禁用·继承默认</span>
+                    <span v-else-if="!item.inheriting_tenant_default" class="badge badge-ok">个人配置生效</span>
+                    <span v-else class="badge badge-sky">继承全局默认</span>
+                  </td>
+                  <td class="mono">
+                    <div>{{ item.effective.model_source === 'BYOK' ? '自定义接口' : '平台目录' }} / {{ item.effective.text_model }}</div>
+                    <div class="muted-text">
+                      视觉={{ item.effective.vision_model }} ({{ item.effective.vision_route_source }})
+                    </div>
+                  </td>
+                  <td class="mono">{{ item.stored.api_key_masked || '未配置' }}</td>
+                  <td class="mono">
+                    {{ item.stored.tenant_price_in_per_1k || '-' }} / {{ item.stored.tenant_price_out_per_1k || '-' }}
+                  </td>
+                  <td class="mono nowrap" :title="item.stored.updated_at_iso ?? ''">
+                    {{ formatLocalDateTime(item.stored.updated_at_iso) }}
+                  </td>
+                  <td>
+                    <div class="action-cell">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        :data-testid="`admin-edit-user-cfg-${item.user_id}`"
+                        @click="openAdminUserEditor(item)"
+                      >
+                        管理配置
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-danger"
+                        :disabled="adminUsersSaving || !item.stored.configured"
+                        :data-testid="`admin-delete-user-cfg-${item.user_id}`"
+                        @click="handleDeleteAdminUser(item)"
+                      >
+                        清除
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
 
           <div
             v-if="adminUsersList && adminUsersList.total > adminUsersLimit"
@@ -845,7 +876,7 @@ onMounted(() => {
               编辑用户配置：{{ selectedAdminUser.username }}（{{ selectedAdminUser.user_id }}）
             </h2>
             <span v-if="adminSelectedKeyMasked" class="badge badge-ok mono" data-testid="admin-user-key-masked">
-              已存密钥: {{ adminSelectedKeyMasked }}
+              已存密钥：{{ adminSelectedKeyMasked }}
             </span>
           </div>
 
@@ -860,15 +891,15 @@ onMounted(() => {
             </label>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-source">模型来源（model_source）</label>
+              <label class="field-label" for="admin-u-source">模型来源</label>
               <select
                 id="admin-u-source"
                 v-model="adminUserForm.model_source"
                 class="select-control"
                 data-testid="admin-user-source-select"
               >
-                <option value="CATALOG">CATALOG · 平台内置目录</option>
-                <option value="BYOK">BYOK · 自定义 OpenAI 兼容端点</option>
+                <option value="CATALOG">平台内置目录</option>
+                <option value="BYOK">自定义接口（OpenAI 兼容，BYOK）</option>
               </select>
             </div>
 
@@ -882,13 +913,13 @@ onMounted(() => {
                 data-testid="admin-user-env-select"
               >
                 <option value="">跟随租户/系统默认</option>
-                <option value="prod">prod · 企业内网网关</option>
-                <option value="demo">demo · 硅基流动</option>
+                <option value="prod">企业内网接口</option>
+                <option value="demo">硅基流动演示通道</option>
               </select>
             </div>
 
             <div v-if="adminUserForm.model_source === 'BYOK'" class="field-row">
-              <label class="field-label" for="admin-u-url">Base URL（HTTPS / 白名单内网）</label>
+              <label class="field-label" for="admin-u-url">接口地址（HTTPS 或允许的内网地址）</label>
               <input
                 id="admin-u-url"
                 v-model="adminUserForm.custom_base_url"
@@ -901,7 +932,7 @@ onMounted(() => {
 
             <div v-if="adminUserForm.model_source === 'BYOK'" class="field-row">
               <label class="field-label" for="admin-u-key">
-                个人 API Key（{{ adminSelectedKeyMasked ? `已保存 ${adminSelectedKeyMasked}，留空保持原密钥` : 'AES-256-GCM 独立 AAD 加密' }}）
+                个人接口密钥（{{ adminSelectedKeyMasked ? `已保存 ${adminSelectedKeyMasked}，留空保持不变` : '加密存储' }}）
               </label>
               <input
                 id="admin-u-key"
@@ -917,12 +948,12 @@ onMounted(() => {
                   type="checkbox"
                   data-testid="admin-user-clear-key-checkbox"
                 />
-                <span>清空该用户已保存的个人 BYOK Key</span>
+                <span>清空该用户已保存的个人密钥</span>
               </label>
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-text">文本/规划模型（text_model）</label>
+              <label class="field-label" for="admin-u-text">文本 / 规划模型</label>
               <input
                 id="admin-u-text"
                 v-model="adminUserForm.text_model"
@@ -933,7 +964,7 @@ onMounted(() => {
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-vision">视觉/多模态模型（vision_model）</label>
+              <label class="field-label" for="admin-u-vision">视觉 / 看图模型</label>
               <input
                 id="admin-u-vision"
                 v-model="adminUserForm.vision_model"
@@ -949,11 +980,11 @@ onMounted(() => {
                 type="checkbox"
                 data-testid="admin-user-require-byok-vision"
               />
-              <span>强制视觉仅走 BYOK（require_byok_vision）</span>
+              <span title="require_byok_vision">强制视觉看图仅走自备接口（不回落平台）</span>
             </label>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-pin">输入单价（元 / 1K Tokens，仅 ADMIN 可维护）</label>
+              <label class="field-label" for="admin-u-pin">输入单价（元 / 1K Tokens，仅管理员可改）</label>
               <input
                 id="admin-u-pin"
                 v-model="adminUserForm.tenant_price_in_per_1k"
@@ -965,7 +996,7 @@ onMounted(() => {
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-pout">输出单价（元 / 1K Tokens，仅 ADMIN 可维护）</label>
+              <label class="field-label" for="admin-u-pout">输出单价（元 / 1K Tokens，仅管理员可改）</label>
               <input
                 id="admin-u-pout"
                 v-model="adminUserForm.tenant_price_out_per_1k"
@@ -977,7 +1008,7 @@ onMounted(() => {
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-tier">默认降级档位</label>
+              <label class="field-label" for="admin-u-tier">默认执行档位</label>
               <select
                 id="admin-u-tier"
                 v-model="adminUserForm.default_tier"
@@ -985,14 +1016,14 @@ onMounted(() => {
                 data-testid="admin-user-tier-select"
               >
                 <option value="">跟随租户/平台默认</option>
-                <option value="fast">fast</option>
-                <option value="balanced">balanced</option>
-                <option value="precision">precision</option>
+                <option value="fast">极速省费 (fast)</option>
+                <option value="balanced">均衡模式 (balanced)</option>
+                <option value="precision">高精度看图 (precision)</option>
               </select>
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-cost">单任务预算封顶（元）</label>
+              <label class="field-label" for="admin-u-cost">单任务预算上限（元）</label>
               <input
                 id="admin-u-cost"
                 v-model="adminUserForm.default_max_cost_rmb"
@@ -1034,12 +1065,12 @@ onMounted(() => {
         </div>
       </section>
 
-      <!-- 主表单区：ADMIN 处于「全局默认」页签，或 USER 处于「我的模型配置」 -->
+      <!-- 主表单区 -->
       <div v-else class="config-grid">
         <section class="panel-card">
           <h2 class="panel-title">1. 快捷填充模板</h2>
           <p class="panel-desc">
-            点击一键回填端点与模型；任何 OpenAI 兼容厂商均可手动填写。配置未生效或调用失败时自动回退平台默认路由，密钥仍需手动填写且绝不明文回显。
+            点击一键填入接口地址与推荐模型；任何 OpenAI 兼容服务商均可手动填写。密钥需自行输入且绝不明文回显。
           </p>
           <div class="catalog-list" data-testid="model-preset-bar">
             <button
@@ -1057,7 +1088,7 @@ onMounted(() => {
             <span class="provider-tag muted-text">当前服务商：{{ currentProviderName }}</span>
           </div>
 
-          <h2 class="panel-title" style="margin-top: 16px;">2. 路由模式与端点凭据</h2>
+          <h2 class="panel-title" style="margin-top: 14px;">2. 路由模式与接口密钥</h2>
           <div class="form-grid">
             <label class="checkbox-row">
               <input
@@ -1070,7 +1101,7 @@ onMounted(() => {
             </label>
 
             <div class="field-row">
-              <label class="field-label" for="model-source-select">模型来源（model_source）</label>
+              <label class="field-label" for="model-source-select">模型来源</label>
               <select
                 id="model-source-select"
                 v-model="form.model_source"
@@ -1078,8 +1109,8 @@ onMounted(() => {
                 :disabled="!canEditMainForm"
                 data-testid="model-source-select"
               >
-                <option value="CATALOG">CATALOG · 平台内置目录</option>
-                <option value="BYOK">BYOK · 自定义 OpenAI 兼容端点</option>
+                <option value="CATALOG">平台内置目录</option>
+                <option value="BYOK">自定义接口（OpenAI 兼容，BYOK）</option>
               </select>
             </div>
 
@@ -1093,13 +1124,13 @@ onMounted(() => {
                 data-testid="preferred-channel-env-select"
               >
                 <option value="">{{ isAdmin ? '跟随系统默认' : '跟随租户/系统默认' }}</option>
-                <option value="prod">prod · 企业内网网关</option>
-                <option value="demo">demo · 硅基流动</option>
+                <option value="prod">企业内网接口</option>
+                <option value="demo">硅基流动演示通道</option>
               </select>
             </div>
 
             <div v-if="form.model_source === 'BYOK'" class="field-row">
-              <label class="field-label" for="custom-base-url">Base URL（HTTPS / 白名单内网）</label>
+              <label class="field-label" for="custom-base-url">接口地址（HTTPS 或允许的内网地址）</label>
               <input
                 id="custom-base-url"
                 v-model="form.custom_base_url"
@@ -1113,7 +1144,7 @@ onMounted(() => {
 
             <div v-if="form.model_source === 'BYOK'" class="field-row">
               <label class="field-label" for="byok-api-key">
-                API Key（{{ apiKeyMasked ? `当前已保存 ${apiKeyMasked}，绝不明文回显` : 'AES-256-GCM 静态加密存储' }}）
+                接口密钥（{{ apiKeyMasked ? `当前已存 ${apiKeyMasked}，不回显明文` : '加密存储' }}）
               </label>
               <input
                 id="byok-api-key"
@@ -1122,7 +1153,7 @@ onMounted(() => {
                 autocomplete="new-password"
                 class="input-control mono"
                 :disabled="!canEditMainForm"
-                :placeholder="apiKeyMasked ? `已保存 ${apiKeyMasked}，留空保持原密钥` : (isAdmin ? '请输入租户自备 API Key' : '请输入个人自备 API Key')"
+                :placeholder="apiKeyMasked ? `已保存 ${apiKeyMasked}，留空保持不变` : (isAdmin ? '请输入租户自备密钥' : '请输入个人自备密钥')"
                 data-testid="byok-api-key-input"
               />
               <label v-if="hasSavedKey" class="checkbox-row">
@@ -1132,32 +1163,32 @@ onMounted(() => {
                   :disabled="!canEditMainForm"
                   data-testid="clear-api-key-checkbox"
                 />
-                <span>清空已保存的 BYOK API Key</span>
+                <span>清空已保存的接口密钥</span>
               </label>
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="text-model-input">文本/规划模型（text_model）</label>
+              <label class="field-label" for="text-model-input">文本 / 规划模型</label>
               <input
                 id="text-model-input"
                 v-model="form.text_model"
                 type="text"
                 class="input-control mono"
                 :disabled="!canEditMainForm"
-                placeholder="如 deepseek-ai/DeepSeek-V4.1-Flash 或自定义模型名"
+                placeholder="如 deepseek-ai/DeepSeek-V4.1-Flash"
                 data-testid="text-model-input"
               />
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="vision-model-input">视觉/多模态模型（需支持图像输入）</label>
+              <label class="field-label" for="vision-model-input">视觉 / 看图模型（需支持图像输入）</label>
               <input
                 id="vision-model-input"
                 v-model="form.vision_model"
                 type="text"
                 class="input-control mono"
                 :disabled="!canEditMainForm"
-                placeholder="留空则按 require_byok_vision 决定是否回落平台；可与 text_model 填同一多模态模型"
+                placeholder="留空则按下方开关决定是否回落平台；可与文本模型填同一多模态模型"
                 data-testid="vision-model-input"
               />
             </div>
@@ -1168,8 +1199,8 @@ onMounted(() => {
             class="notice-box notice-warn"
             data-testid="vision-fallback-notice"
           >
-            <strong>视觉数据流向说明：</strong>
-            视觉步骤将使用平台内置视觉通道 <code class="mono">{{ visionFallbackChannel }}</code>，页面截图会发送至
+            <strong>视觉数据去向提示：</strong>
+            需要看图时将使用平台内置视觉通道 <code class="mono">{{ visionFallbackChannel }}</code>，脱敏截图会发送至
             <code class="mono">{{ visionFallbackEndpointHost }}</code>
           </div>
 
@@ -1178,7 +1209,7 @@ onMounted(() => {
             class="notice-box notice-warn"
             data-testid="byok-text-only-notice"
           >
-            当前仅配置了 BYOK 文本模型（未完成 BYOK 视觉模型配置），绝不等同于多模态全能配置，请注意视觉截图流向或开启下方严格阻断开关。
+            当前仅填写了自定义文本模型，未填写自定义视觉模型；需要看图时会按上方去向回落平台通道或受下方开关阻断。
           </div>
 
           <div class="toggle-card">
@@ -1189,18 +1220,17 @@ onMounted(() => {
                 :disabled="!canEditMainForm"
                 data-testid="require-byok-vision-toggle"
               />
-              <strong>强制视觉仅走 BYOK（require_byok_vision）</strong>
+              <strong title="require_byok_vision">强制视觉看图仅走自定义接口（不回落平台）</strong>
             </label>
-            <p class="panel-desc" data-testid="require-byok-vision-notice">
-              开启后视觉步骤只能走 BYOK 视觉路由；缺少 vision_model / custom_base_url / BYOK Key 将直接失败
-              <code class="mono">VISION_BYOK_REQUIRED</code>，不回落平台。
+            <p class="panel-desc" data-testid="require-byok-vision-notice" title="错误码：VISION_BYOK_REQUIRED">
+              开启后看图步骤只能走自备视觉接口；若未填完整接口地址、密钥或视觉模型，执行时将直接中止（VISION_BYOK_REQUIRED）而不会回落平台。
             </p>
             <div
               v-if="showRequireByokIncompleteError"
               class="state-error"
               data-testid="vision-byok-incomplete-error"
             >
-              VISION_BYOK_REQUIRED：已开启强制 BYOK 视觉，但缺少完整 BYOK 视觉路由（需同时具备 custom_base_url、API Key 与 vision_model），不允许保存或回落平台。
+              VISION_BYOK_REQUIRED：已开启强制自定义视觉接口，请先补全接口地址、密钥和视觉模型，否则无法保存。
             </div>
           </div>
 
@@ -1212,18 +1242,18 @@ onMounted(() => {
             测速只验证连通性与模型存在，不证明支持视觉；请用真实截图验证。
           </div>
 
-          <h2 class="panel-title" style="margin-top: 16px;">
-            {{ isAdmin ? '3. 租户自填单价与降级预算封顶（可选）' : '3. 降级档位与单任务预算封顶（可选）' }}
+          <h2 class="panel-title" style="margin-top: 14px;">
+            {{ isAdmin ? '3. 自填参考单价与默认执行上限（可选）' : '3. 默认档位与单任务费用上限（可选）' }}
           </h2>
           <p v-if="isAdmin" class="panel-desc">
-            以下单价用于估算租户侧内部参考成本（tenant_cost_source=SELF_REPORTED），不作为对账或结算依据；留空时 BYOK 任务计为“未计量”。
+            以下单价仅用于计算自建模型内部参考估算成本（SELF_REPORTED），不作为对账或结算依据；留空计为「未计量」。
           </p>
           <p v-else class="panel-desc">
-            个人配置可自定义默认档位与不超过平台上限的单任务预算封顶；BYOK 估算单价统一由管理员维护。
+            可设定个人默认执行档位与单任务预算上限（不能超出全局上限）；参考单价由系统管理员统一维护。
           </p>
           <div class="two-col-grid">
             <div v-if="isAdmin" class="field-row">
-              <label class="field-label" for="price-in">输入单价（元 / 1K Tokens，Decimal 4 位）</label>
+              <label class="field-label" for="price-in" title="Decimal 4 位小数">输入单价（元 / 1K Tokens）</label>
               <input
                 id="price-in"
                 v-model="form.tenant_price_in_per_1k"
@@ -1234,7 +1264,7 @@ onMounted(() => {
               />
             </div>
             <div v-if="isAdmin" class="field-row">
-              <label class="field-label" for="price-out">输出单价（元 / 1K Tokens，Decimal 4 位）</label>
+              <label class="field-label" for="price-out" title="Decimal 4 位小数">输出单价（元 / 1K Tokens）</label>
               <input
                 id="price-out"
                 v-model="form.tenant_price_out_per_1k"
@@ -1245,7 +1275,7 @@ onMounted(() => {
               />
             </div>
             <div class="field-row">
-              <label class="field-label" for="default-tier-select">默认降级档位</label>
+              <label class="field-label" for="default-tier-select">默认执行档位</label>
               <select
                 id="default-tier-select"
                 v-model="form.default_tier"
@@ -1254,13 +1284,13 @@ onMounted(() => {
                 data-testid="default-tier-select"
               >
                 <option value="">{{ isAdmin ? '跟随平台默认' : '跟随租户/平台默认' }}</option>
-                <option value="fast">fast</option>
-                <option value="balanced">balanced</option>
-                <option value="precision">precision</option>
+                <option value="fast">极速省费</option>
+                <option value="balanced">均衡模式</option>
+                <option value="precision">高精度看图</option>
               </select>
             </div>
             <div class="field-row">
-              <label class="field-label" for="default-max-cost">单任务预算封顶（元，不得超全局上限）</label>
+              <label class="field-label" for="default-max-cost">单任务预算上限（元，不得超过全局上限）</label>
               <input
                 id="default-max-cost"
                 v-model="form.default_max_cost_rmb"
@@ -1281,7 +1311,7 @@ onMounted(() => {
               data-testid="probe-text-btn"
               @click="handleProbe('text')"
             >
-              {{ probing ? '探测中...' : '测试连通性（text）' }}
+              {{ probing ? '测试中...' : '测试文本模型连通性' }}
             </button>
             <button
               type="button"
@@ -1290,7 +1320,7 @@ onMounted(() => {
               data-testid="probe-vision-btn"
               @click="handleProbe('vision')"
             >
-              {{ probing ? '探测中...' : '测试连通性（vision）' }}
+              {{ probing ? '测试中...' : '测试视觉模型连通性' }}
             </button>
             <button
               type="button"
@@ -1299,7 +1329,7 @@ onMounted(() => {
               data-testid="save-model-config-btn"
               @click="handleSave"
             >
-              {{ saving ? '保存中...' : (isAdmin ? '保存配置' : '保存我的配置') }}
+              {{ saving ? '保存中...' : (isAdmin ? '保存全局配置' : '保存我的配置') }}
             </button>
             <button
               type="button"
@@ -1308,27 +1338,41 @@ onMounted(() => {
               data-testid="reset-model-config-btn"
               @click="handleReset"
             >
-              {{ isAdmin ? '解绑并恢复默认' : '清除个人配置并继承默认' }}
+              {{ isAdmin ? '清除并恢复默认' : '清除个人配置并继承默认' }}
             </button>
           </div>
         </section>
 
         <aside class="panel-card">
-          <h2 class="panel-title">4. 连通性探测回执（/probe）与生效路由</h2>
+          <h2 class="panel-title">4. 连通性测试结果与当前生效路由</h2>
           <div v-if="probeResult" class="probe-card" data-testid="probe-result-card">
             <div class="probe-meta">
-              <span :class="probeResult.ok ? 'badge badge-ok' : 'badge badge-danger'" data-testid="probe-ok-badge">
-                ok={{ probeResult.ok }}
+              <span
+                :class="probeResult.ok ? 'badge badge-ok' : 'badge badge-danger'"
+                data-testid="probe-ok-badge"
+                :title="`ok=${probeResult.ok}`"
+              >
+                {{ probeResult.ok ? '连通正常' : '连通失败' }}
               </span>
               <span class="badge badge-sky mono" data-testid="probe-latency">
-                latency={{ probeResult.latency_ms }}ms
+                延迟 {{ probeResult.latency_ms }}ms
               </span>
-              <span class="badge badge-violet mono" data-testid="probe-model-present">
-                model_present={{ probeResult.model_present === null ? 'null' : String(probeResult.model_present) }}
+              <span
+                class="badge badge-violet"
+                data-testid="probe-model-present"
+                :title="`model_present=${probeResult.model_present === null ? 'null' : String(probeResult.model_present)}`"
+              >
+                {{
+                  probeResult.model_present === true
+                    ? '列表已命中'
+                    : probeResult.model_present === false
+                      ? '未在列表命中'
+                      : '实发探测通过'
+                }}
               </span>
             </div>
             <div class="mono muted-text">
-              channel={{ probeResult.effective_channel }} | model={{ probeResult.effective_model }} | endpoint={{ probeResult.target_endpoint }}
+              通道={{ probeResult.effective_channel }} | 模型={{ probeResult.effective_model }} | 地址={{ probeResult.target_endpoint }}
             </div>
             <p class="probe-msg" data-testid="probe-message">{{ probeResult.message }}</p>
             <div
@@ -1336,35 +1380,79 @@ onMounted(() => {
               class="state-error"
               data-testid="probe-model-missing-alert"
             >
-              目标模型不在 provider 模型列表，严禁伪造为已验证。
+              所选模型未出现在接口返回的可用模型列表中，请核对模型名称或从下方列表点击回填。
             </div>
             <div v-if="probeResult.models.length > 0" class="probe-models-box" data-testid="probe-models-list">
-              <div class="field-label">Provider 返回模型列表（{{ probeResult.models.length }} 个）：</div>
+              <div class="models-toolbar">
+                <span class="field-label">
+                  接口返回的可用模型（共 {{ probeResult.models.length }} 个，点击直接填入）：
+                </span>
+                <div class="fill-target-switch">
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    :class="{ 'btn-primary': probeFillTarget === 'text' }"
+                    data-testid="probe-fill-target-text"
+                    @click="probeFillTarget = 'text'"
+                  >
+                    填入文本模型
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    :class="{ 'btn-primary': probeFillTarget === 'vision' }"
+                    data-testid="probe-fill-target-vision"
+                    @click="probeFillTarget = 'vision'"
+                  >
+                    填入视觉模型
+                  </button>
+                </div>
+              </div>
+              <input
+                v-model="probeModelSearch"
+                type="text"
+                class="input-control mono"
+                placeholder="输入关键字搜索可用模型名称..."
+                data-testid="probe-models-search"
+              />
               <div class="mono models-chips">
-                <span v-for="m in probeResult.models" :key="m" class="chip">{{ m }}</span>
+                <button
+                  v-for="m in filteredProbeModels"
+                  :key="m"
+                  type="button"
+                  class="chip-btn"
+                  :title="`点击填入${probeFillTarget === 'vision' ? '视觉' : '文本'}模型：${m}`"
+                  :data-testid="`probe-model-chip-${m}`"
+                  @click="applyProbedModel(m)"
+                >
+                  {{ m }}
+                </button>
+                <span v-if="filteredProbeModels.length === 0" class="muted-text">
+                  未匹配到包含「{{ probeModelSearch }}」的模型
+                </span>
               </div>
             </div>
           </div>
           <div v-else class="state-box" data-testid="probe-empty-hint">
-            尚未执行连通性探测；点击左侧“测试连通性”可核验目标端点与 /models 列表（绝不回显密钥，且测速不代表支持视觉）。
+            尚未执行连通性测试；点击左侧「测试连通性」可校验接口地址与可用模型列表（密钥永不回显）。
           </div>
 
           <h2 class="panel-title" style="margin-top: 16px;">
-            {{ isAdmin ? '当前租户生效快照' : '当前账号生效快照' }}
+            {{ isAdmin ? '当前租户生效配置' : '当前账号生效配置' }}
           </h2>
           <table v-if="activeEffective" class="data-table" data-testid="effective-config-table">
             <tbody>
               <tr>
                 <th>生效来源 / 通道</th>
                 <td class="mono">
-                  {{ activeEffective.model_source }} / {{ activeEffective.channel_env }}
+                  {{ activeEffective.model_source === 'BYOK' ? '自定义接口' : '平台目录' }} / {{ activeEffective.channel_env }}
                   <span v-if="activeEffective.field_sources.channel_env" class="chip">
                     {{ activeEffective.field_sources.channel_env }}
                   </span>
                 </td>
               </tr>
               <tr>
-                <th>text_model</th>
+                <th>文本模型</th>
                 <td class="mono">
                   {{ activeEffective.text_model }}
                   <span v-if="activeEffective.field_sources.text_model" class="chip">
@@ -1373,7 +1461,7 @@ onMounted(() => {
                 </td>
               </tr>
               <tr>
-                <th>vision_model / 路由</th>
+                <th>视觉模型 / 路线</th>
                 <td class="mono">
                   {{ activeEffective.vision_model }} ({{ activeEffective.vision_route_source }})
                   <span v-if="activeEffective.field_sources.vision_model" class="chip">
@@ -1382,17 +1470,17 @@ onMounted(() => {
                 </td>
               </tr>
               <tr>
-                <th>require_byok_vision</th>
-                <td class="mono">{{ activeEffective.require_byok_vision }}</td>
+                <th>强制视觉自备接口</th>
+                <td class="mono">{{ activeEffective.require_byok_vision ? '已开启' : '未开启' }}</td>
               </tr>
               <tr>
-                <th>回落视觉通道 Host</th>
+                <th>回落视觉主机</th>
                 <td class="mono">{{ activeEffective.vision_fallback_channel }} → {{ activeEffective.vision_fallback_endpoint_host }}</td>
               </tr>
               <tr>
-                <th>默认档位 / 预算封顶</th>
+                <th>默认档位 / 费用上限</th>
                 <td class="mono">
-                  {{ activeEffective.default_tier }} / ¥{{ activeEffective.default_max_cost_rmb }}
+                  {{ formatTierMode(activeEffective.default_tier) }} / ¥{{ activeEffective.default_max_cost_rmb }}
                   <span v-if="activeEffective.field_sources.default_tier" class="chip">
                     {{ activeEffective.field_sources.default_tier }}
                   </span>
@@ -1406,15 +1494,15 @@ onMounted(() => {
             class="tenant-default-box"
             data-testid="tenant-default-summary"
           >
-            <h3 class="panel-subtitle">管理员全局默认（未配置个人覆盖时自动继承）</h3>
+            <h3 class="panel-subtitle">全局默认配置（未覆盖时自动继承）</h3>
             <div class="mono muted-text">
-              来源={{ userConfigData.tenant_default.model_source }} / {{ userConfigData.tenant_default.channel_env }}
+              来源={{ userConfigData.tenant_default.model_source === 'BYOK' ? '自定义接口' : '平台目录' }} / {{ userConfigData.tenant_default.channel_env }}
             </div>
             <div class="mono muted-text">
-              text={{ userConfigData.tenant_default.text_model }} | vision={{ userConfigData.tenant_default.vision_model }} ({{ userConfigData.tenant_default.vision_route_source }})
+              文本={{ userConfigData.tenant_default.text_model }} | 视觉={{ userConfigData.tenant_default.vision_model }} ({{ userConfigData.tenant_default.vision_route_source }})
             </div>
             <div class="mono muted-text">
-              tier={{ userConfigData.tenant_default.default_tier }} | cap=¥{{ userConfigData.tenant_default.default_max_cost_rmb }}
+              档位={{ formatTierMode(userConfigData.tenant_default.default_tier) }} | 上限=¥{{ userConfigData.tenant_default.default_max_cost_rmb }}
             </div>
           </div>
         </aside>
@@ -1426,8 +1514,12 @@ onMounted(() => {
 <style scoped>
 .config-grid {
   display: grid;
-  grid-template-columns: 1.45fr 1fr;
-  gap: 16px;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 14px;
+}
+
+.config-grid > * {
+  min-width: 0;
 }
 
 @media (max-width: 1120px) {
@@ -1445,7 +1537,7 @@ onMounted(() => {
 .subtab-bar {
   display: flex;
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 
 .subhead-row {
@@ -1469,9 +1561,13 @@ onMounted(() => {
   margin-top: 12px;
 }
 
-.row-actions {
-  display: flex;
-  gap: 6px;
+.nowrap {
+  white-space: nowrap;
+}
+
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
 }
 
 .panel-title {
@@ -1513,6 +1609,13 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 12px;
+}
+
+@media (max-width: 820px) {
+  .form-grid,
+  .two-col-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .field-row {
@@ -1599,11 +1702,53 @@ onMounted(() => {
   color: var(--text-primary);
 }
 
+.probe-models-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.models-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fill-target-switch {
+  display: flex;
+  gap: 4px;
+}
+
 .models-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+}
+
+.chip-btn {
+  appearance: none;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chip-btn:hover {
+  border-color: var(--accent-sky);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .chip {

@@ -99,6 +99,12 @@ def _ensure_utc(dt: datetime | None) -> datetime:
     return dt.astimezone(UTC)
 
 
+def has_effective_clarification_answers(answers: str | Mapping[str, Any]) -> bool:
+    if isinstance(answers, Mapping):
+        return any(str(v).strip() for v in answers.values())
+    return bool(str(answers).strip())
+
+
 def _deserialize_pending_action(raw: Mapping[str, Any]) -> BrowserAction:
     expected = tuple(
         FieldExpectation(
@@ -2247,6 +2253,7 @@ class BackendTaskManager:
         user: AuthenticatedUser,
         task_id: str,
         answers: str | dict[str, str],
+        extra_attachments: Sequence[Path | str] = (),
         now: datetime | None = None,
     ) -> TaskSummaryResponse:
         async with self.get_task_lock(task_id):
@@ -2273,6 +2280,33 @@ class BackendTaskManager:
                     error_code="SESSION_EXPIRED_REQUIRES_RERUN",
                     detail="浏览器会话已失效，任务需要重新执行",
                 )
+            if not has_effective_clarification_answers(answers) and not extra_attachments:
+                raise TaskConflictError(
+                    status_code=422,
+                    error_code="EMPTY_CLARIFICATION",
+                    detail="请至少填写补充说明或上传至少一个附件",
+                )
+            preparsed_extra: tuple[tuple[str, ...], tuple[Any, ...]] | None = None
+            merged_attachment_paths: list[str] | None = None
+            if extra_attachments:
+                extra_norm_paths, extra_summaries = self.orchestrator._prepare_attachments(
+                    extra_attachments,
+                    amount_columns=run_state.amount_columns,
+                    quantity_columns=run_state.quantity_columns,
+                )
+                preparsed_extra = (extra_norm_paths, extra_summaries)
+                try:
+                    existing_paths = json.loads(task.attachment_paths_json or "[]")
+                except json.JSONDecodeError:
+                    existing_paths = []
+                if not isinstance(existing_paths, list):
+                    existing_paths = []
+                seen_paths = {str(p) for p in existing_paths}
+                merged_attachment_paths = [str(p) for p in existing_paths]
+                for norm_p in extra_norm_paths:
+                    if norm_p not in seen_paths:
+                        seen_paths.add(norm_p)
+                        merged_attachment_paths.append(norm_p)
             auth = self._authorizations_by_task.get(task_id)
             with self._lock:
                 llm_ctx = self._llm_contexts_by_task.get(task_id)
@@ -2298,7 +2332,12 @@ class BackendTaskManager:
                 credential_id=task.credential_id,
                 user_id=task.initiator_id,
             )
-            self.state_store.update_task(task_id, status="RUNNING", now=now)
+            self.state_store.update_task(
+                task_id,
+                status="RUNNING",
+                attachment_paths=merged_attachment_paths,
+                now=now,
+            )
             try:
                 with self._lock:
                     replay_state = self._replay_states_by_task.get(task_id)
@@ -2315,6 +2354,8 @@ class BackendTaskManager:
                             session,
                             replay_state,
                             answers,
+                            extra_attachments=extra_attachments,
+                            preparsed_extra_attachments=preparsed_extra,
                             actor_role=user.role,
                             actor_id=user.user_id,
                             authorization=auth,
@@ -2330,6 +2371,8 @@ class BackendTaskManager:
                             session,
                             run_state,
                             answers,
+                            extra_attachments=extra_attachments,
+                            preparsed_extra_attachments=preparsed_extra,
                             actor_role=user.role,
                             actor_id=user.user_id,
                             authorization=auth,

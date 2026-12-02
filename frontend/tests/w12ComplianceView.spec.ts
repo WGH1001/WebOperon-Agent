@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as analyticsApi from '../src/api/analytics';
 import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
+import { formatLocalDateTime } from '../src/utils/formatters';
 import ComplianceView from '../src/views/ComplianceView.vue';
 
 // W13.4：两角色收敛后，合规审计台对 USER / ADMIN 均开放只读；此处以 USER 种子验证
@@ -115,11 +116,16 @@ describe('W12 ComplianceView · read-only Vault summary, timeline fallback, chai
     expect(wrap.text()).not.toContain('轮换');
     expect(wrap.text()).not.toContain('吊销');
 
-    expect(wrap.find('[data-testid="vault-status-cred_1"]').text()).toBe('ACTIVE');
-    expect(wrap.find('[data-testid="vault-status-cred_2"]').text()).toBe('EXPIRED');
-    expect(wrap.find('[data-testid="chain-valid-badge"]').text()).toContain('valid=true');
-    expect(wrap.find('[data-testid="entry-time-11"]').text()).toBe('2026-11-27T08:00:00+00:00');
-    expect(wrap.find('[data-testid="entry-time-1"]').text()).toBe('2026-11-20T01:00:00+08:00');
+    expect(wrap.find('[data-testid="vault-status-cred_1"]').text()).toBe('有效');
+    expect(wrap.find('[data-testid="vault-status-cred_1"]').attributes('title')).toBe('ACTIVE');
+    expect(wrap.find('[data-testid="vault-status-cred_2"]').text()).toBe('已过期');
+    expect(wrap.find('[data-testid="vault-status-cred_2"]').attributes('title')).toBe('EXPIRED');
+    expect(wrap.find('[data-testid="chain-valid-badge"]').text()).toContain('防篡改校验通过');
+    expect(wrap.find('[data-testid="chain-valid-badge"]').attributes('title')).toContain('valid=true');
+    expect(wrap.find('[data-testid="entry-time-11"]').text()).toBe(formatLocalDateTime('2026-11-27T08:00:00+00:00'));
+    expect(wrap.find('[data-testid="entry-time-11"]').attributes('title')).toBe('2026-11-27T08:00:00+00:00');
+    expect(wrap.find('[data-testid="entry-time-1"]').text()).toBe(formatLocalDateTime('2026-11-20T01:00:00+08:00'));
+    expect(wrap.find('[data-testid="entry-time-1"]').attributes('title')).toBe('2026-11-20T01:00:00+08:00');
     expect(wrap.find('[data-testid="entry-fallback-1"]').exists()).toBe(true);
     expect(wrap.find('[data-testid="audit-next-page-btn"]').exists()).toBe(true);
 

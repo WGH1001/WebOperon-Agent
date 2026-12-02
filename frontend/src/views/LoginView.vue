@@ -3,6 +3,7 @@ import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
+import { formatRoleLabel } from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -24,7 +25,7 @@ async function handleLogin(): Promise<void> {
     cockpit.resetWorkspace();
     await router.push('/');
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '认证失败';
+    errorMsg.value = err instanceof Error ? err.message : '登录认证失败';
   }
 }
 
@@ -45,12 +46,12 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
     <section class="panel-card login-card">
       <div class="login-header">
         <h1 class="login-title">行者 · WebOperon</h1>
-        <p class="login-sub">企业级 Web 自主执行驾驶舱 · 多租户 RBAC 鉴权入口</p>
+        <p class="login-sub">企业级网页自主执行工作台 · 多租户安全鉴权入口</p>
       </div>
 
       <form class="login-form" @submit.prevent="handleLogin">
         <div>
-          <label class="field-label" for="tenant-input">租户标识 (tenant_id)</label>
+          <label class="field-label" for="tenant-input" title="tenant_id">租户标识</label>
           <input
             id="tenant-input"
             v-model="tenantId"
@@ -62,7 +63,7 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
         </div>
 
         <div>
-          <label class="field-label" for="user-input">操作账号 (username)</label>
+          <label class="field-label" for="user-input" title="username">登录账号</label>
           <input
             id="user-input"
             v-model="username"
@@ -74,7 +75,7 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
         </div>
 
         <div>
-          <label class="field-label" for="pass-input">登录口令</label>
+          <label class="field-label" for="pass-input">登录密码</label>
           <input
             id="pass-input"
             v-model="password"
@@ -95,7 +96,7 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
           :disabled="auth.loading"
           data-testid="login-submit-btn"
         >
-          {{ auth.loading ? '认证鉴权中...' : '登录主驾驶舱' }}
+          {{ auth.loading ? '正在验证登录...' : '登录任务工作台' }}
         </button>
       </form>
 
@@ -116,8 +117,12 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
             @click="handleDemoLogin(acc.username)"
           >
             <span class="demo-card-label">{{ acc.label }}</span>
-            <span class="demo-card-role badge badge-sky mono" :data-testid="`demo-role-${acc.username}`">
-              {{ acc.role }}
+            <span
+              class="demo-card-role badge badge-sky"
+              :data-testid="`demo-role-${acc.username}`"
+              :title="acc.role"
+            >
+              {{ formatRoleLabel(acc.role) }}
             </span>
             <span class="demo-card-meta mono">{{ acc.username }} @ {{ auth.loginOptions.tenant_id }}</span>
           </button>

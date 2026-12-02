@@ -18,6 +18,14 @@ import type {
   CostSeriesResponse,
   TierPolicyResponse,
 } from '../types/api';
+import {
+  formatCostSource,
+  formatCostStatus,
+  formatLocalDate,
+  formatTaskStatus,
+  formatTierMode,
+  formatVisionMode,
+} from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -30,7 +38,6 @@ const summary = ref<AnalyticsSummary | null>(null);
 const costSeries = ref<CostSeriesResponse | null>(null);
 const tierPolicy = ref<TierPolicyResponse | null>(null);
 
-// W13.4：ADMIN 可切换 own / all；USER 恒为 own（后端对 scope=all 返回 403）
 const isAdmin = computed(() => auth.role === 'ADMIN');
 const costScope = ref<'own' | 'all'>('own');
 const effectiveCostScope = computed<'own' | 'all'>(() => (isAdmin.value ? costScope.value : 'own'));
@@ -82,7 +89,7 @@ const seriesBars = computed(() => {
     return {
       ...pt,
       platformDisplayCost: pt.platform_cost_rmb ?? pt.cost_rmb,
-      shortDate: pt.bucket_start.slice(0, 10),
+      shortDate: formatLocalDate(pt.bucket_start),
       heightPct,
     };
   });
@@ -104,15 +111,12 @@ const summaryTenantCostDisplay = computed(() => {
 
 const summaryTenantBadgeText = computed(() => {
   if (!summary.value) {
-    return 'UNKNOWN';
+    return '暂无数据';
   }
   if (summary.value.tenant_cost_source === 'SELF_REPORTED') {
-    return 'SELF_REPORTED · 估算';
+    return formatCostSource(summary.value.tenant_cost_source);
   }
-  if (summary.value.tenant_cost_status === 'UNMETERED') {
-    return 'UNMETERED · 未计量';
-  }
-  return 'UNKNOWN · 未知/不适用';
+  return formatCostStatus(summary.value.tenant_cost_status);
 });
 
 async function loadCostBoard(): Promise<void> {
@@ -131,7 +135,7 @@ async function loadCostBoard(): Promise<void> {
     costSeries.value = seriesRes;
     tierPolicy.value = policyRes;
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '加载成本治理看板失败';
+    errorMsg.value = err instanceof Error ? err.message : '加载成本看板失败';
   } finally {
     loading.value = false;
   }
@@ -154,9 +158,9 @@ onMounted(() => {
     <main class="view-container">
       <div class="view-header-row">
         <div>
-          <h1 class="view-title">双模感知与成本治理看板</h1>
-          <p class="view-subtitle">
-            全口径 Decimal 字符串核算 · AXTree 主通道 vs VLM ROI 视觉占比 · 后端实时下发三档熔断策略
+          <h1 class="view-title">执行与成本看板</h1>
+          <p class="view-subtitle" title="高精度 Decimal 字符串核算 · AXTree 主通道 vs VLM ROI 视觉占比">
+            高精度金额统计 · 文本结构优先与按需看图占比 · 实时执行保护策略
           </p>
         </div>
         <div class="controls-row">
@@ -164,7 +168,7 @@ onMounted(() => {
             v-if="isAdmin"
             class="scope-switch"
             role="group"
-            aria-label="成本视图范围"
+            aria-label="成本统计范围"
             data-testid="cost-scope-switch"
           >
             <button
@@ -192,9 +196,9 @@ onMounted(() => {
             data-testid="cost-window-select"
             @change="loadCostBoard"
           >
-            <option :value="7">最近 7 天 (UTC)</option>
-            <option :value="14">最近 14 天 (UTC)</option>
-            <option :value="30">最近 30 天 (UTC)</option>
+            <option :value="7">最近 7 天</option>
+            <option :value="14">最近 14 天</option>
+            <option :value="30">最近 30 天</option>
           </select>
           <button
             type="button"
@@ -214,26 +218,30 @@ onMounted(() => {
       </div>
 
       <div v-else-if="loading && !summary" class="state-box" data-testid="cost-loading-box">
-        正在聚合租户成本与双模感知指标...
+        正在汇总成本与感知统计指标...
       </div>
 
       <template v-else-if="summary">
-        <section class="kpi-grid">
+        <section class="kpi-grid-5">
           <div class="kpi-card">
             <div class="kpi-label">
               <span>窗口平台实付成本</span>
-              <span class="badge badge-sky">{{ summary.timezone }}</span>
+              <span class="badge badge-sky" :title="`统计时区：${summary.timezone}`">近 {{ daysWindow }} 天</span>
             </div>
             <div class="kpi-value" data-testid="cost-total-rmb">
               {{ formatRmb(summaryPlatformCost) }}
             </div>
-            <div class="kpi-sub">累计执行 {{ summary.total_tasks }} 个任务 · 平台内置目录核算</div>
+            <div class="kpi-sub">累计执行 {{ summary.total_tasks }} 个任务 · 按平台目录核算</div>
           </div>
 
           <div class="kpi-card">
             <div class="kpi-label">
-              <span>租户成本估算（BYOK）</span>
-              <span class="badge badge-violet" data-testid="cost-tenant-source">
+              <span>自建模型参考估算</span>
+              <span
+                class="badge badge-violet"
+                data-testid="cost-tenant-source"
+                :title="summary.tenant_cost_source || summary.tenant_cost_status || 'UNKNOWN'"
+              >
                 {{ summaryTenantBadgeText }}
               </span>
             </div>
@@ -255,56 +263,57 @@ onMounted(() => {
 
           <div class="kpi-card">
             <div class="kpi-label">
-              <span>AXTree 文本免视觉占比</span>
-              <span class="badge badge-ok">0 视觉 Token</span>
+              <span title="AXTree 纯文本免视觉步骤占比">纯文本免看图占比</span>
+              <span class="badge badge-ok">零视觉消耗</span>
             </div>
             <div class="kpi-value" data-testid="cost-ax-share">{{ axTreeSharePct }}</div>
             <div class="kpi-sub mono">
-              AXTree {{ summary.ax_tree_steps }} 步 / VLM {{ summary.vision_calls }} 次 / 总步
-              {{ summary.steps_total }}
+              文本 {{ summary.ax_tree_steps }} 步 / 看图 {{ summary.vision_calls }} 次 / 共 {{ summary.steps_total }} 步
             </div>
           </div>
 
           <div class="kpi-card">
             <div class="kpi-label">
-              <span>0-Token 混合回放任务</span>
+              <span>免模型模板回放任务</span>
               <span class="badge badge-violet">窗口内</span>
             </div>
             <div class="kpi-value" data-testid="cost-replay-count">
               {{ summary.replay_task_count }}
             </div>
-            <div class="kpi-sub mono">UTC [{{ summary.from.slice(0, 10) }}, {{ summary.to.slice(0, 10) }})</div>
+            <div class="kpi-sub mono" :title="`UTC: ${summary.from} ~ ${summary.to}`">
+              {{ formatLocalDate(summary.from) }} ~ {{ formatLocalDate(summary.to) }}
+            </div>
           </div>
 
           <div class="kpi-card">
             <div class="kpi-label">
-              <span>剧本 / 待审提案</span>
+              <span>操作模板 / 待审建议</span>
               <span class="badge badge-warn">当前存量</span>
             </div>
             <div class="kpi-value" data-testid="cost-inventory">
               {{ summary.script_count }} / {{ summary.proposal_count }}
             </div>
-            <div class="kpi-sub">当前租户剧本总存量与待审批提案（不受时间窗影响）</div>
+            <div class="kpi-sub">当前已沉淀操作模板与待审修复建议（全量存量）</div>
           </div>
         </section>
 
         <section class="two-col-grid">
           <div class="panel-card">
             <div class="sub-head">
-              <strong>双模感知结构与任务分布</strong>
-              <span class="badge badge-ok">AXTree 优先 · ROI 兜底</span>
+              <strong>感知方式结构与任务分布</strong>
+              <span class="badge badge-ok" title="AXTree 优先 · ROI 按需看图">文本结构优先 · 按需看图</span>
             </div>
             <div v-if="summary.steps_total === 0" class="state-box" data-testid="cost-dual-empty">
               当前时间窗内暂无已执行步骤
             </div>
             <div v-else class="dual-body">
-              <div class="ratio-bar" aria-label="AXTree与VLM占比条">
+              <div class="ratio-bar" aria-label="纯文本感知与视觉看图占比条">
                 <div class="ratio-ax" :style="{ width: axTreeShareWidth }" />
                 <div class="ratio-vlm" :style="{ width: vlmShareWidth }" />
               </div>
-              <div class="ratio-legend mono">
-                <span>● AXTree 文本通道：{{ summary.ax_tree_steps }} 步 ({{ axTreeSharePct }})</span>
-                <span>● VLM 局部视觉唤醒：{{ summary.vision_calls }} 次</span>
+              <div class="ratio-legend">
+                <span>● 纯文本结构步：{{ summary.ax_tree_steps }} 步 ({{ axTreeSharePct }})</span>
+                <span>● 局部看图调用：{{ summary.vision_calls }} 次</span>
               </div>
             </div>
 
@@ -314,9 +323,10 @@ onMounted(() => {
                 <span
                   v-for="(cnt, st) in summary.status_counts"
                   :key="st"
-                  class="badge badge-sky mono"
+                  class="badge badge-sky"
+                  :title="String(st)"
                 >
-                  {{ st }}: {{ cnt }}
+                  {{ formatTaskStatus(String(st)) }}: {{ cnt }}
                 </span>
                 <span v-if="Object.keys(summary.status_counts).length === 0" class="muted-text">
                   暂无任务分布
@@ -325,14 +335,15 @@ onMounted(() => {
             </div>
 
             <div class="dist-block">
-              <div class="field-label">降级档位调用分布</div>
+              <div class="field-label">执行档位调用分布</div>
               <div class="pill-wrap">
                 <span
                   v-for="(cnt, tier) in summary.tier_counts"
                   :key="tier"
-                  class="badge badge-violet mono"
+                  class="badge badge-violet"
+                  :title="String(tier)"
                 >
-                  {{ tier }}: {{ cnt }}
+                  {{ formatTierMode(String(tier)) }}: {{ cnt }}
                 </span>
                 <span v-if="Object.keys(summary.tier_counts).length === 0" class="muted-text">
                   暂无档位分布
@@ -343,11 +354,11 @@ onMounted(() => {
 
           <div class="panel-card">
             <div class="sub-head">
-              <strong>UTC 按天成本趋势（Decimal 精确字符串）</strong>
-              <span class="mono muted-text">granularity=day</span>
+              <strong title="按 UTC 自然日聚合的高精度 Decimal 金额">按天成本趋势</strong>
+              <span class="muted-text">按天统计</span>
             </div>
             <div v-if="seriesBars.length === 0" class="state-box" data-testid="cost-series-empty">
-              当前时间窗内暂无按天成本序列数据
+              当前时间窗内暂无按天成本数据
             </div>
             <template v-else>
               <div class="bar-chart" data-testid="cost-series-chart">
@@ -363,15 +374,17 @@ onMounted(() => {
                 <table class="data-table" data-testid="cost-series-table">
                   <thead>
                     <tr>
-                      <th>UTC 日期</th>
+                      <th>日期</th>
                       <th>任务数</th>
                       <th>平台实付成本</th>
-                      <th>租户成本估算（租户自填单价，仅供内部参考，不作为对账或结算依据）</th>
+                      <th>租户成本估算</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr v-for="pt in costSeries?.points ?? []" :key="pt.bucket_start">
-                      <td class="mono">{{ pt.bucket_start.slice(0, 10) }}</td>
+                      <td class="mono date-col" :title="pt.bucket_start">
+                        {{ formatLocalDate(pt.bucket_start) }}
+                      </td>
                       <td class="mono">{{ pt.task_count }}</td>
                       <td class="mono" data-testid="cost-series-platform-cell">
                         {{ formatRmb(pt.platform_cost_rmb ?? pt.cost_rmb) }}
@@ -381,6 +394,13 @@ onMounted(() => {
                       </td>
                     </tr>
                   </tbody>
+                  <tfoot>
+                    <tr>
+                      <td colspan="4" class="muted-text">
+                        说明：估算基于租户自填单价，仅供内部参考，不作为对账或结算依据。
+                      </td>
+                    </tr>
+                  </tfoot>
                 </table>
               </div>
             </template>
@@ -389,9 +409,9 @@ onMounted(() => {
 
         <section class="panel-card">
           <div class="sub-head">
-            <strong>三档降级熔断策略（后端权威配置实时下发）</strong>
-            <span v-if="tierPolicy" class="badge badge-sky mono">
-              默认档位: {{ tierPolicy.default_tier }}
+            <strong>三档执行与成本保护策略</strong>
+            <span v-if="tierPolicy" class="badge badge-sky" :title="tierPolicy.default_tier">
+              默认档位：{{ formatTierMode(tierPolicy.default_tier) }}
             </span>
           </div>
           <div v-if="!tierPolicy || tierPolicy.tiers.length === 0" class="state-box">
@@ -401,20 +421,20 @@ onMounted(() => {
             <table class="data-table" data-testid="tier-policy-table">
               <thead>
                 <tr>
-                  <th>档位</th>
+                  <th>档位名称</th>
                   <th>策略说明</th>
-                  <th>步数上限</th>
-                  <th>视觉唤醒上限</th>
-                  <th>连续自愈上限</th>
-                  <th>Token 上限</th>
-                  <th>单任务预算上限</th>
-                  <th>视觉模式</th>
+                  <th>最大步数</th>
+                  <th>看图次数上限</th>
+                  <th>连续出错重试上限</th>
+                  <th>用量上限</th>
+                  <th>单任务费用上限</th>
+                  <th>看图策略</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="tp in tierPolicy.tiers" :key="tp.tier">
-                  <td class="mono">
-                    <strong>{{ tp.tier }}</strong>
+                  <td :title="tp.tier">
+                    <strong>{{ formatTierMode(tp.tier) }}</strong>
                     <span v-if="tp.tier === tierPolicy.default_tier" class="badge badge-ok">
                       默认
                     </span>
@@ -425,7 +445,7 @@ onMounted(() => {
                   <td class="mono">{{ tp.max_consecutive_heals }}</td>
                   <td class="mono">{{ tp.max_total_tokens }}</td>
                   <td class="mono">{{ formatRmb(tp.max_cost_rmb) }}</td>
-                  <td class="mono">{{ tp.vision_mode }}</td>
+                  <td :title="tp.vision_mode">{{ formatVisionMode(tp.vision_mode) }}</td>
                 </tr>
               </tbody>
             </table>
@@ -454,7 +474,27 @@ onMounted(() => {
 }
 
 .window-select {
-  width: 170px;
+  width: 130px;
+}
+
+.kpi-grid-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 1180px) {
+  .kpi-grid-5 {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+}
+
+.kpi-grid-5 .kpi-card {
+  padding: 12px 13px;
+}
+
+.kpi-grid-5 .kpi-value {
+  font-size: 22px;
 }
 
 .sub-head {
@@ -468,6 +508,10 @@ onMounted(() => {
 .muted-text {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.date-col {
+  white-space: nowrap;
 }
 
 .dual-body {

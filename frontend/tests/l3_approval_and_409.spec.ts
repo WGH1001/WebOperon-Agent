@@ -168,7 +168,8 @@ describe('Screen 3 · L3 reconciliation, 2-role self-sign branches, and 409 re-p
 
     const wrapper = mount(L3ApprovalPanel);
     expect(wrapper.find('[data-testid="self-approval-warning"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="self-approval-warning"]').text()).toContain('SELF_APPROVAL');
+    expect(wrapper.find('[data-testid="self-approval-warning"]').text()).toContain('本人自批');
+    expect(wrapper.find('[data-testid="self-approval-warning"]').attributes('title')).toContain('SELF_APPROVAL');
     expect(wrapper.find('[data-testid="same-initiator-guard"]').exists()).toBe(false);
     expect(
       (wrapper.find('[data-testid="approve-btn"]').element as HTMLButtonElement).disabled,

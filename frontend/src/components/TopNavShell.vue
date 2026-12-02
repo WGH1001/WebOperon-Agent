@@ -2,26 +2,17 @@
 import { computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
-import { useCockpitStore } from '../stores/cockpit';
+import { formatRoleLabel } from '../utils/formatters';
 
 const emit = defineEmits<{
   (e: 'logout'): void;
 }>();
 
 const auth = useAuthStore();
-const cockpit = useCockpitStore();
 const route = useRoute();
 const router = useRouter();
 
-const roleLabelMap: Record<string, string> = {
-  USER: 'USER · 普通用户',
-  ADMIN: 'ADMIN · 系统管理员',
-};
-
-const roleBadgeText = computed(() => {
-  const role = auth.user?.role ?? '';
-  return roleLabelMap[role] ?? role;
-});
+const roleBadgeText = computed(() => formatRoleLabel(auth.user?.role));
 
 const currentRole = computed(() => auth.user?.role ?? null);
 const isAdmin = computed(() => currentRole.value === 'ADMIN');
@@ -40,9 +31,8 @@ function navigateTab(path: string): void {
       <div class="brand">
         <span class="brand-dot" />
         <strong>行者 · WebOperon</strong>
-        <span class="brand-sub">跨系统自主执行工作台</span>
       </div>
-      <nav class="nav-tabs" aria-label="驾驶舱导航">
+      <nav class="nav-tabs" aria-label="主功能导航">
         <button
           type="button"
           class="tab-btn"
@@ -50,7 +40,7 @@ function navigateTab(path: string): void {
           data-testid="tab-cockpit"
           @click="navigateTab('/cockpit')"
         >
-          ① 三画面驾驶舱
+          ① 任务工作台
         </button>
         <button
           type="button"
@@ -59,7 +49,7 @@ function navigateTab(path: string): void {
           data-testid="tab-distill"
           @click="navigateTab('/distill')"
         >
-          ② 轨迹蒸馏台
+          ② 操作模板
         </button>
         <button
           type="button"
@@ -77,7 +67,7 @@ function navigateTab(path: string): void {
           data-testid="tab-compliance"
           @click="navigateTab('/compliance')"
         >
-          ④ 合规审计台
+          ④ 安全与记录
         </button>
         <button
           type="button"
@@ -105,23 +95,22 @@ function navigateTab(path: string): void {
           data-testid="tab-admin-users"
           @click="navigateTab('/admin/users')"
         >
-          管理 · 用户与策略
+          用户与策略
         </button>
       </nav>
     </div>
 
     <div class="topnav-right">
-      <span class="badge badge-sky mono" data-testid="sse-status-pill">
-        SSE: {{ cockpit.sseState }}
+      <span
+        v-if="auth.user"
+        class="badge badge-ok user-pill"
+        data-testid="user-role-badge"
+        :title="`${auth.user.username} (${auth.user.role})`"
+      >
+        {{ auth.user.tenant_id }} · {{ roleBadgeText }}
       </span>
-      <span class="badge badge-violet mono" data-testid="ws-status-pill">
-        WS: {{ cockpit.wsState }}
-      </span>
-      <span v-if="auth.user" class="badge badge-ok" data-testid="user-role-badge">
-        {{ auth.user.tenant_id }} / {{ roleBadgeText }}
-      </span>
-      <button type="button" class="btn" data-testid="logout-btn" @click="emit('logout')">
-        退出登录
+      <button type="button" class="btn btn-sm" data-testid="logout-btn" @click="emit('logout')">
+        退出
       </button>
     </div>
   </header>
@@ -133,8 +122,8 @@ function navigateTab(path: string): void {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
-  padding: 10px 18px;
+  gap: 8px 12px;
+  padding: 8px 14px;
   background: var(--bg-card);
   border-bottom: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-card);
@@ -144,16 +133,17 @@ function navigateTab(path: string): void {
 .topnav-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-size: 14px;
   color: var(--text-primary);
+  white-space: nowrap;
 }
 
 .brand-dot {
@@ -164,15 +154,10 @@ function navigateTab(path: string): void {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.brand-sub {
-  color: var(--text-muted);
-  font-size: 12px;
-}
-
 .nav-tabs {
   display: flex;
-  gap: 6px;
-  margin-left: 8px;
+  gap: 5px;
+  margin-left: 4px;
   flex-wrap: wrap;
 }
 
@@ -180,10 +165,11 @@ function navigateTab(path: string): void {
   border: 1px solid var(--border-subtle);
   background: var(--bg-panel);
   color: var(--text-secondary);
-  padding: 6px 12px;
+  padding: 5px 10px;
   border-radius: 7px;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
@@ -194,7 +180,6 @@ function navigateTab(path: string): void {
 }
 
 .tab-admin {
-  margin-left: 6px;
   border-style: dashed;
 }
 
@@ -203,5 +188,9 @@ function navigateTab(path: string): void {
   border-color: var(--accent-sky);
   background: var(--accent-soft);
   font-weight: 600;
+}
+
+.user-pill {
+  white-space: nowrap;
 }
 </style>

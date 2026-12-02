@@ -64,7 +64,7 @@ describe('W13 ModelConfigView, BatchView, 2-role tab RBAC & Compliance export', 
       expect(adminNav.find(`[data-testid="tab-${tab}"]`).exists(), `ADMIN should see tab-${tab}`).toBe(true);
     }
     expect(adminNav.find('[data-testid="tab-admin-users"]').exists()).toBe(true);
-    expect(adminNav.find('[data-testid="tab-admin-users"]').text()).toContain('管理 · 用户与策略');
+    expect(adminNav.find('[data-testid="tab-admin-users"]').text()).toContain('用户与策略');
     expect(router.currentRoute.value.name).toBe('model-config');
     await router.push('/admin/users');
     expect(router.currentRoute.value.name).toBe('admin-users');
@@ -167,11 +167,13 @@ describe('W13 ModelConfigView, BatchView, 2-role tab RBAC & Compliance export', 
     // Probe shows all 5 fields & red missing alert
     await wrap.find('[data-testid="probe-text-btn"]').trigger('click');
     await flushPromises();
-    expect(wrap.find('[data-testid="probe-ok-badge"]').text()).toContain('false');
+    expect(wrap.find('[data-testid="probe-ok-badge"]').text()).toContain('连通失败');
+    expect(wrap.find('[data-testid="probe-ok-badge"]').attributes('title')).toBe('ok=false');
     expect(wrap.find('[data-testid="probe-latency"]').text()).toContain('42ms');
-    expect(wrap.find('[data-testid="probe-model-present"]').text()).toContain('false');
+    expect(wrap.find('[data-testid="probe-model-present"]').text()).toContain('未在列表命中');
+    expect(wrap.find('[data-testid="probe-model-present"]').attributes('title')).toBe('model_present=false');
     expect(wrap.find('[data-testid="probe-models-list"]').text()).toContain('other-model-a');
-    expect(wrap.find('[data-testid="probe-model-missing-alert"]').text()).toContain('不在 provider 模型列表');
+    expect(wrap.find('[data-testid="probe-model-missing-alert"]').text()).toContain('未出现在接口返回的可用模型列表');
 
     // State 2: toggle require_byok_vision=true while vision_model empty -> disables Save & shows VISION_BYOK_REQUIRED
     await wrap.find('[data-testid="require-byok-vision-toggle"]').setValue(true);
@@ -479,7 +481,10 @@ describe('W13 ModelConfigView, BatchView, 2-role tab RBAC & Compliance export', 
     const wrap = mount(BatchView, { global: { plugins: [router] } });
     await flushPromises();
 
-    expect(wrap.find('[data-testid="takeover-seat-notice"]').text()).toContain('TAKEOVER_HOLD');
+    expect(wrap.find('[data-testid="takeover-seat-notice"]').text()).toContain(
+      '等待人工接管的行会暂时占用 1 个浏览器席位',
+    );
+    expect(wrap.find('[data-testid="takeover-seat-notice"]').attributes('title')).toContain('TAKEOVER_HOLD');
     expect(wrap.find('[data-testid="batch-detail-meta"]').text()).toContain('gb18030');
 
     // View parked snapshot modal (read-only, zero approve button)
