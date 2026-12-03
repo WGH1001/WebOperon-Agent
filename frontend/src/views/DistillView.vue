@@ -4,11 +4,13 @@ import { useRouter } from 'vue-router';
 import TopNavShell from '../components/TopNavShell.vue';
 import {
   approveScriptVersion,
+  archiveScript,
   distillScriptFromTask,
   fetchAnalyticsSummary,
   fetchScriptVersions,
   fetchScripts,
   rejectScriptVersion,
+  renameScript,
   rollbackScriptVersion,
 } from '../api/analytics';
 import { useAuthStore } from '../stores/auth';
@@ -19,7 +21,7 @@ import type {
   DistilledScriptVersionDetail,
   TaskSummary,
 } from '../types/api';
-import { formatLocalDateTime, formatScriptStatus } from '../utils/formatters';
+import { formatActionName, formatLocalDateTime, formatScriptStatus } from '../utils/formatters';
 
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
@@ -44,6 +46,10 @@ const distillScriptId = ref('');
 const distillScriptName = ref('');
 const creatingTemplate = ref(false);
 
+const editingRename = ref(false);
+const renameDraft = ref('');
+const confirmingArchive = ref(false);
+
 const canManageScripts = computed(() => auth.canManageScripts);
 const isAdmin = computed(() => auth.role === 'ADMIN');
 
@@ -53,6 +59,8 @@ const effectiveScriptScope = computed<'own' | 'all'>(() => (isAdmin.value ? scri
 function switchScriptScope(next: 'own' | 'all'): void {
   scriptScope.value = isAdmin.value ? next : 'own';
   selectedScriptId.value = '';
+  editingRename.value = false;
+  confirmingArchive.value = false;
   void loadWorkspace();
 }
 
@@ -88,7 +96,7 @@ const filteredSortedScripts = computed(() => {
     if (scriptSortBy.value === 'script_id') {
       return String(a.script_id).localeCompare(String(b.script_id)) * mult;
     }
-    return String(a.updated_at).localeCompare(String(b.updated_at)) * mult;
+    return String(a.updated_at_iso ?? '').localeCompare(String(b.updated_at_iso ?? '')) * mult;
   });
   return list;
 });
@@ -200,6 +208,8 @@ async function loadVersions(scriptId: string): Promise<void> {
 
 async function selectScript(scriptId: string): Promise<void> {
   selectedScriptId.value = scriptId;
+  editingRename.value = false;
+  confirmingArchive.value = false;
   actionMsg.value = '';
   await loadVersions(scriptId);
 }
@@ -286,6 +296,93 @@ async function handleRollback(ver: DistilledScriptVersionDetail): Promise<void> 
   } finally {
     actionSubmitting.value = false;
   }
+}
+
+function openRename(): void {
+  if (!selectedScript.value) return;
+  renameDraft.value = selectedScript.value.name;
+  editingRename.value = true;
+  confirmingArchive.value = false;
+  errorMsg.value = '';
+}
+
+function cancelRename(): void {
+  editingRename.value = false;
+  renameDraft.value = '';
+}
+
+async function handleSaveRename(): Promise<void> {
+  if (!selectedScript.value || actionSubmitting.value) return;
+  const cleanName = renameDraft.value.trim();
+  if (!cleanName) {
+    errorMsg.value = '操作模板名称不能为空';
+    return;
+  }
+  actionSubmitting.value = true;
+  errorMsg.value = '';
+  actionMsg.value = '';
+  try {
+    const updated = await renameScript(selectedScript.value.script_id, cleanName);
+    editingRename.value = false;
+    actionMsg.value = `已重命名操作模板为「${updated.name ?? cleanName}」`;
+    await loadWorkspace();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '重命名操作模板失败';
+  } finally {
+    actionSubmitting.value = false;
+  }
+}
+
+async function handleConfirmArchive(): Promise<void> {
+  if (!selectedScript.value || actionSubmitting.value) return;
+  const targetId = selectedScript.value.script_id;
+  const targetName = selectedScript.value.name;
+  actionSubmitting.value = true;
+  errorMsg.value = '';
+  actionMsg.value = '';
+  try {
+    await archiveScript(targetId);
+    confirmingArchive.value = false;
+    editingRename.value = false;
+    selectedScriptId.value = '';
+    versions.value = [];
+    actionMsg.value = `已删除模板「${targetName}」，历史操作记录仍保留`;
+    await loadWorkspace();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '删除操作模板失败';
+  } finally {
+    actionSubmitting.value = false;
+  }
+}
+
+function formatStepIndex(step: Record<string, unknown>, idx: number): number {
+  const raw = step.step_index;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : idx + 1;
+}
+
+function formatStepPhase(step: Record<string, unknown>): string {
+  const loc = (step.locator && typeof step.locator === 'object' ? step.locator : {}) as Record<string, unknown>;
+  const phase = String(loc.expected_phase ?? step.stage ?? '').trim().toUpperCase();
+  if (phase === 'LOGIN') return '登录阶段';
+  if (phase === 'BUSINESS') return '业务操作';
+  return phase || '执行阶段';
+}
+
+function formatStepTarget(step: Record<string, unknown>): string {
+  const loc = (step.locator && typeof step.locator === 'object' ? step.locator : {}) as Record<string, unknown>;
+  const name = String(loc.accessible_name ?? step.target_label ?? loc.testid ?? loc.role ?? '').trim();
+  return name;
+}
+
+function formatStepValue(step: Record<string, unknown>): string {
+  const fieldKey = String(step.matched_field_key ?? '').trim();
+  const valTpl = String(step.action_value_template ?? step.option_label_template ?? step.file_path_template ?? '').trim();
+  if (fieldKey && valTpl) {
+    return `参数 ${fieldKey} (${valTpl})`;
+  }
+  if (valTpl) return valTpl;
+  if (fieldKey) return `参数 ${fieldKey}`;
+  return '';
 }
 
 async function handleLogout(): Promise<void> {
@@ -558,8 +655,93 @@ onMounted(() => {
 
         <div class="panel-card">
           <div class="sub-head">
-            <strong>版本链与修复建议审批</strong>
-            <span v-if="selectedScript" class="mono muted-text">{{ selectedScript.script_id }}</span>
+            <div class="sub-head-left">
+              <strong>{{ selectedScript ? selectedScript.name : '版本链与修复建议审批' }}</strong>
+              <span v-if="selectedScript" class="mono muted-text">{{ selectedScript.script_id }}</span>
+            </div>
+            <div v-if="canManageScripts && selectedScript" class="script-manage-actions">
+              <button
+                v-if="!editingRename"
+                type="button"
+                class="btn btn-xs"
+                data-testid="rename-script-btn"
+                @click="openRename"
+              >
+                重命名
+              </button>
+              <button
+                v-if="!confirmingArchive"
+                type="button"
+                class="btn btn-danger btn-xs"
+                data-testid="archive-script-btn"
+                @click="confirmingArchive = true; editingRename = false"
+              >
+                删除模板
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="canManageScripts && selectedScript && editingRename"
+            class="inline-action-box"
+            data-testid="rename-script-box"
+          >
+            <input
+              v-model="renameDraft"
+              type="text"
+              class="input-control rename-input"
+              maxlength="120"
+              placeholder="输入新的操作模板名称"
+              data-testid="rename-script-input"
+            />
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="actionSubmitting"
+              data-testid="rename-script-save-btn"
+              @click="handleSaveRename"
+            >
+              保存
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="actionSubmitting"
+              data-testid="rename-script-cancel-btn"
+              @click="cancelRename"
+            >
+              取消
+            </button>
+          </div>
+
+          <div
+            v-if="canManageScripts && selectedScript && confirmingArchive"
+            class="inline-confirm-box"
+            data-testid="archive-script-confirm-box"
+          >
+            <p class="confirm-hint">
+              删除后将从列表和下发选项中隐藏且不再参与回放，历史操作记录仍保留。确认删除「{{ selectedScript.name }}」？
+            </p>
+            <div class="confirm-actions">
+              <button
+                type="button"
+                class="btn btn-danger btn-xs"
+                :disabled="actionSubmitting"
+                data-testid="archive-script-confirm-btn"
+                @click="handleConfirmArchive"
+              >
+                确认删除
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="actionSubmitting"
+                data-testid="archive-script-cancel-btn"
+                @click="confirmingArchive = false"
+              >
+                取消
+              </button>
+            </div>
           </div>
 
           <div v-if="canManageScripts && selectedScript" class="comment-box">
@@ -605,6 +787,20 @@ onMounted(() => {
               <div v-if="ver.required_params.length > 0" class="param-row mono">
                 可填参数：{{ ver.required_params.map((p) => p.field_key).join(', ') }}
               </div>
+
+              <details class="steps-details" :data-testid="`version-steps-v${ver.version}`">
+                <summary class="steps-summary">查看录制步骤（{{ ver.steps.length }} 步）</summary>
+                <ol v-if="ver.steps.length > 0" class="steps-list">
+                  <li v-for="(st, idx) in ver.steps" :key="idx" class="step-item">
+                    <span class="mono step-idx">#{{ formatStepIndex(st, idx) }}</span>
+                    <span class="badge badge-sky step-phase">{{ formatStepPhase(st) }}</span>
+                    <span class="step-act">{{ formatActionName(String(st.action ?? '')) }}</span>
+                    <span v-if="formatStepTarget(st)" class="step-target">「{{ formatStepTarget(st) }}」</span>
+                    <span v-if="formatStepValue(st)" class="mono muted-text step-val">{{ formatStepValue(st) }}</span>
+                  </li>
+                </ol>
+                <div v-else class="muted-text steps-empty">暂无录制步骤明细</div>
+              </details>
 
               <div v-if="canManageScripts" class="gov-actions">
                 <button
@@ -795,5 +991,85 @@ onMounted(() => {
   display: flex;
   gap: 8px;
   margin-top: 4px;
+}
+
+.sub-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.script-manage-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.inline-action-box,
+.inline-confirm-box {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-soft, #f8fafc);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.rename-input {
+  flex: 1 1 200px;
+}
+
+.confirm-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger-text, #b91c1c);
+  flex: 1 1 260px;
+}
+
+.confirm-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.steps-details {
+  margin-top: 2px;
+  font-size: 12px;
+}
+
+.steps-summary {
+  cursor: pointer;
+  color: var(--accent-text, #2563eb);
+  user-select: none;
+}
+
+.steps-list {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.step-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.4;
+}
+
+.step-val {
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.steps-empty {
+  margin-top: 6px;
+  font-size: 12px;
 }
 </style>

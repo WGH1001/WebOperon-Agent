@@ -107,12 +107,19 @@ class ScriptStoreBackend(Protocol):
     def apply_rollback_transition(
         self, tenant_id: str, script_id: str, to_version: int, now_dt: datetime
     ) -> tuple[int | None, list[int]]: ...
-    def list_script_rows(self, tenant_id: str, profile_id: str | None) -> list[dict[str, Any]]: ...
+    def list_script_rows(
+        self, tenant_id: str, profile_id: str | None, include_archived: bool = False
+    ) -> list[dict[str, Any]]: ...
     def list_script_versions_rows(self, script_id: str) -> list[dict[str, Any]]: ...
+    def is_script_archived(self, tenant_id: str, script_id: str) -> bool: ...
+    def rename_script(self, tenant_id: str, script_id: str, new_name: str, now_dt: datetime) -> str: ...
+    def archive_script(self, tenant_id: str, script_id: str, now_dt: datetime) -> bool: ...
     def reconcile_script_states(
         self,
         ordered_items: list[tuple[tuple[str, str, int], ScriptVersionStatus]],
         latest_ts: dict[tuple[str, str, int], str],
+        renamed: Mapping[tuple[str, str], tuple[str, str]] | None = None,
+        archived: Mapping[tuple[str, str], str] | None = None,
     ) -> int: ...
     def count_replay_source_traces(
         self,
@@ -179,6 +186,7 @@ class SQLiteScriptBackend:
                     file_sha256 TEXT NOT NULL,
                     file_rel_path TEXT NOT NULL,
                     created_by_user_id TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0,
                     created_at_iso TEXT NOT NULL,
                     updated_at_iso TEXT NOT NULL,
                     UNIQUE(tenant_id, script_id, version)
@@ -199,6 +207,8 @@ class SQLiteScriptBackend:
             }
             if "created_by_user_id" not in cols:
                 self.conn.execute("ALTER TABLE script_versions ADD COLUMN created_by_user_id TEXT")
+            if "archived" not in cols:
+                self.conn.execute("ALTER TABLE script_versions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
             self.conn.commit()
 
     def close(self) -> None:
@@ -428,7 +438,7 @@ class SQLiteScriptBackend:
     def fetch_published_rows(self, script_id: str) -> list[dict[str, Any]]:
         with self.lock:
             rows = self.conn.execute(
-                "SELECT * FROM script_versions WHERE script_id = ? AND status = 'PUBLISHED'",
+                "SELECT * FROM script_versions WHERE script_id = ? AND status = 'PUBLISHED' AND archived = 0",
                 (script_id,),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -452,7 +462,7 @@ class SQLiteScriptBackend:
     def get_active_published_meta(self, tenant_id: str, script_id: str) -> tuple[int, str] | None:
         with self.lock:
             row = self.conn.execute(
-                "SELECT version, content_sha256 FROM script_versions WHERE tenant_id = ? AND script_id = ? AND status = 'PUBLISHED'",
+                "SELECT version, content_sha256 FROM script_versions WHERE tenant_id = ? AND script_id = ? AND status = 'PUBLISHED' AND archived = 0",
                 (tenant_id, script_id),
             ).fetchone()
         if row is None:
@@ -542,22 +552,25 @@ class SQLiteScriptBackend:
             self.conn.commit()
         return prev_ver, swept
 
-    def list_script_rows(self, tenant_id: str, profile_id: str | None) -> list[dict[str, Any]]:
+    def list_script_rows(
+        self, tenant_id: str, profile_id: str | None, include_archived: bool = False
+    ) -> list[dict[str, Any]]:
+        arch_clause = "" if include_archived else " AND archived = 0"
         with self.lock:
             if profile_id is not None:
                 rows = self.conn.execute(
-                    """
+                    f"""
                     SELECT * FROM script_versions
-                    WHERE tenant_id = ? AND profile_id = ?
+                    WHERE tenant_id = ? AND profile_id = ?{arch_clause}
                     ORDER BY script_id ASC, version ASC
                     """,
                     (tenant_id, profile_id),
                 ).fetchall()
             else:
                 rows = self.conn.execute(
-                    """
+                    f"""
                     SELECT * FROM script_versions
-                    WHERE tenant_id = ?
+                    WHERE tenant_id = ?{arch_clause}
                     ORDER BY script_id ASC, version ASC
                     """,
                     (tenant_id,),
@@ -572,10 +585,45 @@ class SQLiteScriptBackend:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def is_script_archived(self, tenant_id: str, script_id: str) -> bool:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM script_versions WHERE tenant_id = ? AND script_id = ? AND archived != 0 LIMIT 1",
+                (tenant_id, script_id),
+            ).fetchone()
+        return row is not None
+
+    def rename_script(self, tenant_id: str, script_id: str, new_name: str, now_dt: datetime) -> str:
+        now_iso = now_dt.astimezone(UTC).isoformat()
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT name FROM script_versions WHERE tenant_id = ? AND script_id = ? ORDER BY version DESC LIMIT 1",
+                (tenant_id, script_id),
+            ).fetchone()
+            prev_name = str(row["name"]) if row is not None else ""
+            self.conn.execute(
+                "UPDATE script_versions SET name = ?, updated_at_iso = ? WHERE tenant_id = ? AND script_id = ?",
+                (new_name, now_iso, tenant_id, script_id),
+            )
+            self.conn.commit()
+        return prev_name
+
+    def archive_script(self, tenant_id: str, script_id: str, now_dt: datetime) -> bool:
+        now_iso = now_dt.astimezone(UTC).isoformat()
+        with self.lock:
+            cur = self.conn.execute(
+                "UPDATE script_versions SET archived = 1, updated_at_iso = ? WHERE tenant_id = ? AND script_id = ? AND archived = 0",
+                (now_iso, tenant_id, script_id),
+            )
+            self.conn.commit()
+        return int(cur.rowcount or 0) > 0
+
     def reconcile_script_states(
         self,
         ordered_items: list[tuple[tuple[str, str, int], ScriptVersionStatus]],
         latest_ts: dict[tuple[str, str, int], str],
+        renamed: Mapping[tuple[str, str], tuple[str, str]] | None = None,
+        archived: Mapping[tuple[str, str], str] | None = None,
     ) -> int:
         fixed = 0
         with self.lock:
@@ -597,6 +645,22 @@ class SQLiteScriptBackend:
                     (target_status, ts, row["id"]),
                 )
                 fixed += 1
+            for (tid, sid), (target_name, ts_raw) in (renamed or {}).items():
+                ts = ts_raw or datetime.now(UTC).isoformat()
+                cur = self.conn.execute(
+                    "UPDATE script_versions SET name = ?, updated_at_iso = ? WHERE tenant_id = ? AND script_id = ? AND name != ?",
+                    (target_name, ts, tid, sid, target_name),
+                )
+                if int(cur.rowcount or 0) > 0:
+                    fixed += 1
+            for (tid, sid), ts_raw in (archived or {}).items():
+                ts = ts_raw or datetime.now(UTC).isoformat()
+                cur = self.conn.execute(
+                    "UPDATE script_versions SET archived = 1, updated_at_iso = ? WHERE tenant_id = ? AND script_id = ? AND archived = 0",
+                    (ts, tid, sid),
+                )
+                if int(cur.rowcount or 0) > 0:
+                    fixed += 1
             if fixed > 0:
                 self.conn.commit()
         return fixed
@@ -719,6 +783,7 @@ class PostgresScriptBackend:
                         file_sha256 TEXT NOT NULL,
                         file_rel_path TEXT NOT NULL,
                         created_by_user_id TEXT,
+                        archived BOOLEAN NOT NULL DEFAULT FALSE,
                         created_at_iso TIMESTAMPTZ NOT NULL,
                         updated_at_iso TIMESTAMPTZ NOT NULL,
                         UNIQUE(tenant_id, script_id, version)
@@ -729,6 +794,11 @@ class PostgresScriptBackend:
             conn.execute(
                 text(
                     "ALTER TABLE scripts.script_versions ADD COLUMN IF NOT EXISTS created_by_user_id TEXT"
+                )
+            )
+            conn.execute(
+                text(
+                    "ALTER TABLE scripts.script_versions ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE"
                 )
             )
             conn.execute(
@@ -1009,7 +1079,7 @@ class PostgresScriptBackend:
     def fetch_published_rows(self, script_id: str) -> list[dict[str, Any]]:
         with self.lock, self.engine.connect() as conn:
             rows = conn.execute(
-                text("SELECT * FROM scripts.script_versions WHERE script_id = :sid AND status = 'PUBLISHED'"),
+                text("SELECT * FROM scripts.script_versions WHERE script_id = :sid AND status = 'PUBLISHED' AND archived = FALSE"),
                 {"sid": script_id},
             ).mappings().fetchall()
         return [_norm_row_mapping(r) for r in rows]
@@ -1042,7 +1112,7 @@ class PostgresScriptBackend:
                 text(
                     """
                     SELECT version, content_sha256 FROM scripts.script_versions
-                    WHERE tenant_id = :tid AND script_id = :sid AND status = 'PUBLISHED'
+                    WHERE tenant_id = :tid AND script_id = :sid AND status = 'PUBLISHED' AND archived = FALSE
                     """
                 ),
                 {"tid": tenant_id, "sid": script_id},
@@ -1168,14 +1238,17 @@ class PostgresScriptBackend:
             )
         return prev_ver, swept
 
-    def list_script_rows(self, tenant_id: str, profile_id: str | None) -> list[dict[str, Any]]:
+    def list_script_rows(
+        self, tenant_id: str, profile_id: str | None, include_archived: bool = False
+    ) -> list[dict[str, Any]]:
+        arch_clause = "" if include_archived else " AND archived = FALSE"
         with self.lock, self.engine.connect() as conn:
             if profile_id is not None:
                 rows = conn.execute(
                     text(
-                        """
+                        f"""
                         SELECT * FROM scripts.script_versions
-                        WHERE tenant_id = :tid AND profile_id = :pid
+                        WHERE tenant_id = :tid AND profile_id = :pid{arch_clause}
                         ORDER BY script_id ASC, version ASC
                         """
                     ),
@@ -1184,9 +1257,9 @@ class PostgresScriptBackend:
             else:
                 rows = conn.execute(
                     text(
-                        """
+                        f"""
                         SELECT * FROM scripts.script_versions
-                        WHERE tenant_id = :tid
+                        WHERE tenant_id = :tid{arch_clause}
                         ORDER BY script_id ASC, version ASC
                         """
                     ),
@@ -1202,10 +1275,51 @@ class PostgresScriptBackend:
             ).mappings().fetchall()
         return [_norm_row_mapping(r) for r in rows]
 
+    def is_script_archived(self, tenant_id: str, script_id: str) -> bool:
+        with self.lock, self.engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT 1 FROM scripts.script_versions WHERE tenant_id = :tid AND script_id = :sid AND archived = TRUE LIMIT 1"
+                ),
+                {"tid": tenant_id, "sid": script_id},
+            ).fetchone()
+        return row is not None
+
+    def rename_script(self, tenant_id: str, script_id: str, new_name: str, now_dt: datetime) -> str:
+        eff_dt = _parse_utc_dt(now_dt)
+        with self.lock, self.engine.begin() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT name FROM scripts.script_versions WHERE tenant_id = :tid AND script_id = :sid ORDER BY version DESC LIMIT 1"
+                ),
+                {"tid": tenant_id, "sid": script_id},
+            ).mappings().fetchone()
+            prev_name = str(row["name"]) if row is not None else ""
+            conn.execute(
+                text(
+                    "UPDATE scripts.script_versions SET name = :nm, updated_at_iso = :ts WHERE tenant_id = :tid AND script_id = :sid"
+                ),
+                {"nm": new_name, "ts": eff_dt, "tid": tenant_id, "sid": script_id},
+            )
+        return prev_name
+
+    def archive_script(self, tenant_id: str, script_id: str, now_dt: datetime) -> bool:
+        eff_dt = _parse_utc_dt(now_dt)
+        with self.lock, self.engine.begin() as conn:
+            res = conn.execute(
+                text(
+                    "UPDATE scripts.script_versions SET archived = TRUE, updated_at_iso = :ts WHERE tenant_id = :tid AND script_id = :sid AND archived = FALSE"
+                ),
+                {"ts": eff_dt, "tid": tenant_id, "sid": script_id},
+            )
+        return int(res.rowcount or 0) > 0
+
     def reconcile_script_states(
         self,
         ordered_items: list[tuple[tuple[str, str, int], ScriptVersionStatus]],
         latest_ts: dict[tuple[str, str, int], str],
+        renamed: Mapping[tuple[str, str], tuple[str, str]] | None = None,
+        archived: Mapping[tuple[str, str], str] | None = None,
     ) -> int:
         fixed = 0
         with self.lock, self.engine.begin() as conn:
@@ -1231,6 +1345,26 @@ class PostgresScriptBackend:
                     {"st": target_status, "ts": ts_dt, "row_id": row["id"]},
                 )
                 fixed += 1
+            for (tid, sid), (target_name, ts_raw) in (renamed or {}).items():
+                ts_dt = _parse_utc_dt(ts_raw or datetime.now(UTC))
+                res = conn.execute(
+                    text(
+                        "UPDATE scripts.script_versions SET name = :nm, updated_at_iso = :ts WHERE tenant_id = :tid AND script_id = :sid AND name != :nm"
+                    ),
+                    {"nm": target_name, "ts": ts_dt, "tid": tid, "sid": sid},
+                )
+                if int(res.rowcount or 0) > 0:
+                    fixed += 1
+            for (tid, sid), ts_raw in (archived or {}).items():
+                ts_dt = _parse_utc_dt(ts_raw or datetime.now(UTC))
+                res = conn.execute(
+                    text(
+                        "UPDATE scripts.script_versions SET archived = TRUE, updated_at_iso = :ts WHERE tenant_id = :tid AND script_id = :sid AND archived = FALSE"
+                    ),
+                    {"ts": ts_dt, "tid": tid, "sid": sid},
+                )
+                if int(res.rowcount or 0) > 0:
+                    fixed += 1
         return fixed
 
     def count_replay_source_traces(
@@ -1437,7 +1571,7 @@ class DistilledScriptStore:
         return DistilledScriptVersion(
             script_id=parsed.script_id,
             tenant_id=parsed.tenant_id,
-            name=parsed.name,
+            name=str(row["name"] or parsed.name),
             profile_id=parsed.profile_id,
             version=parsed.version,
             status=str(row["status"]),  # type: ignore[arg-type]
@@ -1520,6 +1654,8 @@ class DistilledScriptStore:
     ) -> tuple[DistilledScriptVersion, int | None, list[int]]:
         """原子发布目标版本为 PUBLISHED（须已先写入 audit.db），旧生效转 SUPERSEDED，清扫全部其余 PROPOSAL_PENDING。"""
         now_dt = (now or datetime.now(UTC)).astimezone(UTC)
+        if self.is_script_archived(tenant_id, script_id):
+            raise ScriptVersionConflictError(f"操作模板 {script_id!r} 已归档，禁止发布版本")
         verified = self.load_version_verified(tenant_id, script_id, version)
         if verified.status not in ("DRAFT", "PROPOSAL_PENDING", "SUPERSEDED", "ROLLED_BACK"):
             if verified.status == "PUBLISHED":
@@ -1539,6 +1675,8 @@ class DistilledScriptStore:
         now: datetime | None = None,
     ) -> DistilledScriptVersion:
         now_dt = (now or datetime.now(UTC)).astimezone(UTC)
+        if self.is_script_archived(tenant_id, script_id):
+            raise ScriptVersionConflictError(f"操作模板 {script_id!r} 已归档，禁止驳回提案")
         verified = self.load_version_verified(tenant_id, script_id, version)
         if verified.status != "PROPOSAL_PENDING":
             raise ScriptVersionConflictError(
@@ -1557,6 +1695,8 @@ class DistilledScriptStore:
     ) -> tuple[DistilledScriptVersion, int | None, list[int]]:
         """回滚激活目标历史版本：当前 PUBLISHED -> ROLLED_BACK，其余 PROPOSAL_PENDING -> REJECTED，目标 -> PUBLISHED。"""
         now_dt = (now or datetime.now(UTC)).astimezone(UTC)
+        if self.is_script_archived(tenant_id, script_id):
+            raise ScriptVersionConflictError(f"操作模板 {script_id!r} 已归档，禁止回滚版本")
         target = self.load_version_verified(tenant_id, script_id, to_version)
         if target.status == "PUBLISHED":
             raise ScriptVersionConflictError(f"版本 v{to_version} 当前已是 PUBLISHED，无需回滚")
@@ -1565,22 +1705,81 @@ class DistilledScriptStore:
         prev_ver, swept = self._backend.apply_rollback_transition(tenant_id, script_id, to_version, now_dt)
         return self.load_version_verified(tenant_id, script_id, to_version), prev_ver, swept
 
+    def _fetch_owned_script_rows(self, tenant_id: str, script_id: str) -> list[dict[str, Any]]:
+        rows = self._backend.list_script_versions_rows(script_id)
+        if not rows:
+            raise KeyError(f"剧本 {script_id!r} 不存在")
+        own = [r for r in rows if r["tenant_id"] == tenant_id]
+        if not own:
+            raise ScriptTenantViolationError(f"跨租户访问剧本 {script_id!r}")
+        return own
+
+    def is_script_archived(self, tenant_id: str, script_id: str) -> bool:
+        return self._backend.is_script_archived(tenant_id, script_id)
+
+    def rename_script(
+        self,
+        tenant_id: str,
+        script_id: str,
+        new_name: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """重命名操作模板（仅更新 DB 投影列，不动只读 version_json 与 content_sha256）。"""
+        clean_name = str(new_name or "").strip()
+        if not clean_name or len(clean_name) > 120:
+            raise ScriptVersionConflictError("操作模板名称不能为空且长度不能超过 120 个字符")
+        own = self._fetch_owned_script_rows(tenant_id, script_id)
+        if any(bool(r.get("archived", False)) for r in own):
+            raise ScriptVersionConflictError(f"操作模板 {script_id!r} 已归档，禁止重命名")
+        now_dt = (now or datetime.now(UTC)).astimezone(UTC)
+        before_name = self._backend.rename_script(tenant_id, script_id, clean_name, now_dt)
+        return {
+            "script_id": script_id,
+            "tenant_id": tenant_id,
+            "before_name": before_name,
+            "name": clean_name,
+            "updated_at_iso": now_dt.isoformat(),
+        }
+
+    def archive_script(
+        self,
+        tenant_id: str,
+        script_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """归档操作模板（将全部版本 archived 置为 True，保留历史版本审计只读行）。"""
+        own = self._fetch_owned_script_rows(tenant_id, script_id)
+        if all(bool(r.get("archived", False)) for r in own):
+            return False
+        now_dt = (now or datetime.now(UTC)).astimezone(UTC)
+        return self._backend.archive_script(tenant_id, script_id, now_dt)
+
     def backfill_script_owners_from_tasks(self, task_owner_map: Mapping[str, str]) -> int:
         """按 source_task_id -> initiator_id 幂等回填缺失 created_by_user_id 的历史剧本行。"""
         return self._backend.backfill_script_owners_from_tasks(task_owner_map)
 
     def get_script_owner(self, tenant_id: str, script_id: str) -> str | None:
         """返回剧本归属 user_id；无归属历史剧本返回 None（仅 ADMIN 可见）；不存在或跨租户抛相应异常。"""
-        rows = self._backend.list_script_versions_rows(script_id)
-        if not rows:
-            raise KeyError(f"剧本 {script_id!r} 不存在")
-        own = [r for r in rows if r["tenant_id"] == tenant_id]
-        if not own:
-            raise ScriptTenantViolationError(f"跨租户读取剧本 {script_id!r}")
+        own = self._fetch_owned_script_rows(tenant_id, script_id)
         for r in own:
             raw = r.get("created_by_user_id")
             if raw not in (None, "") and str(raw).strip():
                 return str(raw).strip()
+        return None
+
+    def get_script_summary(
+        self,
+        tenant_id: str,
+        script_id: str,
+        *,
+        include_archived: bool = True,
+    ) -> dict[str, Any] | None:
+        items = self.list_scripts(tenant_id, include_archived=include_archived)
+        for item in items:
+            if item["script_id"] == script_id:
+                return item
         return None
 
     def list_scripts(
@@ -1589,8 +1788,9 @@ class DistilledScriptStore:
         *,
         profile_id: str | None = None,
         created_by_user_id: str | None = None,
+        include_archived: bool = False,
     ) -> list[dict[str, Any]]:
-        rows = self._backend.list_script_rows(tenant_id, profile_id)
+        rows = self._backend.list_script_rows(tenant_id, profile_id, include_archived=include_archived)
         grouped: dict[str, dict[str, Any]] = {}
         for r in rows:
             sid = str(r["script_id"])
@@ -1611,12 +1811,15 @@ class DistilledScriptStore:
                     "required_params": [],
                     "amount_columns": [],
                     "quantity_columns": [],
+                    "archived": bool(r.get("archived", False)),
                     "updated_at_iso": _iso_str(r["updated_at_iso"]),
                 }
                 grouped[sid] = entry
             elif entry["created_by_user_id"] is None and row_owner is not None:
                 entry["created_by_user_id"] = row_owner
             ver = int(r["version"])
+            entry["name"] = str(r["name"])
+            entry["archived"] = bool(entry["archived"]) or bool(r.get("archived", False))
             entry["latest_version"] = max(entry["latest_version"], ver)
             entry["updated_at_iso"] = _iso_str(r["updated_at_iso"])
             if r["status"] == "PUBLISHED":
@@ -1638,12 +1841,7 @@ class DistilledScriptStore:
         return all_items
 
     def list_script_versions(self, tenant_id: str, script_id: str) -> list[DistilledScriptVersion]:
-        rows = self._backend.list_script_versions_rows(script_id)
-        if not rows:
-            raise KeyError(f"剧本 {script_id!r} 不存在")
-        own = [r for r in rows if r["tenant_id"] == tenant_id]
-        if not own:
-            raise ScriptTenantViolationError(f"跨租户读取剧本 {script_id!r}")
+        own = self._fetch_owned_script_rows(tenant_id, script_id)
         return [self._row_to_verified_version(r) for r in own]
 
     def reconcile_script_states_from_audit(self, chain_store: AuditChainStore) -> int:
@@ -1651,6 +1849,8 @@ class DistilledScriptStore:
         entries = chain_store.list_entries()
         desired: dict[tuple[str, str, int], ScriptVersionStatus] = {}
         latest_ts: dict[tuple[str, str, int], str] = {}
+        renamed: dict[tuple[str, str], tuple[str, str]] = {}
+        archived: dict[tuple[str, str], str] = {}
 
         for ent in entries:
             if not ent.task_id.startswith("script-gov:"):
@@ -1703,6 +1903,12 @@ class DistilledScriptStore:
                     tv = int(tver)
                     desired[(tid, sid, tv)] = "PUBLISHED"
                     latest_ts[(tid, sid, tv)] = ent.created_at
+            elif sevt == "SCRIPT_RENAMED":
+                after_name = str(payload.get("after_name") or "").strip()
+                if after_name:
+                    renamed[(tid, sid)] = (after_name, ent.created_at)
+            elif sevt == "SCRIPT_ARCHIVED":
+                archived[(tid, sid)] = ent.created_at
 
         _status_order: dict[str, int] = {
             "REJECTED": 0,
@@ -1713,7 +1919,12 @@ class DistilledScriptStore:
             "PUBLISHED": 5,
         }
         ordered_items = sorted(desired.items(), key=lambda kv: _status_order.get(kv[1], 99))
-        return self._backend.reconcile_script_states(ordered_items, latest_ts)
+        return self._backend.reconcile_script_states(
+            ordered_items,
+            latest_ts,
+            renamed=renamed,
+            archived=archived,
+        )
 
     def count_replay_source_traces(
         self,

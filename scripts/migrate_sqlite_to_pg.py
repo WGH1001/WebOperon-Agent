@@ -148,6 +148,7 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
             ("brand_subtitle", "VARCHAR(128) NOT NULL DEFAULT ''"),
             ("brand_logo_data_url", "TEXT"),
             ("brand_theme", "VARCHAR(24) NOT NULL DEFAULT 'light'"),
+            ("free_browse_allow_private_ip", "BOOLEAN"),
         ):
             conn.execute(
                 text(f"ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS {col_name} {ddl}")
@@ -306,6 +307,7 @@ def migrate_sqlite_to_pg(
                     "dual_review_amount_threshold_yuan", "strict_admin_approval",
                     "strict_allowlist_mode",
                     "allow_user_byok",
+                    "free_browse_allow_private_ip",
                     "login_captcha_required", "login_agreement_required",
                     "password_min_length", "password_require_upper",
                     "password_require_lower", "password_require_digit",
@@ -326,6 +328,11 @@ def migrate_sqlite_to_pg(
                         else True
                     ),
                     "allow_user_byok": bool(r["allow_user_byok"]) if r.get("allow_user_byok") is not None else True,
+                    "free_browse_allow_private_ip": (
+                        bool(r["free_browse_allow_private_ip"])
+                        if r.get("free_browse_allow_private_ip") is not None
+                        else None
+                    ),
                     "login_captcha_required": (
                         bool(r["login_captcha_required"])
                         if r.get("login_captcha_required") is not None
@@ -873,7 +880,7 @@ def migrate_sqlite_to_pg(
                     "id", "tenant_id", "script_id", "name", "profile_id", "version", "status", "parent_version",
                     "source_task_id", "last_seen_task_id", "occurrence_count",
                     "allow_business_vault_fields", "content_sha256", "file_sha256", "file_rel_path",
-                    "created_by_user_id", "created_at_iso", "updated_at_iso",
+                    "created_by_user_id", "archived", "created_at_iso", "updated_at_iso",
                 ),
                 ("id",),
                 lambda r: {
@@ -882,6 +889,7 @@ def migrate_sqlite_to_pg(
                     "version": int(r["version"]),
                     "occurrence_count": int(r["occurrence_count"]),
                     "allow_business_vault_fields": bool(r["allow_business_vault_fields"]),
+                    "archived": bool(r.get("archived", 0)),
                     "created_by_user_id": (
                         str(r["created_by_user_id"]).strip()
                         if r.get("created_by_user_id") not in (None, "")

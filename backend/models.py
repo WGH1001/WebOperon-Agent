@@ -218,6 +218,8 @@ class TenantPolicyResponse(BaseModel):
     strict_admin_approval: bool = False
     strict_allowlist_mode: bool = True
     allow_user_byok: bool = True
+    free_browse_allow_private_ip: bool | None = None
+    effective_free_browse_allow_private_ip: bool = True
     login_captcha_required: bool | None = None
     login_agreement_required: bool | None = None
     effective_login_captcha_required: bool = False
@@ -238,6 +240,7 @@ class TenantPolicyUpdateRequest(BaseModel):
     strict_admin_approval: bool | None = None
     strict_allowlist_mode: bool | None = None
     allow_user_byok: bool | None = None
+    free_browse_allow_private_ip: bool | None = None
     login_captcha_required: bool | None = None
     login_agreement_required: bool | None = None
     password_min_length: int | None = Field(default=None, ge=8, le=32)
@@ -673,6 +676,20 @@ class ScriptRollbackRequest(BaseModel):
 
     to_version: int = Field(ge=1)
     reason: str = Field(default="", max_length=512)
+
+
+class ScriptRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        clean = str(v or "").strip()
+        if not clean:
+            raise ValueError("模板名称不能为空")
+        return clean
 
 
 class ScriptSummaryResponse(BaseModel):

@@ -915,7 +915,8 @@ def test_w24_03_manual_takeover_endpoint_checkpoints_and_replan(tmp_path: Path) 
         # 1) 非发起人 USER 越权 -> 403
         assert client.post(f"/api/v1/tasks/{tid_run}/takeover/request", headers=op2_hdr).status_code == 403
 
-        # 2) 任务锁串行复核：若持锁方将任务切为终态 CANCELLED，request_takeover 等锁后必须复核状态并 409 拒绝且不污染 _manual_takeover_requested
+        # 2) W25 非阻塞接管：任务主锁被长流程持有时，request_takeover 立即返回 200 并置标记；
+        #    随后并发取消（写 CANCELLED 终态）必须清空 _manual_takeover_requested，终态后拒收且不污染标记
         async def _test_lock_serialization() -> None:
             lk = ctx.task_manager.get_task_lock(tid_run)
             await lk.acquire()
@@ -927,15 +928,26 @@ def test_w24_03_manual_takeover_endpoint_checkpoints_and_replan(tmp_path: Path) 
                 display_name="op1",
                 jti="jti_op1",
             )
-            pending_req = asyncio.create_task(
-                ctx.task_manager.request_takeover(user=auth_u1, task_id=tid_run)
-            )
-            await asyncio.sleep(0.03)
-            assert not pending_req.done()
-            ctx.state_store.update_task(tid_run, status="CANCELLED")
-            lk.release()
+            try:
+                res = await asyncio.wait_for(
+                    ctx.task_manager.request_takeover(user=auth_u1, task_id=tid_run),
+                    timeout=0.5,
+                )
+                assert res.status == "RUNNING"
+                assert ctx.orchestrator._consume_manual_takeover(tid_run) is True
+                # 再次登记后释放锁执行取消，模拟“持有主锁长流程 -> 并发请求接管 -> 写终态清理”
+                await asyncio.wait_for(
+                    ctx.task_manager.request_takeover(user=auth_u1, task_id=tid_run),
+                    timeout=0.5,
+                )
+            finally:
+                lk.release()
+
+            cancelled = await ctx.task_manager.cancel_task(user=auth_u1, task_id=tid_run)
+            assert cancelled.status == "CANCELLED"
+            assert ctx.orchestrator._consume_manual_takeover(tid_run) is False
             with pytest.raises(TaskConflictError) as cancel_exc:
-                await pending_req
+                await ctx.task_manager.request_takeover(user=auth_u1, task_id=tid_run)
             assert cancel_exc.value.status_code == 409 and cancel_exc.value.error_code == "INVALID_TASK_STATE"
             assert ctx.orchestrator._consume_manual_takeover(tid_run) is False
 

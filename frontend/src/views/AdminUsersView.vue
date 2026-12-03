@@ -337,6 +337,26 @@ async function saveStrictAllowlistPolicy(next: boolean): Promise<void> {
   }
 }
 
+async function saveFreeBrowsePrivateIpPolicy(next: boolean): Promise<void> {
+  if (!auth.canManageTenant || policySaving.value || policy.value?.strict_allowlist_mode !== false) {
+    return;
+  }
+  policySaving.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    policy.value = await auth.client.updateTenantPolicy({ free_browse_allow_private_ip: next });
+    syncPolicyRefs(policy.value);
+    successMsg.value = next
+      ? '已允许自由访问模式访问公网与内网/局域网地址'
+      : '已限制自由访问模式仅允许访问公网网址';
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '更新内网访问开关失败';
+  } finally {
+    policySaving.value = false;
+  }
+}
+
 async function saveSecurityAndPasswordPolicy(): Promise<void> {
   if (!auth.canManageTenant || policySaving.value) {
     return;
@@ -590,6 +610,41 @@ onMounted(() => {
               @click="saveStrictAllowlistPolicy(false)"
             >
               允许自由访问
+            </button>
+          </div>
+        </div>
+        <div class="policy-row policy-sub-row" data-testid="free-browse-private-ip-policy-row">
+          <div>
+            <strong title="free_browse_allow_private_ip">自由访问允许内网 / 局域网地址</strong>
+            <p class="field-hint">
+              <template v-if="policy?.strict_allowlist_mode !== false">
+                当前为严格规则模式，关闭严格模式后可切换（当前生效：{{ policy?.effective_free_browse_allow_private_ip !== false ? '允许公网与内网/局域网' : '仅允许公网网址' }}）。
+              </template>
+              <template v-else>
+                控制自由访问模式下是否允许连接内网或局域网地址（如 127.0.0.1、192.168.*、10.*）；常见云主机元数据地址始终禁止。
+              </template>
+            </p>
+          </div>
+          <div class="policy-actions">
+            <button
+              type="button"
+              class="btn"
+              :class="{ 'btn-primary': policy?.effective_free_browse_allow_private_ip !== false }"
+              :disabled="policySaving || policy?.strict_allowlist_mode !== false"
+              data-testid="toggle-free-browse-private-ip-on"
+              @click="saveFreeBrowsePrivateIpPolicy(true)"
+            >
+              允许公网与内网/局域网
+            </button>
+            <button
+              type="button"
+              class="btn"
+              :class="{ 'btn-primary': policy?.effective_free_browse_allow_private_ip === false }"
+              :disabled="policySaving || policy?.strict_allowlist_mode !== false"
+              data-testid="toggle-free-browse-private-ip-off"
+              @click="saveFreeBrowsePrivateIpPolicy(false)"
+            >
+              仅允许公网网址
             </button>
           </div>
         </div>
@@ -864,6 +919,14 @@ onMounted(() => {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
+}
+
+.policy-sub-row {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-soft, #f8fafc);
+  border-left: 3px solid var(--border-subtle);
 }
 
 .policy-actions {

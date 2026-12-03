@@ -66,6 +66,7 @@ from backend.models import (
     ResetUserPasswordRequest,
     RotateCredentialRequest,
     ScriptDecisionRequest,
+    ScriptRenameRequest,
     ScriptRollbackRequest,
     ScriptVersionResponse,
     StorageReclaimRequest,
@@ -973,6 +974,7 @@ def _tenant_policy_snapshot(pol: Any) -> dict[str, Any]:
         "strict_admin_approval": bool(getattr(pol, "strict_admin_approval", False)),
         "strict_allowlist_mode": bool(getattr(pol, "strict_allowlist_mode", True)),
         "allow_user_byok": bool(getattr(pol, "allow_user_byok", True)),
+        "free_browse_allow_private_ip": getattr(pol, "free_browse_allow_private_ip", None),
         "login_captcha_required": getattr(pol, "login_captcha_required", None),
         "login_agreement_required": getattr(pol, "login_agreement_required", None),
         "password_min_length": int(getattr(pol, "password_min_length", 8) or 8),
@@ -998,8 +1000,15 @@ def _resolve_login_switches(cfg: AppSettings, tenant_row: Any | None) -> tuple[b
     return eff_captcha, eff_agreement
 
 
+def _resolve_free_browse_private_ip(cfg: AppSettings, tenant_row: Any | None) -> bool:
+    if tenant_row is not None and getattr(tenant_row, "free_browse_allow_private_ip", None) is not None:
+        return bool(tenant_row.free_browse_allow_private_ip)
+    return bool(cfg.free_browse_allow_private_ip)
+
+
 def _tenant_policy_response(pol: Any, cfg: AppSettings) -> TenantPolicyResponse:
     eff_captcha, eff_agreement = _resolve_login_switches(cfg, pol)
+    eff_private_ip = _resolve_free_browse_private_ip(cfg, pol)
     return TenantPolicyResponse(
         tenant_id=pol.tenant_id,
         name=pol.name,
@@ -1008,6 +1017,8 @@ def _tenant_policy_response(pol: Any, cfg: AppSettings) -> TenantPolicyResponse:
         strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
         strict_allowlist_mode=bool(getattr(pol, "strict_allowlist_mode", True)),
         allow_user_byok=bool(getattr(pol, "allow_user_byok", True)),
+        free_browse_allow_private_ip=getattr(pol, "free_browse_allow_private_ip", None),
+        effective_free_browse_allow_private_ip=eff_private_ip,
         login_captcha_required=getattr(pol, "login_captcha_required", None),
         login_agreement_required=getattr(pol, "login_agreement_required", None),
         effective_login_captcha_required=eff_captcha,
@@ -1881,6 +1892,8 @@ def create_backend_app(
             strict_admin_approval=req.strict_admin_approval,
             strict_allowlist_mode=req.strict_allowlist_mode,
             allow_user_byok=req.allow_user_byok,
+            free_browse_allow_private_ip=req.free_browse_allow_private_ip,
+            set_free_browse_allow_private_ip=("free_browse_allow_private_ip" in req.model_fields_set),
             login_captcha_required=req.login_captcha_required,
             set_login_captcha=("login_captcha_required" in req.model_fields_set),
             login_agreement_required=req.login_agreement_required,
@@ -1909,7 +1922,14 @@ def create_backend_app(
         changed_allowlist_mode = bool(getattr(before_pol, "strict_allowlist_mode", True)) != bool(
             getattr(pol, "strict_allowlist_mode", True)
         )
-        if changed_byok or changed_strict or changed_allowlist_mode:
+        eff_priv_before = _resolve_free_browse_private_ip(cur_ctx.settings, before_pol)
+        eff_priv_after = _resolve_free_browse_private_ip(cur_ctx.settings, pol)
+        changed_private_ip = (
+            getattr(before_pol, "free_browse_allow_private_ip", None)
+            != getattr(pol, "free_browse_allow_private_ip", None)
+            or eff_priv_before != eff_priv_after
+        )
+        if changed_byok or changed_strict or changed_allowlist_mode or changed_private_ip:
             changes: list[str] = []
             if changed_byok:
                 changes.append(f"允许个人自备模型密钥已调整为{'开启' if pol.allow_user_byok else '关闭'}")
@@ -1919,6 +1939,11 @@ def create_backend_app(
                 changes.append(
                     "网址访问管控模式已调整为"
                     + ("严格网站规则模式" if pol.strict_allowlist_mode else "允许自由访问任意网址")
+                )
+            if changed_private_ip:
+                changes.append(
+                    "自由访问内网/局域网地址已调整为"
+                    + ("允许" if eff_priv_after else "禁止")
                 )
             active_uids = [r.user_id for r in cur_ctx.auth_store.list_users(user.tenant_id, active=True)]
             _notify_permission_best_effort(
@@ -2468,7 +2493,7 @@ def create_backend_app(
                     },
                 )
             try:
-                guard = ctx.task_manager.build_free_browse_guard()
+                guard = ctx.task_manager.build_free_browse_guard(user.tenant_id)
                 dec = guard.assert_allowed(req.url, profile_id=req.profile_id, context=req.context)
                 return {
                     "allowed": dec.allowed,
@@ -4255,6 +4280,40 @@ def create_backend_app(
                 script_id=script_id,
                 to_version=req.to_version,
                 reason=req.reason,
+            )
+        except Exception as exc:
+            return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
+
+    @app.patch("/api/v1/scripts/{script_id}")
+    def rename_script(
+        script_id: str,
+        req: ScriptRenameRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_SCRIPT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        try:
+            return cur_ctx.task_manager.rename_script(
+                user=user,
+                script_id=script_id,
+                name=req.name,
+            )
+        except Exception as exc:
+            return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")
+
+    @app.delete("/api/v1/scripts/{script_id}")
+    def archive_script(
+        script_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_SCRIPT_MANAGE)
+        cur_ctx = _get_ctx(request)
+        try:
+            return cur_ctx.task_manager.archive_script(
+                user=user,
+                script_id=script_id,
             )
         except Exception as exc:
             return _map_script_error(cur_ctx, user, exc, task_id=f"script-gov:{script_id}")

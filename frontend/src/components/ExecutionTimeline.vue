@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { useCockpitStore } from '../stores/cockpit';
 import type { SSEEventItem } from '../types/api';
 import {
   formatActionName,
   formatApprovalStage,
+  formatAuditEventKind,
   formatCircuitReason,
   formatDecision,
   formatErrorSource,
@@ -12,10 +13,19 @@ import {
   formatLocalDateTime,
   formatSSEEventKind,
   formatTaskStatus,
+  isTerminalTaskStatus,
 } from '../utils/formatters';
 
 const cockpit = useCockpitStore();
 const expanded = ref(false);
+
+const visibleEvents = computed(() =>
+  cockpit.sseEvents.filter((evt) => evt.event !== 'heartbeat'),
+);
+
+const isTerminalTask = computed(() =>
+  isTerminalTaskStatus(cockpit.activeTask?.status ?? ''),
+);
 
 function formatEventSummary(item: SSEEventItem): string {
   const p = (item.payload || {}) as Record<string, any>;
@@ -65,7 +75,23 @@ function formatEventSummary(item: SSEEventItem): string {
     return `步骤规划完成${steps ? `（${steps}）` : ''}${obj}`;
   }
   if (item.event === 'task_status') {
-    const st = formatTaskStatus(String(p.status ?? ''));
+    const auditKind = typeof p.audit_event_kind === 'string' ? p.audit_event_kind : '';
+    if (auditKind === 'TASK_STARTED') {
+      const targetUrl = typeof p.target_url === 'string' && p.target_url ? ` · ${p.target_url}` : '';
+      return `任务已启动${targetUrl}`;
+    }
+    if (auditKind === 'SELF_APPROVAL') {
+      const decText = p.decision ? formatDecision(String(p.decision)) : '已核验';
+      return `内部操作复核：${decText}`;
+    }
+    if (p.manual_takeover_requested === true) {
+      return '已请求人工接管，当前步骤完成后暂停由人工操作';
+    }
+    const rawStatus = typeof p.status === 'string' ? p.status.trim() : '';
+    if (!rawStatus) {
+      return auditKind ? formatAuditEventKind(auditKind) : '执行状态已更新';
+    }
+    const st = formatTaskStatus(rawStatus);
     const extra = typeof p.error_message === 'string' && p.error_message
       ? ` · ${p.error_message}`
       : (typeof p.reason === 'string' && p.reason ? ` · ${p.reason}` : '');
@@ -81,23 +107,45 @@ function formatEventSummary(item: SSEEventItem): string {
     return `任务失败：${String(p.reason ?? '')} ${String(p.error_message ?? p.detail ?? '')}`.trim();
   }
   if (item.event === 'takeover_required') {
-    return `需人工接管（${String(p.takeover_id ?? '')}）：${String(p.reason ?? p.page_url ?? '')}`;
+    const suffix = String(p.reason ?? p.page_url ?? p.target_url ?? '').trim();
+    const idText = p.takeover_id ? `（${String(p.takeover_id)}）` : '';
+    return `需人工接管${idText}${suffix ? `：${suffix}` : ''}`;
+  }
+  if (item.event === 'takeover_resumed') {
+    const actor = p.actor_id ? `（确认人 ${String(p.actor_id)}）` : '';
+    return `人工接管已完成，恢复自动执行${actor}`;
+  }
+  if (item.event === 'frame_captured') {
+    const step = p.step_index !== undefined && p.step_index !== null ? `第 ${String(p.step_index)} 步 ` : '';
+    const fid = p.frame_id ? ` · ${String(p.frame_id)}` : '';
+    return `${step}执行画面已留存${fid}`;
   }
   if (item.event === 'clarification_required') {
     const qs = Array.isArray(p.questions) ? p.questions.join('；') : '';
     return `等待补充信息：${qs || String(p.reason ?? '')}`;
   }
-  return JSON.stringify(p);
+  if (typeof p.detail === 'string' && p.detail) {
+    return p.detail;
+  }
+  if (typeof p.message === 'string' && p.message) {
+    return p.message;
+  }
+  return `${formatSSEEventKind(item.event)}（已记录）`;
 }
 </script>
 
 <template>
   <section class="panel-card timeline-pane" data-testid="execution-timeline">
     <div class="timeline-head">
-      <h3 class="timeline-title">实时执行进度（{{ cockpit.sseEvents.length }}）</h3>
+      <h3 class="timeline-title">
+        {{ isTerminalTask ? '历史执行记录' : '实时执行进度' }}（{{ visibleEvents.length }}）
+      </h3>
       <div class="timeline-head-right">
-        <span class="timeline-sub" title="实时推送由 SSE EventSource + 60s 票据断线自适应续传">
-          实时推送 · 断线自动续传
+        <span
+          class="timeline-sub"
+          :title="isTerminalTask ? '终态任务回显自不可篡改操作记录' : '实时推送由 SSE EventSource + 60s 票据断线自适应续传'"
+        >
+          {{ isTerminalTask ? '历史执行记录（已结束）' : '实时推送 · 断线自动续传' }}
         </span>
         <button
           type="button"
@@ -110,13 +158,13 @@ function formatEventSummary(item: SSEEventItem): string {
       </div>
     </div>
 
-    <div v-if="cockpit.sseEvents.length === 0" class="timeline-empty">
-      暂无实时执行记录
+    <div v-if="visibleEvents.length === 0" class="timeline-empty">
+      {{ isTerminalTask ? '暂无历史执行记录' : '暂无实时执行记录' }}
     </div>
 
     <div v-else class="timeline-list" :class="{ 'timeline-list-expanded': expanded }">
       <div
-        v-for="evt in [...cockpit.sseEvents].reverse()"
+        v-for="evt in [...visibleEvents].reverse()"
         :key="`${evt.event_id}-${evt.event}`"
         class="timeline-row"
         :data-testid="`sse-event-${evt.event}`"

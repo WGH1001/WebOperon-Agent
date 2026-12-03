@@ -26,6 +26,7 @@ import type {
   TenantPolicy,
   TenantPolicyUpdateRequest,
   TenantUserListQuery,
+  TaskAuditBundleResponse,
   TierMode,
   TokenResponse,
   UpdateUserRequest,
@@ -280,6 +281,12 @@ export class ApiClient {
 
   getTask(taskId: string): Promise<TaskSummary> {
     return this.requestJson<TaskSummary>(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
+  }
+
+  getTaskAuditBundle(taskId: string): Promise<TaskAuditBundleResponse> {
+    return this.requestJson<TaskAuditBundleResponse>(
+      `/api/v1/audit/tasks/${encodeURIComponent(taskId)}`,
+    );
   }
 
   async createTask(payload: CreateTaskFormPayload): Promise<TaskSummary> {

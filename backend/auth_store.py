@@ -81,6 +81,7 @@ class TenantModel(_AuthBase):
     strict_admin_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     strict_allowlist_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     allow_user_byok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    free_browse_allow_private_ip: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     login_captcha_required: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     login_agreement_required: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     password_min_length: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
@@ -361,6 +362,7 @@ class AuthStore:
                         ("brand_subtitle", "VARCHAR(128) NOT NULL DEFAULT ''"),
                         ("brand_logo_data_url", "TEXT"),
                         ("brand_theme", "VARCHAR(24) NOT NULL DEFAULT 'light'"),
+                        ("free_browse_allow_private_ip", "BOOLEAN"),
                     ):
                         if col_name not in cols:
                             conn.execute(text(f"ALTER TABLE tenants ADD COLUMN {col_name} {ddl}"))
@@ -413,6 +415,7 @@ class AuthStore:
                         ("brand_subtitle", "VARCHAR(128) NOT NULL DEFAULT ''"),
                         ("brand_logo_data_url", "TEXT"),
                         ("brand_theme", "VARCHAR(24) NOT NULL DEFAULT 'light'"),
+                        ("free_browse_allow_private_ip", "BOOLEAN"),
                     ):
                         conn.execute(
                             text(
@@ -518,6 +521,8 @@ class AuthStore:
         strict_admin_approval: bool | None = None,
         strict_allowlist_mode: bool | None = None,
         allow_user_byok: bool | None = None,
+        free_browse_allow_private_ip: bool | None = None,
+        set_free_browse_allow_private_ip: bool = False,
         login_captcha_required: bool | None = None,
         set_login_captcha: bool = False,
         login_agreement_required: bool | None = None,
@@ -550,6 +555,10 @@ class AuthStore:
                 row.strict_allowlist_mode = bool(strict_allowlist_mode)
             if allow_user_byok is not None:
                 row.allow_user_byok = bool(allow_user_byok)
+            if set_free_browse_allow_private_ip or free_browse_allow_private_ip is not None:
+                row.free_browse_allow_private_ip = (
+                    None if free_browse_allow_private_ip is None else bool(free_browse_allow_private_ip)
+                )
             if set_login_captcha or login_captcha_required is not None:
                 row.login_captcha_required = login_captcha_required
             if set_login_agreement or login_agreement_required is not None:
@@ -874,6 +883,7 @@ class AuthStore:
                 row.strict_admin_approval = bool(snapshot.get("strict_admin_approval", False))
                 row.strict_allowlist_mode = bool(snapshot.get("strict_allowlist_mode", True))
                 row.allow_user_byok = bool(snapshot.get("allow_user_byok", True))
+                row.free_browse_allow_private_ip = snapshot.get("free_browse_allow_private_ip")
                 row.login_captcha_required = snapshot.get("login_captcha_required")
                 row.login_agreement_required = snapshot.get("login_agreement_required")
                 row.password_min_length = int(snapshot.get("password_min_length", 8) or 8)

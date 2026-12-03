@@ -101,24 +101,36 @@ interface ReferencePriceEntry {
 
 const REFERENCE_PRICE_TABLE: Array<{ match: RegExp; price: ReferencePriceEntry }> = [
   {
-    match: /deepseek.*v4\.1.*flash|deepseek.*v3/i,
-    price: { inPer1k: '0.0010', outPer1k: '0.0020', label: 'DeepSeek Flash 参考价' },
+    match: /kimi-?k3\.1-?pro-?highspeed/i,
+    price: { inPer1k: '0.0260', outPer1k: '0.1360', label: 'Kimi K3.1 Pro Highspeed 参考价' },
+  },
+  {
+    match: /kimi-?k3\.1-?pro|kimi|moonshot/i,
+    price: { inPer1k: '0.0130', outPer1k: '0.0680', label: 'Kimi K3.1 Pro 参考价' },
+  },
+  {
+    match: /glm-?5\.3-?flashx/i,
+    price: { inPer1k: '0.0020', outPer1k: '0.0070', label: '智谱 GLM-5.3-FlashX 参考价' },
+  },
+  {
+    match: /glm-?5\.3-?flash|glm.*4.*flash|glm-4v/i,
+    price: { inPer1k: '0.0008', outPer1k: '0.0028', label: '智谱 GLM-5.3-Flash 参考价' },
+  },
+  {
+    match: /qwen3\.8-?flash/i,
+    price: { inPer1k: '0.0008', outPer1k: '0.0027', label: '通义千问 Qwen3.8 Flash 参考价' },
+  },
+  {
+    match: /qwen4-?max|qwen.*vl.*max|qwen/i,
+    price: { inPer1k: '0.0100', outPer1k: '0.0300', label: '通义千问 Qwen4 Max 参考价' },
   },
   {
     match: /deepseek.*r1|deepseek.*reasoner/i,
     price: { inPer1k: '0.0040', outPer1k: '0.0160', label: 'DeepSeek 推理档参考价' },
   },
   {
-    match: /glm.*5\.3.*flash|glm.*4.*flash|glm-4v/i,
-    price: { inPer1k: '0.0010', outPer1k: '0.0010', label: '智谱 Flash 参考价' },
-  },
-  {
-    match: /qwen.*vl.*max|qwen3\.5|qwen2\.5|qwen3\.8|qwen.*flash/i,
-    price: { inPer1k: '0.0020', outPer1k: '0.0060', label: '通义千问参考价' },
-  },
-  {
-    match: /kimi|moonshot/i,
-    price: { inPer1k: '0.0040', outPer1k: '0.0120', label: 'Kimi Moonshot 参考价' },
+    match: /deepseek.*v4\.1.*flash|deepseek-?flash|deepseek.*v3|deepseek.*chat/i,
+    price: { inPer1k: '0.0020', outPer1k: '0.0080', label: 'DeepSeek Flash 高峰档参考价' },
   },
 ];
 
@@ -157,7 +169,7 @@ const filteredProbeModels = computed(() => {
 });
 
 function resolveReferencePrice(draft: ModelConfigDraft): ReferencePriceEntry {
-  const candidates = [lastPickedProbeModel.value, draft.text_model, draft.vision_model]
+  const candidates = [draft.text_model, draft.vision_model, lastPickedProbeModel.value]
     .map((s) => s.trim())
     .filter(Boolean);
   for (const name of candidates) {
@@ -177,15 +189,15 @@ function resolveReferencePrice(draft: ModelConfigDraft): ReferencePriceEntry {
   }
   const url = draft.custom_base_url.trim().toLowerCase();
   if (url.includes('bigmodel')) {
-    return { inPer1k: '0.0010', outPer1k: '0.0010', label: '智谱开放平台参考价' };
+    return { inPer1k: '0.0008', outPer1k: '0.0028', label: '智谱开放平台参考价' };
   }
   if (url.includes('moonshot')) {
-    return { inPer1k: '0.0040', outPer1k: '0.0120', label: 'Kimi 参考价' };
+    return { inPer1k: '0.0130', outPer1k: '0.0680', label: 'Kimi K3.1 Pro 参考价' };
   }
   if (url.includes('qianwen') || url.includes('dashscope')) {
-    return { inPer1k: '0.0020', outPer1k: '0.0060', label: '通义千问参考价' };
+    return { inPer1k: '0.0100', outPer1k: '0.0300', label: '通义千问 Qwen4 Max 参考价' };
   }
-  return { inPer1k: '0.0010', outPer1k: '0.0020', label: 'DeepSeek Flash 参考价' };
+  return { inPer1k: '0.0020', outPer1k: '0.0080', label: 'DeepSeek Flash 高峰档参考价' };
 }
 
 function fillReferencePrices(draft: ModelConfigDraft): void {
@@ -193,7 +205,7 @@ function fillReferencePrices(draft: ModelConfigDraft): void {
   draft.tenant_price_in_per_1k = refPrice.inPer1k;
   draft.tenant_price_out_per_1k = refPrice.outPer1k;
   errorMsg.value = '';
-  successMsg.value = `已填入「${refPrice.label}」（${refPrice.inPer1k} / ${refPrice.outPer1k} 元/1K），可按实际服务商账单手动修改；中转接口可能与官方不同`;
+  successMsg.value = `已填入「${refPrice.label}」（${refPrice.inPer1k} / ${refPrice.outPer1k} 元/1K；DeepSeek 空闲档 02:00-08:00 约 0.0010/0.0040），可按实际服务商账单手动修改；中转接口可能与官方不同`;
 }
 
 function clearPrices(draft: ModelConfigDraft): void {
@@ -579,8 +591,8 @@ const ENDPOINT_PRESETS: EndpointPreset[] = [
     model_source: 'BYOK',
     preferred_channel_env: '',
     custom_base_url: 'https://open.bigmodel.cn/api/paas/v4',
-    text_model: 'glm-5.3-flash',
-    vision_model: 'glm-5.3-flash',
+    text_model: 'GLM-5.3-Flash',
+    vision_model: 'GLM-5.3-Flash',
   },
   {
     key: 'deepseek',
@@ -588,17 +600,17 @@ const ENDPOINT_PRESETS: EndpointPreset[] = [
     model_source: 'BYOK',
     preferred_channel_env: '',
     custom_base_url: 'https://api.deepseek.com',
-    text_model: 'deepseek-chat',
-    vision_model: '',
+    text_model: 'deepseek-flash',
+    vision_model: 'deepseek-flash',
   },
   {
     key: 'kimi',
-    label: 'Kimi（月之暗面 Moonshot）',
+    label: 'Kimi K3.1 Pro（月之暗面 Moonshot）',
     model_source: 'BYOK',
     preferred_channel_env: '',
     custom_base_url: 'https://api.moonshot.cn/v1',
-    text_model: 'kimi-k3.1-pro-highspeed',
-    vision_model: '',
+    text_model: 'kimi-k3.1-pro',
+    vision_model: 'kimi-k3.1-pro',
   },
   {
     key: 'qwen',
@@ -606,8 +618,8 @@ const ENDPOINT_PRESETS: EndpointPreset[] = [
     model_source: 'BYOK',
     preferred_channel_env: '',
     custom_base_url: 'https://maas.qianwenaiapi.com/compatible-mode/v1',
-    text_model: 'qwen3.8-flash',
-    vision_model: '',
+    text_model: 'qwen4-max',
+    vision_model: 'qwen4-max',
   },
 ];
 
@@ -1524,7 +1536,7 @@ onMounted(() => {
                       清空单价（不计量）
                     </button>
                     <span class="muted-text">
-                      参考单价，可按实际服务商账单手动修改；中转接口可能与官方不同。
+                      参考单价，可按实际服务商账单手动修改；中转接口可能与官方不同（DeepSeek 按高峰档填入，空闲档 02:00-08:00 约 0.0010/0.0040 元/1K）。
                     </span>
                   </div>
                 </div>

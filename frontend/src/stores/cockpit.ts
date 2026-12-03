@@ -14,6 +14,8 @@ import type {
   LiveViewMode,
   QueryScope,
   SSEEventItem,
+  SSEEventName,
+  TaskAuditBundleEntry,
   TaskSummary,
   TenantPolicy,
   TierMode,
@@ -42,8 +44,80 @@ const TERMINAL_TASK_STATUSES = new Set([
   'ESCALATED_TO_HUMAN',
 ]);
 
+function parseAuditPayload(raw: string): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function mapAuditEntriesToSSEEvents(
+  entries: TaskAuditBundleEntry[],
+  fallbackTaskId: string,
+): SSEEventItem[] {
+  return entries.map((ent, idx) => {
+    const payload = parseAuditPayload(ent.payload_json);
+    const basePayload: Record<string, unknown> = {
+      ...payload,
+      step_index: ent.step_index,
+      target_url: ent.target_url || payload.target_url,
+    };
+    let event: SSEEventName = 'task_status';
+    if (ent.event_kind === 'ACTION_PLANNED') {
+      event = payload.plan_status === 'NEEDS_CLARIFICATION' ? 'clarification_required' : 'plan_ready';
+    } else if (ent.event_kind === 'ACTION_EXECUTED') {
+      event = 'step_trace';
+    } else if (ent.event_kind === 'L3_APPROVAL_REQUESTED') {
+      event = 'l3_approval_required';
+      if (!basePayload.page_url && ent.target_url) {
+        basePayload.page_url = ent.target_url;
+      }
+    } else if (ent.event_kind === 'L3_APPROVAL_DECISION') {
+      event = 'l3_approval_resolved';
+    } else if (ent.event_kind === 'HUMAN_TAKEOVER') {
+      event = payload.takeover_stage === 'RESUMED' ? 'takeover_resumed' : 'takeover_required';
+    } else if (ent.event_kind === 'FRAME_CAPTURED') {
+      event = 'frame_captured';
+      if (ent.frame_id) basePayload.frame_id = ent.frame_id;
+    } else if (ent.event_kind === 'SECURITY_ALERT') {
+      event = 'security_alert';
+    } else if (ent.event_kind === 'TASK_COMPLETED') {
+      event = 'task_completed';
+    } else if (ent.event_kind === 'TASK_FAILED') {
+      if (payload.reason === 'CIRCUIT_BROKEN') {
+        event = 'circuit_broken';
+        basePayload.reason =
+          typeof payload.circuit_break_reason === 'string' && payload.circuit_break_reason
+            ? payload.circuit_break_reason
+            : payload.reason;
+        if (!basePayload.error_message && typeof payload.detail === 'string' && payload.detail) {
+          basePayload.error_message = payload.detail;
+        }
+      } else {
+        event = 'task_failed';
+      }
+    } else {
+      basePayload.audit_event_kind = ent.event_kind;
+      if (ent.event_kind === 'TASK_STARTED' && !basePayload.status) {
+        basePayload.status = 'RUNNING';
+      }
+    }
+    return {
+      event_id: Number(ent.seq ?? idx + 1),
+      event,
+      task_id: ent.task_id || fallbackTaskId,
+      timestamp_iso: ent.created_at,
+      payload: basePayload,
+    };
+  });
+}
+
 export const useCockpitStore = defineStore('cockpit', () => {
   const auth = useAuthStore();
+  let selectTaskSeq = 0;
 
   const allowlistProfiles = ref<AllowlistProfile[]>([]);
   const credentialOptions = ref<CredentialOption[]>([]);
@@ -313,6 +387,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   }
 
   async function selectTask(taskId: string): Promise<void> {
+    const reqSeq = ++selectTaskSeq;
     cleanupStreams();
     resetMemoryTelemetry();
     takeoverRequesting.value = false;
@@ -320,33 +395,73 @@ export const useCockpitStore = defineStore('cockpit', () => {
     approvalError.value = '';
     approvalLockedStale.value = false;
     activeTaskId.value = taskId;
-    activeTask.value = await auth.client.getTask(taskId);
+    const detail = await auth.client.getTask(taskId);
+    if (reqSeq !== selectTaskSeq) {
+      return;
+    }
+    activeTask.value = detail;
+
+    if (TERMINAL_TASK_STATUSES.has(detail.status) || isTerminalTaskStatus(detail.status)) {
+      if (typeof auth.client.getTaskAuditBundle === 'function') {
+        try {
+          const bundle = await auth.client.getTaskAuditBundle(taskId);
+          if (reqSeq !== selectTaskSeq) {
+            return;
+          }
+          sseEvents.value = mapAuditEntriesToSSEEvents(bundle.entries ?? [], detail.task_id);
+        } catch {
+          // 兼容未 mock 审计束的旧测试或非权限场景，不阻断页面切换
+        }
+      }
+      return;
+    }
 
     const sse = new TaskSSEClient({
       taskId,
       issueTicket: (id) => auth.client.issueStreamTicket(id, 'sse'),
       onStateChange: (st) => {
-        sseState.value = st;
+        if (reqSeq === selectTaskSeq) {
+          sseState.value = st;
+        }
       },
       onError: (msg) => {
-        streamNotice.value = msg;
+        if (reqSeq === selectTaskSeq) {
+          streamNotice.value = msg;
+        }
       },
       onReconnectSync: async () => {
+        if (reqSeq !== selectTaskSeq) return;
         await refreshActiveTask();
         await refreshPendingApprovals();
       },
       onEvent: (item) => {
+        if (reqSeq !== selectTaskSeq || activeTaskId.value !== taskId) {
+          return;
+        }
+        if (item.event === 'heartbeat') {
+          return;
+        }
         if (sseEvents.value.length >= 200) {
           sseEvents.value.shift();
         }
         sseEvents.value.push(item);
 
-        if (item.event === 'task_status' && typeof item.payload.status === 'string' && activeTask.value) {
+        const payloadStatus =
+          typeof item.payload.status === 'string' ? item.payload.status : '';
+        const isTerminalEvent =
+          item.event === 'task_completed' ||
+          item.event === 'task_failed' ||
+          item.event === 'circuit_broken' ||
+          (item.event === 'task_status' &&
+            Boolean(payloadStatus) &&
+            (TERMINAL_TASK_STATUSES.has(payloadStatus) || isTerminalTaskStatus(payloadStatus)));
+
+        if (item.event === 'task_status' && payloadStatus && activeTask.value) {
           activeTask.value = {
             ...activeTask.value,
-            status: item.payload.status as TaskSummary['status'],
+            status: payloadStatus as TaskSummary['status'],
           };
-          if (!TERMINAL_TASK_STATUSES.has(item.payload.status)) {
+          if (!TERMINAL_TASK_STATUSES.has(payloadStatus) && !isTerminalTaskStatus(payloadStatus)) {
             void ensureLiveWS(taskId).catch((err) => {
               streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
             });
@@ -357,10 +472,15 @@ export const useCockpitStore = defineStore('cockpit', () => {
             streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
           });
         }
+        if (isTerminalEvent) {
+          cleanupStreams();
+        }
         const statusTriggeredRefresh =
           item.event === 'task_status' &&
-          typeof item.payload.status === 'string' &&
-          (item.payload.status === 'RUNNING' || TERMINAL_TASK_STATUSES.has(item.payload.status));
+          Boolean(payloadStatus) &&
+          (payloadStatus === 'RUNNING' ||
+            TERMINAL_TASK_STATUSES.has(payloadStatus) ||
+            isTerminalTaskStatus(payloadStatus));
         if (
           statusTriggeredRefresh ||
           item.event === 'security_alert' ||
@@ -381,6 +501,13 @@ export const useCockpitStore = defineStore('cockpit', () => {
     });
     sseClient = sse;
     await sse.connect();
+    if (reqSeq !== selectTaskSeq) {
+      if (sseClient === sse) {
+        sse.disconnect();
+        sseClient = null;
+      }
+      return;
+    }
 
     await ensureLiveWS(taskId);
   }

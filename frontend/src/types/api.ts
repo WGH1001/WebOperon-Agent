@@ -10,6 +10,8 @@ export interface TenantPolicy {
   strict_admin_approval: boolean;
   strict_allowlist_mode?: boolean;
   allow_user_byok: boolean;
+  free_browse_allow_private_ip?: boolean | null;
+  effective_free_browse_allow_private_ip?: boolean;
   login_captcha_required?: boolean | null;
   login_agreement_required?: boolean | null;
   effective_login_captcha_required?: boolean;
@@ -28,6 +30,7 @@ export interface TenantPolicyUpdateRequest {
   strict_admin_approval?: boolean;
   strict_allowlist_mode?: boolean;
   allow_user_byok?: boolean;
+  free_browse_allow_private_ip?: boolean | null;
   login_captcha_required?: boolean | null;
   login_agreement_required?: boolean | null;
   password_min_length?: number;
@@ -372,6 +375,7 @@ export type SSEEventName =
   | 'circuit_broken'
   | 'task_completed'
   | 'task_failed'
+  | 'frame_captured'
   | 'heartbeat';
 
 export interface SSEEventItem {
@@ -380,6 +384,43 @@ export interface SSEEventItem {
   task_id: string;
   timestamp_iso: string;
   payload: Record<string, unknown>;
+}
+
+export interface TaskAuditBundleEntry {
+  seq: number;
+  event_id: string;
+  task_id: string;
+  step_index: number;
+  actor_role: string;
+  actor_id: string;
+  event_kind: string;
+  target_url: string;
+  payload_json: string;
+  frame_id?: string | null;
+  frame_rel_path?: string | null;
+  frame_sha256?: string | null;
+  prev_hash: string;
+  entry_hash: string;
+  created_at: string;
+}
+
+export interface TaskAuditBundleResponse {
+  task_id: string;
+  chain_verification: {
+    valid: boolean;
+    first_broken_seq?: number | null;
+    reason?: string;
+  };
+  entries: TaskAuditBundleEntry[];
+  frame_statuses?: Array<{
+    frame_id: string;
+    frame_rel_path: string;
+    recorded_sha256: string;
+    actual_sha256?: string | null;
+    status: string;
+    reclaim_reason?: string | null;
+    reclaimed_at?: string | null;
+  }>;
 }
 
 export interface DragSamplePoint {
@@ -417,7 +458,13 @@ export interface DistilledScriptSummary {
   amount_columns?: string[];
   quantity_columns?: string[];
   created_by_user_id?: string | null;
+  archived?: boolean;
   updated_at_iso: string;
+}
+
+export interface ScriptArchiveResponse {
+  status: string;
+  script_id: string;
 }
 
 export type ScriptVersionStatus =

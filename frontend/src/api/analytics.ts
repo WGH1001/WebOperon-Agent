@@ -234,6 +234,30 @@ export function rollbackScriptVersion(
   );
 }
 
+export function renameScript(
+  scriptId: string,
+  name: string,
+): Promise<DistilledScriptSummary> {
+  return requestAnalyticsJson<DistilledScriptSummary>(
+    `/api/v1/scripts/${encodeURIComponent(scriptId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    },
+  );
+}
+
+export function archiveScript(
+  scriptId: string,
+): Promise<{ status: string; script_id: string }> {
+  return requestAnalyticsJson<{ status: string; script_id: string }>(
+    `/api/v1/scripts/${encodeURIComponent(scriptId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
 export function fetchAnalyticsSummary(params?: AnalyticsRangeParams): Promise<AnalyticsSummary> {
   return requestAnalyticsJson<AnalyticsSummary>(`/api/v1/analytics/summary${buildRangeQuery(params)}`);
 }
