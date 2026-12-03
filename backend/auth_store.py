@@ -79,6 +79,7 @@ class TenantModel(_AuthBase):
         PgNumericDecimalStr(scale=2), nullable=True
     )
     strict_admin_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    strict_allowlist_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     allow_user_byok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     login_captcha_required: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     login_agreement_required: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
@@ -342,6 +343,12 @@ class AuthStore:
                                 "ALTER TABLE tenants ADD COLUMN allow_user_byok BOOLEAN NOT NULL DEFAULT 1"
                             )
                         )
+                    if "strict_allowlist_mode" not in cols:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE tenants ADD COLUMN strict_allowlist_mode BOOLEAN NOT NULL DEFAULT 1"
+                            )
+                        )
                     for col_name, ddl in (
                         ("login_captcha_required", "BOOLEAN"),
                         ("login_agreement_required", "BOOLEAN"),
@@ -387,6 +394,11 @@ class AuthStore:
                     conn.execute(
                         text(
                             "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS strict_allowlist_mode BOOLEAN NOT NULL DEFAULT TRUE"
                         )
                     )
                     for col_name, ddl in (
@@ -453,6 +465,7 @@ class AuthStore:
         dual_review_enabled: bool = False,
         dual_review_amount_threshold_yuan: Decimal | None = None,
         strict_admin_approval: bool = False,
+        strict_allowlist_mode: bool = True,
         allow_user_byok: bool = True,
         now: datetime | None = None,
     ) -> TenantModel:
@@ -471,6 +484,7 @@ class AuthStore:
                     dual_review_enabled=dual_review_enabled,
                     dual_review_amount_threshold_yuan=thresh_str,
                     strict_admin_approval=bool(strict_admin_approval),
+                    strict_allowlist_mode=bool(strict_allowlist_mode),
                     allow_user_byok=bool(allow_user_byok),
                     created_at_iso=now_iso,
                     updated_at_iso=now_iso,
@@ -502,6 +516,7 @@ class AuthStore:
         dual_review_amount_threshold_yuan: Decimal | None = None,
         clear_threshold: bool = False,
         strict_admin_approval: bool | None = None,
+        strict_allowlist_mode: bool | None = None,
         allow_user_byok: bool | None = None,
         login_captcha_required: bool | None = None,
         set_login_captcha: bool = False,
@@ -531,6 +546,8 @@ class AuthStore:
                 )
             if strict_admin_approval is not None:
                 row.strict_admin_approval = bool(strict_admin_approval)
+            if strict_allowlist_mode is not None:
+                row.strict_allowlist_mode = bool(strict_allowlist_mode)
             if allow_user_byok is not None:
                 row.allow_user_byok = bool(allow_user_byok)
             if set_login_captcha or login_captcha_required is not None:
@@ -623,6 +640,19 @@ class AuthStore:
             db.refresh(row)
             return row
 
+    def restore_tenant_branding_snapshot(self, tenant_id: str, snapshot: dict[str, Any]) -> None:
+        with self._lock, self._session_factory() as db:
+            row = db.get(TenantModel, tenant_id.strip())
+            if row is not None:
+                row.brand_title = str(snapshot.get("brand_title") or "")[:64]
+                row.brand_subtitle = str(snapshot.get("brand_subtitle") or "")[:128]
+                row.brand_logo_data_url = snapshot.get("brand_logo_data_url")
+                raw_theme = str(snapshot.get("brand_theme") or "light").strip()
+                row.brand_theme = raw_theme if raw_theme in {"light", "dark", "slate"} else "light"
+                if snapshot.get("updated_at_iso"):
+                    row.updated_at_iso = str(snapshot["updated_at_iso"])
+                db.commit()
+
     def create_user(
         self,
         *,
@@ -652,6 +682,7 @@ class AuthStore:
                     dual_review_enabled=False,
                     dual_review_amount_threshold_yuan=None,
                     strict_admin_approval=False,
+                    strict_allowlist_mode=True,
                     allow_user_byok=True,
                     created_at_iso=now_iso,
                     updated_at_iso=now_iso,
@@ -841,6 +872,7 @@ class AuthStore:
                 row.dual_review_enabled = bool(snapshot.get("dual_review_enabled", False))
                 row.dual_review_amount_threshold_yuan = snapshot.get("dual_review_amount_threshold_yuan")
                 row.strict_admin_approval = bool(snapshot.get("strict_admin_approval", False))
+                row.strict_allowlist_mode = bool(snapshot.get("strict_allowlist_mode", True))
                 row.allow_user_byok = bool(snapshot.get("allow_user_byok", True))
                 row.login_captcha_required = snapshot.get("login_captcha_required")
                 row.login_agreement_required = snapshot.get("login_agreement_required")

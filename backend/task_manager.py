@@ -47,7 +47,14 @@ from core.browser_pool import (
     BrowserSessionClosedError,
 )
 from core.credential_vault import AuthorizationSpec, CredentialVault
-from core.domain_allowlist import AllowlistProfile, DomainAllowlistGuard, DomainNotAllowedError, HostRule
+from core.domain_allowlist import (
+    AllowlistProfile,
+    DomainAllowlistGuard,
+    DomainNotAllowedError,
+    FREE_BROWSE_PROFILE_ID,
+    FreeBrowseGuard,
+    HostRule,
+)
 from core.executor_models import (
     ApprovalChallenge,
     ApprovalDecisionKind,
@@ -1029,8 +1036,28 @@ class BackendTaskManager:
             merged[profile.profile_id] = profile
         return DomainAllowlistGuard(profiles=tuple(merged.values()))
 
+    def is_strict_allowlist_mode(self, tenant_id: str) -> bool:
+        """读取租户是否启用严格白名单模式；租户不存在时默认严格模式（Fail-Closed）。"""
+        row = self.auth_store.get_tenant_or_none(tenant_id)
+        if row is None:
+            return True
+        val = getattr(row, "strict_allowlist_mode", True)
+        return True if val is None else bool(val)
+
+    def build_free_browse_guard(self) -> FreeBrowseGuard:
+        """构造尊重环境变量 FREE_BROWSE_ALLOW_PRIVATE_IP 的自由访问域门禁实例。"""
+        return FreeBrowseGuard(allow_private_ip=bool(self.settings.free_browse_allow_private_ip))
+
     def resolve_allowlist_guard(self, tenant_id: str, profile_id: str) -> DomainAllowlistGuard:
-        """唯一解析入口：内置模板走全局 guard，租户模板走本租户快照 guard。"""
+        """唯一解析入口：自由访问校验严格模式开关，内置模板走全局 guard，租户模板走本租户快照 guard。"""
+        if profile_id == FREE_BROWSE_PROFILE_ID:
+            if self.is_strict_allowlist_mode(tenant_id):
+                raise TaskConflictError(
+                    status_code=403,
+                    error_code="FREE_BROWSE_DISABLED",
+                    detail="当前企业已开启严格白名单模式，禁止自由访问未配置网站",
+                )
+            return self.build_free_browse_guard()
         if profile_id in self._builtin_allowlist_ids():
             return self.browser_pool.allowlist_guard
         row = self.state_store.get_allowlist_profile(tenant_id, profile_id)
@@ -1156,6 +1183,8 @@ class BackendTaskManager:
                 self._batch_is_batch_tasks.discard(task_id)
                 self._batch_now_local_by_task.pop(task_id, None)
                 self.orchestrator.clear_task_offpeak_routed(task_id)
+                self.orchestrator.clear_manual_takeover(task_id)
+                self.orchestrator.clear_task_inputs(task_id)
         if sess is not None:
             try:
                 await self.browser_pool.release(sess.session_id)
@@ -1774,6 +1803,7 @@ class BackendTaskManager:
                 data={"status": "PENDING_HUMAN_APPROVAL", "approval_id": pkt.challenge.approval_id},
                 forbidden_secrets=forbidden,
             )
+            self.live_hub.notify_frame_dirty(state.task_id)
             await self._notify_batch_terminal(
                 task_id=state.task_id,
                 event="PENDING_HUMAN_APPROVAL",
@@ -1800,6 +1830,11 @@ class BackendTaskManager:
             return to_task_summary(updated)
 
         if state.status == "WAITING_HUMAN_TAKEOVER":
+            takeover_input_kind = (
+                "manual_requested"
+                if (state.pending_takeover_packet and state.pending_takeover_packet.manual_requested)
+                else "challenge_detected"
+            )
             self._append_audit_strict(
                 tenant_id=tenant_id,
                 task_id=state.task_id,
@@ -1814,7 +1849,7 @@ class BackendTaskManager:
                     "actor_role": user_role,
                     "connection_id": "",
                     "client_ip": "",
-                    "input_kind": "challenge_detected",
+                    "input_kind": takeover_input_kind,
                 },
                 forbidden_secrets=forbidden,
                 created_at=now_dt,
@@ -1838,6 +1873,7 @@ class BackendTaskManager:
                 data={"status": "WAITING_HUMAN_TAKEOVER"},
                 forbidden_secrets=forbidden,
             )
+            self.live_hub.notify_frame_dirty(state.task_id)
             await self._notify_batch_terminal(
                 task_id=state.task_id,
                 event="TAKEOVER_HOLD",
@@ -2137,6 +2173,50 @@ class BackendTaskManager:
                     detail=f"剧本 {script_id!r} 钉死版本为 v{expected_script_version}，当前已发布版本为 v{published_script.version}",
                 )
 
+        task_id = f"task_{secrets.token_hex(8)}"
+        is_free_browse = profile_id == FREE_BROWSE_PROFILE_ID
+        if is_free_browse:
+            if self.is_strict_allowlist_mode(user.tenant_id):
+                self._append_audit_strict(
+                    tenant_id=user.tenant_id,
+                    task_id=task_id,
+                    step_index=0,
+                    actor_role=user.role,
+                    actor_id=user.user_id,
+                    event_kind=AuditEventKind.SECURITY_ALERT,
+                    target_url=start_url or "",
+                    payload={
+                        "reason": "FREE_BROWSE_DISABLED",
+                        "profile_id": profile_id,
+                        "detail": "当前企业已开启严格白名单模式，禁止自由访问未配置网站",
+                    },
+                    forbidden_secrets=(),
+                    created_at=now_dt,
+                )
+                raise TaskConflictError(
+                    status_code=403,
+                    error_code="FREE_BROWSE_DISABLED",
+                    detail="当前企业已开启严格白名单模式，禁止自由访问未配置网站",
+                )
+            if credential_id:
+                raise TaskConflictError(
+                    status_code=400,
+                    error_code="FREE_BROWSE_VAULT_FORBIDDEN",
+                    detail="自由访问模式下禁止绑定托管账号，请使用临时人工接管登录",
+                )
+            if script_id:
+                raise TaskConflictError(
+                    status_code=400,
+                    error_code="FREE_BROWSE_SCRIPT_FORBIDDEN",
+                    detail="自由访问模式下不支持运行自动化脚本模板",
+                )
+            if not (start_url or "").strip():
+                raise TaskConflictError(
+                    status_code=400,
+                    error_code="FREE_BROWSE_START_URL_REQUIRED",
+                    detail="自由访问模式必须填写起始访问网址",
+                )
+
         check_guard = self.resolve_allowlist_guard(user.tenant_id, profile_id)
         check_guard.get_profile(profile_id)
         self._ensure_allowlist_profile_active(check_guard, profile_id, now=now_dt)
@@ -2165,7 +2245,6 @@ class BackendTaskManager:
                     detail=str(exc),
                 ) from None
 
-        task_id = f"task_{secrets.token_hex(8)}"
         authorization: AuthorizationSpec | None = None
         if credential_id:
             summary = self.vault.get_credential_summary(credential_id)
@@ -2175,65 +2254,103 @@ class BackendTaskManager:
             )
 
         forbidden = self._forbidden_secrets_for(credential_id, tenant_id=user.tenant_id, user_id=user.user_id)
-        start_payload: dict[str, Any] = {
-            "profile_id": profile_id,
-            "tier": eff_tier,
-            "credential_id": credential_id,
-        }
-        if published_script is not None:
-            start_payload["script_id"] = published_script.script_id
-            start_payload["script_version"] = published_script.version
-        # 事实源口径 audit.db > backend.db：先写入 TASK_STARTED，再创建任务投影
-        self._append_audit_strict(
-            tenant_id=user.tenant_id,
-            task_id=task_id,
-            step_index=0,
-            actor_role=user.role,
-            actor_id=user.user_id,
-            event_kind=AuditEventKind.TASK_STARTED,
-            target_url=start_url,
-            payload=start_payload,
-            forbidden_secrets=forbidden,
-            created_at=now_dt,
+        safe_instruction = self.orchestrator.register_task_inputs_from_text(task_id, instruction)
+        safe_extra_expected = tuple(
+            replace(
+                exp,
+                expected_value=self.orchestrator.register_task_inputs_from_text(task_id, exp.expected_value),
+            )
+            for exp in extra_expected_fields
         )
-        self.state_store.create_task(
-            task_id=task_id,
-            tenant_id=user.tenant_id,
-            initiator_id=user.user_id,
-            initiator_role=user.role,
-            profile_id=profile_id,
-            credential_id=credential_id,
-            tier=eff_tier,
-            instruction=instruction,
-            category_code=category_code,
-            amount_columns=amount_columns,
-            quantity_columns=quantity_columns,
-            attachment_paths=[str(a) for a in attachments],
-            now=now_dt,
-        )
-        if batch_item_id:
-            try:
-                self.state_store.update_batch_item_and_recompute(
-                    batch_item_id,
-                    task_id=task_id,
+        try:
+            # TOCTOU 防护：在创建 TASK_STARTED/任务行前再次复核租户严格模式与归属会话白名单快照（随后无 await）
+            if profile_id == FREE_BROWSE_PROFILE_ID:
+                if self.is_strict_allowlist_mode(user.tenant_id):
+                    self._append_audit_strict(
+                        tenant_id=user.tenant_id,
+                        task_id=task_id,
+                        step_index=0,
+                        actor_role=user.role,
+                        actor_id=user.user_id,
+                        event_kind=AuditEventKind.SECURITY_ALERT,
+                        target_url=start_url or "",
+                        payload={
+                            "reason": "FREE_BROWSE_DISABLED",
+                            "profile_id": profile_id,
+                            "detail": "当前企业已开启严格白名单模式，禁止自由访问未配置网站",
+                        },
+                        forbidden_secrets=(),
+                        created_at=now_dt,
+                    )
+                    raise TaskConflictError(
+                        status_code=403,
+                        error_code="FREE_BROWSE_DISABLED",
+                        detail="当前企业已开启严格白名单模式，禁止自由访问未配置网站",
+                    )
+                session_guard = self.build_free_browse_guard()
+            elif profile_id in self._builtin_allowlist_ids():
+                session_guard = self.browser_pool.allowlist_guard
+            else:
+                session_guard = self.build_tenant_allowlist_guard(
+                    user.tenant_id,
+                    include_disabled=False,
                     now=now_dt,
                 )
-            except Exception as exc:
-                _LOGGER.warning(
-                    "Failed to bind batch_item_id=%s to task_id=%s: %s",
-                    batch_item_id,
-                    task_id,
-                    exc,
-                )
-        if profile_id in self._builtin_allowlist_ids():
-            session_guard = self.browser_pool.allowlist_guard
-        else:
-            session_guard = self.build_tenant_allowlist_guard(
-                user.tenant_id,
-                include_disabled=False,
+                session_guard.get_profile(profile_id)
+
+            start_payload: dict[str, Any] = {
+                "profile_id": profile_id,
+                "tier": eff_tier,
+                "credential_id": credential_id,
+            }
+            if published_script is not None:
+                start_payload["script_id"] = published_script.script_id
+                start_payload["script_version"] = published_script.version
+            # 事实源口径 audit.db > backend.db：先写入 TASK_STARTED，再创建任务投影
+            self._append_audit_strict(
+                tenant_id=user.tenant_id,
+                task_id=task_id,
+                step_index=0,
+                actor_role=user.role,
+                actor_id=user.user_id,
+                event_kind=AuditEventKind.TASK_STARTED,
+                target_url=start_url,
+                payload=start_payload,
+                forbidden_secrets=forbidden,
+                created_at=now_dt,
+            )
+            self.state_store.create_task(
+                task_id=task_id,
+                tenant_id=user.tenant_id,
+                initiator_id=user.user_id,
+                initiator_role=user.role,
+                profile_id=profile_id,
+                credential_id=credential_id,
+                tier=eff_tier,
+                instruction=safe_instruction,
+                category_code=category_code,
+                amount_columns=amount_columns,
+                quantity_columns=quantity_columns,
+                attachment_paths=[str(a) for a in attachments],
                 now=now_dt,
             )
-            session_guard.get_profile(profile_id)
+            if batch_item_id:
+                try:
+                    self.state_store.update_batch_item_and_recompute(
+                        batch_item_id,
+                        task_id=task_id,
+                        now=now_dt,
+                    )
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "Failed to bind batch_item_id=%s to task_id=%s: %s",
+                        batch_item_id,
+                        task_id,
+                        exc,
+                    )
+        except Exception:
+            self.orchestrator.clear_task_inputs(task_id)
+            raise
 
         should_navigate = bool(start_url)
         if published_script is not None:
@@ -2487,6 +2604,7 @@ class BackendTaskManager:
                             data={"status": "RUNNING"},
                             forbidden_secrets=forbidden,
                         )
+                        self.live_hub.notify_frame_dirty(task_id)
                 except asyncio.CancelledError:
                     with self._lock:
                         tracked = self._sessions_by_task.get(task_id)
@@ -2499,6 +2617,7 @@ class BackendTaskManager:
                 try:
                     if should_navigate:
                         await session.goto(start_url)
+                        self.live_hub.notify_frame_dirty(task_id)
                 except asyncio.CancelledError:
                     await self._release_task_session(task_id, cleanup_state=True)
                     raise
@@ -2660,12 +2779,12 @@ class BackendTaskManager:
                                 tenant_id=user.tenant_id,
                                 profile_id=profile_id,
                                 start_url=start_url,
-                                instruction=instruction,
+                                instruction=safe_instruction,
                                 credential_id=credential_id,
                                 tier=eff_tier,
                                 attachment_paths=attachments,
                                 script_params=dict(script_params or {}),
-                                extra_expected_fields=extra_expected_fields,
+                                extra_expected_fields=safe_extra_expected,
                                 actor_role=user.role,
                                 actor_id=user.user_id,
                                 authorization=authorization,
@@ -2679,11 +2798,11 @@ class BackendTaskManager:
                         else:
                             run_state = await self.orchestrator.run_task(
                                 session,
-                                instruction=instruction,
+                                instruction=safe_instruction,
                                 attachments=attachments,
                                 amount_columns=amount_columns,
                                 quantity_columns=quantity_columns,
-                                extra_expected_fields=extra_expected_fields,
+                                extra_expected_fields=safe_extra_expected,
                                 tier=eff_tier,
                                 credential_id=credential_id,
                                 authorization=authorization,
@@ -2906,11 +3025,18 @@ class BackendTaskManager:
                     is_batch=eff_is_batch,
                     now_local=eff_now_local,
                 ):
+                    if isinstance(answers, Mapping):
+                        sanitized_answers: str | dict[str, str] = {
+                            str(k): self.orchestrator.register_task_inputs_from_text(task_id, str(v))
+                            for k, v in answers.items()
+                        }
+                    else:
+                        sanitized_answers = self.orchestrator.register_task_inputs_from_text(task_id, str(answers))
                     if replay_state is not None:
                         next_replay = await self.replay_runner.resume_after_clarification(
                             session,
                             replay_state,
-                            answers,
+                            sanitized_answers,
                             extra_attachments=extra_attachments,
                             preparsed_extra_attachments=preparsed_extra,
                             actor_role=user.role,
@@ -2927,7 +3053,7 @@ class BackendTaskManager:
                         next_state = await self.orchestrator.resume_after_clarification(
                             session,
                             run_state,
-                            answers,
+                            sanitized_answers,
                             extra_attachments=extra_attachments,
                             preparsed_extra_attachments=preparsed_extra,
                             actor_role=user.role,
@@ -2990,6 +3116,42 @@ class BackendTaskManager:
                     error_code="EXECUTION_FAILED",
                     detail=str(exc),
                 ) from None
+
+    async def request_takeover(
+        self,
+        *,
+        user: AuthenticatedUser,
+        task_id: str,
+        now: datetime | None = None,
+    ) -> TaskSummaryResponse:
+        """在任务锁内复核非终态并登记主动请求人工接管。"""
+        _ = now
+        async with self.get_task_lock(task_id):
+            task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            assert_owner_or_admin(user, task.initiator_id, resource_label="任务", resource_id=task.task_id)
+            if task.status == "WAITING_HUMAN_TAKEOVER":
+                return to_task_summary(task)
+            if task.status not in ("QUEUED", "RUNNING"):
+                raise TaskConflictError(
+                    status_code=409,
+                    error_code="INVALID_TASK_STATE",
+                    detail=f"当前任务状态为 {task.status}，无法主动切入人工接管",
+                )
+            self.orchestrator.request_manual_takeover(task_id)
+            forbidden = self._forbidden_secrets_for(
+                task.credential_id,
+                tenant_id=user.tenant_id,
+                user_id=task.initiator_id,
+            )
+            self.sse_bus.publish(
+                task_id,
+                tenant_id=user.tenant_id,
+                event_type="task_status",
+                data={"status": task.status, "manual_takeover_requested": True},
+                forbidden_secrets=forbidden,
+            )
+            self.live_hub.notify_frame_dirty(task_id)
+            return to_task_summary(task)
 
     async def complete_takeover(
         self,
@@ -3383,10 +3545,11 @@ class BackendTaskManager:
         candidate_action = replace(old_action, target_id=new_node.element_id, selector_hint="")
         auth = self._authorizations_by_task.get(task.task_id)
 
-        # 先执行页面 Decimal 反读对账，再将对账报告与真实执行阶段一并送入只读 SafetyGate.classify_action
-        rec_now = await self.executor.decimal_reconciler.reconcile(
+        # 先执行页面 Decimal 反读对账（内存解析 {{task_input.*}} 后输出脱敏副本），再送入只读 SafetyGate.classify_action
+        rec_now = await self.executor.reconcile_with_task_inputs(
             session.page,
             candidate_action.expected_fields,
+            task_id=task.task_id,
             snapshot=snap_now,
             now=now_dt,
         )

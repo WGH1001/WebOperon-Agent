@@ -123,6 +123,9 @@ class AppSettings(BaseModel):
     login_agreement_required: bool = Field(default=False)
     traffic_log_max_rows: int = Field(default=50000, ge=100, le=5000000)
 
+    # W24 · 自由访问模式内网/回环开关（代码/开发默认 True，生产模板默认收紧为 0）
+    free_browse_allow_private_ip: bool = Field(default=True)
+
     @model_validator(mode="after")
     def _validate_demo_login(self) -> "AppSettings":
         if self.demo_login_enabled:
@@ -238,6 +241,7 @@ class AppSettings(BaseModel):
             login_captcha_required=_parse_bool(src.get("LOGIN_CAPTCHA_REQUIRED"), False),
             login_agreement_required=_parse_bool(src.get("LOGIN_AGREEMENT_REQUIRED"), False),
             traffic_log_max_rows=int((src.get("TRAFFIC_LOG_MAX_ROWS") or "50000").strip()),
+            free_browse_allow_private_ip=_parse_bool(src.get("FREE_BROWSE_ALLOW_PRIVATE_IP"), True),
         )
 
     @staticmethod

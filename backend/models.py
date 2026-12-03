@@ -216,6 +216,7 @@ class TenantPolicyResponse(BaseModel):
     dual_review_enabled: bool
     dual_review_amount_threshold_yuan: str | None = None
     strict_admin_approval: bool = False
+    strict_allowlist_mode: bool = True
     allow_user_byok: bool = True
     login_captcha_required: bool | None = None
     login_agreement_required: bool | None = None
@@ -235,6 +236,7 @@ class TenantPolicyUpdateRequest(BaseModel):
     dual_review_enabled: bool | None = None
     dual_review_amount_threshold_yuan: str | int | Decimal | None = None
     strict_admin_approval: bool | None = None
+    strict_allowlist_mode: bool | None = None
     allow_user_byok: bool | None = None
     login_captcha_required: bool | None = None
     login_agreement_required: bool | None = None

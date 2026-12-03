@@ -340,6 +340,16 @@ export class ApiClient {
     return res.task;
   }
 
+  async requestTakeover(taskId: string): Promise<TaskSummary> {
+    const res = await this.requestJson<{ task: TaskSummary }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/takeover/request`,
+      {
+        method: 'POST',
+      },
+    );
+    return res.task;
+  }
+
   async completeTakeover(taskId: string, note = '人工完成验证码并交回执行'): Promise<TaskSummary> {
     const res = await this.requestJson<{ task: TaskSummary }>(
       `/api/v1/tasks/${encodeURIComponent(taskId)}/takeover/complete`,

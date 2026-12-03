@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import ipaddress
 from pathlib import Path
+import re
 import threading
 from typing import Any, Literal, Sequence
 from urllib.parse import urlsplit
@@ -14,6 +16,44 @@ import yaml
 TrackKind = Literal["automated_range", "live_demo", "customer_prod"]
 CheckContext = Literal["navigation", "auth_redirect", "api_call"]
 MatchedScope = Literal["primary", "auth_redirect", "none"]
+
+FREE_BROWSE_PROFILE_ID = "__free_browse__"
+_FREE_BROWSE_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+        "instance-data.ec2.internal",
+        "metadata.aws.internal",
+        "metadata.azure.com",
+        "metadata.tencentyun.com",
+        "metadata.aliyun.com",
+        "metadata.alibaba.internal",
+        "metadata.oraclecloud.com",
+        "metadata.huaweicloud.com",
+        "metadata.myhuaweicloud.com",
+        "metadata.volces.com",
+        "metadata.packet.net",
+        "metadata.platformequinix.com",
+        "metadata.nic.internal",
+    }
+)
+_FREE_BROWSE_METADATA_NETS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("192.0.0.192/32"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+    ipaddress.ip_network("0.0.0.0/8"),
+)
+_FREE_BROWSE_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_FREE_BROWSE_PRIVATE_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_NON_CANONICAL_IPV4_LAST_LABEL_RE = re.compile(r"^(?:[0-9]+|0x[0-9a-f]*)$")
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_ALLOWLIST_YAML = _PROJECT_ROOT / "config" / "domain_allowlist.yaml"
@@ -259,7 +299,20 @@ class DomainAllowlistGuard:
                 now_dt=now_dt,
             )
 
-        parsed = urlsplit(raw_url)
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Malformed URL (invalid IPv6 or authority syntax)",
+                now_dt=now_dt,
+            ) from None
         scheme = parsed.scheme.lower()
         if scheme not in _DEFAULT_PORTS:
             raise self._record_violation(
@@ -424,3 +477,299 @@ class DomainAllowlistGuard:
     def clear_alerts(self) -> None:
         with self._lock:
             self._alerts.clear()
+
+
+class FreeBrowseGuard(DomainAllowlistGuard):
+    """W24 · 自由访问快照门禁（保留协议/畸形 URL、非规范 IPv4 绕过与云元数据/链路本地 SSRF 兜底）。
+
+    已知限制：assert_allowed 为同步接口，本门禁仅校验 URL 字面量与主机字面量，
+    无法在请求前对外部域名执行 DNS 解析重绑定复检；需拦截私网/回环时可显式设置
+    FREE_BROWSE_ALLOW_PRIVATE_IP=0。
+    """
+
+    def __init__(self, *, allow_private_ip: bool = True) -> None:
+        free_profile = AllowlistProfile(
+            profile_id=FREE_BROWSE_PROFILE_ID,
+            name="自由访问任意网址（免配规则）",
+            track="customer_prod",
+            enabled=True,
+            authorization_id="FREE_BROWSE",
+            valid_until=datetime.max.replace(tzinfo=timezone.utc),
+            allowed_hosts=(),
+            path_prefixes=("/",),
+        )
+        super().__init__(profiles=(free_profile,))
+        self.allow_private_ip = bool(allow_private_ip)
+
+    def assert_allowed(
+        self,
+        url: str,
+        *,
+        profile_id: str,
+        context: CheckContext = "navigation",
+        allow_auth_redirect: bool = True,
+        now: datetime | None = None,
+    ) -> AllowlistDecision:
+        _ = allow_auth_redirect
+        now_dt = _ensure_aware_dt(now) if now is not None else datetime.now(timezone.utc)
+        profile = self.get_profile(profile_id)
+        raw_url = str(url or "")
+
+        if not raw_url or any(ch.isspace() or ord(ch) < 32 for ch in raw_url) or "\\" in raw_url:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Malformed URL containing whitespace, control chars, or backslash",
+                now_dt=now_dt,
+            )
+
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Malformed URL (invalid IPv6 or authority syntax)",
+                now_dt=now_dt,
+            ) from None
+        scheme = parsed.scheme.lower()
+        if scheme not in _DEFAULT_PORTS:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason=f"Forbidden URL scheme {scheme!r}; only http/https allowed",
+                now_dt=now_dt,
+            )
+
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Userinfo (@) in URL authority is forbidden",
+                now_dt=now_dt,
+            )
+
+        try:
+            explicit_port = parsed.port
+        except ValueError:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Invalid port in URL",
+                now_dt=now_dt,
+            ) from None
+
+        try:
+            parsed_hostname = parsed.hostname
+        except ValueError:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=None,
+                context=context,
+                reason="Malformed URL (invalid IPv6 or authority syntax)",
+                now_dt=now_dt,
+            ) from None
+
+        raw_host = (parsed_hostname or "").strip().lower()
+        port = explicit_port if explicit_port is not None else _DEFAULT_PORTS[scheme]
+        if not raw_host or raw_host.startswith(".") or ".." in raw_host:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=port,
+                context=context,
+                reason="Malformed or missing target host in URL",
+                now_dt=now_dt,
+            )
+
+        host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+        host_no_zone = host.split("%", 1)[0]
+        if not host_no_zone:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host="",
+                port=port,
+                context=context,
+                reason="Missing target host in URL",
+                now_dt=now_dt,
+            )
+        if not host_no_zone.isascii():
+            try:
+                host_no_zone = host_no_zone.encode("idna").decode("ascii").lower().rstrip(".")
+            except UnicodeError:
+                raise self._record_violation(
+                    profile_id=profile.profile_id,
+                    authorization_id=profile.authorization_id,
+                    track=profile.track,
+                    url=raw_url,
+                    host=host,
+                    port=port,
+                    context=context,
+                    reason="Malformed IDNA target host in URL",
+                    now_dt=now_dt,
+                ) from None
+            if not host_no_zone or host_no_zone.startswith(".") or ".." in host_no_zone:
+                raise self._record_violation(
+                    profile_id=profile.profile_id,
+                    authorization_id=profile.authorization_id,
+                    track=profile.track,
+                    url=raw_url,
+                    host=host,
+                    port=port,
+                    context=context,
+                    reason="Malformed target host in URL",
+                    now_dt=now_dt,
+                )
+
+        if host_no_zone in _FREE_BROWSE_METADATA_HOSTS:
+            raise self._record_violation(
+                profile_id=profile.profile_id,
+                authorization_id=profile.authorization_id,
+                track=profile.track,
+                url=raw_url,
+                host=host,
+                port=port,
+                context=context,
+                reason=f"Blocked cloud metadata host {host_no_zone!r} in free-browse mode",
+                now_dt=now_dt,
+            )
+
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+        try:
+            ip_obj = ipaddress.ip_address(host_no_zone)
+        except ValueError:
+            ip_obj = None
+
+        if ip_obj is not None:
+            if isinstance(ip_obj, ipaddress.IPv4Address) and str(ip_obj) != host_no_zone:
+                raise self._record_violation(
+                    profile_id=profile.profile_id,
+                    authorization_id=profile.authorization_id,
+                    track=profile.track,
+                    url=raw_url,
+                    host=host,
+                    port=port,
+                    context=context,
+                    reason=f"Blocked non-canonical IPv4 host {host!r} in free-browse mode",
+                    now_dt=now_dt,
+                )
+            candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+            if isinstance(ip_obj, ipaddress.IPv6Address):
+                if ip_obj.ipv4_mapped is not None:
+                    candidates.append(ip_obj.ipv4_mapped)
+                if ip_obj.sixtofour is not None:
+                    candidates.append(ip_obj.sixtofour)
+                if ip_obj.teredo is not None:
+                    candidates.append(ip_obj.teredo[1])
+                if ip_obj in _FREE_BROWSE_NAT64_WELL_KNOWN:
+                    candidates.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
+            for cand in candidates:
+                in_meta_net = any(
+                    cand in net
+                    for net in _FREE_BROWSE_METADATA_NETS
+                    if cand.version == net.version
+                )
+                if cand.is_link_local or cand.is_unspecified or cand.is_multicast or in_meta_net:
+                    raise self._record_violation(
+                        profile_id=profile.profile_id,
+                        authorization_id=profile.authorization_id,
+                        track=profile.track,
+                        url=raw_url,
+                        host=host,
+                        port=port,
+                        context=context,
+                        reason=f"Blocked link-local or metadata address {host!r} in free-browse mode",
+                        now_dt=now_dt,
+                    )
+                if not self.allow_private_ip:
+                    in_priv_net = any(
+                        cand in net
+                        for net in _FREE_BROWSE_PRIVATE_NETS
+                        if cand.version == net.version
+                    )
+                    if cand.is_loopback or cand.is_private or in_priv_net:
+                        raise self._record_violation(
+                            profile_id=profile.profile_id,
+                            authorization_id=profile.authorization_id,
+                            track=profile.track,
+                            url=raw_url,
+                            host=host,
+                            port=port,
+                            context=context,
+                            reason=f"Private or loopback IP {host!r} blocked when FREE_BROWSE_ALLOW_PRIVATE_IP=False",
+                            now_dt=now_dt,
+                        )
+        else:
+            parts = host_no_zone.split(".")
+            if any(p == "" for p in parts) or _NON_CANONICAL_IPV4_LAST_LABEL_RE.fullmatch(parts[-1]):
+                raise self._record_violation(
+                    profile_id=profile.profile_id,
+                    authorization_id=profile.authorization_id,
+                    track=profile.track,
+                    url=raw_url,
+                    host=host,
+                    port=port,
+                    context=context,
+                    reason=f"Blocked non-canonical IPv4/numeric host {host!r} in free-browse mode",
+                    now_dt=now_dt,
+                )
+            if not self.allow_private_ip:
+                if host_no_zone == "localhost" or host_no_zone.endswith(".localhost"):
+                    raise self._record_violation(
+                        profile_id=profile.profile_id,
+                        authorization_id=profile.authorization_id,
+                        track=profile.track,
+                        url=raw_url,
+                        host=host,
+                        port=port,
+                        context=context,
+                        reason=f"Loopback host {host!r} blocked when FREE_BROWSE_ALLOW_PRIVATE_IP=False",
+                        now_dt=now_dt,
+                    )
+
+        return AllowlistDecision(
+            allowed=True,
+            url=raw_url,
+            normalized_host=host,
+            port=port,
+            profile_id=profile.profile_id,
+            track=profile.track,
+            authorization_id=profile.authorization_id,
+            matched_scope="primary",
+            reason="Allowed by free-browse mode",
+        )

@@ -166,6 +166,7 @@ class HumanTakeoverPacket:
     captcha_element_ids: tuple[int, ...]
     roi_frame: VisionFrame
     reason: str
+    manual_requested: bool = False
 
 
 @dataclass(frozen=True)

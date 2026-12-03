@@ -37,6 +37,8 @@ class _LiveClientSession:
     view_mode: LiveViewMode = "clean"
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     frame_queue: asyncio.Queue[dict[str, Any]] = field(default_factory=lambda: asyncio.Queue(maxsize=1))
+    dirty_event: asyncio.Event = field(default_factory=asyncio.Event)
+    loop: asyncio.AbstractEventLoop | None = None
 
 
 class LiveStreamHub:
@@ -60,6 +62,7 @@ class LiveStreamHub:
         self.som_renderer = som_renderer or SoMVisionRenderer()
         self.axtree_extractor = axtree_extractor or AXTreeExtractor()
         self.stream_interval_sec = max(0.2, min(5.0, stream_interval_ms / 1000.0))
+        self.sensitive_detect_timeout_sec: float = 1.5
         self._get_task_lock_fn = get_task_lock_fn
         self._get_forbidden_secrets_fn = get_forbidden_secrets_fn
         self._fallback_task_locks: dict[str, asyncio.Lock] = {}
@@ -86,16 +89,34 @@ class LiveStreamHub:
         view_mode: LiveViewMode = "clean",
     ) -> _LiveClientSession:
         conn_id = f"ws_{uuid.uuid4().hex[:12]}"
+        running_loop: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            running_loop = asyncio.get_running_loop()
         client = _LiveClientSession(
             connection_id=conn_id,
             websocket=websocket,
             user=user,
             client_ip=client_ip,
             view_mode=view_mode,
+            loop=running_loop,
         )
         with self._lock:
             self._clients_by_task.setdefault(task_id, {})[conn_id] = client
         return client
+
+    def notify_frame_dirty(self, task_id: str) -> None:
+        """事件驱动即时唤醒正在监听该任务的推帧协程。"""
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            return
+        with self._lock:
+            clients = list(self._clients_by_task.get(clean_tid, {}).values())
+        for cli in clients:
+            if cli.loop is not None and not cli.loop.is_closed():
+                with suppress(Exception):
+                    cli.loop.call_soon_threadsafe(cli.dirty_event.set)
+            else:
+                cli.dirty_event.set()
 
     def unregister_client(self, task_id: str, connection_id: str) -> None:
         with self._lock:
@@ -123,14 +144,39 @@ class LiveStreamHub:
         session: BrowserSession,
         task_id: str,
         view_mode: LiveViewMode,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """实时截取页面视口，先经 AuditFrameStore 遮罩敏感区后再按 clean/som/axtree 渲染出站。"""
         if not session.is_alive():
             return {"type": "frame_unavailable", "task_id": task_id, "view_mode": view_mode}
 
-        snap = await self.axtree_extractor.extract(session.page)
-        raw_png = await session.page.screenshot(type="png", full_page=False)
-        boxes = await self.frame_store.detect_sensitive_boxes(session.page)
+        snap = None
+        if view_mode in ("som", "axtree"):
+            snap = await self.axtree_extractor.extract(session.page)
+            page_url = snap.url
+            dom_hash = snap.dom_hash
+        else:
+            page_url = str(getattr(session, "current_url", "") or getattr(session.page, "url", "") or "")
+            dom_hash = ""
+
+        try:
+            raw_png = await session.page.screenshot(
+                type="png",
+                full_page=False,
+                timeout=3000,
+                animations="disabled",
+            )
+        except TypeError:
+            raw_png = await session.page.screenshot(type="png", full_page=False)
+
+        try:
+            boxes = await asyncio.wait_for(
+                self.frame_store.detect_sensitive_boxes(session.page),
+                timeout=self.sensitive_detect_timeout_sec,
+            )
+        except Exception as exc:
+            _LOGGER.warning("LiveStreamHub sensitive box detection failed on task %s: %s", task_id, exc)
+            return None
+
         redacted_jpeg, w, h, applied = self.frame_store.mask_and_compress(
             raw_png,
             boxes,
@@ -139,6 +185,7 @@ class LiveStreamHub:
         )
 
         if view_mode == "axtree":
+            assert snap is not None
             raw_ax = snap.compact_text or ""
             forbidden = self._get_forbidden_secrets_fn(task_id) if self._get_forbidden_secrets_fn else ()
             for sec in sorted((s for s in forbidden if s), key=len, reverse=True):
@@ -149,8 +196,8 @@ class LiveStreamHub:
                 "type": "live_frame",
                 "task_id": task_id,
                 "view_mode": "axtree",
-                "url": snap.url,
-                "dom_hash": snap.dom_hash,
+                "url": page_url,
+                "dom_hash": dom_hash,
                 "width": w,
                 "height": h,
                 "masked_regions_count": len(applied),
@@ -160,6 +207,7 @@ class LiveStreamHub:
             }
 
         if view_mode == "som":
+            assert snap is not None
             frame = self.som_renderer.render_full(redacted_jpeg, snap)
             out_bytes = frame.som_png_bytes
             mime = "image/png"
@@ -171,8 +219,8 @@ class LiveStreamHub:
             "type": "live_frame",
             "task_id": task_id,
             "view_mode": view_mode,
-            "url": snap.url,
-            "dom_hash": snap.dom_hash,
+            "url": page_url,
+            "dom_hash": dom_hash,
             "width": w,
             "height": h,
             "masked_regions_count": len(applied),
@@ -260,11 +308,17 @@ class LiveStreamHub:
             assert msg.view_mode is not None
             client.view_mode = msg.view_mode
             if session is not None and session.is_alive():
-                return await self.build_view_payload(
-                    session=session,
-                    task_id=task_id,
-                    view_mode=client.view_mode,
-                )
+                try:
+                    payload = await self.build_view_payload(
+                        session=session,
+                        task_id=task_id,
+                        view_mode=client.view_mode,
+                    )
+                except Exception as exc:
+                    _LOGGER.warning("LiveStreamHub set_view_mode frame build degraded on task %s: %s", task_id, exc)
+                    payload = None
+                if payload is not None:
+                    return payload
             return {"type": "view_mode_updated", "view_mode": client.view_mode}
 
         # 其余均为 human_input：在任务级异步锁内重查状态并强制先写链再注入浏览器
@@ -387,6 +441,7 @@ class LiveStreamHub:
                 await page.keyboard.type(msg.text)
 
             session.touch()
+            self.notify_frame_dirty(task_id)
             return {"type": "control_ack", "input_kind": kind}
 
     async def serve_websocket(
@@ -398,7 +453,7 @@ class LiveStreamHub:
         get_session_fn: Callable[[str], BrowserSession | None],
         initial_view_mode: LiveViewMode = "clean",
     ) -> None:
-        """运行单条 WebSocket 直播推帧（带背压丢旧帧）与接管控制双工会话循环。"""
+        """运行单条 WebSocket 直播推帧（带背压丢旧帧与事件唤醒）与接管控制双工会话循环。"""
         await websocket.accept()
         client_host = websocket.client.host if websocket.client else "unknown"
         client = self.register_client(
@@ -408,10 +463,12 @@ class LiveStreamHub:
             client_ip=client_host,
             view_mode=initial_view_mode,
         )
+        client.loop = asyncio.get_running_loop()
         stop_event = asyncio.Event()
 
         async def _capture_frames() -> None:
             while not stop_event.is_set():
+                client.dirty_event.clear()
                 sess = get_session_fn(task_id)
                 if sess is not None and sess.is_alive():
                     try:
@@ -420,17 +477,35 @@ class LiveStreamHub:
                             task_id=task_id,
                             view_mode=client.view_mode,
                         )
-                        if client.frame_queue.full():
-                            with suppress(asyncio.QueueEmpty):
-                                client.frame_queue.get_nowait()
-                        with suppress(asyncio.QueueFull):
-                            client.frame_queue.put_nowait(frame_msg)
+                        if frame_msg is not None:
+                            if client.frame_queue.full():
+                                with suppress(asyncio.QueueEmpty):
+                                    client.frame_queue.get_nowait()
+                            with suppress(asyncio.QueueFull):
+                                client.frame_queue.put_nowait(frame_msg)
                     except Exception as exc:
                         _LOGGER.warning("LiveStreamHub frame capture skipped on task %s: %s", task_id, exc)
+                stop_wait = asyncio.create_task(stop_event.wait())
+                dirty_wait = asyncio.create_task(client.dirty_event.wait())
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=self.stream_interval_sec)
-                except asyncio.TimeoutError:
-                    continue
+                    done, pending = await asyncio.wait(
+                        {stop_wait, dirty_wait},
+                        timeout=self.stream_interval_sec,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task_item in pending:
+                        task_item.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task_item
+                    if stop_wait in done:
+                        break
+                except asyncio.CancelledError:
+                    for task_item in (stop_wait, dirty_wait):
+                        if not task_item.done():
+                            task_item.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await task_item
+                    raise
 
         async def _flush_frames() -> None:
             while not stop_event.is_set():

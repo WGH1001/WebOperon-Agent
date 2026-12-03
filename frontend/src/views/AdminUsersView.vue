@@ -317,6 +317,26 @@ async function saveAllowUserByokPolicy(next: boolean): Promise<void> {
   }
 }
 
+async function saveStrictAllowlistPolicy(next: boolean): Promise<void> {
+  if (!auth.canManageTenant || policySaving.value) {
+    return;
+  }
+  policySaving.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    policy.value = await auth.client.updateTenantPolicy({ strict_allowlist_mode: next });
+    syncPolicyRefs(policy.value);
+    successMsg.value = next
+      ? '已开启严格网址规则限制：仅可访问管理员预配的目标站点'
+      : '已开放自由访问模式：普通用户可通过临时人工接管访问任意网址';
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '更新网站访问模式失败';
+  } finally {
+    policySaving.value = false;
+  }
+}
+
 async function saveSecurityAndPasswordPolicy(): Promise<void> {
   if (!auth.canManageTenant || policySaving.value) {
     return;
@@ -540,6 +560,36 @@ onMounted(() => {
               @click="saveAllowUserByokPolicy(false)"
             >
               关闭个人配置
+            </button>
+          </div>
+        </div>
+        <div class="policy-row policy-row-divider" data-testid="strict-allowlist-policy-row">
+          <div>
+            <strong title="strict_allowlist_mode">目标网站访问管控模式</strong>
+            <p class="field-hint">
+              严格模式下仅允许访问已配置规则的受控站点；关闭严格模式后允许用户选择「自由访问任意网址」并经临时人工接管登录。
+            </p>
+          </div>
+          <div class="policy-actions">
+            <button
+              type="button"
+              class="btn"
+              :class="{ 'btn-primary': policy?.strict_allowlist_mode !== false }"
+              :disabled="policySaving"
+              data-testid="toggle-strict-allowlist-on"
+              @click="saveStrictAllowlistPolicy(true)"
+            >
+              严格按规则限制
+            </button>
+            <button
+              type="button"
+              class="btn"
+              :class="{ 'btn-primary': policy?.strict_allowlist_mode === false }"
+              :disabled="policySaving"
+              data-testid="toggle-strict-allowlist-off"
+              @click="saveStrictAllowlistPolicy(false)"
+            >
+              允许自由访问
             </button>
           </div>
         </div>

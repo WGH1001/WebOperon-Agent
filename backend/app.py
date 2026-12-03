@@ -169,6 +169,7 @@ from core.domain_allowlist import (
     AllowlistProfile,
     DomainAllowlistGuard,
     DomainNotAllowedError,
+    FREE_BROWSE_PROFILE_ID,
     HostRule,
 )
 from core.executor_models import FieldExpectation
@@ -192,7 +193,9 @@ from core.task_planner import AgentOrchestrator
 from core.tier_controller import TierPolicyStore
 from core.trajectory_distiller import DistillationError
 
-_ALLOWED_UPLOAD_EXTENSIONS = frozenset({".xlsx", ".csv", ".pdf", ".docx", ".txt", ".json"})
+_ALLOWED_UPLOAD_EXTENSIONS = frozenset(
+    {".xlsx", ".csv", ".pdf", ".docx", ".txt", ".json", ".png", ".jpg", ".jpeg", ".webp"}
+)
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._\u4e00-\u9fff-]+")
 _LOGGER = logging.getLogger(__name__)
 DEMO_LOGIN_ACCOUNTS: tuple[tuple[str, str, str], ...] = (
@@ -368,7 +371,9 @@ def _default_model_probe(
         }
 
 
-_RESERVED_ALLOWLIST_PROFILE_IDS = frozenset({"builtin_range", "bidguard_demo", "customer_enterprise_template"})
+_RESERVED_ALLOWLIST_PROFILE_IDS = frozenset(
+    {"builtin_range", "bidguard_demo", "customer_enterprise_template", FREE_BROWSE_PROFILE_ID}
+)
 _ALLOWLIST_REAUTH_FAILURE_LIMIT = 5
 
 
@@ -966,6 +971,7 @@ def _tenant_policy_snapshot(pol: Any) -> dict[str, Any]:
         "dual_review_enabled": bool(pol.dual_review_enabled),
         "dual_review_amount_threshold_yuan": pol.dual_review_amount_threshold_yuan,
         "strict_admin_approval": bool(getattr(pol, "strict_admin_approval", False)),
+        "strict_allowlist_mode": bool(getattr(pol, "strict_allowlist_mode", True)),
         "allow_user_byok": bool(getattr(pol, "allow_user_byok", True)),
         "login_captcha_required": getattr(pol, "login_captcha_required", None),
         "login_agreement_required": getattr(pol, "login_agreement_required", None),
@@ -1000,6 +1006,7 @@ def _tenant_policy_response(pol: Any, cfg: AppSettings) -> TenantPolicyResponse:
         dual_review_enabled=pol.dual_review_enabled,
         dual_review_amount_threshold_yuan=pol.dual_review_amount_threshold_yuan,
         strict_admin_approval=bool(getattr(pol, "strict_admin_approval", False)),
+        strict_allowlist_mode=bool(getattr(pol, "strict_allowlist_mode", True)),
         allow_user_byok=bool(getattr(pol, "allow_user_byok", True)),
         login_captcha_required=getattr(pol, "login_captcha_required", None),
         login_agreement_required=getattr(pol, "login_agreement_required", None),
@@ -1872,6 +1879,7 @@ def create_backend_app(
             dual_review_amount_threshold_yuan=req.dual_review_amount_threshold_yuan,  # type: ignore[arg-type]
             clear_threshold=clear_thresh,
             strict_admin_approval=req.strict_admin_approval,
+            strict_allowlist_mode=req.strict_allowlist_mode,
             allow_user_byok=req.allow_user_byok,
             login_captcha_required=req.login_captcha_required,
             set_login_captcha=("login_captcha_required" in req.model_fields_set),
@@ -1898,12 +1906,20 @@ def create_backend_app(
             return _audit_persistence_failed_response(exc)
         changed_byok = bool(before_pol.allow_user_byok) != bool(pol.allow_user_byok)
         changed_strict = bool(before_pol.strict_admin_approval) != bool(pol.strict_admin_approval)
-        if changed_byok or changed_strict:
+        changed_allowlist_mode = bool(getattr(before_pol, "strict_allowlist_mode", True)) != bool(
+            getattr(pol, "strict_allowlist_mode", True)
+        )
+        if changed_byok or changed_strict or changed_allowlist_mode:
             changes: list[str] = []
             if changed_byok:
                 changes.append(f"允许个人自备模型密钥已调整为{'开启' if pol.allow_user_byok else '关闭'}")
             if changed_strict:
                 changes.append(f"严格人工复核模式已调整为{'开启' if pol.strict_admin_approval else '关闭'}")
+            if changed_allowlist_mode:
+                changes.append(
+                    "网址访问管控模式已调整为"
+                    + ("严格网站规则模式" if pol.strict_allowlist_mode else "允许自由访问任意网址")
+                )
             active_uids = [r.user_id for r in cur_ctx.auth_store.list_users(user.tenant_id, active=True)]
             _notify_permission_best_effort(
                 cur_ctx,
@@ -2207,7 +2223,7 @@ def create_backend_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="租户不存在") from None
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
-        with suppress(AuditPersistenceError):
+        try:
             _audit_auth_admin_event(
                 cur_ctx,
                 user,
@@ -2220,6 +2236,10 @@ def create_backend_app(
                     "clear_logo": bool(req.clear_logo),
                 },
             )
+        except AuditPersistenceError as exc:
+            with suppress(Exception):
+                cur_ctx.auth_store.restore_tenant_branding_snapshot(user.tenant_id, before)
+            return _audit_persistence_failed_response(exc)
         return TenantBrandingResponse(**cur_ctx.auth_store.get_tenant_branding(user.tenant_id))
 
     @app.post("/api/v1/tenant/branding/logo", response_model=TenantBrandingResponse)
@@ -2227,7 +2247,7 @@ def create_backend_app(
         request: Request,
         file: UploadFile = File(...),
         user=Depends(authenticate_bearer_request),
-    ) -> TenantBrandingResponse:
+    ) -> Any:
         assert_permission(user, PERM_TENANT_MANAGE)
         cur_ctx = _get_ctx(request)
         raw = await file.read(512 * 1024 + 1)
@@ -2236,11 +2256,12 @@ def create_backend_app(
             filename=str(file.filename or ""),
             content_type=str(file.content_type or ""),
         )
+        before = cur_ctx.auth_store.get_tenant_branding(user.tenant_id)
         try:
             cur_ctx.auth_store.update_tenant_logo(user.tenant_id, logo_data_url=data_url)
         except KeyError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="租户不存在") from None
-        with suppress(AuditPersistenceError):
+        try:
             _audit_auth_admin_event(
                 cur_ctx,
                 user,
@@ -2248,6 +2269,10 @@ def create_backend_app(
                 user.tenant_id,
                 {"action": "TENANT_BRANDING_LOGO_UPDATED", "byte_len": len(raw)},
             )
+        except AuditPersistenceError as exc:
+            with suppress(Exception):
+                cur_ctx.auth_store.restore_tenant_branding_snapshot(user.tenant_id, before)
+            return _audit_persistence_failed_response(exc)
         return TenantBrandingResponse(**cur_ctx.auth_store.get_tenant_branding(user.tenant_id))
 
     # ---------- 全局站内通知中心 ----------
@@ -2412,9 +2437,52 @@ def create_backend_app(
         req: AllowlistCheckRequest,
         request: Request,
         user=Depends(authenticate_bearer_request),
-    ) -> dict[str, Any]:
+    ) -> Any:
         assert_permission(user, PERM_ALLOWLIST_CHECK)
         ctx = _get_ctx(request)
+        if req.profile_id == FREE_BROWSE_PROFILE_ID:
+            if ctx.task_manager.is_strict_allowlist_mode(user.tenant_id):
+                try:
+                    ctx.task_manager._append_audit_strict(
+                        tenant_id=user.tenant_id,
+                        task_id=f"sec_allowlist_{secrets.token_hex(6)}",
+                        step_index=0,
+                        actor_role=user.role,
+                        actor_id=user.user_id,
+                        event_kind=AuditEventKind.SECURITY_ALERT,
+                        target_url=req.url,
+                        payload={
+                            "reason": "FREE_BROWSE_DISABLED",
+                            "profile_id": req.profile_id,
+                            "detail": "当前企业已开启严格白名单模式，拒绝自由访问模式域名预检",
+                        },
+                        forbidden_secrets=(),
+                    )
+                except AuditPersistenceError as exc:
+                    return _audit_persistence_failed_response(exc)
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={
+                        "error_code": "FREE_BROWSE_DISABLED",
+                        "detail": "当前企业已开启严格白名单模式，禁止自由访问未配置网站",
+                    },
+                )
+            try:
+                guard = ctx.task_manager.build_free_browse_guard()
+                dec = guard.assert_allowed(req.url, profile_id=req.profile_id, context=req.context)
+                return {
+                    "allowed": dec.allowed,
+                    "profile_id": dec.profile_id,
+                    "matched_scope": dec.matched_scope,
+                    "reason": dec.reason,
+                }
+            except DomainNotAllowedError as exc:
+                return {
+                    "allowed": False,
+                    "profile_id": exc.decision.profile_id,
+                    "matched_scope": exc.decision.matched_scope,
+                    "reason": exc.decision.reason,
+                }
         builtin_ids = {p.profile_id for p in ctx.browser_pool.allowlist_guard.list_profiles()}
         if req.profile_id not in builtin_ids:
             row = ctx.state_store.get_allowlist_profile(user.tenant_id, req.profile_id)
@@ -3535,6 +3603,34 @@ def create_backend_app(
         except Exception:
             _cleanup_upload()
             raise
+        return {"task": summary.model_dump()}
+
+    @app.post("/api/v1/tasks/{task_id}/takeover/request")
+    async def request_takeover(
+        task_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        assert_permission(user, PERM_TASK_TAKEOVER)
+        cur_ctx = _get_ctx(request)
+        try:
+            summary = await cur_ctx.task_manager.request_takeover(user=user, task_id=task_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except TaskConflictError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error_code": exc.error_code, "detail": exc.detail, **exc.extra},
+            )
+        except AuditPersistenceError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
+            )
         return {"task": summary.model_dump()}
 
     @app.post("/api/v1/tasks/{task_id}/takeover/complete")

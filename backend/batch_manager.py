@@ -34,6 +34,7 @@ from backend.state_store import (
 from backend.task_manager import BackendTaskManager, TaskConflictError
 from core.attachment_parser import AttachmentParseError, TabularBatchData, parse_tabular_rows_for_batch
 from core.audit_models import AuditEventKind
+from core.domain_allowlist import FREE_BROWSE_PROFILE_ID
 from core.llm_gateway import LLMGateway, VisionByokRequiredError
 from core.privacy_sanitizer import SecretLeakBlockedError, sanitize_text
 from core.script_store import ScriptIntegrityTamperedError, ScriptTenantViolationError
@@ -696,6 +697,13 @@ class BatchManager:
             with suppress(KeyError):
                 script_owner = self.task_manager.script_store.get_script_owner(user.tenant_id, script_id.strip())
                 assert_owner_or_admin(user, script_owner, resource_label="剧本", resource_id=script_id)
+
+        if str(profile_id or "").strip() == FREE_BROWSE_PROFILE_ID:
+            raise BatchValidationError(
+                status_code=400,
+                error_code="FREE_BROWSE_BATCH_UNSUPPORTED",
+                detail="批量任务不支持自由访问模式，请先配置并选择网站规则",
+            )
 
         check_guard = self.task_manager.resolve_allowlist_guard(user.tenant_id, profile_id)
         check_guard.get_profile(profile_id)

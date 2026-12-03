@@ -2,7 +2,13 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
-import type { TaskListQuery, TaskSummary, TenantDictionaryItem, TierMode } from '../types/api';
+import type {
+  AllowlistProfile,
+  TaskListQuery,
+  TaskSummary,
+  TenantDictionaryItem,
+  TierMode,
+} from '../types/api';
 import {
   formatAllowlistTrack,
   formatLocalDateTime,
@@ -12,8 +18,13 @@ import {
   isTerminalTaskStatus,
   suggestStartUrlFromProfile,
 } from '../utils/formatters';
+import {
+  decodeQrUrlFromImageFile,
+  FREE_BROWSE_PROFILE_ID,
+  isImageFilename,
+} from '../utils/qrDecode';
 
-const ALLOWED_EXT = ['.xlsx', '.pdf', '.docx'];
+const ALLOWED_EXT = ['.xlsx', '.pdf', '.docx', '.png', '.jpg', '.jpeg', '.webp'];
 const MAX_UPLOAD_FILE_MB = 200;
 const MAX_UPLOAD_FILE_BYTES = MAX_UPLOAD_FILE_MB * 1024 * 1024;
 
@@ -99,6 +110,8 @@ const attachmentInputRef = ref<HTMLInputElement | null>(null);
 const attachmentConfirmed = ref(true);
 const formError = ref('');
 const clarifyError = ref('');
+const qrAutoFilledUrl = ref('');
+const qrNotice = ref('');
 const submitting = ref(false);
 
 const clarificationAnswers = reactive<Record<string, string>>({});
@@ -144,7 +157,7 @@ function mergeAcceptedFiles(current: File[], fileList: FileList | null): { files
     if (!ok) {
       return {
         files: current,
-        error: `不支持的附件格式：${file.name}（仅允许 .xlsx / .pdf / .docx）`,
+        error: `不支持的附件格式：${file.name}（仅允许 .xlsx / .pdf / .docx / .png / .jpg / .jpeg / .webp）`,
       };
     }
     if (file.size > MAX_UPLOAD_FILE_BYTES) {
@@ -165,7 +178,7 @@ function mergeAcceptedFiles(current: File[], fileList: FileList | null): { files
 watch(
   () => cockpit.credentialOptions,
   (opts) => {
-    if (!selectedCredentialId.value && opts.length > 0) {
+    if (!selectedCredentialId.value && opts.length > 0 && selectedProfileId.value !== FREE_BROWSE_PROFILE_ID) {
       selectedCredentialId.value = opts[0].credential_id;
       selectedProfileId.value = opts[0].allowlist_profile_id;
     }
@@ -200,17 +213,43 @@ watch(
     selectedCredentialId.value = draft.credential_id;
     tier.value = draft.tier;
     selectedFiles.value = [];
+    qrAutoFilledUrl.value = '';
+    qrNotice.value = '';
     resetFileInputDom(attachmentInputRef.value);
     attachmentConfirmed.value = false;
   },
 );
 
+const isFreeBrowseUnlocked = computed(() => cockpit.tenantPolicy?.strict_allowlist_mode === false);
+
 const enabledProfiles = computed(() =>
   cockpit.allowlistProfiles.filter((p) => p.enabled !== false),
 );
 
+const selectableProfiles = computed<AllowlistProfile[]>(() => {
+  if (!isFreeBrowseUnlocked.value) {
+    return enabledProfiles.value;
+  }
+  const freeOption: AllowlistProfile = {
+    profile_id: FREE_BROWSE_PROFILE_ID,
+    name: '自由访问任意网址（免配规则）',
+    track: 'customer_prod',
+    enabled: true,
+    authorization_id: 'FREE_BROWSE',
+    valid_until: '',
+    path_prefixes: ['/'],
+    source: 'free',
+    editable: false,
+    tenant_id: null,
+    default_start_url: '',
+  };
+  return [freeOption, ...enabledProfiles.value];
+});
+
+const isFreeBrowseSelected = computed(() => selectedProfileId.value === FREE_BROWSE_PROFILE_ID);
+
 watch(
-  enabledProfiles,
+  selectableProfiles,
   (profiles) => {
     if (profiles.length > 0 && !profiles.some((p) => p.profile_id === selectedProfileId.value)) {
       selectedProfileId.value = profiles[0].profile_id;
@@ -222,15 +261,22 @@ watch(
 watch(selectedProfileId, (profileId) => {
   if (
     profileId &&
-    enabledProfiles.value.length > 0 &&
-    !enabledProfiles.value.some((p) => p.profile_id === profileId)
+    selectableProfiles.value.length > 0 &&
+    !selectableProfiles.value.some((p) => p.profile_id === profileId)
   ) {
-    selectedProfileId.value = enabledProfiles.value[0].profile_id;
+    selectedProfileId.value = selectableProfiles.value[0].profile_id;
+  }
+});
+
+watch(isFreeBrowseSelected, (isFree) => {
+  if (isFree) {
+    selectedCredentialId.value = '';
+    selectedScriptId.value = '';
   }
 });
 
 const matchedProfile = computed(() =>
-  cockpit.allowlistProfiles.find((p) => p.profile_id === selectedProfileId.value),
+  selectableProfiles.value.find((p) => p.profile_id === selectedProfileId.value),
 );
 
 watch(
@@ -238,6 +284,12 @@ watch(
   (prof) => {
     const suggested = suggestStartUrlFromProfile(prof);
     const current = startUrl.value.trim();
+    if (qrAutoFilledUrl.value && current === qrAutoFilledUrl.value) {
+      return;
+    }
+    if (prof?.profile_id === FREE_BROWSE_PROFILE_ID && current) {
+      return;
+    }
     if (!current || current === lastAutoStartUrl.value) {
       startUrl.value = suggested;
       lastAutoStartUrl.value = suggested;
@@ -295,13 +347,35 @@ const selectedCredentialSummary = computed(() => {
 const canSubmitForm = computed(() => {
   if (!auth.canCreateTask || submitting.value) return false;
   if (!instruction.value.trim() || !selectedProfileId.value.trim()) return false;
+  if (isFreeBrowseSelected.value && !startUrl.value.trim()) return false;
   if (cockpit.rerunDraft?.requiresAttachmentReconfirm && !attachmentConfirmed.value) return false;
   return true;
 });
 
-function onFileChange(evt: Event): void {
+function matchesEnabledProfileHost(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    const host = parsed.hostname.toLowerCase();
+    return enabledProfiles.value.some((p) =>
+      (p.allowed_hosts || []).some((rule) => {
+        const pat = String(rule.pattern || '').toLowerCase();
+        if (!pat) return false;
+        if (pat.startsWith('*.')) {
+          const suffix = pat.slice(1);
+          return host.endsWith(suffix) && host.length > suffix.length;
+        }
+        return host === pat;
+      }),
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function onFileChange(evt: Event): Promise<void> {
   const target = evt.target as HTMLInputElement;
   formError.value = '';
+  const prevKeys = new Set(selectedFiles.value.map(fileKey));
   const merged = mergeAcceptedFiles(selectedFiles.value, target.files);
   resetFileInputDom(target);
   if (merged.error) {
@@ -312,6 +386,19 @@ function onFileChange(evt: Event): void {
   if (merged.files.length > 0) {
     attachmentConfirmed.value = true;
   }
+  const newlyAdded = merged.files.filter((f) => !prevKeys.has(fileKey(f)) && isImageFilename(f.name));
+  for (const imgFile of newlyAdded) {
+    const decodedUrl = await decodeQrUrlFromImageFile(imgFile);
+    if (decodedUrl) {
+      startUrl.value = decodedUrl;
+      qrAutoFilledUrl.value = decodedUrl;
+      qrNotice.value = `已从图片 ${imgFile.name} 自动识别二维码链接并填入起始网址`;
+      if (isFreeBrowseUnlocked.value && !matchesEnabledProfileHost(decodedUrl)) {
+        selectedProfileId.value = FREE_BROWSE_PROFILE_ID;
+      }
+      break;
+    }
+  }
 }
 
 function removeSelectedFile(idx: number): void {
@@ -321,6 +408,8 @@ function removeSelectedFile(idx: number): void {
 
 function clearSelectedFiles(): void {
   selectedFiles.value = [];
+  qrAutoFilledUrl.value = '';
+  qrNotice.value = '';
   resetFileInputDom(attachmentInputRef.value);
 }
 
@@ -569,20 +658,25 @@ function switchScope(next: 'own' | 'all'): void {
             data-testid="profile-select"
           >
             <option
-              v-for="prof in enabledProfiles"
+              v-for="prof in selectableProfiles"
               :key="prof.profile_id"
               :value="prof.profile_id"
             >
-              {{ prof.name }}（{{ prof.profile_id }} · {{ prof.source === 'tenant' ? '租户' : '内置' }}）
+              {{ prof.name }}（{{ prof.profile_id }} · {{ prof.source === 'free' ? '自由访问' : prof.source === 'tenant' ? '租户' : '内置' }}）
             </option>
           </select>
           <div v-if="matchedProfile" class="profile-meta" :title="`授权编号：${matchedProfile.authorization_id}`">
-            类型：{{ formatAllowlistTrack(matchedProfile.track) }} · 授权：{{ matchedProfile.authorization_id }}
+            类型：{{ isFreeBrowseSelected ? '自由访问任意网址' : formatAllowlistTrack(matchedProfile.track) }} · 授权：{{ matchedProfile.authorization_id }}
+          </div>
+          <div v-if="isFreeBrowseSelected" class="field-hint" data-testid="free-browse-hint">
+            自由访问模式需填写 http/https 起始网址，不可绑定托管登录账号或操作模板，必要时请用实时画面「手动接管」完成登录。
           </div>
         </div>
 
         <div>
-          <label class="field-label" for="start-url-input">起始网址（已按所选网站自动带出，可修改）</label>
+          <label class="field-label" for="start-url-input">
+            {{ isFreeBrowseSelected ? '起始网址（自由访问必填）' : '起始网址（已按所选网站自动带出，可修改）' }}
+          </label>
           <input
             id="start-url-input"
             v-model="startUrl"
@@ -591,6 +685,9 @@ function switchScope(next: 'own' | 'all'): void {
             placeholder="留空则使用默认入口，或输入目标网址"
             data-testid="start-url-input"
           />
+          <div v-if="qrNotice" class="field-hint" data-testid="qr-autofill-banner">
+            {{ qrNotice }}
+          </div>
         </div>
 
         <div>
@@ -608,7 +705,7 @@ function switchScope(next: 'own' | 'all'): void {
         <div>
           <div class="attach-head">
             <label class="field-label" for="attachment-input">
-              业务附件（可跨文件夹多次添加，单文件 ≤200MB，仅限 .xlsx / .pdf / .docx）
+              业务附件（可跨文件夹多次添加，单文件 ≤200MB，支持 .xlsx / .pdf / .docx / .png / .jpg / .jpeg / .webp）
             </label>
             <button
               v-if="selectedFiles.length > 0"
@@ -625,7 +722,7 @@ function switchScope(next: 'own' | 'all'): void {
             id="attachment-input"
             type="file"
             multiple
-            accept=".xlsx,.pdf,.docx"
+            accept=".xlsx,.pdf,.docx,.png,.jpg,.jpeg,.webp"
             class="input-control"
             data-testid="attachment-input"
             @change="onFileChange"
@@ -676,6 +773,7 @@ function switchScope(next: 'own' | 'all'): void {
               <select
                 id="cred-select"
                 v-model="selectedCredentialId"
+                :disabled="isFreeBrowseSelected"
                 class="select-control"
                 data-testid="credential-select"
               >
@@ -695,6 +793,7 @@ function switchScope(next: 'own' | 'all'): void {
               <select
                 id="script-select"
                 v-model="selectedScriptId"
+                :disabled="isFreeBrowseSelected"
                 class="select-control"
                 data-testid="script-select"
               >
@@ -798,14 +897,14 @@ function switchScope(next: 'own' | 'all'): void {
       </div>
       <div>
         <label class="field-label" for="clarify-attachment-input">
-          补充上传附件（可选，单文件 ≤200MB，支持 .xlsx / .pdf / .docx）
+          补充上传附件（可选，单文件 ≤200MB，支持 .xlsx / .pdf / .docx / .png / .jpg / .jpeg / .webp）
         </label>
         <input
           ref="clarifyInputRef"
           id="clarify-attachment-input"
           type="file"
           multiple
-          accept=".xlsx,.pdf,.docx"
+          accept=".xlsx,.pdf,.docx,.png,.jpg,.jpeg,.webp"
           class="input-control"
           data-testid="clarify-attachment-input"
           @change="onClarifyFileChange"

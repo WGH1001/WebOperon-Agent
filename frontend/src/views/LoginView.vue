@@ -48,7 +48,9 @@ watch(
   () => auth.captchaRequired,
   (required) => {
     if (required) {
-      void refreshCaptcha();
+      if (!captchaImageBase64.value) {
+        void refreshCaptcha();
+      }
     } else {
       captchaId.value = '';
       captchaImageBase64.value = '';
@@ -57,8 +59,11 @@ watch(
   },
 );
 
-onMounted(() => {
-  void auth.loadLoginOptions();
+onMounted(async () => {
+  await auth.loadLoginOptions();
+  if (auth.captchaRequired && !captchaImageBase64.value) {
+    await refreshCaptcha();
+  }
 });
 
 async function handleTenantChange(): Promise<void> {
@@ -412,7 +417,7 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
 
 .demo-card:hover:not(:disabled) {
   border-color: var(--accent-sky, #2563eb);
-  background: #eff6ff;
+  background: var(--accent-soft);
 }
 
 .demo-card:disabled {
@@ -454,7 +459,7 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
   height: 40px;
   border: 1px solid var(--border-subtle, #cbd5e1);
   border-radius: 6px;
-  background: #f8fafc;
+  background: var(--bg-panel);
   cursor: pointer;
   overflow: hidden;
   display: inline-flex;

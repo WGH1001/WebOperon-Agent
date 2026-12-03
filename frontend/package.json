@@ -10,6 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "jsqr": "^1.4.0",
     "pinia": "4.1.0",
     "vue": "3.5.46",
     "vue-router": "5.5.2"

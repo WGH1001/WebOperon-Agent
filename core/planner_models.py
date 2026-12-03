@@ -47,7 +47,7 @@ HealErrorSource = Literal[
     "APPROVAL_REJECTED",
 ]
 
-AttachmentFormat = Literal["csv", "xlsx", "docx", "pdf", "txt", "json"]
+AttachmentFormat = Literal["csv", "xlsx", "docx", "pdf", "txt", "json", "image"]
 VisionMode = Literal["roi_only", "roi_first", "full_and_roi"]
 VisionRouteSourceKind = Literal["CATALOG", "BYOK", "NONE"]
 TaskModelSourceKind = Literal["CATALOG", "BYOK", "MIXED"]
@@ -251,3 +251,4 @@ class AgentRunState:
     budget_override_max_vision_calls: int | None = None
     budget_override_max_total_tokens: int | None = None
     budget_override_max_cost_rmb: Decimal | None = None
+    ref_images_sent_in_business: bool = False

@@ -8,6 +8,7 @@ export interface TenantPolicy {
   dual_review_enabled: boolean;
   dual_review_amount_threshold_yuan: string | null;
   strict_admin_approval: boolean;
+  strict_allowlist_mode?: boolean;
   allow_user_byok: boolean;
   login_captcha_required?: boolean | null;
   login_agreement_required?: boolean | null;
@@ -25,6 +26,7 @@ export interface TenantPolicyUpdateRequest {
   dual_review_enabled?: boolean;
   dual_review_amount_threshold_yuan?: string | null;
   strict_admin_approval?: boolean;
+  strict_allowlist_mode?: boolean;
   allow_user_byok?: boolean;
   login_captcha_required?: boolean | null;
   login_agreement_required?: boolean | null;
@@ -258,7 +260,7 @@ export interface AllowlistProfile {
   authorization_id: string;
   valid_until: string;
   path_prefixes: string[];
-  source?: 'builtin' | 'tenant';
+  source?: 'builtin' | 'tenant' | 'free';
   editable?: boolean;
   tenant_id?: string | null;
   default_start_url?: string;
@@ -391,6 +393,7 @@ export type WSIncomingEvent =
   | { type: 'control_rejected'; reason: string; detail: string }
   | { type: 'session_released'; reason: string; detail?: string }
   | { type: 'view_mode_changed'; view_mode: LiveViewMode }
+  | { type: 'view_mode_updated'; view_mode: LiveViewMode }
   | { type: 'pong' };
 
 export interface DistilledScriptRequiredParam {

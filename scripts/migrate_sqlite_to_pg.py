@@ -131,6 +131,11 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
                 "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS allow_user_byok BOOLEAN NOT NULL DEFAULT TRUE"
             )
         )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.tenants ADD COLUMN IF NOT EXISTS strict_allowlist_mode BOOLEAN NOT NULL DEFAULT TRUE"
+            )
+        )
         for col_name, ddl in (
             ("login_captcha_required", "BOOLEAN"),
             ("login_agreement_required", "BOOLEAN"),
@@ -299,6 +304,7 @@ def migrate_sqlite_to_pg(
                 (
                     "tenant_id", "name", "dual_review_enabled",
                     "dual_review_amount_threshold_yuan", "strict_admin_approval",
+                    "strict_allowlist_mode",
                     "allow_user_byok",
                     "login_captcha_required", "login_agreement_required",
                     "password_min_length", "password_require_upper",
@@ -314,6 +320,11 @@ def migrate_sqlite_to_pg(
                     "dual_review_enabled": bool(r["dual_review_enabled"]),
                     "dual_review_amount_threshold_yuan": _parse_decimal(r["dual_review_amount_threshold_yuan"]),
                     "strict_admin_approval": bool(r.get("strict_admin_approval", False)),
+                    "strict_allowlist_mode": (
+                        bool(r["strict_allowlist_mode"])
+                        if r.get("strict_allowlist_mode") is not None
+                        else True
+                    ),
                     "allow_user_byok": bool(r["allow_user_byok"]) if r.get("allow_user_byok") is not None else True,
                     "login_captcha_required": (
                         bool(r["login_captcha_required"])

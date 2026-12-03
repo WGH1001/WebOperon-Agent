@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from pypdf import PdfReader
+from PIL import Image, UnidentifiedImageError
 
 from core.planner_models import AttachmentFormat, AttachmentSummary
 
@@ -34,6 +35,9 @@ _MAX_UPLOAD_MB = _parse_max_upload_mb()
 MAX_ATTACHMENT_BYTES = _MAX_UPLOAD_MB * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED_BYTES = max(400 * 1024 * 1024, MAX_ATTACHMENT_BYTES * 2)
 MAX_TABLE_ROWS = 50_000
+_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+MAX_IMAGE_EDGE_PX = 8192
+MAX_IMAGE_PIXELS = MAX_IMAGE_EDGE_PX * MAX_IMAGE_EDGE_PX
 
 
 def _effective_max_attachment_bytes() -> int:
@@ -458,9 +462,54 @@ class AttachmentParser:
                 f"附件 {p.name} 体积 {size_bytes} 字节超过限制 {max_attachment_bytes}"
             )
 
+        suffix = p.suffix.lower()
+        if suffix in _IMAGE_EXTENSIONS:
+            if amount_columns or quantity_columns:
+                raise AttachmentParseError("图片附件不支持按显式表格列汇总金额或数量")
+            hasher = hashlib.sha256()
+            with p.open("rb") as fp:
+                while True:
+                    chunk = fp.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+            sha256 = hasher.hexdigest()
+            try:
+                with Image.open(p) as im:
+                    fmt = str(im.format or "").upper()
+                    if fmt not in {"PNG", "JPEG", "WEBP"}:
+                        raise AttachmentParseError(
+                            f"图片附件 {p.name} 实际格式 {fmt or 'UNKNOWN'!r} 非法，仅允许 PNG/JPEG/WEBP"
+                        )
+                    w, h = im.size
+                    if w <= 0 or h <= 0 or w > MAX_IMAGE_EDGE_PX or h > MAX_IMAGE_EDGE_PX or (w * h) > MAX_IMAGE_PIXELS:
+                        raise AttachmentParseError(
+                            f"图片附件 {p.name} 分辨率 {w}x{h} 超出安全上限 ({MAX_IMAGE_EDGE_PX}x{MAX_IMAGE_EDGE_PX})"
+                        )
+                    im.verify()
+            except AttachmentParseError:
+                raise
+            except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
+                raise AttachmentParseError(f"图片附件 {p.name} 校验失败或存在解压风险: {exc}") from None
+            return AttachmentSummary(
+                file_path=str(p.resolve()),
+                filename=p.name,
+                file_format="image",
+                sha256=sha256,
+                size_bytes=size_bytes,
+                row_count=0,
+                headers=(),
+                rows=(),
+                computed_total_yuan=None,
+                computed_quantity_total=None,
+                column_totals={},
+                text_preview=f"[图片附件: {p.name} ({w}x{h})]",
+                page_count=0,
+                is_scanned_or_empty=False,
+            )
+
         raw_bytes = p.read_bytes()
         sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        suffix = p.suffix.lower()
 
         if suffix == ".csv":
             raw_rows = _parse_csv_rows(raw_bytes)
@@ -583,7 +632,9 @@ class AttachmentParser:
                 text_preview=decoded[:4000],
             )
 
-        raise AttachmentParseError(f"不支持的附件格式 {suffix!r}，仅允许 .csv/.xlsx/.docx/.pdf/.txt/.json")
+        raise AttachmentParseError(
+            f"不支持的附件格式 {suffix!r}，仅允许 .csv/.xlsx/.docx/.pdf/.txt/.json/.png/.jpg/.jpeg/.webp"
+        )
 
 
 @dataclass(frozen=True)

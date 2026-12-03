@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import type { LiveViewMode } from '../types/api';
@@ -19,6 +19,7 @@ const surfaceRef = ref<HTMLElement | null>(null);
 const dragCollector = new HumanDragCollector();
 const activePointerDownPos = ref<{ x: number; y: number } | null>(null);
 const takeoverTypeText = ref('');
+const zoomOpen = ref(false);
 
 const viewModes: Array<{ value: LiveViewMode; label: string; tip: string }> = [
   { value: 'clean', label: '纯净画面', tip: 'Clean 实时脱敏网页画面' },
@@ -53,6 +54,38 @@ const frameDataUrl = computed(() => {
 const isActiveTaskTerminal = computed(() =>
   isTerminalTaskStatus(cockpit.activeTask?.status),
 );
+
+const canRequestManualTakeover = computed(() => {
+  const task = cockpit.activeTask;
+  if (!task || cockpit.isTakeoverUnlocked) {
+    return false;
+  }
+  if (task.status !== 'RUNNING' && task.status !== 'QUEUED') {
+    return false;
+  }
+  if (auth.role === 'ADMIN') {
+    return true;
+  }
+  return Boolean(auth.user?.user_id && task.initiator_id === auth.user.user_id);
+});
+
+function handleWindowKeyDown(evt: KeyboardEvent): void {
+  if (evt.key === 'Escape' && zoomOpen.value) {
+    zoomOpen.value = false;
+  }
+}
+
+onMounted(() => {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleWindowKeyDown);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleWindowKeyDown);
+  }
+});
 
 function getMappedCoords(evt: PointerEvent | WheelEvent): { x: number; y: number } {
   const el = surfaceRef.value;
@@ -160,6 +193,16 @@ function handleSendText(): void {
         >
           {{ m.label }}
         </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="!frameDataUrl"
+          title="放大显示当前脱敏实时画面以便手机扫码"
+          data-testid="zoom-scan-btn"
+          @click="zoomOpen = true"
+        >
+          放大扫码
+        </button>
       </div>
     </div>
 
@@ -191,6 +234,16 @@ function handleSendText(): void {
         <span :title="`任务状态：${cockpit.activeTask?.status ?? '-'} · 当前角色：${auth.role ?? '-'}`">
           画布当前只读查看（当任务等待人工接管时，发起人或系统管理员可操作接管；当前身份：{{ formatRoleLabel(auth.role) }}）
         </span>
+        <button
+          v-if="canRequestManualTakeover"
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="cockpit.takeoverRequesting"
+          data-testid="request-takeover-btn"
+          @click="cockpit.activeTask && cockpit.requestTakeover(cockpit.activeTask.task_id)"
+        >
+          {{ cockpit.takeoverRequesting ? '正在切入人工接管...' : '手动接管' }}
+        </button>
       </template>
     </div>
 
@@ -270,6 +323,30 @@ function handleSendText(): void {
       <div class="receipt-grid mono">
         <div v-for="(val, key) in cockpit.activeTask.receipt_summary" :key="key">
           {{ key }}: {{ val }}
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="zoomOpen && frameDataUrl"
+      class="zoom-modal-backdrop"
+      data-testid="scan-zoom-modal"
+      @click.self="zoomOpen = false"
+    >
+      <div class="zoom-modal-card">
+        <div class="zoom-modal-head">
+          <span>实时画面放大视图（便于手机扫码或核对页面细节）</span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            data-testid="close-zoom-modal-btn"
+            @click="zoomOpen = false"
+          >
+            关闭
+          </button>
+        </div>
+        <div class="zoom-modal-body">
+          <img :src="frameDataUrl" alt="放大实时画面" class="zoom-modal-img" />
         </div>
       </div>
     </div>
@@ -452,5 +529,53 @@ function handleSendText(): void {
   gap: 4px;
   color: var(--ok-emerald);
   font-size: 12px;
+}
+
+.zoom-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.zoom-modal-card {
+  max-width: min(94vw, 1440px);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+.zoom-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.zoom-modal-body {
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--canvas-frame-bg);
+  border-radius: 6px;
+}
+
+.zoom-modal-img {
+  max-width: 100%;
+  max-height: 82vh;
+  object-fit: contain;
+  display: block;
 }
 </style>

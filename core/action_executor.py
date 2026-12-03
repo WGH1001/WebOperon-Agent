@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import io
 from pathlib import Path
+import re
 import secrets
-from typing import Any
+from typing import Any, Callable, Sequence
 from urllib.parse import urljoin
 
 from PIL import Image
@@ -24,6 +25,8 @@ from core.executor_models import (
     BrowserAction,
     ExecutionPhase,
     ExecutionResult,
+    FieldComparison,
+    FieldExpectation,
     HighRiskViolationAlert,
     HumanTakeoverPacket,
     L3ApprovalPacket,
@@ -43,6 +46,30 @@ from core.safety_gate import (
 from core.som_vision import SoMVisionRenderer
 
 _DEFAULT_LOGIN_URL_PATTERNS = ("/login", "/signin", "/auth/login", "/sso/login")
+_TASK_INPUT_PLACEHOLDER_RE = re.compile(r"\{\{task_input\.([a-zA-Z0-9_]+)\}\}")
+_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+_ID_CHECK_CODES = "10X98765432"
+_ID_CARD_RE = re.compile(
+    r"(?<!\d)([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?!\d)"
+)
+
+
+def _is_valid_gb11643_id(candidate: str) -> bool:
+    if len(candidate) != 18 or not candidate[:17].isdigit():
+        return False
+    total = sum(int(ch) * w for ch, w in zip(candidate[:17], _ID_WEIGHTS))
+    expected = _ID_CHECK_CODES[total % 11]
+    return candidate[17].upper() == expected
+
+
+def _mask_id_card_in_text(raw: str) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        val = match.group(1)
+        if not _is_valid_gb11643_id(val):
+            return val
+        return val[:4] + ("*" * 10) + val[-4:]
+
+    return _ID_CARD_RE.sub(_sub, str(raw or ""))
 
 _RESOLVE_TARGET_HANDLE_JS = r"""
 (arg) => {
@@ -200,6 +227,7 @@ class ActionExecutor:
         decimal_reconciler: DecimalReconciler | None = None,
         blind_injector: BlindCredentialInjector | None = None,
         vault: CredentialVault | None = None,
+        task_input_resolver: Callable[[str, str], str | None] | None = None,
     ) -> None:
         self.approval_authority = approval_authority
         self.policy_store = policy_store or (safety_gate.policy if safety_gate else SafetyPolicyStore())
@@ -211,7 +239,135 @@ class ActionExecutor:
         self.blind_injector = blind_injector or (
             BlindCredentialInjector(self.vault) if self.vault is not None else None
         )
+        self._task_input_resolver = task_input_resolver
         self._session_states: dict[str, _SessionExecutionState] = {}
+
+    def set_task_input_resolver(
+        self,
+        resolver: Callable[[str, str], str | None] | None,
+    ) -> None:
+        """注入任务级内存敏感输入占位符解析器（{{task_input.*}}，严禁落盘明文）。"""
+        self._task_input_resolver = resolver
+
+    def sync_session_phase(
+        self,
+        session: BrowserSession,
+        *,
+        page_url: str | None = None,
+        credential_id: str | None = None,
+    ) -> ExecutionPhase:
+        """同步并返回当前会话基于 URL 与写入计数的真实阶段（AUTH/BUSINESS）。"""
+        st = self._get_state(session)
+        if credential_id:
+            self._register_credential_login_pattern(st, credential_id)
+        self._sync_phase_with_url(st, page_url or session.current_url)
+        return st.phase
+
+    def _resolve_task_input_text(
+        self,
+        task_id: str,
+        raw: str,
+        *,
+        strict: bool = True,
+    ) -> tuple[str, bool]:
+        text = str(raw or "")
+        if "{{task_input." not in text:
+            return text, False
+        used = False
+
+        def _sub(match: re.Match[str]) -> str:
+            nonlocal used
+            key = match.group(1)
+            val = self._task_input_resolver(task_id, key) if self._task_input_resolver is not None else None
+            if val is None:
+                if strict:
+                    raise RuntimeError(
+                        f"任务敏感输入占位符 {{{{task_input.{key}}}}} 在任务 {task_id!r} 中不可解析"
+                    )
+                return match.group(0)
+            used = True
+            return val
+
+        resolved = _TASK_INPUT_PLACEHOLDER_RE.sub(_sub, text)
+        return resolved, used
+
+    @staticmethod
+    def _mask_sensitive_string(
+        raw: str,
+        placeholder_pairs: Sequence[tuple[str, str]],
+    ) -> str:
+        out = str(raw or "")
+        for raw_val, ph_tok in sorted(placeholder_pairs, key=lambda item: len(item[0]), reverse=True):
+            if not raw_val:
+                continue
+            if _is_valid_gb11643_id(raw_val):
+                masked = raw_val[:4] + ("*" * 10) + raw_val[-4:]
+                out = out.replace(raw_val, masked)
+                if raw_val[-1].upper() == "X":
+                    alt = raw_val[:-1] + ("x" if raw_val[-1] == "X" else "X")
+                    out = out.replace(alt, alt[:4] + ("*" * 10) + alt[-4:])
+            else:
+                out = out.replace(raw_val, ph_tok)
+        return _mask_id_card_in_text(out)
+
+    async def reconcile_with_task_inputs(
+        self,
+        page: Any,
+        expected_fields: Sequence[FieldExpectation],
+        *,
+        task_id: str,
+        snapshot: AXSnapshot | None = None,
+        now: datetime | None = None,
+    ) -> ReconciliationReport:
+        """统一对账入口：内存解析 {{task_input.*}} 完成真实 DOM 对账与 readback_digest 计算后，输出脱敏展示副本。"""
+        placeholder_pairs: list[tuple[str, str]] = []
+        resolved_expectations: list[FieldExpectation] = []
+        for exp in expected_fields:
+            raw_exp = str(exp.expected_value or "")
+            if "{{task_input." in raw_exp:
+                matches = list(_TASK_INPUT_PLACEHOLDER_RE.finditer(raw_exp))
+                resolved_val, _ = self._resolve_task_input_text(task_id, raw_exp, strict=False)
+                for m in matches:
+                    key = m.group(1)
+                    val = self._task_input_resolver(task_id, key) if self._task_input_resolver is not None else None
+                    if val is not None:
+                        placeholder_pairs.append((val, m.group(0)))
+                resolved_expectations.append(replace(exp, expected_value=resolved_val))
+            else:
+                resolved_expectations.append(exp)
+
+        raw_report = await self.decimal_reconciler.reconcile(
+            page,
+            tuple(resolved_expectations),
+            snapshot=snapshot,
+            now=now,
+        )
+        del resolved_expectations
+
+        masked_comparisons: list[FieldComparison] = []
+        changed = False
+        for comp in raw_report.comparisons:
+            m_exp = self._mask_sensitive_string(comp.expected_value, placeholder_pairs)
+            m_act = self._mask_sensitive_string(comp.actual_value, placeholder_pairs)
+            m_err = self._mask_sensitive_string(comp.error, placeholder_pairs)
+            if m_exp != comp.expected_value or m_act != comp.actual_value or m_err != comp.error:
+                changed = True
+                masked_comparisons.append(
+                    replace(
+                        comp,
+                        expected_value=m_exp,
+                        actual_value=m_act,
+                        error=m_err,
+                    )
+                )
+            else:
+                masked_comparisons.append(comp)
+
+        placeholder_pairs.clear()
+        del placeholder_pairs
+        if not changed:
+            return raw_report
+        return replace(raw_report, comparisons=tuple(masked_comparisons))
 
     def _get_state(self, session: BrowserSession) -> _SessionExecutionState:
         st = self._session_states.get(session.session_id)
@@ -489,7 +645,13 @@ class ActionExecutor:
                     )
                 return inj_res, ()
 
-            await el.fill(action.value)
+            fill_val, used_task_input = self._resolve_task_input_text(task_id, action.value, strict=True)
+            try:
+                await el.fill(fill_val)
+            finally:
+                if used_task_input:
+                    fill_val = ""
+                    del fill_val
             session.touch()
             return None, ()
 
@@ -689,9 +851,10 @@ class ActionExecutor:
 
         reconciliation: ReconciliationReport | None = None
         if action.expected_fields:
-            reconciliation = await self.decimal_reconciler.reconcile(
+            reconciliation = await self.reconcile_with_task_inputs(
                 session.page,
                 action.expected_fields,
+                task_id=effective_task_id,
                 snapshot=snap_before,
                 now=now,
             )
@@ -723,9 +886,10 @@ class ActionExecutor:
 
         if gate_dec.requires_approval:
             if reconciliation is None:
-                reconciliation = await self.decimal_reconciler.reconcile(
+                reconciliation = await self.reconcile_with_task_inputs(
                     session.page,
                     (),
+                    task_id=effective_task_id,
                     snapshot=snap_before,
                     now=now,
                 )
@@ -966,9 +1130,10 @@ class ActionExecutor:
         )
 
         snap_now = await self.axtree_extractor.extract(session.page)
-        rec_now = await self.decimal_reconciler.reconcile(
+        rec_now = await self.reconcile_with_task_inputs(
             session.page,
             packet.pending_action.expected_fields,
+            task_id=packet.challenge.task_id,
             snapshot=snap_now,
             now=now,
         )
@@ -1076,5 +1241,6 @@ class ActionExecutor:
         still_blocked, _, reason = await self.safety_gate.detect_human_takeover(session.page, snap, None)
         if still_blocked:
             raise HumanTakeoverRequiredError(f"Human takeover challenge still active: {reason}")
+        self._sync_phase_with_url(self._get_state(session), session.current_url)
         session.touch()
         return snap

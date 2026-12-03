@@ -69,6 +69,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   const sseEvents = ref<SSEEventItem[]>([]);
   const streamNotice = ref<string>('');
   const controlAlert = ref<string>('');
+  const takeoverRequesting = ref<boolean>(false);
   const rerunDraft = ref<RerunDraft | null>(null);
   // W13.4：ADMIN 可切换 own/all 视图；USER 恒为 own
   const taskScope = ref<QueryScope>('own');
@@ -175,6 +176,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     approvalNotice.value = '';
     approvalError.value = '';
     approvalLockedStale.value = false;
+    takeoverRequesting.value = false;
     taskScope.value = 'own';
     tenantPolicy.value = null;
     rerunDraft.value = null;
@@ -267,9 +269,53 @@ export const useCockpitStore = defineStore('cockpit', () => {
     activeApprovalDetail.value = await auth.client.getApprovalDetail(approvalId);
   }
 
+  async function ensureLiveWS(targetTaskId?: string): Promise<void> {
+    const taskId = targetTaskId ?? activeTaskId.value;
+    if (!taskId || !activeTask.value || TERMINAL_TASK_STATUSES.has(activeTask.value.status)) {
+      return;
+    }
+    if (wsClient && (wsState.value === 'open' || wsState.value === 'connecting')) {
+      return;
+    }
+    if (wsClient) {
+      wsClient.disconnect();
+      wsClient = null;
+    }
+    const ws = new TaskLiveWSClient({
+      taskId,
+      issueTicket: (id) => auth.client.issueStreamTicket(id, 'ws'),
+      onStateChange: (st) => {
+        wsState.value = st;
+      },
+      onError: (msg) => {
+        streamNotice.value = msg;
+      },
+      onMessage: (msg) => {
+        if (msg.type === 'live_frame') {
+          latestFrame.value = msg;
+          streamNotice.value = '';
+          if (typeof msg.axtree_compact === 'string') {
+            latestAxTreeCompact.value = msg.axtree_compact;
+          }
+        } else if (msg.type === 'control_rejected') {
+          controlAlert.value = `接管指令被后端拦截（${msg.reason}）：${msg.detail}`;
+        } else if (msg.type === 'session_released') {
+          controlAlert.value = `浏览器会话已强制释放（${msg.reason}），当前任务需重新发起执行`;
+          void refreshActiveTask();
+          cleanupStreams();
+        } else if (msg.type === 'view_mode_changed' || msg.type === 'view_mode_updated') {
+          viewMode.value = msg.view_mode;
+        }
+      },
+    });
+    wsClient = ws;
+    await ws.connect();
+  }
+
   async function selectTask(taskId: string): Promise<void> {
     cleanupStreams();
     resetMemoryTelemetry();
+    takeoverRequesting.value = false;
     approvalNotice.value = '';
     approvalError.value = '';
     approvalLockedStale.value = false;
@@ -300,6 +346,16 @@ export const useCockpitStore = defineStore('cockpit', () => {
             ...activeTask.value,
             status: item.payload.status as TaskSummary['status'],
           };
+          if (!TERMINAL_TASK_STATUSES.has(item.payload.status)) {
+            void ensureLiveWS(taskId).catch((err) => {
+              streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
+            });
+          }
+        }
+        if (item.event === 'takeover_required') {
+          void ensureLiveWS(taskId).catch((err) => {
+            streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
+          });
         }
         const statusTriggeredRefresh =
           item.event === 'task_status' &&
@@ -326,36 +382,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     sseClient = sse;
     await sse.connect();
 
-    if (!TERMINAL_TASK_STATUSES.has(activeTask.value.status)) {
-      const ws = new TaskLiveWSClient({
-        taskId,
-        issueTicket: (id) => auth.client.issueStreamTicket(id, 'ws'),
-        onStateChange: (st) => {
-          wsState.value = st;
-        },
-        onError: (msg) => {
-          streamNotice.value = msg;
-        },
-        onMessage: (msg) => {
-          if (msg.type === 'live_frame') {
-            latestFrame.value = msg;
-            if (typeof msg.axtree_compact === 'string') {
-              latestAxTreeCompact.value = msg.axtree_compact;
-            }
-          } else if (msg.type === 'control_rejected') {
-            controlAlert.value = `接管指令被后端拦截（${msg.reason}）：${msg.detail}`;
-          } else if (msg.type === 'session_released') {
-            controlAlert.value = `浏览器会话已强制释放（${msg.reason}），当前任务需重新发起执行`;
-            void refreshActiveTask();
-            cleanupStreams();
-          } else if (msg.type === 'view_mode_changed') {
-            viewMode.value = msg.view_mode;
-          }
-        },
-      });
-      wsClient = ws;
-      await ws.connect();
-    }
+    await ensureLiveWS(taskId);
   }
 
   function changeViewMode(mode: LiveViewMode): void {
@@ -414,6 +441,24 @@ export const useCockpitStore = defineStore('cockpit', () => {
     const updated = await auth.client.clarifyTask(taskId, answers, files);
     activeTask.value = updated;
     await refreshTasks();
+  }
+
+  async function requestTakeover(taskId: string): Promise<void> {
+    takeoverRequesting.value = true;
+    streamNotice.value = '正在暂停并切入人工接管...';
+    try {
+      const updated = await auth.client.requestTakeover(taskId);
+      activeTask.value = updated;
+      void ensureLiveWS(taskId).catch((err) => {
+        streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
+      });
+      await refreshTasks();
+    } catch (err) {
+      streamNotice.value = err instanceof Error ? err.message : '请求人工接管失败';
+      throw err;
+    } finally {
+      takeoverRequesting.value = false;
+    }
   }
 
   async function submitTakeoverComplete(taskId: string): Promise<void> {
@@ -516,6 +561,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     sseEvents,
     streamNotice,
     controlAlert,
+    takeoverRequesting,
     rerunDraft,
     taskScope,
     effectiveTaskScope,
@@ -534,6 +580,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     refreshActiveTask,
     refreshPendingApprovals,
     selectTask,
+    ensureLiveWS,
     selectApproval,
     changeViewMode,
     sendTakeoverClick,
@@ -543,6 +590,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     sendTakeoverText,
     createTaskAndFocus,
     submitClarification,
+    requestTakeover,
     submitTakeoverComplete,
     cancelActiveTask,
     prepareRerunFromTask,

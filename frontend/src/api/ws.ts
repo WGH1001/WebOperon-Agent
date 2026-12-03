@@ -16,11 +16,20 @@ export interface TaskLiveWSOptions {
   webSocketFactory?: WebSocketFactory;
 }
 
+export const NON_RETRYABLE_WS_CLOSE_CODES = new Set([4001, 4401, 4403, 4404, 4500, 4503]);
+export const WS_RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000] as const;
+export const WS_MAX_RECONNECT_ATTEMPTS = 10;
+export const WS_HEARTBEAT_INTERVAL_MS = 20000;
+
 export class TaskLiveWSClient {
   private opts: TaskLiveWSOptions;
   private ws: WebSocket | null = null;
   private stopped = false;
   private currentUrl = '';
+  private connGeneration = 0;
+  private reconnectCount = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: TaskLiveWSOptions) {
     this.opts = opts;
@@ -30,13 +39,79 @@ export class TaskLiveWSClient {
     return this.currentUrl;
   }
 
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private startHeartbeat(gen: number): void {
+    this.clearHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.stopped || gen !== this.connGeneration) {
+        this.clearHeartbeat();
+        return;
+      }
+      this.sendRaw({ type: 'ping' });
+    }, WS_HEARTBEAT_INTERVAL_MS);
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer !== null || this.reconnectCount >= WS_MAX_RECONNECT_ATTEMPTS) {
+      return;
+    }
+    const idx = Math.min(this.reconnectCount, WS_RECONNECT_DELAYS_MS.length - 1);
+    const delayMs = WS_RECONNECT_DELAYS_MS[idx];
+    this.reconnectCount += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) {
+        return;
+      }
+      void this.connect().catch(() => {
+        if (!this.stopped) {
+          this.opts.onError?.('WebSocket 直播通道重连失败，准备重试');
+          this.scheduleReconnect();
+        }
+      });
+    }, delayMs);
+  }
+
   async connect(): Promise<void> {
     if (this.stopped) {
       return;
     }
+    this.clearReconnectTimer();
+    this.clearHeartbeat();
+    const gen = ++this.connGeneration;
+    if (this.ws) {
+      const oldSock = this.ws;
+      this.ws = null;
+      try {
+        oldSock.close();
+      } catch {
+        // ignore stale socket close error
+      }
+    }
     this.opts.onStateChange('connecting');
-    const ticketResp = await this.opts.issueTicket(this.opts.taskId);
-    if (this.stopped) {
+    let ticketResp: StreamTicketResponse;
+    try {
+      ticketResp = await this.opts.issueTicket(this.opts.taskId);
+    } catch (err) {
+      if (!this.stopped && gen === this.connGeneration) {
+        this.opts.onStateChange('closed');
+      }
+      throw err;
+    }
+    if (this.stopped || gen !== this.connGeneration) {
       return;
     }
 
@@ -47,15 +122,29 @@ export class TaskLiveWSClient {
 
     const factory = this.opts.webSocketFactory ?? ((u: string) => new WebSocket(u));
     const sock = factory(url);
+    if (this.stopped || gen !== this.connGeneration) {
+      try {
+        sock.close();
+      } catch {
+        // ignore aborted connect close
+      }
+      return;
+    }
     this.ws = sock;
 
     sock.onopen = () => {
-      if (!this.stopped) {
-        this.opts.onStateChange('open');
+      if (this.stopped || gen !== this.connGeneration) {
+        return;
       }
+      this.reconnectCount = 0;
+      this.startHeartbeat(gen);
+      this.opts.onStateChange('open');
     };
 
     sock.onmessage = (evt: MessageEvent<string>) => {
+      if (this.stopped || gen !== this.connGeneration) {
+        return;
+      }
       try {
         const parsed = JSON.parse(evt.data) as WSIncomingEvent;
         this.opts.onMessage(parsed);
@@ -65,16 +154,29 @@ export class TaskLiveWSClient {
     };
 
     sock.onerror = () => {
+      if (this.stopped || gen !== this.connGeneration) {
+        return;
+      }
       this.opts.onError?.('WebSocket 直播通道连接异常');
     };
 
-    sock.onclose = () => {
+    sock.onclose = (evt?: CloseEvent) => {
+      if (gen !== this.connGeneration) {
+        return;
+      }
+      this.clearHeartbeat();
+      this.ws = null;
       this.opts.onStateChange('closed');
+      const code = typeof evt?.code === 'number' ? evt.code : 1006;
+      if (!this.stopped && !NON_RETRYABLE_WS_CLOSE_CODES.has(code)) {
+        this.scheduleReconnect();
+      }
     };
   }
 
   private sendRaw(payload: Record<string, unknown>): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    const openState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1;
+    if (!this.ws || this.ws.readyState !== openState) {
       return false;
     }
     this.ws.send(JSON.stringify(payload));
@@ -138,8 +240,15 @@ export class TaskLiveWSClient {
 
   disconnect(): void {
     this.stopped = true;
+    this.connGeneration += 1;
+    this.clearReconnectTimer();
+    this.clearHeartbeat();
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.close();
+      } catch {
+        // ignore close error on disconnect
+      }
       this.ws = null;
     }
     this.opts.onStateChange('closed');
