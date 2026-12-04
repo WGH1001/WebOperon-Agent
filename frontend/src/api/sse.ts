@@ -2,6 +2,7 @@ import type { SSEEventItem, SSEEventName, StreamTicketResponse } from '../types/
 
 const SSE_EVENT_NAMES: readonly SSEEventName[] = [
   'task_status',
+  'llm_thinking',
   'plan_ready',
   'clarification_required',
   'step_trace',

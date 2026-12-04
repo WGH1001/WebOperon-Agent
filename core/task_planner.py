@@ -35,8 +35,11 @@ from core.executor_models import (
     HumanTakeoverPacket,
 )
 from core.llm_gateway import (
+    _ACTIVE_LLM_ABORT,
     CustomBaseUrlValidationError,
     InnerModelHostForbiddenError,
+    LLMCallAbortController,
+    LLMCallAbortedError,
     LLMGateway,
     LLMResponse,
     StructuredRepairError,
@@ -347,6 +350,8 @@ class AgentOrchestrator:
         self.som_renderer = som_renderer or action_executor.som_renderer or SoMVisionRenderer()
         self.default_tier: TierMode = default_tier
         self._runtime_lock = threading.Lock()
+        self._llm_abort_lock = threading.Lock()
+        self._active_llm_aborts: dict[str, LLMCallAbortController] = {}
         self._task_llm_contexts: dict[str, TenantLLMContext] = {}
         self._task_extra_secrets: dict[str, tuple[str, ...]] = {}
         self._task_budget_overrides: dict[str, dict[str, Any]] = {}
@@ -358,12 +363,60 @@ class AgentOrchestrator:
         if hasattr(self.action_executor, "set_task_input_resolver"):
             self.action_executor.set_task_input_resolver(self.resolve_task_input_value)
 
+    def abort_task_llm(self, task_id: str) -> None:
+        """中断指定任务当前在途的大模型调用（唤醒退避等待并安全关闭在途客户端）。"""
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            return
+        with self._llm_abort_lock:
+            ctrl = self._active_llm_aborts.get(clean_tid)
+        if ctrl is not None:
+            ctrl.abort()
+
     def request_manual_takeover(self, task_id: str) -> None:
-        """标记运行中或排队中任务尽快暂停并切入人工接管。"""
+        """标记运行中或排队中任务尽快暂停并切入人工接管，同时中断在途 LLM 阻塞请求。"""
         clean_tid = str(task_id or "").strip()
         if clean_tid:
             with self._runtime_lock:
                 self._manual_takeover_requested.add(clean_tid)
+            self.abort_task_llm(clean_tid)
+
+    async def _run_abortable_llm_call(
+        self,
+        task_id: str,
+        func: Callable[..., Any],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """在独立线程上下文中执行可中断 LLM 调用，每次调用使用独立控制器与 context 副本。"""
+        clean_tid = str(task_id or "").strip()
+        ctrl = LLMCallAbortController()
+        if clean_tid:
+            with self._llm_abort_lock:
+                self._active_llm_aborts[clean_tid] = ctrl
+            with self._runtime_lock:
+                already_takeover = clean_tid in self._manual_takeover_requested
+            if already_takeover:
+                ctrl.abort()
+
+        def _invoke() -> Any:
+            token = _ACTIVE_LLM_ABORT.set(ctrl)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                _ACTIVE_LLM_ABORT.reset(token)
+
+        try:
+            return await asyncio.to_thread(_invoke)
+        except asyncio.CancelledError:
+            ctrl.abort()
+            raise
+        finally:
+            if clean_tid:
+                with self._llm_abort_lock:
+                    if self._active_llm_aborts.get(clean_tid) is ctrl:
+                        self._active_llm_aborts.pop(clean_tid, None)
 
     def clear_manual_takeover(self, task_id: str) -> None:
         clean_tid = str(task_id or "").strip()
@@ -1063,7 +1116,7 @@ class AgentOrchestrator:
             "3) 凭证填充只能填占位符，严禁输出口令明文；"
             "4) 上传附件必须使用本次授权附件路径；"
             "5) 严禁附加任何未定义字段；"
-            "6) 请结合 recent_steps 避免重复已成功的操作；若目标区域在可视区外请先 scroll；若页面处于异步解析/流水线等待状态可使用 wait_network_idle；"
+            "6) 请结合 recent_steps 避免重复已成功的操作；若目标区域在可视区外请先 scroll（当页面总高度显著大于当前视口高度、如长问卷或多字段表单需要向下滚动暴露未显示区域时，优先采用 scroll_dy 为 600～720，接近单屏有效高度并保留少量上下文重叠，减少小幅滚屏导致的重复往返）；若页面处于异步解析/流水线等待状态可使用 wait_network_idle；"
             "7) 当任务目标已全部完成且如需读取结果，请在 decision='COMPLETE' 的 reason 中简明汇总页面可见结果后结束；"
             "8) 若任务上下文包含 {{task_input.id_card_*}} 等任务级敏感直填占位符，fill 对应字段时必须在 value 中原样保留该占位符；"
             "9) 当同一视口存在多个独立表单选项或输入框（如问卷单选题、多字段填表）时，优先将 action 设为 null 并使用 batch_actions（最多 10 项，仅限 click/fill/select_option 及末尾可选 1 个 scroll）一次提交当前可见安全动作；严禁把提交/确认/支付等高风险按钮与前置填表动作混在同一批，且 action 与 batch_actions 不可同时非空。"
@@ -1097,6 +1150,7 @@ class AgentOrchestrator:
         scroll_state = {
             "scroll_y": int(getattr(snapshot, "scroll_y", 0) or 0),
             "scroll_height": int(getattr(snapshot, "scroll_height", 0) or 0),
+            "viewport_height": int(getattr(snapshot, "viewport_height", 0) or 0),
         }
         context_obj = {
             "task_id": state.task_id,
@@ -1285,7 +1339,11 @@ class AgentOrchestrator:
         last_notices: tuple[str, ...] = ()
         seen_vacuum_urls: set[str] = set()
 
-        async def _emit_step_trace(rec: StepTraceRecord) -> None:
+        async def _emit_step_trace(
+            rec: StepTraceRecord,
+            *,
+            snapshot: AXSnapshot | None = None,
+        ) -> None:
             rec_total_tokens = rec.prompt_tokens + rec.vision_tokens + rec.completion_tokens
             trace_payload = {
                 "task_id": state.task_id,
@@ -1314,7 +1372,44 @@ class AgentOrchestrator:
                 "note": rec.note,
             }
             await _emit_audit(on_audit, "step_trace", **trace_payload)
-            await _emit_event(on_event, "step_trace", **trace_payload)
+            sse_payload: dict[str, Any] = dict(trace_payload)
+            if (
+                rec.execution_status == "SUCCESS"
+                and rec.action is not None
+                and rec.target_id is not None
+                and snapshot is not None
+            ):
+                node = snapshot.get_node(rec.target_id)
+                if node is not None:
+                    bb = node.bbox
+                    vp_w = int(getattr(snapshot, "viewport_width", 0) or 0)
+                    vp_h = int(getattr(snapshot, "viewport_height", 0) or 0)
+                    if (
+                        bb.width > 1
+                        and bb.height > 1
+                        and vp_w > 0
+                        and vp_h > 0
+                        and bb.x < vp_w
+                        and bb.y < vp_h
+                        and (bb.x + bb.width) > 0
+                        and (bb.y + bb.height) > 0
+                    ):
+                        x0 = max(0, int(bb.x))
+                        y0 = max(0, int(bb.y))
+                        x1 = min(vp_w, int(bb.x + bb.width))
+                        y1 = min(vp_h, int(bb.y + bb.height))
+                        w = x1 - x0
+                        h = y1 - y0
+                        if w > 1 and h > 1:
+                            sse_payload["target_bbox"] = {
+                                "x": x0,
+                                "y": y0,
+                                "width": w,
+                                "height": h,
+                            }
+                            sse_payload["viewport_width"] = vp_w
+                            sse_payload["viewport_height"] = vp_h
+            await _emit_event(on_event, "step_trace", **sse_payload)
 
         while True:
             cb_step = breaker.check_before_step()
@@ -1482,8 +1577,17 @@ class AgentOrchestrator:
             )
             validator = self._make_step_validator(snap, allowed_set, unique_names, state.credential_id)
 
+            await _emit_event(
+                on_event,
+                "llm_thinking",
+                task_id=state.task_id,
+                stage="deciding",
+                channel="vision" if use_vision else "text",
+                step_no=breaker.steps_used + 1,
+            )
             try:
-                dec, resps = await asyncio.to_thread(
+                dec, resps = await self._run_abortable_llm_call(
+                    state.task_id,
                     self.llm_gateway.chat_structured_with_repair,
                     msgs,
                     NextActionDecisionSchema,
@@ -1495,6 +1599,16 @@ class AgentOrchestrator:
                     is_batch=eff_is_batch,
                     now_local=eff_now_local,
                 )
+            except LLMCallAbortedError:
+                if self._consume_manual_takeover(state.task_id):
+                    return await self._build_manual_takeover_state(
+                        session,
+                        state,
+                        breaker,
+                        snapshot=snap,
+                        on_event=on_event,
+                    )
+                raise
             except VisionByokRequiredError as exc:
                 out_state = self._sync_breaker_to_state(
                     state,
@@ -1567,7 +1681,7 @@ class AgentOrchestrator:
                     heal_history=(*state.heal_history, hf),
                     trace=(*state.trace, err_rec),
                 )
-                await _emit_step_trace(err_rec)
+                await _emit_step_trace(err_rec, snapshot=snap)
                 out_state = self._sync_breaker_to_state(
                     state,
                     breaker,
@@ -1644,7 +1758,7 @@ class AgentOrchestrator:
                     trace=(*state.trace, done_rec),
                     receipt_summary=merged_receipt,
                 )
-                await _emit_step_trace(done_rec)
+                await _emit_step_trace(done_rec, snapshot=snap)
                 out_state = self._sync_breaker_to_state(
                     state,
                     breaker,
@@ -1695,7 +1809,7 @@ class AgentOrchestrator:
                     state,
                     trace=(*state.trace, esc_rec),
                 )
-                await _emit_step_trace(esc_rec)
+                await _emit_step_trace(esc_rec, snapshot=snap)
                 out_state = self._sync_breaker_to_state(
                     state,
                     breaker,
@@ -1880,7 +1994,7 @@ class AgentOrchestrator:
                         **trace_meta,
                     )
                     state = replace(state, trace=(*state.trace, sec_rec))
-                    await _emit_step_trace(sec_rec)
+                    await _emit_step_trace(sec_rec, snapshot=cur_snap)
                     out_state = self._sync_breaker_to_state(
                         state,
                         breaker,
@@ -1923,7 +2037,7 @@ class AgentOrchestrator:
                         **trace_meta,
                     )
                     state = replace(state, trace=(*state.trace, tk_rec))
-                    await _emit_step_trace(tk_rec)
+                    await _emit_step_trace(tk_rec, snapshot=cur_snap)
                     out_state = self._sync_breaker_to_state(
                         state,
                         breaker,
@@ -2035,7 +2149,7 @@ class AgentOrchestrator:
                                 recent_dom_hashes=(*state.recent_dom_hashes, last_exec_res.dom_hash_after)[-6:],
                                 recent_urls=(*state.recent_urls, last_exec_res.url_after)[-6:],
                             )
-                        await _emit_step_trace(mis_rec)
+                        await _emit_step_trace(mis_rec, snapshot=cur_snap)
                         await _emit_event(
                             on_event,
                             "heal_feedback",
@@ -2070,7 +2184,7 @@ class AgentOrchestrator:
                         **trace_meta,
                     )
                     state = replace(state, trace=(*state.trace, l3_rec))
-                    await _emit_step_trace(l3_rec)
+                    await _emit_step_trace(l3_rec, snapshot=cur_snap)
                     out_state = self._sync_breaker_to_state(
                         state,
                         breaker,
@@ -2136,7 +2250,7 @@ class AgentOrchestrator:
                         **trace_meta,
                     )
                     state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, fail_rec))
-                    await _emit_step_trace(fail_rec)
+                    await _emit_step_trace(fail_rec, snapshot=cur_snap)
                     await _emit_event(
                         on_event,
                         "heal_feedback",
@@ -2191,7 +2305,7 @@ class AgentOrchestrator:
                         **trace_meta,
                     )
                     state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, alert_rec))
-                    await _emit_step_trace(alert_rec)
+                    await _emit_step_trace(alert_rec, snapshot=cur_snap)
                     await _emit_event(
                         on_event,
                         "heal_feedback",
@@ -2232,7 +2346,7 @@ class AgentOrchestrator:
                     **trace_meta,
                 )
                 state = replace(state, trace=(*state.trace, ok_rec))
-                await _emit_step_trace(ok_rec)
+                await _emit_step_trace(ok_rec, snapshot=cur_snap)
                 if exec_res.receipt_summary.get("receipt_no"):
                     breaker.record_heal_or_progress(progressed=batch_progressed, heal_triggered=False)
                     out_state = self._sync_breaker_to_state(
@@ -2412,8 +2526,17 @@ class AgentOrchestrator:
                     )
                     return out_state
 
+        await _emit_event(
+            on_event,
+            "llm_thinking",
+            task_id=state.task_id,
+            stage="planning",
+            channel="vision" if has_image_atts else "text",
+            step_no=0,
+        )
         try:
-            plan, plan_resps = await asyncio.to_thread(
+            plan, plan_resps = await self._run_abortable_llm_call(
+                state.task_id,
                 self.task_planner.create_plan,
                 state.instruction,
                 attachments=state.attachments,
@@ -2426,6 +2549,16 @@ class AgentOrchestrator:
                 initial_page_context=initial_page_context,
                 text_scrubber=lambda s: self.replace_task_inputs_in_text(state.task_id, s),
             )
+        except LLMCallAbortedError:
+            if self._consume_manual_takeover(state.task_id):
+                return await self._build_manual_takeover_state(
+                    session,
+                    replace(state, plan=None),
+                    breaker,
+                    snapshot=None,
+                    on_event=on_event,
+                )
+            raise
         except VisionByokRequiredError as exc:
             out_state = self._sync_breaker_to_state(
                 state,

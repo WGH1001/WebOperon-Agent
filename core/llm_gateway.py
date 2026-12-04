@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 from contextvars import ContextVar
 import copy
 from dataclasses import dataclass, field
@@ -10,6 +11,7 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -25,6 +27,8 @@ import yaml
 from core.privacy_sanitizer import sanitize_messages
 from core.settings import AppSettings, TierMode
 
+_LOGGER = logging.getLogger(__name__)
+
 ChannelKind = Literal["text", "vision", "batch_offpeak"]
 ModelSourceKind = Literal["CATALOG", "BYOK"]
 VisionRouteSourceKind = Literal["CATALOG", "BYOK", "NONE"]
@@ -37,23 +41,84 @@ _ENV_EXPAND_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _COST_QUANT = Decimal("0.0001")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _PROXY_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
-def _get_byok_timeout_sec() -> float:
-    raw = (os.environ.get("LLM_BYOK_TIMEOUT_SEC") or "180").strip()
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def _get_byok_timeout_sec(default: float = 180.0) -> float:
+    raw = (os.environ.get("LLM_BYOK_TIMEOUT_SEC") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
     try:
-        val = float(raw)
-        if val > 0:
-            return val
+        fallback = float(default)
+        if fallback > 0:
+            return fallback
     except (TypeError, ValueError):
         pass
     return 180.0
 
 
-# BYOK 目标常为大模型长上下文/结构化输出，默认 60s 偏紧；平台目录路由仍沿用 models.yaml 的 timeout_sec。
-_BYOK_TIMEOUT_SEC = _get_byok_timeout_sec()
+class LLMCallAbortedError(RuntimeError):
+    """在途大模型 HTTP 请求或退避等待被主动中断（手动接管/任务取消）时抛出。"""
+
+
+class LLMCallAbortController:
+    """线程安全的在途 LLM 调用中断控制器（唤醒退避等待并在锁外安全关闭在途客户端）。"""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._clients: dict[int, Any] = {}
+
+    def is_aborted(self) -> bool:
+        return self._event.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        return self._event.wait(timeout)
+
+    def attach_client(self, client: Any) -> None:
+        aborted_now = False
+        with self._lock:
+            if self._event.is_set():
+                aborted_now = True
+            else:
+                self._clients[id(client)] = client
+        if aborted_now:
+            self._safe_close_client(client)
+            raise LLMCallAbortedError("LLM call aborted before HTTP request")
+
+    def detach_client(self, client: Any) -> None:
+        with self._lock:
+            self._clients.pop(id(client), None)
+
+    def abort(self) -> None:
+        with self._lock:
+            self._event.set()
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            self._safe_close_client(client)
+
+    @staticmethod
+    def _safe_close_client(client: Any) -> None:
+        with suppress(Exception):
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+
 
 # 仅在 chat() 调用 transport 期间短暂注入，严禁进入 RouteSelection / LLMResponse / 日志
 _ACTIVE_API_KEY_OVERRIDE: ContextVar[str | None] = ContextVar(
     "weboperon_llm_api_key_override",
+    default=None,
+)
+# 仅在单次可中断任务调用期间短暂绑定并 finally 复位
+_ACTIVE_LLM_ABORT: ContextVar[LLMCallAbortController | None] = ContextVar(
+    "weboperon_llm_call_abort",
     default=None,
 )
 
@@ -797,7 +862,7 @@ class LLMGateway:
                         model_name=vis_model,
                         base_url=byok_norm_url,
                         api_key_env="",
-                        timeout_sec=_get_byok_timeout_sec(),
+                        timeout_sec=_get_byok_timeout_sec(getattr(self.settings, "llm_byok_timeout_sec", 180.0)),
                         temperature=0.1,
                         price_in_per_1k=Decimal("0.0000"),
                         price_out_per_1k=Decimal("0.0000"),
@@ -825,7 +890,7 @@ class LLMGateway:
                     model_name=vis_model,
                     base_url=byok_norm_url,
                     api_key_env="",
-                    timeout_sec=_get_byok_timeout_sec(),
+                    timeout_sec=_get_byok_timeout_sec(getattr(self.settings, "llm_byok_timeout_sec", 180.0)),
                     temperature=0.1,
                     price_in_per_1k=Decimal("0.0000"),
                     price_out_per_1k=Decimal("0.0000"),
@@ -882,7 +947,7 @@ class LLMGateway:
                 model_name=txt_model,
                 base_url=byok_norm_url,
                 api_key_env="",
-                timeout_sec=_get_byok_timeout_sec(),
+                timeout_sec=_get_byok_timeout_sec(getattr(self.settings, "llm_byok_timeout_sec", 180.0)),
                 temperature=0.1,
                 price_in_per_1k=Decimal("0.0000"),
                 price_out_per_1k=Decimal("0.0000"),
@@ -1098,6 +1163,10 @@ class LLMGateway:
         import httpx
         from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
+        abort_ctrl = _ACTIVE_LLM_ABORT.get()
+        if abort_ctrl is not None and abort_ctrl.is_aborted():
+            raise LLMCallAbortedError("LLM call aborted before HTTP client creation")
+
         if route.uses_custom_api_key:
             api_key = (_ACTIVE_API_KEY_OVERRIDE.get() or "").strip()
             if not api_key:
@@ -1105,8 +1174,13 @@ class LLMGateway:
         else:
             api_key = os.environ.get(route.api_key_env, "").strip() or "EMPTY"
         client = OpenAI(base_url=route.base_url, api_key=api_key, timeout=timeout, max_retries=0)
+        if abort_ctrl is not None:
+            abort_ctrl.attach_client(client)
+
         eff_temp = route.temperature if temperature is None else float(temperature)
         max_retries = max(0, int(getattr(self.settings, "llm_transient_max_retries", 2)))
+        send_disable_thinking = bool(getattr(self.settings, "llm_disable_thinking", False))
+        thinking_downgraded = False
         transient_errors = (
             APIConnectionError,
             APITimeoutError,
@@ -1115,32 +1189,174 @@ class LLMGateway:
             httpx.ConnectError,
             httpx.ReadTimeout,
             httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteError,
+        )
+        abort_io_errors = (
+            *transient_errors,
+            httpx.HTTPError,
+            OSError,
+            RuntimeError,
         )
         backoff_delays = (0.5, 1.5, 3.0, 5.0, 8.0)
+        host = extract_endpoint_host(route.base_url) or "unknown"
+        attempt = 0
+        transient_retry_idx = 0
         completion = None
-        for attempt in range(max_retries + 1):
-            try:
-                completion = client.chat.completions.create(
-                    model=route.model_name,
-                    messages=messages,  # type: ignore[arg-type]
-                    temperature=eff_temp,
-                )
-                break
-            except APIStatusError:
-                raise
-            except transient_errors:
-                if attempt >= max_retries:
+        t_start = time.perf_counter()
+        try:
+            while True:
+                if abort_ctrl is not None and abort_ctrl.is_aborted():
+                    raise LLMCallAbortedError("LLM call aborted before attempt")
+                attempt += 1
+                create_kwargs: dict[str, Any] = {
+                    "model": route.model_name,
+                    "messages": messages,  # type: ignore[arg-type]
+                    "temperature": eff_temp,
+                }
+                if send_disable_thinking:
+                    create_kwargs["extra_body"] = {"enable_thinking": False}
+                try:
+                    completion = client.chat.completions.create(**create_kwargs)
+                    break
+                except APIStatusError as exc:
+                    status_code = getattr(exc, "status_code", None)
+                    if send_disable_thinking and not thinking_downgraded and status_code in (400, 422):
+                        thinking_downgraded = True
+                        send_disable_thinking = False
+                        _LOGGER.warning(
+                            "LLM disable_thinking fallback: channel=%s model=%s host=%s status=%s attempt=%d",
+                            route.channel,
+                            route.model_name,
+                            host,
+                            status_code,
+                            attempt,
+                        )
+                        continue
+                    if status_code in _RETRYABLE_HTTP_STATUSES:
+                        if abort_ctrl is not None and abort_ctrl.is_aborted():
+                            raise LLMCallAbortedError("LLM call aborted during retryable status") from exc
+                        if transient_retry_idx >= max_retries:
+                            elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                            _LOGGER.warning(
+                                "LLM call failed after retries: channel=%s model=%s host=%s status=%s attempt=%d latency_ms=%d",
+                                route.channel,
+                                route.model_name,
+                                host,
+                                status_code,
+                                attempt,
+                                elapsed_ms,
+                            )
+                            raise
+                        delay = (
+                            backoff_delays[transient_retry_idx]
+                            if transient_retry_idx < len(backoff_delays)
+                            else backoff_delays[-1]
+                        )
+                        transient_retry_idx += 1
+                        _LOGGER.warning(
+                            "LLM transient retry: channel=%s model=%s host=%s status=%s attempt=%d backoff_sec=%.1f",
+                            route.channel,
+                            route.model_name,
+                            host,
+                            status_code,
+                            attempt,
+                            delay,
+                        )
+                        if abort_ctrl is None:
+                            time.sleep(delay)
+                        else:
+                            abort_ctrl.wait(delay)
+                            if abort_ctrl.is_aborted():
+                                raise LLMCallAbortedError("LLM call aborted during backoff wait") from exc
+                        continue
+                    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                    _LOGGER.warning(
+                        "LLM non-retryable status: channel=%s model=%s host=%s status=%s attempt=%d latency_ms=%d",
+                        route.channel,
+                        route.model_name,
+                        host,
+                        status_code,
+                        attempt,
+                        elapsed_ms,
+                    )
                     raise
-                delay = backoff_delays[attempt] if attempt < len(backoff_delays) else backoff_delays[-1]
-                time.sleep(delay)
+                except transient_errors as exc:
+                    if abort_ctrl is not None and abort_ctrl.is_aborted():
+                        raise LLMCallAbortedError("LLM call aborted during HTTP request") from exc
+                    if transient_retry_idx >= max_retries:
+                        elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                        _LOGGER.warning(
+                            "LLM call failed after retries: channel=%s model=%s host=%s error=%s attempt=%d latency_ms=%d",
+                            route.channel,
+                            route.model_name,
+                            host,
+                            type(exc).__name__,
+                            attempt,
+                            elapsed_ms,
+                        )
+                        raise
+                    delay = (
+                        backoff_delays[transient_retry_idx]
+                        if transient_retry_idx < len(backoff_delays)
+                        else backoff_delays[-1]
+                    )
+                    transient_retry_idx += 1
+                    _LOGGER.warning(
+                        "LLM transient retry: channel=%s model=%s host=%s error=%s attempt=%d backoff_sec=%.1f",
+                        route.channel,
+                        route.model_name,
+                        host,
+                        type(exc).__name__,
+                        attempt,
+                        delay,
+                    )
+                    if abort_ctrl is None:
+                        time.sleep(delay)
+                    else:
+                        abort_ctrl.wait(delay)
+                        if abort_ctrl.is_aborted():
+                            raise LLMCallAbortedError("LLM call aborted during backoff wait") from exc
+                except abort_io_errors as exc:
+                    if abort_ctrl is not None and abort_ctrl.is_aborted():
+                        raise LLMCallAbortedError("LLM call aborted during HTTP IO") from exc
+                    elapsed_ms = int((time.perf_counter() - t_start) * 1000)
+                    _LOGGER.warning(
+                        "LLM transport error: channel=%s model=%s host=%s error=%s attempt=%d latency_ms=%d",
+                        route.channel,
+                        route.model_name,
+                        host,
+                        type(exc).__name__,
+                        attempt,
+                        elapsed_ms,
+                    )
+                    raise
+        finally:
+            if abort_ctrl is not None:
+                abort_ctrl.detach_client(client)
+
         assert completion is not None
+        elapsed_ms = int((time.perf_counter() - t_start) * 1000)
         text = completion.choices[0].message.content or ""
         usage = completion.usage
+        p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+        v_tok = int(getattr(usage, "vision_tokens", 0) or 0)
+        c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+        _LOGGER.info(
+            "LLM call completed: channel=%s model=%s host=%s latency_ms=%d prompt_tokens=%d completion_tokens=%d attempt=%d",
+            route.channel,
+            route.model_name,
+            host,
+            elapsed_ms,
+            p_tok,
+            c_tok,
+            attempt,
+        )
         return {
             "content": text,
-            "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
-            "vision_tokens": int(getattr(usage, "vision_tokens", 0) or 0),
-            "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+            "prompt_tokens": p_tok,
+            "vision_tokens": v_tok,
+            "completion_tokens": c_tok,
         }
 
     def chat(
@@ -1178,6 +1394,9 @@ class LLMGateway:
         )
         token = _ACTIVE_API_KEY_OVERRIDE.set(key_override)
         try:
+            abort_ctrl = _ACTIVE_LLM_ABORT.get()
+            if abort_ctrl is not None and abort_ctrl.is_aborted():
+                raise LLMCallAbortedError("LLM call aborted before transport")
             t0 = time.perf_counter()
             raw = self._transport(route, clean_msgs, temperature, eff_timeout)
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -1296,16 +1515,22 @@ class LLMGateway:
         last_err = ""
 
         for attempt in range(max_repair_rounds + 1):
-            resp = self.chat(
-                convo,
-                channel=channel,
-                model_override=model_override,
-                forbidden_secrets=forbidden_secrets,
-                tenant_llm_context=tenant_llm_context,
-                is_batch=is_batch,
-                force_offpeak=force_offpeak,
-                now_local=now_local,
-            )
+            abort_ctrl = _ACTIVE_LLM_ABORT.get()
+            if abort_ctrl is not None and abort_ctrl.is_aborted():
+                raise LLMCallAbortedError("LLM structured call aborted before attempt")
+            try:
+                resp = self.chat(
+                    convo,
+                    channel=channel,
+                    model_override=model_override,
+                    forbidden_secrets=forbidden_secrets,
+                    tenant_llm_context=tenant_llm_context,
+                    is_batch=is_batch,
+                    force_offpeak=force_offpeak,
+                    now_local=now_local,
+                )
+            except LLMCallAbortedError:
+                raise
             history_resps.append(resp)
             json_candidate = _extract_json_text(resp.content)
             try:

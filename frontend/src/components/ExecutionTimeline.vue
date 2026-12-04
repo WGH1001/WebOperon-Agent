@@ -20,7 +20,7 @@ const cockpit = useCockpitStore();
 const expanded = ref(false);
 
 const visibleEvents = computed(() =>
-  cockpit.sseEvents.filter((evt) => evt.event !== 'heartbeat'),
+  cockpit.sseEvents.filter((evt) => evt.event !== 'heartbeat' && evt.event !== 'llm_thinking'),
 );
 
 const isTerminalTask = computed(() =>

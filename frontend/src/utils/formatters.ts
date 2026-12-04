@@ -122,6 +122,7 @@ export function formatRoleLabel(role: string | null | undefined): string {
 
 const SSE_EVENT_LABELS: Record<string, string> = {
   task_status: '状态变更',
+  llm_thinking: '模型分析中',
   plan_ready: '步骤规划完成',
   clarification_required: '需补充信息',
   step_trace: '操作步骤',

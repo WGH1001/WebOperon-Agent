@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import type { LiveViewMode } from '../types/api';
@@ -20,6 +20,8 @@ const dragCollector = new HumanDragCollector();
 const activePointerDownPos = ref<{ x: number; y: number } | null>(null);
 const takeoverTypeText = ref('');
 const zoomOpen = ref(false);
+const nowMs = ref(Date.now());
+let thinkingTickTimer: ReturnType<typeof setInterval> | null = null;
 
 const viewModes: Array<{ value: LiveViewMode; label: string; tip: string }> = [
   { value: 'clean', label: '纯净画面', tip: 'Clean 实时脱敏网页画面' },
@@ -76,6 +78,62 @@ const isManualTakeoverPending = computed(() =>
   ),
 );
 
+const showThinkingBadge = computed(() => {
+  const st = cockpit.activeTask?.status;
+  return Boolean(cockpit.aiThinking && (st === 'RUNNING' || st === 'QUEUED'));
+});
+
+const thinkingElapsedSec = computed(() => {
+  const t = cockpit.aiThinking;
+  if (!t) return 0;
+  return Math.max(0, Math.floor((nowMs.value - t.startedAtMs) / 1000));
+});
+
+const thinkingLabel = computed(() => {
+  const stage = cockpit.aiThinking?.stage;
+  const actionText = stage === 'planning' ? '模型正在规划步骤' : '模型正在分析页面';
+  return `${actionText}（已等待 ${thinkingElapsedSec.value}s）`;
+});
+
+const actionHighlightStyle = computed(() => {
+  const hl = cockpit.lastActionHighlight;
+  if (!hl || cockpit.viewMode === 'axtree') return null;
+  const vpW = hl.viewportWidth > 0 ? hl.viewportWidth : (cockpit.latestFrame?.width || 1280);
+  const vpH = hl.viewportHeight > 0 ? hl.viewportHeight : (cockpit.latestFrame?.height || 800);
+  if (vpW <= 0 || vpH <= 0) return null;
+  const leftPct = Math.max(0, Math.min(100, (hl.x / vpW) * 100));
+  const topPct = Math.max(0, Math.min(100, (hl.y / vpH) * 100));
+  const widthPct = Math.max(0.5, Math.min(100 - leftPct, (hl.width / vpW) * 100));
+  const heightPct = Math.max(0.5, Math.min(100 - topPct, (hl.height / vpH) * 100));
+  return {
+    left: `${leftPct.toFixed(2)}%`,
+    top: `${topPct.toFixed(2)}%`,
+    width: `${widthPct.toFixed(2)}%`,
+    height: `${heightPct.toFixed(2)}%`,
+  };
+});
+
+function stopThinkingTimer(): void {
+  if (thinkingTickTimer !== null) {
+    clearInterval(thinkingTickTimer);
+    thinkingTickTimer = null;
+  }
+}
+
+watch(
+  () => cockpit.aiThinking,
+  (next) => {
+    stopThinkingTimer();
+    if (next) {
+      nowMs.value = Date.now();
+      thinkingTickTimer = setInterval(() => {
+        nowMs.value = Date.now();
+      }, 1000);
+    }
+  },
+  { immediate: true },
+);
+
 function handleWindowKeyDown(evt: KeyboardEvent): void {
   if (evt.key === 'Escape' && zoomOpen.value) {
     zoomOpen.value = false;
@@ -89,6 +147,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopThinkingTimer();
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', handleWindowKeyDown);
   }
@@ -306,6 +365,24 @@ function handleSendText(): void {
         <div v-else>请在左侧选择或下发任务以启动实时画面查看</div>
       </div>
 
+      <div
+        v-if="showThinkingBadge"
+        class="thinking-badge"
+        data-testid="live-thinking-badge"
+        aria-live="polite"
+      >
+        <span class="thinking-dot" aria-hidden="true"></span>
+        <span>{{ thinkingLabel }}</span>
+      </div>
+
+      <div
+        v-if="actionHighlightStyle"
+        class="action-highlight-box"
+        :style="actionHighlightStyle"
+        data-testid="live-action-highlight"
+        aria-hidden="true"
+      ></div>
+
       <div v-if="cockpit.latestFrame" class="frame-watermark mono">
         <span>已脱敏遮罩 {{ cockpit.latestFrame.masked_regions_count }} 处</span>
         <span>{{ cockpit.latestFrame.width }}×{{ cockpit.latestFrame.height }}</span>
@@ -508,6 +585,72 @@ function handleSendText(): void {
   border: 1px solid var(--border-subtle);
   font-size: 11px;
   color: var(--canvas-watermark-text);
+}
+
+.thinking-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 4;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.84);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 500;
+  backdrop-filter: blur(4px);
+}
+
+.thinking-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7);
+  animation: thinkingPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes thinkingPulse {
+  0% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7);
+  }
+  70% {
+    transform: scale(1.1);
+    box-shadow: 0 0 0 6px rgba(56, 189, 248, 0);
+  }
+  100% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0);
+  }
+}
+
+.action-highlight-box {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  box-sizing: border-box;
+  border: 2px solid #38bdf8;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.14);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.28);
+  animation: actionHighlightFlash 0.9s ease-out infinite alternate;
+}
+
+@keyframes actionHighlightFlash {
+  0% {
+    opacity: 0.95;
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+  }
+  100% {
+    opacity: 0.55;
+    box-shadow: 0 0 0 6px rgba(56, 189, 248, 0.08);
+  }
 }
 
 .axtree-panel {

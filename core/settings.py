@@ -40,7 +40,9 @@ class AppSettings(BaseModel):
     strict_inner_model_only: bool = Field(default=False)
     inner_model_extra_hosts: tuple[str, ...] = Field(default=())
     allow_proxy_fake_ip: bool = Field(default=False)
+    llm_byok_timeout_sec: float = Field(default=180.0, gt=0.0, le=600.0)
     llm_transient_max_retries: int = Field(default=2, ge=0, le=5)
+    llm_disable_thinking: bool = Field(default=False)
 
     # 服务器并发与 Chromium 实例池（4C8G 起步建议 1~2 并发，按服务器配置动态扩缩）
     browser_pool_max_sessions: int = Field(default=2, ge=1)
@@ -174,7 +176,9 @@ class AppSettings(BaseModel):
             strict_inner_model_only=_parse_bool(src.get("STRICT_INNER_MODEL_ONLY"), False),
             inner_model_extra_hosts=extra_hosts,
             allow_proxy_fake_ip=_parse_bool(src.get("ALLOW_PROXY_FAKE_IP"), False),
+            llm_byok_timeout_sec=float((src.get("LLM_BYOK_TIMEOUT_SEC") or "180.0").strip()),
             llm_transient_max_retries=int((src.get("LLM_TRANSIENT_MAX_RETRIES") or "2").strip()),
+            llm_disable_thinking=_parse_bool(src.get("LLM_DISABLE_THINKING"), False),
             browser_pool_max_sessions=int((src.get("BROWSER_POOL_MAX_SESSIONS") or "2").strip()),
             browser_headless=_parse_bool(src.get("BROWSER_HEADLESS"), True),
             browser_ws_endpoint=(src.get("BROWSER_WS_ENDPOINT") or "").strip(),

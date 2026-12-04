@@ -63,7 +63,12 @@ from core.executor_models import (
     L3ApprovalPacket,
 )
 from core.hybrid_replay import HybridReplayRunner
-from core.llm_gateway import FieldSourceKind, TenantLLMContext, VisionByokRequiredError
+from core.llm_gateway import (
+    FieldSourceKind,
+    LLMCallAbortedError,
+    TenantLLMContext,
+    VisionByokRequiredError,
+)
 from core.perception_models import AXNode
 from core.planner_models import AgentRunState
 from core.privacy_sanitizer import SecretLeakBlockedError, sanitize_text
@@ -848,7 +853,10 @@ class BackendTaskManager:
 
         with self._lock:
             bg_list = list(self._bg_tasks.values())
+            bg_task_ids = list(self._bg_tasks.keys())
             task_ids = list(self._sessions_by_task.keys())
+        for tid in set(bg_task_ids) | set(task_ids):
+            self.orchestrator.abort_task_llm(tid)
         for t in bg_list:
             t.cancel()
             with suppress(asyncio.CancelledError):
@@ -2895,6 +2903,12 @@ class BackendTaskManager:
                 except asyncio.CancelledError:
                     await self._release_task_session(task_id, cleanup_state=True)
                     raise
+                except LLMCallAbortedError:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    cur_row = self.state_store.get_task(task_id)
+                    if cur_row is not None:
+                        return to_task_summary(cur_row)
+                    raise
                 except AuditPersistenceError as exc:
                     async with self.get_task_lock(task_id):
                         cur_row = self.state_store.get_task(task_id)
@@ -3171,6 +3185,12 @@ class BackendTaskManager:
                         )
                 except asyncio.CancelledError:
                     await self._release_task_session(task_id, cleanup_state=True)
+                    raise
+                except LLMCallAbortedError:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    cur_row = self.state_store.get_task(task_id)
+                    if cur_row is not None:
+                        return to_task_summary(cur_row)
                     raise
                 except AuditPersistenceError as exc:
                     if hold_lock_already:
@@ -3485,6 +3505,12 @@ class BackendTaskManager:
                 except asyncio.CancelledError:
                     await self._release_task_session(task_id, cleanup_state=True)
                     raise
+                except LLMCallAbortedError:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    cur_row = self.state_store.get_task(task_id)
+                    if cur_row is not None:
+                        return to_task_summary(cur_row)
+                    raise
                 except HumanTakeoverRequiredError as exc:
                     if hold_lock_already:
                         raise TaskConflictError(
@@ -3727,6 +3753,7 @@ class BackendTaskManager:
         if task.status in ("COMPLETED", "FAILED", "CANCELLED", "TERMINATED_SECURITY"):
             return to_task_summary(task)
 
+        self.orchestrator.abort_task_llm(task_id)
         with self._lock:
             bg = self._bg_tasks.pop(task_id, None)
         if bg is not None and not bg.done():

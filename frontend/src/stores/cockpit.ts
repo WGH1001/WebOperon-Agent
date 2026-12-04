@@ -34,6 +34,24 @@ export interface RerunDraft {
   requiresAttachmentReconfirm: boolean;
 }
 
+export interface AiThinkingState {
+  stage: string;
+  channel: string;
+  stepNo: number;
+  startedAtMs: number;
+}
+
+export interface ActionHighlightState {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  action: string;
+  ts: number;
+}
+
 const TERMINAL_TASK_STATUSES = new Set([
   'COMPLETED',
   'CIRCUIT_BROKEN',
@@ -141,6 +159,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
   const sseState = ref<'idle' | 'connecting' | 'open' | 'reissuing' | 'closed'>('idle');
   const wsState = ref<'idle' | 'connecting' | 'open' | 'closed'>('idle');
   const sseEvents = ref<SSEEventItem[]>([]);
+  const aiThinking = ref<AiThinkingState | null>(null);
+  const lastActionHighlight = ref<ActionHighlightState | null>(null);
   const streamNotice = ref<string>('');
   const controlAlert = ref<string>('');
   const takeoverRequesting = ref<boolean>(false);
@@ -154,6 +174,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
 
   let sseClient: TaskSSEClient | null = null;
   let wsClient: TaskLiveWSClient | null = null;
+  let actionHighlightTimer: ReturnType<typeof setTimeout> | null = null;
 
   const isTakeoverUnlocked = computed(() =>
     canSendTakeoverControl(
@@ -198,7 +219,67 @@ export const useCockpitStore = defineStore('cockpit', () => {
     wsState.value = 'idle';
   }
 
+  function clearActionHighlightTimer(): void {
+    if (actionHighlightTimer !== null) {
+      clearTimeout(actionHighlightTimer);
+      actionHighlightTimer = null;
+    }
+  }
+
+  function clearLiveFeedback(): void {
+    clearActionHighlightTimer();
+    aiThinking.value = null;
+    lastActionHighlight.value = null;
+  }
+
+  function triggerActionHighlight(payload: Record<string, unknown>): void {
+    const rawBox = payload.target_bbox;
+    if (!rawBox || typeof rawBox !== 'object') {
+      return;
+    }
+    const box = rawBox as Record<string, unknown>;
+    const x = Number(box.x);
+    const y = Number(box.y);
+    const width = Number(box.width);
+    const height = Number(box.height);
+    const vpW = Number(payload.viewport_width ?? latestFrame.value?.width ?? 1280);
+    const vpH = Number(payload.viewport_height ?? latestFrame.value?.height ?? 800);
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      !Number.isFinite(vpW) ||
+      !Number.isFinite(vpH) ||
+      width <= 1 ||
+      height <= 1 ||
+      vpW <= 0 ||
+      vpH <= 0
+    ) {
+      return;
+    }
+    clearActionHighlightTimer();
+    const ts = Date.now();
+    lastActionHighlight.value = {
+      x,
+      y,
+      width,
+      height,
+      viewportWidth: vpW,
+      viewportHeight: vpH,
+      action: typeof payload.action === 'string' ? payload.action : '',
+      ts,
+    };
+    actionHighlightTimer = setTimeout(() => {
+      actionHighlightTimer = null;
+      if (lastActionHighlight.value?.ts === ts) {
+        lastActionHighlight.value = null;
+      }
+    }, 1800);
+  }
+
   function resetMemoryTelemetry(): void {
+    clearLiveFeedback();
     latestFrame.value = null;
     latestAxTreeCompact.value = '';
     sseEvents.value = [];
@@ -396,6 +477,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
           controlAlert.value = `接管指令被后端拦截（${msg.reason}）：${msg.detail}`;
         } else if (msg.type === 'session_released') {
           controlAlert.value = `浏览器会话已强制释放（${msg.reason}），当前任务需重新发起执行`;
+          clearLiveFeedback();
           void refreshActiveTask();
           cleanupStreams();
         } else if (msg.type === 'view_mode_changed' || msg.type === 'view_mode_updated') {
@@ -463,10 +545,33 @@ export const useCockpitStore = defineStore('cockpit', () => {
         if (item.event === 'heartbeat') {
           return;
         }
+        if (item.event === 'llm_thinking') {
+          const stage =
+            typeof item.payload.stage === 'string' && item.payload.stage.trim()
+              ? item.payload.stage.trim()
+              : 'deciding';
+          const channel =
+            typeof item.payload.channel === 'string' && item.payload.channel.trim()
+              ? item.payload.channel.trim()
+              : 'text';
+          const rawStepNo = Number(item.payload.step_no ?? 0);
+          aiThinking.value = {
+            stage,
+            channel,
+            stepNo: Number.isFinite(rawStepNo) ? Math.max(0, Math.trunc(rawStepNo)) : 0,
+            startedAtMs: Date.now(),
+          };
+          return;
+        }
         if (sseEvents.value.length >= 200) {
           sseEvents.value.shift();
         }
         sseEvents.value.push(item);
+
+        if (item.event === 'step_trace') {
+          aiThinking.value = null;
+          triggerActionHighlight(item.payload);
+        }
 
         const payloadStatus =
           typeof item.payload.status === 'string' ? item.payload.status : '';
@@ -477,6 +582,21 @@ export const useCockpitStore = defineStore('cockpit', () => {
           (item.event === 'task_status' &&
             Boolean(payloadStatus) &&
             (TERMINAL_TASK_STATUSES.has(payloadStatus) || isTerminalTaskStatus(payloadStatus)));
+
+        if (
+          item.event === 'plan_ready' ||
+          item.event === 'clarification_required' ||
+          item.event === 'takeover_required' ||
+          item.event === 'l3_approval_required' ||
+          item.event === 'security_alert' ||
+          isTerminalEvent ||
+          (item.event === 'task_status' &&
+            Boolean(payloadStatus) &&
+            payloadStatus !== 'RUNNING' &&
+            payloadStatus !== 'QUEUED')
+        ) {
+          clearLiveFeedback();
+        }
 
         if (item.event === 'task_status' && payloadStatus && activeTask.value) {
           activeTask.value = {
@@ -760,6 +880,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
     sseState,
     wsState,
     sseEvents,
+    aiThinking,
+    lastActionHighlight,
     streamNotice,
     controlAlert,
     takeoverRequesting,

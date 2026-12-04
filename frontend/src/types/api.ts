@@ -362,6 +362,7 @@ export interface LiveFramePayload {
 
 export type SSEEventName =
   | 'task_status'
+  | 'llm_thinking'
   | 'plan_ready'
   | 'clarification_required'
   | 'step_trace'
