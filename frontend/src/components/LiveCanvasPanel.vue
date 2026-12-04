@@ -69,6 +69,13 @@ const canRequestManualTakeover = computed(() => {
   return Boolean(auth.user?.user_id && task.initiator_id === auth.user.user_id);
 });
 
+const isManualTakeoverPending = computed(() =>
+  Boolean(
+    cockpit.activeTask?.task_id &&
+      cockpit.manualTakeoverPendingTaskId === cockpit.activeTask.task_id,
+  ),
+);
+
 function handleWindowKeyDown(evt: KeyboardEvent): void {
   if (evt.key === 'Escape' && zoomOpen.value) {
     zoomOpen.value = false;
@@ -224,10 +231,11 @@ function handleSendText(): void {
         <button
           type="button"
           class="btn btn-success btn-sm"
+          :disabled="cockpit.takeoverCompleting"
           data-testid="complete-takeover-btn"
           @click="cockpit.activeTask && cockpit.submitTakeoverComplete(cockpit.activeTask.task_id)"
         >
-          我已完成接管，交回继续
+          {{ cockpit.takeoverCompleting ? '正在交回执行...' : '我已完成接管，交回继续' }}
         </button>
       </template>
       <template v-else>
@@ -238,11 +246,17 @@ function handleSendText(): void {
           v-if="canRequestManualTakeover"
           type="button"
           class="btn btn-primary btn-sm"
-          :disabled="cockpit.takeoverRequesting"
+          :disabled="cockpit.takeoverRequesting || isManualTakeoverPending"
           data-testid="request-takeover-btn"
           @click="cockpit.activeTask && cockpit.requestTakeover(cockpit.activeTask.task_id)"
         >
-          {{ cockpit.takeoverRequesting ? '正在切入人工接管...' : '手动接管' }}
+          {{
+            cockpit.takeoverRequesting
+              ? '正在切入人工接管...'
+              : isManualTakeoverPending
+                ? '已请求人工接管，等待当前步完成...'
+                : '手动接管'
+          }}
         </button>
       </template>
     </div>

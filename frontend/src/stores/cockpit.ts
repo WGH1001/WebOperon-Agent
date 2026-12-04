@@ -144,6 +144,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
   const streamNotice = ref<string>('');
   const controlAlert = ref<string>('');
   const takeoverRequesting = ref<boolean>(false);
+  const takeoverCompleting = ref<boolean>(false);
+  const manualTakeoverPendingTaskId = ref<string | null>(null);
   const rerunDraft = ref<RerunDraft | null>(null);
   // W13.4：ADMIN 可切换 own/all 视图；USER 恒为 own
   const taskScope = ref<QueryScope>('own');
@@ -237,6 +239,17 @@ export const useCockpitStore = defineStore('cockpit', () => {
     persistHiddenTasks([]);
   }
 
+  function syncManualTakeoverPending(task: TaskSummary | null | undefined): void {
+    if (!task) return;
+    if (
+      manualTakeoverPendingTaskId.value === task.task_id &&
+      task.status !== 'RUNNING' &&
+      task.status !== 'QUEUED'
+    ) {
+      manualTakeoverPendingTaskId.value = null;
+    }
+  }
+
   // W13.4.1：登出/换号时彻底清空工作台状态，防止跨账号串数据或拿旧 task_id 请求后端误写 SECURITY_ALERT。
   function resetWorkspace(): void {
     cleanupStreams();
@@ -251,6 +264,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
     approvalError.value = '';
     approvalLockedStale.value = false;
     takeoverRequesting.value = false;
+    takeoverCompleting.value = false;
+    manualTakeoverPendingTaskId.value = null;
     taskScope.value = 'own';
     tenantPolicy.value = null;
     rerunDraft.value = null;
@@ -304,7 +319,12 @@ export const useCockpitStore = defineStore('cockpit', () => {
       const matched = list.find((t) => t.task_id === activeTaskId.value);
       if (matched) {
         activeTask.value = matched;
+        syncManualTakeoverPending(matched);
       }
+    }
+    if (manualTakeoverPendingTaskId.value) {
+      const tracked = list.find((t) => t.task_id === manualTakeoverPendingTaskId.value);
+      syncManualTakeoverPending(tracked);
     }
   }
 
@@ -312,6 +332,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     if (!activeTaskId.value) return;
     const summary = await auth.client.getTask(activeTaskId.value);
     activeTask.value = summary;
+    syncManualTakeoverPending(summary);
     const idx = tasks.value.findIndex((t) => t.task_id === summary.task_id);
     if (idx >= 0) {
       tasks.value.splice(idx, 1, summary);
@@ -400,6 +421,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
       return;
     }
     activeTask.value = detail;
+    syncManualTakeoverPending(detail);
 
     if (TERMINAL_TASK_STATUSES.has(detail.status) || isTerminalTaskStatus(detail.status)) {
       if (typeof auth.client.getTaskAuditBundle === 'function') {
@@ -461,18 +483,50 @@ export const useCockpitStore = defineStore('cockpit', () => {
             ...activeTask.value,
             status: payloadStatus as TaskSummary['status'],
           };
+          syncManualTakeoverPending(activeTask.value);
           if (!TERMINAL_TASK_STATUSES.has(payloadStatus) && !isTerminalTaskStatus(payloadStatus)) {
             void ensureLiveWS(taskId).catch((err) => {
               streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
             });
           }
         }
+        if (
+          item.event === 'task_status' &&
+          payloadStatus &&
+          manualTakeoverPendingTaskId.value === taskId &&
+          payloadStatus !== 'RUNNING' &&
+          payloadStatus !== 'QUEUED'
+        ) {
+          manualTakeoverPendingTaskId.value = null;
+        }
         if (item.event === 'takeover_required') {
+          if (manualTakeoverPendingTaskId.value === taskId) {
+            manualTakeoverPendingTaskId.value = null;
+          }
+          const errMsg =
+            typeof item.payload.error_message === 'string' ? item.payload.error_message.trim() : '';
+          const reasonMsg =
+            typeof item.payload.reason === 'string' ? item.payload.reason.trim() : '';
+          const noticeText = errMsg || reasonMsg;
+          if (noticeText) {
+            if (
+              errMsg ||
+              reasonMsg === 'TAKEOVER_CHALLENGE_STILL_ACTIVE' ||
+              reasonMsg === 'AUDIT_PERSISTENCE_FAILED'
+            ) {
+              controlAlert.value = noticeText;
+            }
+            streamNotice.value = noticeText;
+            void refreshActiveTask();
+          }
           void ensureLiveWS(taskId).catch((err) => {
             streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
           });
         }
         if (isTerminalEvent) {
+          if (manualTakeoverPendingTaskId.value === taskId) {
+            manualTakeoverPendingTaskId.value = null;
+          }
           cleanupStreams();
         }
         const statusTriggeredRefresh =
@@ -567,6 +621,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   ): Promise<void> {
     const updated = await auth.client.clarifyTask(taskId, answers, files);
     activeTask.value = updated;
+    syncManualTakeoverPending(updated);
     await refreshTasks();
   }
 
@@ -576,6 +631,11 @@ export const useCockpitStore = defineStore('cockpit', () => {
     try {
       const updated = await auth.client.requestTakeover(taskId);
       activeTask.value = updated;
+      if (updated.status === 'RUNNING' || updated.status === 'QUEUED') {
+        manualTakeoverPendingTaskId.value = taskId;
+      } else {
+        syncManualTakeoverPending(updated);
+      }
       void ensureLiveWS(taskId).catch((err) => {
         streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
       });
@@ -589,15 +649,29 @@ export const useCockpitStore = defineStore('cockpit', () => {
   }
 
   async function submitTakeoverComplete(taskId: string): Promise<void> {
-    const updated = await auth.client.completeTakeover(taskId);
-    activeTask.value = updated;
-    controlAlert.value = '';
-    await refreshTasks();
+    if (takeoverCompleting.value) return;
+    takeoverCompleting.value = true;
+    try {
+      const updated = await auth.client.completeTakeover(taskId);
+      activeTask.value = updated;
+      syncManualTakeoverPending(updated);
+      controlAlert.value = '';
+      if (updated.status === 'WAITING_HUMAN_TAKEOVER') {
+        streamNotice.value = '已收到交回请求，正在后台核验界面并恢复执行...';
+      }
+      await refreshTasks();
+    } catch (err) {
+      streamNotice.value = err instanceof Error ? err.message : '交回执行失败';
+      throw err;
+    } finally {
+      takeoverCompleting.value = false;
+    }
   }
 
   async function cancelActiveTask(taskId: string): Promise<void> {
     const updated = await auth.client.cancelTask(taskId);
     activeTask.value = updated;
+    syncManualTakeoverPending(updated);
     await refreshTasks();
   }
 
@@ -689,6 +763,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
     streamNotice,
     controlAlert,
     takeoverRequesting,
+    takeoverCompleting,
+    manualTakeoverPendingTaskId,
     rerunDraft,
     taskScope,
     effectiveTaskScope,

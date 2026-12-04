@@ -245,8 +245,44 @@ const activeEffective = computed<TenantModelConfigEffective | null>(() => {
     : (userConfigData.value?.effective ?? null);
 });
 
+function normalizeEndpointUrlLexical(rawUrl: string | null | undefined): string {
+  const clean = String(rawUrl ?? '').trim();
+  if (!clean) {
+    return '';
+  }
+  try {
+    const parsed = new URL(clean);
+    const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    if (!scheme || !host) {
+      return clean.replace(/\/+$/, '');
+    }
+    const portPart = parsed.port ? `:${parsed.port}` : '';
+    const pathPart = (parsed.pathname || '').replace(/\/+$/, '');
+    return `${scheme}://${host}${portPart}${pathPart}`;
+  } catch {
+    return clean.replace(/\/+$/, '');
+  }
+}
+
 const hasSavedKey = computed(() => Boolean(activeStored.value?.has_custom_api_key));
 const apiKeyMasked = computed(() => activeStored.value?.api_key_masked ?? null);
+
+const isCustomBaseUrlChanged = computed(() => {
+  if (form.model_source !== 'BYOK') {
+    return false;
+  }
+  const nextNorm = normalizeEndpointUrlLexical(form.custom_base_url);
+  if (!nextNorm) {
+    return false;
+  }
+  const savedNorm = normalizeEndpointUrlLexical(activeStored.value?.custom_base_url);
+  return nextNorm !== savedNorm;
+});
+
+const isMainByokMissingNewKey = computed(() => {
+  return isCustomBaseUrlChanged.value && !form.api_key.trim();
+});
 
 const userByokBlocked = computed(() => {
   return !isAdmin.value && Boolean(userConfigData.value?.user_byok_blocked);
@@ -266,7 +302,9 @@ const draftHasByokEndpoint = computed(() => {
     return false;
   }
   const hasUrl = Boolean(form.custom_base_url.trim());
-  const hasKey = Boolean(form.api_key.trim()) || (hasSavedKey.value && !form.clear_api_key);
+  const hasKey =
+    Boolean(form.api_key.trim()) ||
+    (hasSavedKey.value && !form.clear_api_key && !isCustomBaseUrlChanged.value);
   return hasUrl && hasKey;
 });
 
@@ -308,6 +346,9 @@ const canSave = computed(() => {
   if (showRequireByokIncompleteError.value) {
     return false;
   }
+  if (isMainByokMissingNewKey.value) {
+    return false;
+  }
   return true;
 });
 
@@ -317,6 +358,22 @@ const adminSelectedHasSavedKey = computed(() =>
 const adminSelectedKeyMasked = computed(
   () => selectedAdminUserDetail.value?.stored.api_key_masked ?? null,
 );
+const isAdminUserBaseUrlChanged = computed(() => {
+  if (adminUserForm.model_source !== 'BYOK') {
+    return false;
+  }
+  const nextNorm = normalizeEndpointUrlLexical(adminUserForm.custom_base_url);
+  if (!nextNorm) {
+    return false;
+  }
+  const savedNorm = normalizeEndpointUrlLexical(
+    selectedAdminUserDetail.value?.stored.custom_base_url,
+  );
+  return nextNorm !== savedNorm;
+});
+const isAdminUserMissingNewKey = computed(() => {
+  return isAdminUserBaseUrlChanged.value && !adminUserForm.api_key.trim();
+});
 const adminSelectedRequireByokIncomplete = computed(() => {
   if (!adminUserForm.require_byok_vision) {
     return false;
@@ -327,7 +384,9 @@ const adminSelectedRequireByokIncomplete = computed(() => {
   const hasUrl = Boolean(adminUserForm.custom_base_url.trim());
   const hasKey =
     Boolean(adminUserForm.api_key.trim()) ||
-    (adminSelectedHasSavedKey.value && !adminUserForm.clear_api_key);
+    (adminSelectedHasSavedKey.value &&
+      !adminUserForm.clear_api_key &&
+      !isAdminUserBaseUrlChanged.value);
   return !(hasUrl && hasKey && Boolean(adminUserForm.vision_model.trim()));
 });
 
@@ -517,7 +576,7 @@ async function handleSaveAdminUser(): Promise<void> {
   if (!isAdmin.value || !selectedAdminUser.value || adminUsersSaving.value) {
     return;
   }
-  if (adminSelectedRequireByokIncomplete.value) {
+  if (adminSelectedRequireByokIncomplete.value || isAdminUserMissingNewKey.value) {
     return;
   }
   adminUsersSaving.value = true;
@@ -675,12 +734,18 @@ function applyEndpointPreset(p: EndpointPreset): void {
   if (!canEditMainForm.value) {
     return;
   }
+  const prevUrlNorm = normalizeEndpointUrlLexical(form.custom_base_url);
+  const nextUrlNorm = normalizeEndpointUrlLexical(p.custom_base_url);
   selectedPresetKey.value = p.key;
   form.model_source = p.model_source;
   form.preferred_channel_env = p.preferred_channel_env;
   form.custom_base_url = p.custom_base_url;
   form.text_model = p.text_model;
   form.vision_model = p.vision_model;
+  if (p.model_source !== 'BYOK' || prevUrlNorm !== nextUrlNorm) {
+    form.api_key = '';
+    form.clear_api_key = false;
+  }
   successMsg.value =
     p.model_source === 'CATALOG'
       ? '已切换为平台内置目录（系统默认路线）'
@@ -690,6 +755,13 @@ function applyEndpointPreset(p: EndpointPreset): void {
 
 async function handleProbe(channelKind: 'text' | 'vision'): Promise<void> {
   if (!canEditMainForm.value) {
+    return;
+  }
+  if (isMainByokMissingNewKey.value) {
+    probeResult.value = null;
+    successMsg.value = '';
+    errorMsg.value =
+      '自定义接口地址已变更，请重新填写新服务商对应的接口密钥后再测试连通性（不会沿用旧密钥）';
     return;
   }
   probing.value = true;
@@ -1123,7 +1195,13 @@ onMounted(() => {
 
             <div v-if="adminUserForm.model_source === 'BYOK'" class="field-row">
               <label class="field-label" for="admin-u-key">
-                个人接口密钥（{{ adminSelectedKeyMasked ? `已保存 ${adminSelectedKeyMasked}，留空保持不变` : '加密存储' }}）
+                个人接口密钥（{{
+                  isAdminUserMissingNewKey
+                    ? '已切换服务商，请填写新接口密钥（不会沿用旧密钥）'
+                    : adminSelectedKeyMasked
+                      ? `已保存 ${adminSelectedKeyMasked}，留空保持不变`
+                      : '加密存储'
+                }}）
               </label>
               <input
                 id="admin-u-key"
@@ -1131,9 +1209,23 @@ onMounted(() => {
                 type="password"
                 autocomplete="new-password"
                 class="input-control mono"
+                :placeholder="
+                  isAdminUserMissingNewKey
+                    ? '已切换服务商，请填写新接口密钥（不会沿用旧密钥）'
+                    : adminSelectedKeyMasked
+                      ? `已保存 ${adminSelectedKeyMasked}，留空保持不变`
+                      : '请输入该用户自备密钥'
+                "
                 data-testid="admin-user-api-key-input"
               />
-              <label v-if="adminSelectedHasSavedKey" class="checkbox-row">
+              <span
+                v-if="isAdminUserMissingNewKey"
+                class="state-error"
+                data-testid="admin-user-url-changed-key-hint"
+              >
+                自定义接口地址已变更，请重新填写新服务商对应的接口密钥，禁止沿用旧密钥。
+              </span>
+              <label v-if="adminSelectedHasSavedKey && !isAdminUserBaseUrlChanged" class="checkbox-row">
                 <input
                   v-model="adminUserForm.clear_api_key"
                   type="checkbox"
@@ -1344,7 +1436,7 @@ onMounted(() => {
             <button
               type="button"
               class="btn btn-primary"
-              :disabled="adminUsersSaving || adminSelectedRequireByokIncomplete"
+              :disabled="adminUsersSaving || adminSelectedRequireByokIncomplete || isAdminUserMissingNewKey"
               data-testid="admin-user-save-btn"
               @click="handleSaveAdminUser"
             >
@@ -1451,7 +1543,13 @@ onMounted(() => {
 
             <div v-if="form.model_source === 'BYOK'" class="field-row">
               <label class="field-label" for="byok-api-key">
-                接口密钥（{{ apiKeyMasked ? `当前已存 ${apiKeyMasked}，不回显明文` : '加密存储' }}）
+                接口密钥（{{
+                  isMainByokMissingNewKey
+                    ? '已切换服务商，请填写新接口密钥（不会沿用旧密钥）'
+                    : apiKeyMasked
+                      ? `当前已存 ${apiKeyMasked}，不回显明文`
+                      : '加密存储'
+                }}）
               </label>
               <input
                 id="byok-api-key"
@@ -1460,10 +1558,23 @@ onMounted(() => {
                 autocomplete="new-password"
                 class="input-control mono"
                 :disabled="!canEditMainForm"
-                :placeholder="apiKeyMasked ? `已保存 ${apiKeyMasked}，留空保持不变` : (isAdmin ? '请输入租户自备密钥' : '请输入个人自备密钥')"
+                :placeholder="
+                  isMainByokMissingNewKey
+                    ? '已切换服务商，请填写新接口密钥（不会沿用旧密钥）'
+                    : apiKeyMasked
+                      ? `已保存 ${apiKeyMasked}，留空保持不变`
+                      : (isAdmin ? '请输入租户自备密钥' : '请输入个人自备密钥')
+                "
                 data-testid="byok-api-key-input"
               />
-              <label v-if="hasSavedKey" class="checkbox-row">
+              <span
+                v-if="isMainByokMissingNewKey"
+                class="state-error"
+                data-testid="byok-url-changed-key-hint"
+              >
+                自定义接口地址已变更，请重新填写新服务商对应的接口密钥，禁止沿用旧密钥。
+              </span>
+              <label v-if="hasSavedKey && !isCustomBaseUrlChanged" class="checkbox-row">
                 <input
                   v-model="form.clear_api_key"
                   type="checkbox"

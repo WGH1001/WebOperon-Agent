@@ -276,6 +276,18 @@ _FRAME_EXTRACT_JS = r"""
     const expanded = expAttr === 'true' ? true : (expAttr === 'false' ? false : null);
     const selAttr = el.getAttribute('aria-selected');
     const selected = selAttr === 'true' ? true : (selAttr === 'false' ? false : null);
+    let checked = null;
+    if (tag === 'input') {
+      const itype = cleanText(el.getAttribute('type') || 'text').toLowerCase();
+      if (itype === 'radio' || itype === 'checkbox') {
+        checked = Boolean(el.checked);
+      }
+    }
+    if (checked === null) {
+      const chkAttr = el.getAttribute('aria-checked');
+      if (chkAttr === 'true') checked = true;
+      else if (chkAttr === 'false') checked = false;
+    }
     const actionLevelHint = cleanText(el.getAttribute('data-action-level'));
     const testid = o.testid !== undefined ? o.testid : cleanText(el.getAttribute('data-testid'));
     const cssSelector = o.cssSelector !== undefined ? o.cssSelector : buildCssSelector(el);
@@ -300,6 +312,7 @@ _FRAME_EXTRACT_JS = r"""
       disabled,
       expanded,
       selected,
+      checked,
       action_level_hint: actionLevelHint,
       testid,
       css_selector: cssSelector,
@@ -602,6 +615,9 @@ class AXTreeExtractor:
             if _looks_like_captcha(item):
                 captcha_ids.append(idx)
 
+            raw_checked = item.get("checked")
+            checked_val = bool(raw_checked) if isinstance(raw_checked, bool) else None
+
             ax_nodes.append(
                 AXNode(
                     element_id=idx,
@@ -621,6 +637,7 @@ class AXTreeExtractor:
                     parent_bbox=item["_parent_bbox"],
                     is_semantic_vacuum=is_vacuum,
                     css_selector=str(item.get("css_selector") or ""),
+                    checked=checked_val,
                 )
             )
 
@@ -638,6 +655,7 @@ class AXTreeExtractor:
                     n.disabled,
                     n.expanded,
                     n.selected,
+                    n.checked,
                     n.is_semantic_vacuum,
                     n.frame_id,
                 )

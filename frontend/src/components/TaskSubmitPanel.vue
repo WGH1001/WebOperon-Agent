@@ -113,6 +113,7 @@ const clarifyError = ref('');
 const qrAutoFilledUrl = ref('');
 const qrNotice = ref('');
 const submitting = ref(false);
+const clarifying = ref(false);
 
 const clarificationAnswers = reactive<Record<string, string>>({});
 const freeClarifyText = ref('');
@@ -483,43 +484,44 @@ async function handleCreateTask(): Promise<void> {
 
 async function handleClarify(): Promise<void> {
   const task = cockpit.activeTask;
-  if (!task || !auth.canCreateTask) return;
+  if (!task || !auth.canCreateTask || clarifying.value) return;
   clarifyError.value = '';
+  const questions = task.clarification_questions || [];
+  const extraFiles = clarifyFiles.value;
+  let answersPayload: Record<string, string> | string;
+  if (questions.length > 0) {
+    const payload: Record<string, string> = {};
+    for (const q of questions) {
+      payload[q] = (clarificationAnswers[q] || '').trim();
+    }
+    const hasText = Object.values(payload).some((v) => v.length > 0);
+    if (!hasText && extraFiles.length === 0) {
+      clarifyError.value = '请至少填写补充说明或上传至少一个附件';
+      return;
+    }
+    answersPayload = payload;
+  } else {
+    const freeText = freeClarifyText.value.trim();
+    if (!freeText && extraFiles.length === 0) {
+      clarifyError.value = '请至少填写补充说明或上传至少一个附件';
+      return;
+    }
+    answersPayload = freeText;
+  }
+  clarifying.value = true;
   try {
-    const questions = task.clarification_questions || [];
-    const extraFiles = clarifyFiles.value;
-    if (questions.length > 0) {
-      const payload: Record<string, string> = {};
-      for (const q of questions) {
-        payload[q] = (clarificationAnswers[q] || '').trim();
-      }
-      const hasText = Object.values(payload).some((v) => v.length > 0);
-      if (!hasText && extraFiles.length === 0) {
-        clarifyError.value = '请至少填写补充说明或上传至少一个附件';
-        return;
-      }
-      if (extraFiles.length > 0) {
-        await cockpit.submitClarification(task.task_id, payload, extraFiles);
-      } else {
-        await cockpit.submitClarification(task.task_id, payload);
-      }
+    if (extraFiles.length > 0) {
+      await cockpit.submitClarification(task.task_id, answersPayload, extraFiles);
     } else {
-      const freeText = freeClarifyText.value.trim();
-      if (!freeText && extraFiles.length === 0) {
-        clarifyError.value = '请至少填写补充说明或上传至少一个附件';
-        return;
-      }
-      if (extraFiles.length > 0) {
-        await cockpit.submitClarification(task.task_id, freeText, extraFiles);
-      } else {
-        await cockpit.submitClarification(task.task_id, freeText);
-      }
+      await cockpit.submitClarification(task.task_id, answersPayload);
     }
     clarifyFiles.value = [];
     freeClarifyText.value = '';
     resetFileInputDom(clarifyInputRef.value);
   } catch (err) {
     clarifyError.value = err instanceof Error ? err.message : '提交补充信息失败';
+  } finally {
+    clarifying.value = false;
   }
 }
 
@@ -933,10 +935,11 @@ function switchScope(next: 'own' | 'all'): void {
       <button
         type="button"
         class="btn btn-success"
+        :disabled="clarifying"
         data-testid="clarify-submit-btn"
         @click="handleClarify"
       >
-        提交补充信息并继续
+        {{ clarifying ? '正在提交并继续...' : '提交补充信息并继续' }}
       </button>
     </section>
 

@@ -1095,7 +1095,8 @@ class LLMGateway:
         temperature: float | None,
         timeout: float,
     ) -> dict[str, Any]:
-        from openai import OpenAI
+        import httpx
+        from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
         if route.uses_custom_api_key:
             api_key = (_ACTIVE_API_KEY_OVERRIDE.get() or "").strip()
@@ -1105,11 +1106,34 @@ class LLMGateway:
             api_key = os.environ.get(route.api_key_env, "").strip() or "EMPTY"
         client = OpenAI(base_url=route.base_url, api_key=api_key, timeout=timeout, max_retries=0)
         eff_temp = route.temperature if temperature is None else float(temperature)
-        completion = client.chat.completions.create(
-            model=route.model_name,
-            messages=messages,  # type: ignore[arg-type]
-            temperature=eff_temp,
+        max_retries = max(0, int(getattr(self.settings, "llm_transient_max_retries", 2)))
+        transient_errors = (
+            APIConnectionError,
+            APITimeoutError,
+            ConnectionError,
+            TimeoutError,
+            httpx.ConnectError,
+            httpx.ReadTimeout,
+            httpx.RemoteProtocolError,
         )
+        backoff_delays = (0.5, 1.5, 3.0, 5.0, 8.0)
+        completion = None
+        for attempt in range(max_retries + 1):
+            try:
+                completion = client.chat.completions.create(
+                    model=route.model_name,
+                    messages=messages,  # type: ignore[arg-type]
+                    temperature=eff_temp,
+                )
+                break
+            except APIStatusError:
+                raise
+            except transient_errors:
+                if attempt >= max_retries:
+                    raise
+                delay = backoff_delays[attempt] if attempt < len(backoff_delays) else backoff_delays[-1]
+                time.sleep(delay)
+        assert completion is not None
         text = completion.choices[0].message.content or ""
         usage = completion.usage
         return {

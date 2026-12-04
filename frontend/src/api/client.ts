@@ -320,10 +320,12 @@ export class ApiClient {
     taskId: string,
     answers: Record<string, string> | string,
     files: File[] = [],
+    waitForCompletion = false,
   ): Promise<TaskSummary> {
+    const waitQuery = `wait_for_completion=${waitForCompletion ? 'true' : 'false'}`;
     if (files.length === 0) {
       const res = await this.requestJson<{ task: TaskSummary }>(
-        `/api/v1/tasks/${encodeURIComponent(taskId)}/clarify`,
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/clarify?${waitQuery}`,
         {
           method: 'POST',
           body: JSON.stringify({ answers }),
@@ -338,7 +340,7 @@ export class ApiClient {
       fd.append('files', file, file.name);
     }
     const res = await this.requestJson<{ task: TaskSummary }>(
-      `/api/v1/tasks/${encodeURIComponent(taskId)}/clarify`,
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/clarify?${waitQuery}`,
       {
         method: 'POST',
         body: fd,
@@ -357,9 +359,14 @@ export class ApiClient {
     return res.task;
   }
 
-  async completeTakeover(taskId: string, note = '人工完成验证码并交回执行'): Promise<TaskSummary> {
+  async completeTakeover(
+    taskId: string,
+    note = '人工完成验证码并交回执行',
+    waitForCompletion = false,
+  ): Promise<TaskSummary> {
+    const waitQuery = `wait_for_completion=${waitForCompletion ? 'true' : 'false'}`;
     const res = await this.requestJson<{ task: TaskSummary }>(
-      `/api/v1/tasks/${encodeURIComponent(taskId)}/takeover/complete`,
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/takeover/complete?${waitQuery}`,
       {
         method: 'POST',
         body: JSON.stringify({ note }),

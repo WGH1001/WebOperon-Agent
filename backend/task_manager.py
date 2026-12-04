@@ -1611,6 +1611,13 @@ class BackendTaskManager:
                     status="RUNNING",
                     suspended_since_iso=None,
                 )
+                self.sse_bus.publish(
+                    task_id,
+                    tenant_id=tenant_id,
+                    event_type="task_status",
+                    data={"status": "RUNNING"},
+                    forbidden_secrets=forbidden,
+                )
             elif etype == "replay_mismatch_fallback":
                 self._append_audit_strict(
                     tenant_id=tenant_id,
@@ -2984,10 +2991,19 @@ class BackendTaskManager:
         answers: str | dict[str, str],
         extra_attachments: Sequence[Path | str] = (),
         now: datetime | None = None,
+        wait_for_completion: bool = True,
     ) -> TaskSummaryResponse:
         async with self.get_task_lock(task_id):
             task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
             assert_owner_or_admin(user, task.initiator_id, resource_label="任务", resource_id=task.task_id)
+            with self._lock:
+                existing_bg = self._bg_tasks.get(task_id)
+            if existing_bg is not None and not existing_bg.done():
+                raise TaskConflictError(
+                    status_code=409,
+                    error_code="TASK_ALREADY_RUNNING",
+                    detail="任务正在后台执行中，请勿重复提交补充信息",
+                )
             if task.status != "NEEDS_CLARIFICATION":
                 raise TaskConflictError(
                     error_code="INVALID_TASK_STATE",
@@ -3042,6 +3058,7 @@ class BackendTaskManager:
                 budget_ov = self._budget_overrides_by_task.get(task_id)
                 eff_is_batch = task_id in self._batch_is_batch_tasks
                 eff_now_local = self._batch_now_local_by_task.get(task_id)
+                replay_state = self._replay_states_by_task.get(task_id)
             forbidden = self._forbidden_secrets_for(
                 task.credential_id,
                 tenant_id=user.tenant_id,
@@ -3061,114 +3078,235 @@ class BackendTaskManager:
                 credential_id=task.credential_id,
                 user_id=task.initiator_id,
             )
-            self._update_task_and_sync_takeover(
+            if isinstance(answers, Mapping):
+                sanitized_answers: str | dict[str, str] = {
+                    str(k): self.orchestrator.register_task_inputs_from_text(task_id, str(v))
+                    for k, v in answers.items()
+                }
+            else:
+                sanitized_answers = self.orchestrator.register_task_inputs_from_text(task_id, str(answers))
+            updated_running = self._update_task_and_sync_takeover(
                 task_id,
                 status="RUNNING",
+                suspended_since_iso=None,
                 attachment_paths=merged_attachment_paths,
                 now=now,
             )
-            try:
-                with self._lock:
-                    replay_state = self._replay_states_by_task.get(task_id)
-                with self.orchestrator.bind_task_runtime(
+            if not wait_for_completion:
+                self.sse_bus.publish(
                     task_id,
-                    tenant_llm_context=llm_ctx,
-                    extra_forbidden_secrets=forbidden,
-                    budget_overrides=budget_ov,
-                    is_batch=eff_is_batch,
-                    now_local=eff_now_local,
-                ):
-                    if isinstance(answers, Mapping):
-                        sanitized_answers: str | dict[str, str] = {
-                            str(k): self.orchestrator.register_task_inputs_from_text(task_id, str(v))
-                            for k, v in answers.items()
-                        }
-                    else:
-                        sanitized_answers = self.orchestrator.register_task_inputs_from_text(task_id, str(answers))
-                    if replay_state is not None:
-                        next_replay = await self.replay_runner.resume_after_clarification(
-                            session,
-                            replay_state,
-                            sanitized_answers,
-                            extra_attachments=extra_attachments,
-                            preparsed_extra_attachments=preparsed_extra,
-                            actor_role=user.role,
-                            actor_id=user.user_id,
-                            authorization=auth,
-                            now=now,
-                            on_event=on_event,
-                            on_audit=on_audit,
-                        )
-                        with self._lock:
-                            self._replay_states_by_task[task_id] = next_replay
-                        next_state = next_replay.run_state
-                    else:
-                        next_state = await self.orchestrator.resume_after_clarification(
-                            session,
-                            run_state,
-                            sanitized_answers,
-                            extra_attachments=extra_attachments,
-                            preparsed_extra_attachments=preparsed_extra,
-                            actor_role=user.role,
-                            actor_id=user.user_id,
-                            authorization=auth,
-                            now=now,
-                            on_event=on_event,
-                            on_audit=on_audit,
-                            tenant_llm_context=llm_ctx,
-                            extra_forbidden_secrets=forbidden,
-                            budget_overrides=budget_ov,
-                            is_batch=eff_is_batch,
-                            now_local=eff_now_local,
-                        )
-                    return await self._finalize_orchestrator_state(
-                        tenant_id=user.tenant_id,
-                        user_id=user.user_id,
-                        user_role=user.role,
-                        state=next_state,
-                        session=session,
-                        now=now,
-                    )
-            except AuditPersistenceError as exc:
-                await self._escalate_on_audit_failure(
-                    task_id=task_id,
                     tenant_id=user.tenant_id,
-                    reason=str(exc),
-                    forbidden=forbidden,
-                    now=now,
+                    event_type="task_status",
+                    data={"status": "RUNNING"},
+                    forbidden_secrets=forbidden,
                 )
-                raise TaskConflictError(
-                    status_code=503,
-                    error_code="AUDIT_PERSISTENCE_FAILED",
-                    detail=str(exc),
-                ) from None
-            except Exception as exc:
-                await self._release_task_session(task_id, cleanup_state=True)
-                with suppress(AuditPersistenceError):
-                    self._append_audit_strict(
-                        tenant_id=user.tenant_id,
-                        task_id=task_id,
-                        step_index=run_state.steps_used,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        event_kind=AuditEventKind.TASK_FAILED,
-                        payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
-                        forbidden_secrets=forbidden,
-                        created_at=now,
-                    )
-                self._update_task_and_sync_takeover(task_id, status="FAILED", error_message=str(exc), now=now)
-                await self._notify_batch_terminal(
-                    task_id=task_id,
-                    event="FAILED",
-                    error_code="EXECUTION_FAILED",
-                    error_message=str(exc),
-                    now=now,
-                )
-                raise TaskConflictError(
-                    status_code=500,
-                    error_code="EXECUTION_FAILED",
-                    detail=str(exc),
-                ) from None
+
+            async def _run_clarify_body(*, hold_lock_already: bool) -> TaskSummaryResponse:
+                try:
+                    with self.orchestrator.bind_task_runtime(
+                        task_id,
+                        tenant_llm_context=llm_ctx,
+                        extra_forbidden_secrets=forbidden,
+                        budget_overrides=budget_ov,
+                        is_batch=eff_is_batch,
+                        now_local=eff_now_local,
+                    ):
+                        if replay_state is not None:
+                            next_replay = await self.replay_runner.resume_after_clarification(
+                                session,
+                                replay_state,
+                                sanitized_answers,
+                                extra_attachments=extra_attachments,
+                                preparsed_extra_attachments=preparsed_extra,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                authorization=auth,
+                                now=now,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                            )
+                            with self._lock:
+                                self._replay_states_by_task[task_id] = next_replay
+                            next_state = next_replay.run_state
+                        else:
+                            next_state = await self.orchestrator.resume_after_clarification(
+                                session,
+                                run_state,
+                                sanitized_answers,
+                                extra_attachments=extra_attachments,
+                                preparsed_extra_attachments=preparsed_extra,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                authorization=auth,
+                                now=now,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                                tenant_llm_context=llm_ctx,
+                                extra_forbidden_secrets=forbidden,
+                                budget_overrides=budget_ov,
+                                is_batch=eff_is_batch,
+                                now_local=eff_now_local,
+                            )
+                    if hold_lock_already:
+                        return await self._finalize_orchestrator_state(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            user_role=user.role,
+                            state=next_state,
+                            session=session,
+                            now=now,
+                        )
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status == "CANCELLED":
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return to_task_summary(cur_row)
+                        return await self._finalize_orchestrator_state(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            user_role=user.role,
+                            state=next_state,
+                            session=session,
+                            now=now,
+                        )
+                except asyncio.CancelledError:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    raise
+                except AuditPersistenceError as exc:
+                    if hold_lock_already:
+                        await self._escalate_on_audit_failure(
+                            task_id=task_id,
+                            tenant_id=user.tenant_id,
+                            reason=str(exc),
+                            forbidden=forbidden,
+                            now=now,
+                        )
+                        raise TaskConflictError(
+                            status_code=503,
+                            error_code="AUDIT_PERSISTENCE_FAILED",
+                            detail=str(exc),
+                        ) from None
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status == "CANCELLED":
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return to_task_summary(cur_row)
+                        return await self._escalate_on_audit_failure(
+                            task_id=task_id,
+                            tenant_id=user.tenant_id,
+                            reason=str(exc),
+                            forbidden=forbidden,
+                            now=now,
+                        )
+                except Exception as exc:
+                    if hold_lock_already:
+                        await self._release_task_session(task_id, cleanup_state=True)
+                        with suppress(AuditPersistenceError):
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task_id,
+                                step_index=run_state.steps_used,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
+                                forbidden_secrets=forbidden,
+                                created_at=now,
+                            )
+                        self._update_task_and_sync_takeover(task_id, status="FAILED", error_message=str(exc), now=now)
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=now,
+                        )
+                        raise TaskConflictError(
+                            status_code=500,
+                            error_code="EXECUTION_FAILED",
+                            detail=str(exc),
+                        ) from None
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status in (
+                            "CANCELLED",
+                            "COMPLETED",
+                            "FAILED",
+                            "TERMINATED_SECURITY",
+                        ):
+                            return to_task_summary(cur_row)
+                        try:
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task_id,
+                                step_index=run_state.steps_used,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
+                                forbidden_secrets=forbidden,
+                                created_at=now,
+                            )
+                        except AuditPersistenceError as aud_exc:
+                            return await self._escalate_on_audit_failure(
+                                task_id=task_id,
+                                tenant_id=user.tenant_id,
+                                reason=str(aud_exc),
+                                forbidden=forbidden,
+                                now=now,
+                            )
+                        row_err = self._update_task_and_sync_takeover(
+                            task_id,
+                            status="FAILED",
+                            suspended_since_iso=None,
+                            error_message=str(exc),
+                            now=now,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_failed",
+                            data={"reason": "EXECUTION_FAILED", "error_message": str(exc)},
+                            forbidden_secrets=forbidden,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_status",
+                            data={"status": "FAILED"},
+                            forbidden_secrets=forbidden,
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=now,
+                        )
+                        self._notify_task_state_event(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            task_id=task_id,
+                            status_val="FAILED",
+                            error_message=str(exc),
+                            forbidden_secrets=forbidden,
+                            now=now,
+                        )
+                        return to_task_summary(row_err)
+                finally:
+                    cur_bg = asyncio.current_task()
+                    with self._lock:
+                        if cur_bg is not None and self._bg_tasks.get(task_id) is cur_bg:
+                            self._bg_tasks.pop(task_id, None)
+
+            if wait_for_completion:
+                return await _run_clarify_body(hold_lock_already=True)
+
+            bg = asyncio.create_task(_run_clarify_body(hold_lock_already=False), name=f"backend-clarify-{task_id}")
+            with self._lock:
+                self._bg_tasks[task_id] = bg
+            return to_task_summary(updated_running)
 
     async def request_takeover(
         self,
@@ -3221,10 +3359,19 @@ class BackendTaskManager:
         user: AuthenticatedUser,
         task_id: str,
         now: datetime | None = None,
+        wait_for_completion: bool = True,
     ) -> TaskSummaryResponse:
         async with self.get_task_lock(task_id):
             task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
             assert_owner_or_admin(user, task.initiator_id, resource_label="任务", resource_id=task.task_id)
+            with self._lock:
+                existing_bg = self._bg_tasks.get(task_id)
+            if existing_bg is not None and not existing_bg.done():
+                raise TaskConflictError(
+                    status_code=409,
+                    error_code="TASK_ALREADY_RUNNING",
+                    detail="任务正在后台核验交回并继续执行中，请勿重复提交",
+                )
             if task.status != "WAITING_HUMAN_TAKEOVER":
                 raise TaskConflictError(
                     error_code="INVALID_TASK_STATE",
@@ -3252,6 +3399,7 @@ class BackendTaskManager:
                 budget_ov = self._budget_overrides_by_task.get(task_id)
                 eff_is_batch = task_id in self._batch_is_batch_tasks
                 eff_now_local = self._batch_now_local_by_task.get(task_id)
+                replay_state = self._replay_states_by_task.get(task_id)
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
                 task_id=task_id,
@@ -3271,129 +3419,300 @@ class BackendTaskManager:
                 tenant_id=user.tenant_id,
                 user_id=task.initiator_id,
             )
-            try:
-                with self._lock:
-                    replay_state = self._replay_states_by_task.get(task_id)
-                with self.orchestrator.bind_task_runtime(
-                    task_id,
-                    tenant_llm_context=llm_ctx,
-                    extra_forbidden_secrets=forbidden,
-                    budget_overrides=budget_ov,
-                    is_batch=eff_is_batch,
-                    now_local=eff_now_local,
-                ):
-                    if replay_state is not None:
-                        next_replay = await self.replay_runner.resume_after_takeover(
-                            session,
-                            replay_state,
-                            actor_role=user.role,
-                            actor_id=user.user_id,
-                            authorization=auth,
+
+            async def _run_takeover_body(*, hold_lock_already: bool) -> TaskSummaryResponse:
+                try:
+                    with self.orchestrator.bind_task_runtime(
+                        task_id,
+                        tenant_llm_context=llm_ctx,
+                        extra_forbidden_secrets=forbidden,
+                        budget_overrides=budget_ov,
+                        is_batch=eff_is_batch,
+                        now_local=eff_now_local,
+                    ):
+                        if replay_state is not None:
+                            next_replay = await self.replay_runner.resume_after_takeover(
+                                session,
+                                replay_state,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                authorization=auth,
+                                now=now,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                            )
+                            with self._lock:
+                                self._replay_states_by_task[task_id] = next_replay
+                            next_state = next_replay.run_state
+                        else:
+                            next_state = await self.orchestrator.resume_after_takeover(
+                                session,
+                                run_state,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                authorization=auth,
+                                now=now,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                                tenant_llm_context=llm_ctx,
+                                extra_forbidden_secrets=forbidden,
+                                budget_overrides=budget_ov,
+                                is_batch=eff_is_batch,
+                                now_local=eff_now_local,
+                            )
+                    if hold_lock_already:
+                        return await self._finalize_orchestrator_state(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            user_role=user.role,
+                            state=next_state,
+                            session=session,
                             now=now,
-                            on_event=on_event,
-                            on_audit=on_audit,
                         )
-                        with self._lock:
-                            self._replay_states_by_task[task_id] = next_replay
-                        next_state = next_replay.run_state
-                    else:
-                        next_state = await self.orchestrator.resume_after_takeover(
-                            session,
-                            run_state,
-                            actor_role=user.role,
-                            actor_id=user.user_id,
-                            authorization=auth,
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status == "CANCELLED":
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return to_task_summary(cur_row)
+                        return await self._finalize_orchestrator_state(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            user_role=user.role,
+                            state=next_state,
+                            session=session,
                             now=now,
-                            on_event=on_event,
-                            on_audit=on_audit,
-                            tenant_llm_context=llm_ctx,
-                            extra_forbidden_secrets=forbidden,
-                            budget_overrides=budget_ov,
-                            is_batch=eff_is_batch,
-                            now_local=eff_now_local,
                         )
-                    return await self._finalize_orchestrator_state(
+                except asyncio.CancelledError:
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    raise
+                except HumanTakeoverRequiredError as exc:
+                    if hold_lock_already:
+                        raise TaskConflictError(
+                            error_code="TAKEOVER_CHALLENGE_STILL_ACTIVE",
+                            detail=str(exc),
+                        ) from None
+                    self.sse_bus.publish(
+                        task_id,
                         tenant_id=user.tenant_id,
-                        user_id=user.user_id,
-                        user_role=user.role,
-                        state=next_state,
-                        session=session,
-                        now=now,
-                    )
-            except HumanTakeoverRequiredError as exc:
-                raise TaskConflictError(
-                    error_code="TAKEOVER_CHALLENGE_STILL_ACTIVE",
-                    detail=str(exc),
-                ) from None
-            except BrowserSessionClosedError:
-                await self._release_task_session(task_id, cleanup_state=True)
-                self._update_task_and_sync_takeover(task_id, status="NEEDS_RERUN", suspended_since_iso=None, now=now)
-                await self._notify_batch_terminal(
-                    task_id=task_id,
-                    event="NEEDS_RERUN",
-                    error_code="SESSION_EXPIRED_REQUIRES_RERUN",
-                    error_message="会话已关闭，请重新发起任务",
-                    now=now,
-                )
-                raise TaskConflictError(
-                    error_code="SESSION_EXPIRED_REQUIRES_RERUN",
-                    detail="会话已关闭，请重新发起任务",
-                ) from None
-            except AuditPersistenceError as exc:
-                cur_row = None
-                with suppress(KeyError):
-                    cur_row = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
-                if cur_row is not None and cur_row.status == "WAITING_HUMAN_TAKEOVER":
-                    raise TaskConflictError(
-                        status_code=503,
-                        error_code="AUDIT_PERSISTENCE_FAILED",
-                        detail=str(exc),
-                    ) from None
-                await self._escalate_on_audit_failure(
-                    task_id=task_id,
-                    tenant_id=user.tenant_id,
-                    reason=str(exc),
-                    forbidden=forbidden,
-                    now=now,
-                )
-                raise TaskConflictError(
-                    status_code=503,
-                    error_code="AUDIT_PERSISTENCE_FAILED",
-                    detail=str(exc),
-                ) from None
-            except Exception as exc:
-                await self._release_task_session(task_id, cleanup_state=True)
-                with suppress(AuditPersistenceError):
-                    self._append_audit_strict(
-                        tenant_id=user.tenant_id,
-                        task_id=task_id,
-                        step_index=run_state.steps_used,
-                        actor_role=user.role,
-                        actor_id=user.user_id,
-                        event_kind=AuditEventKind.TASK_FAILED,
-                        payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
+                        event_type="takeover_required",
+                        data={
+                            "reason": "TAKEOVER_CHALLENGE_STILL_ACTIVE",
+                            "error_message": str(exc),
+                        },
                         forbidden_secrets=forbidden,
-                        created_at=now,
                     )
-                self._update_task_and_sync_takeover(
-                    task_id,
-                    status="FAILED",
-                    suspended_since_iso=None,
-                    error_message=str(exc),
-                    now=now,
-                )
-                await self._notify_batch_terminal(
-                    task_id=task_id,
-                    event="FAILED",
-                    error_code="EXECUTION_FAILED",
-                    error_message=str(exc),
-                    now=now,
-                )
-                raise TaskConflictError(
-                    status_code=500,
-                    error_code="EXECUTION_FAILED",
-                    detail=str(exc),
-                ) from None
+                    cur_row = self.state_store.get_task(task_id)
+                    return to_task_summary(cur_row if cur_row is not None else task)
+                except BrowserSessionClosedError:
+                    if hold_lock_already:
+                        await self._release_task_session(task_id, cleanup_state=True)
+                        self._update_task_and_sync_takeover(
+                            task_id, status="NEEDS_RERUN", suspended_since_iso=None, now=now
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="NEEDS_RERUN",
+                            error_code="SESSION_EXPIRED_REQUIRES_RERUN",
+                            error_message="会话已关闭，请重新发起任务",
+                            now=now,
+                        )
+                        raise TaskConflictError(
+                            error_code="SESSION_EXPIRED_REQUIRES_RERUN",
+                            detail="会话已关闭，请重新发起任务",
+                        ) from None
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status == "CANCELLED":
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return to_task_summary(cur_row)
+                        await self._release_task_session(task_id, cleanup_state=True)
+                        updated_rerun = self._update_task_and_sync_takeover(
+                            task_id, status="NEEDS_RERUN", suspended_since_iso=None, now=now
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="NEEDS_RERUN",
+                            error_code="SESSION_EXPIRED_REQUIRES_RERUN",
+                            error_message="会话已关闭，请重新发起任务",
+                            now=now,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_failed",
+                            data={"reason": "SESSION_EXPIRED_REQUIRES_RERUN", "error_message": "会话已关闭，请重新发起任务"},
+                            forbidden_secrets=forbidden,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_status",
+                            data={"status": "NEEDS_RERUN", "reason": "SESSION_EXPIRED_REQUIRES_RERUN"},
+                            forbidden_secrets=forbidden,
+                        )
+                        return to_task_summary(updated_rerun)
+                except AuditPersistenceError as exc:
+                    cur_row = None
+                    with suppress(KeyError):
+                        cur_row = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+                    if cur_row is not None and cur_row.status == "WAITING_HUMAN_TAKEOVER":
+                        if hold_lock_already:
+                            raise TaskConflictError(
+                                status_code=503,
+                                error_code="AUDIT_PERSISTENCE_FAILED",
+                                detail=str(exc),
+                            ) from None
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="takeover_required",
+                            data={
+                                "reason": "AUDIT_PERSISTENCE_FAILED",
+                                "error_message": str(exc),
+                            },
+                            forbidden_secrets=forbidden,
+                        )
+                        return to_task_summary(cur_row)
+                    if hold_lock_already:
+                        await self._escalate_on_audit_failure(
+                            task_id=task_id,
+                            tenant_id=user.tenant_id,
+                            reason=str(exc),
+                            forbidden=forbidden,
+                            now=now,
+                        )
+                        raise TaskConflictError(
+                            status_code=503,
+                            error_code="AUDIT_PERSISTENCE_FAILED",
+                            detail=str(exc),
+                        ) from None
+                    async with self.get_task_lock(task_id):
+                        cur_row2 = self.state_store.get_task(task_id)
+                        if cur_row2 is not None and cur_row2.status == "CANCELLED":
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return to_task_summary(cur_row2)
+                        return await self._escalate_on_audit_failure(
+                            task_id=task_id,
+                            tenant_id=user.tenant_id,
+                            reason=str(exc),
+                            forbidden=forbidden,
+                            now=now,
+                        )
+                except Exception as exc:
+                    if hold_lock_already:
+                        await self._release_task_session(task_id, cleanup_state=True)
+                        with suppress(AuditPersistenceError):
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task_id,
+                                step_index=run_state.steps_used,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
+                                forbidden_secrets=forbidden,
+                                created_at=now,
+                            )
+                        self._update_task_and_sync_takeover(
+                            task_id,
+                            status="FAILED",
+                            suspended_since_iso=None,
+                            error_message=str(exc),
+                            now=now,
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=now,
+                        )
+                        raise TaskConflictError(
+                            status_code=500,
+                            error_code="EXECUTION_FAILED",
+                            detail=str(exc),
+                        ) from None
+                    await self._release_task_session(task_id, cleanup_state=True)
+                    async with self.get_task_lock(task_id):
+                        cur_row = self.state_store.get_task(task_id)
+                        if cur_row is not None and cur_row.status in (
+                            "CANCELLED",
+                            "COMPLETED",
+                            "FAILED",
+                            "TERMINATED_SECURITY",
+                        ):
+                            return to_task_summary(cur_row)
+                        try:
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task_id,
+                                step_index=run_state.steps_used,
+                                actor_role=user.role,
+                                actor_id=user.user_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
+                                forbidden_secrets=forbidden,
+                                created_at=now,
+                            )
+                        except AuditPersistenceError as aud_exc:
+                            return await self._escalate_on_audit_failure(
+                                task_id=task_id,
+                                tenant_id=user.tenant_id,
+                                reason=str(aud_exc),
+                                forbidden=forbidden,
+                                now=now,
+                            )
+                        row_err = self._update_task_and_sync_takeover(
+                            task_id,
+                            status="FAILED",
+                            suspended_since_iso=None,
+                            error_message=str(exc),
+                            now=now,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_failed",
+                            data={"reason": "EXECUTION_FAILED", "error_message": str(exc)},
+                            forbidden_secrets=forbidden,
+                        )
+                        self.sse_bus.publish(
+                            task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_status",
+                            data={"status": "FAILED"},
+                            forbidden_secrets=forbidden,
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=now,
+                        )
+                        self._notify_task_state_event(
+                            tenant_id=user.tenant_id,
+                            user_id=user.user_id,
+                            task_id=task_id,
+                            status_val="FAILED",
+                            error_message=str(exc),
+                            forbidden_secrets=forbidden,
+                            now=now,
+                        )
+                        return to_task_summary(row_err)
+                finally:
+                    cur_bg = asyncio.current_task()
+                    with self._lock:
+                        if cur_bg is not None and self._bg_tasks.get(task_id) is cur_bg:
+                            self._bg_tasks.pop(task_id, None)
+
+            if wait_for_completion:
+                return await _run_takeover_body(hold_lock_already=True)
+
+            bg = asyncio.create_task(_run_takeover_body(hold_lock_already=False), name=f"backend-takeover-{task_id}")
+            with self._lock:
+                self._bg_tasks[task_id] = bg
+            return to_task_summary(task)
 
     async def cancel_task(
         self,
@@ -4290,6 +4609,10 @@ class BackendTaskManager:
                 async with self.get_task_lock(stub.task_id):
                     task = self.state_store.get_task(stub.task_id)
                     if task is None or task.status not in ("WAITING_HUMAN_TAKEOVER", "PENDING_HUMAN_APPROVAL"):
+                        continue
+                    with self._lock:
+                        in_flight_bg = self._bg_tasks.get(stub.task_id)
+                    if in_flight_bg is not None and not in_flight_bg.done():
                         continue
                     if not task.suspended_since_iso:
                         continue

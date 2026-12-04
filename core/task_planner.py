@@ -1056,7 +1056,8 @@ class AgentOrchestrator:
             '{"decision": "ACT|COMPLETE|ASK_HUMAN|ABSTAIN", "thought": "...", '
             '"action": "click|fill|select_option|upload_file|scroll|wait_network_idle|switch_tab|extract_table|pause_for_human|null", '
             '"target_id": <整数或null>, "value": "...", "option_label": "...", "file_path": "...", '
-            '"scroll_dx": 0, "scroll_dy": 400, "tab_index": null, "target_field_key": "", "reason": "..."}\n'
+            '"scroll_dx": 0, "scroll_dy": 400, "tab_index": null, "target_field_key": "", "reason": "...", '
+            '"batch_actions": [{"action": "click|fill|select_option|scroll", "target_id": <整数或null>, "value": "...", "option_label": "...", "scroll_dx": 0, "scroll_dy": 400, "target_field_key": ""}]}\n'
             "规则：1) target_id 必须选自当前可见且 disabled=false 的节点编号；"
             "2) fill/select_option 若对应 expected_fields 中字段，请填写匹配的 target_field_key，不确定则留空串；"
             "3) 凭证填充只能填占位符，严禁输出口令明文；"
@@ -1064,7 +1065,8 @@ class AgentOrchestrator:
             "5) 严禁附加任何未定义字段；"
             "6) 请结合 recent_steps 避免重复已成功的操作；若目标区域在可视区外请先 scroll；若页面处于异步解析/流水线等待状态可使用 wait_network_idle；"
             "7) 当任务目标已全部完成且如需读取结果，请在 decision='COMPLETE' 的 reason 中简明汇总页面可见结果后结束；"
-            "8) 若任务上下文包含 {{task_input.id_card_*}} 等任务级敏感直填占位符，fill 对应字段时必须在 value 中原样保留该占位符。"
+            "8) 若任务上下文包含 {{task_input.id_card_*}} 等任务级敏感直填占位符，fill 对应字段时必须在 value 中原样保留该占位符；"
+            "9) 当同一视口存在多个独立表单选项或输入框（如问卷单选题、多字段填表）时，优先将 action 设为 null 并使用 batch_actions（最多 10 项，仅限 click/fill/select_option 及末尾可选 1 个 scroll）一次提交当前可见安全动作；严禁把提交/确认/支付等高风险按钮与前置填表动作混在同一批，且 action 与 batch_actions 不可同时非空。"
         )
         _trace_status_labels = {
             "SUCCESS": "ok",
@@ -1182,6 +1184,21 @@ class AgentOrchestrator:
     ):
         def _validate(dec: NextActionDecisionSchema) -> None:
             if dec.decision != "ACT":
+                return
+            if dec.batch_actions:
+                for sub in dec.batch_actions:
+                    if sub.action in ("click", "fill", "select_option"):
+                        if sub.target_id is None:
+                            raise ValueError(f"批量子动作 {sub.action} 必须提供有效 target_id")
+                        node = snapshot.get_node(sub.target_id)
+                        if node is None:
+                            raise ValueError(f"target_id={sub.target_id} 不存在于当前页面快照中")
+                        if node.disabled:
+                            raise ValueError(
+                                f"target_id={sub.target_id} ({node.name!r}) 当前处于 disabled=true 禁用态"
+                            )
+                    if sub.action == "fill":
+                        self._validate_placeholder_ownership(sub.value, bound_credential_id)
                 return
             act = dec.action
             if act in ("click", "fill", "select_option", "upload_file"):
@@ -1568,13 +1585,15 @@ class AgentOrchestrator:
 
             p_tok, v_tok, c_tok, cost = breaker.record_llm_responses(resps, used_vision=use_vision)
             self._record_offpeak_responses(state.task_id, resps)
-            breaker.increment_step()
             state, step_vis_src, step_model_src, step_plat_cost, step_ten_cost = (
                 self._merge_llm_responses_into_state(state, resps, used_vision=use_vision)
             )
             if need_ref_images and not state.ref_images_sent_in_business:
                 state = replace(state, ref_images_sent_in_business=True)
             if self._consume_manual_takeover(state.task_id):
+                # 本轮 LLM 已实际调用；手工接管属于无动作决策，仍须计入 1 步，
+                # 与 COMPLETE / ASK_HUMAN 的无动作决策保持同一口径。
+                breaker.increment_step()
                 return await self._build_manual_takeover_state(
                     session,
                     state,
@@ -1591,6 +1610,7 @@ class AgentOrchestrator:
             scrub_step_text = lambda s: self.replace_task_inputs_in_text(state.task_id, s)
 
             if dec.decision == "COMPLETE":
+                breaker.increment_step()
                 done_note = scrub_step_text(dec.reason or dec.thought)
                 done_rec = StepTraceRecord(
                     step_index=breaker.steps_used,
@@ -1649,6 +1669,7 @@ class AgentOrchestrator:
                 return out_state
 
             if dec.decision in ("ASK_HUMAN", "ABSTAIN"):
+                breaker.increment_step()
                 esc_note = scrub_step_text(dec.reason or dec.thought)
                 esc_rec = StepTraceRecord(
                     step_index=breaker.steps_used,
@@ -1690,224 +1711,432 @@ class AgentOrchestrator:
                 )
                 return out_state
 
-            # 执行前纯 W06 确定性纵深复核
-            try:
-                browser_action = self._build_and_verify_browser_action(
-                    dec,
-                    allowed_attachment_paths=state.attachment_paths,
-                    bound_credential_id=state.credential_id,
-                    task_id=state.task_id,
-                )
-            except ValueError as sec_exc:
-                sec_err_msg = scrub_step_text(str(sec_exc))
-                out_state = self._sync_breaker_to_state(
-                    state,
-                    breaker,
-                    status="TERMINATED_SECURITY",
-                    security_reason=sec_err_msg,
-                    error_message=sec_err_msg,
-                )
-                await _emit_event(
-                    on_event,
-                    "security_alert",
-                    task_id=state.task_id,
-                    reason="TERMINATED_SECURITY",
-                    error_message=sec_err_msg,
-                )
-                return out_state
-
-            exec_res: ExecutionResult = await self.action_executor.execute_action(
-                session,
-                browser_action,
-                actor_role=actor_role,
-                actor_id=actor_id,
-                task_id=state.task_id,
-                snapshot_before=snap,
-                authorization=authorization,
-                now=now,
-            )
-            trace_meta = self._resolve_trace_metadata(
-                state,
-                snap,
-                dec,
-                browser_action,
-                forbidden_secrets,
-                task_input_replacer=scrub_step_text,
-            )
-
-            # 1) 不可自愈安全违规：严禁回灌 LLM 重试绕行，立即硬终止
-            if exec_res.status in ("BLOCKED_ALLOWLIST", "HIGH_RISK_VIOLATION"):
-                sec_err_msg = scrub_step_text(exec_res.error_message)
-                sec_rec = StepTraceRecord(
-                    step_index=breaker.steps_used,
-                    phase=exec_res.phase_after,
-                    decision=dec.decision,
-                    action=browser_action.action,
-                    target_id=browser_action.target_id,
-                    execution_status=exec_res.status,
-                    action_level=exec_res.action_level,
-                    url_before=exec_res.url_before,
-                    url_after=exec_res.url_after,
-                    dom_hash_before=exec_res.dom_hash_before,
-                    dom_hash_after=exec_res.dom_hash_after,
-                    used_vision=use_vision,
-                    prompt_tokens=p_tok,
-                    vision_tokens=v_tok,
-                    completion_tokens=c_tok,
-                    cost_rmb=cost,
-                    note=sec_err_msg,
-                    **step_cost_fields,
-                    **trace_meta,
-                )
-                state = replace(state, trace=(*state.trace, sec_rec))
-                await _emit_step_trace(sec_rec)
-                out_state = self._sync_breaker_to_state(
-                    state,
-                    breaker,
-                    status="TERMINATED_SECURITY",
-                    security_reason=sec_err_msg,
-                    error_message=sec_err_msg,
-                )
-                await _emit_event(
-                    on_event,
-                    "security_alert",
-                    task_id=state.task_id,
-                    reason="TERMINATED_SECURITY",
-                    execution_status=exec_res.status,
-                    error_message=sec_err_msg,
-                )
-                return out_state
-
-            # 2) 反机器人/验证码人工接管挂起：严禁送 VLM 或自动绕过
-            if exec_res.status == "WAITING_HUMAN_TAKEOVER":
-                tk_err_msg = scrub_step_text(exec_res.error_message)
-                tk_rec = StepTraceRecord(
-                    step_index=breaker.steps_used,
-                    phase=exec_res.phase_after,
-                    decision=dec.decision,
-                    action=browser_action.action,
-                    target_id=browser_action.target_id,
-                    execution_status=exec_res.status,
-                    action_level=exec_res.action_level,
-                    url_before=exec_res.url_before,
-                    url_after=exec_res.url_after,
-                    dom_hash_before=exec_res.dom_hash_before,
-                    dom_hash_after=exec_res.dom_hash_after,
-                    used_vision=use_vision,
-                    prompt_tokens=p_tok,
-                    vision_tokens=v_tok,
-                    completion_tokens=c_tok,
-                    cost_rmb=cost,
-                    note=tk_err_msg,
-                    **step_cost_fields,
-                    **trace_meta,
-                )
-                state = replace(state, trace=(*state.trace, tk_rec))
-                await _emit_step_trace(tk_rec)
-                out_state = self._sync_breaker_to_state(
-                    state,
-                    breaker,
-                    status="WAITING_HUMAN_TAKEOVER",
-                    pending_takeover_packet=exec_res.takeover_packet,
-                    error_message=exec_res.error_message,
-                )
-                await _emit_event(
-                    on_event,
-                    "takeover_required",
-                    task_id=state.task_id,
-                    takeover_id=exec_res.takeover_packet.takeover_id if exec_res.takeover_packet else "",
-                    page_url=exec_res.url_after,
-                    reason=exec_res.error_message,
-                )
-                return out_state
-
-            # 3) L3 高危拦截挂起：先附带确定性 expected_fields 做全表单 Decimal 反读核对
-            if exec_res.status == "PENDING_HUMAN_APPROVAL":
-                l3_res = exec_res
-                is_login_or_auth_phase = (
-                    phase == "AUTH"
-                    or exec_res.phase_after == "AUTH"
-                    or match_trusted_login_url(snap.url, _DEFAULT_LOGIN_URL_PATTERNS)
-                )
-                if (
-                    state.expected_fields
-                    and not is_login_or_auth_phase
-                    and (l3_res.l3_packet is None or not l3_res.l3_packet.reconciliation.comparisons)
-                ):
-                    amt_hint = self._infer_amount_hint(state.expected_fields, state.attachments)
-                    enriched_action = replace(
-                        browser_action,
-                        expected_fields=state.expected_fields,
-                        amount_yuan_hint=amt_hint,
+            if dec.batch_actions:
+                planned_batch = [
+                    NextActionDecisionSchema(
+                        decision="ACT",
+                        thought=dec.thought,
+                        action=sub.action,
+                        target_id=sub.target_id,
+                        value=sub.value,
+                        option_label=sub.option_label,
+                        scroll_dx=sub.scroll_dx,
+                        scroll_dy=sub.scroll_dy,
+                        target_field_key=sub.target_field_key,
+                        reason=dec.reason,
                     )
-                    l3_res = await self.action_executor.execute_action(
-                        session,
-                        enriched_action,
-                        actor_role=actor_role,
-                        actor_id=actor_id,
+                    for sub in dec.batch_actions
+                ]
+            else:
+                planned_batch = [dec]
+
+            cur_snap = snap
+            last_exec_res: ExecutionResult | None = None
+            batch_progressed = False
+            need_heal_continue = False
+
+            for sub_idx, sub_dec in enumerate(planned_batch):
+                if sub_idx >= 1:
+                    if self._consume_manual_takeover(state.task_id):
+                        if last_exec_res is not None:
+                            state = replace(
+                                state,
+                                recent_dom_hashes=(*state.recent_dom_hashes, last_exec_res.dom_hash_after)[-6:],
+                                recent_urls=(*state.recent_urls, last_exec_res.url_after)[-6:],
+                            )
+                        return await self._build_manual_takeover_state(
+                            session,
+                            state,
+                            breaker,
+                            snapshot=cur_snap,
+                            on_event=on_event,
+                        )
+                    cb_sub = breaker.check_before_step()
+                    if cb_sub.broken:
+                        out_state = self._sync_breaker_to_state(
+                            state,
+                            breaker,
+                            status="CIRCUIT_BROKEN",
+                            reason=cb_sub.reason,
+                            error_message=cb_sub.message,
+                        )
+                        await _emit_event(
+                            on_event,
+                            "circuit_broken",
+                            task_id=state.task_id,
+                            reason=cb_sub.reason,
+                            error_message=cb_sub.message,
+                            steps_used=out_state.steps_used,
+                            vision_calls_used=out_state.vision_calls_used,
+                            prompt_tokens=out_state.total_prompt_tokens,
+                            vision_tokens=out_state.total_vision_tokens,
+                            completion_tokens=out_state.total_completion_tokens,
+                            total_tokens=(
+                                out_state.total_prompt_tokens
+                                + out_state.total_vision_tokens
+                                + out_state.total_completion_tokens
+                            ),
+                            total_cost_rmb=str(out_state.total_cost_rmb),
+                        )
+                        return out_state
+                    if cur_snap.nodes and sub_dec.target_id is not None:
+                        orig_node = snap.get_node(sub_dec.target_id)
+                        cur_node = cur_snap.get_node(sub_dec.target_id)
+                        if (
+                            orig_node is None
+                            or cur_node is None
+                            or cur_node.disabled
+                            or (cur_node.role, cur_node.name, cur_node.testid, cur_node.css_selector)
+                            != (orig_node.role, orig_node.name, orig_node.testid, orig_node.css_selector)
+                        ):
+                            break
+
+                # 执行前纯 W06 确定性纵深复核
+                try:
+                    browser_action = self._build_and_verify_browser_action(
+                        sub_dec,
+                        allowed_attachment_paths=state.attachment_paths,
+                        bound_credential_id=state.credential_id,
                         task_id=state.task_id,
-                        snapshot_before=snap,
-                        authorization=authorization,
-                        now=now,
                     )
+                except ValueError as sec_exc:
+                    sec_err_msg = scrub_step_text(str(sec_exc))
+                    out_state = self._sync_breaker_to_state(
+                        state,
+                        breaker,
+                        status="TERMINATED_SECURITY",
+                        security_reason=sec_err_msg,
+                        error_message=sec_err_msg,
+                    )
+                    await _emit_event(
+                        on_event,
+                        "security_alert",
+                        task_id=state.task_id,
+                        reason="TERMINATED_SECURITY",
+                        error_message=sec_err_msg,
+                    )
+                    return out_state
 
-                l3_pkt = l3_res.l3_packet
-                if l3_pkt is not None and not l3_pkt.reconciliation.all_matched:
-                    comps = l3_pkt.reconciliation.comparisons
-                    expected_map = {f.field_key: f for f in state.expected_fields}
-                    has_decimal_or_amount = bool(state.amount_columns) or any(
-                        (expected_map.get(c.field_key) is not None and expected_map[c.field_key].kind == "decimal")
-                        for c in comps
-                    )
-                    has_any_dom_match = any(bool((c.actual_value or "").strip()) for c in comps)
-                    should_heal_decimal = not is_login_or_auth_phase and (has_decimal_or_amount or has_any_dom_match)
+                breaker.increment_step()
+                if sub_idx == 0:
+                    sub_p_tok, sub_v_tok, sub_c_tok, sub_cost = p_tok, v_tok, c_tok, cost
+                    sub_used_vision = use_vision
+                    sub_cost_fields = step_cost_fields
                 else:
-                    should_heal_decimal = False
-                if l3_pkt is not None and not l3_pkt.reconciliation.all_matched and should_heal_decimal:
-                    mismatch_details = "; ".join(
-                        f"{c.label}({c.field_key}): 期望={scrub_step_text(c.expected_value)}, 页面={scrub_step_text(c.actual_value)} ({scrub_step_text(c.error)})"
-                        for c in l3_pkt.reconciliation.comparisons
-                        if not c.matched
-                    )
-                    hf = HealFeedback(
-                        round_no=breaker.consecutive_heals + 1,
-                        error_source="DECIMAL_MISMATCH",
-                        message=f"L3 提交前确定性 DOM Decimal 反读对账不一致，请修正表单后再提交: {mismatch_details}",
-                        page_url=snap.url,
-                        dom_hash=snap.dom_hash,
-                        mismatched_fields=l3_pkt.reconciliation.mismatched_fields,
-                        used_vision=use_vision,
-                    )
-                    breaker.record_heal_or_progress(progressed=False, heal_triggered=True)
-                    pending_heal = hf
-                    mis_rec = StepTraceRecord(
+                    sub_p_tok, sub_v_tok, sub_c_tok, sub_cost = 0, 0, 0, Decimal("0.0000")
+                    sub_used_vision = False
+                    sub_cost_fields = {
+                        "vision_route_source": "NONE",
+                        "model_source": step_model_src,
+                        "platform_cost_rmb": Decimal("0.0000"),
+                        "tenant_cost_rmb": (
+                            Decimal("0.0000")
+                            if (step_model_src == "BYOK" and step_ten_cost is not None)
+                            else None
+                        ),
+                    }
+
+                exec_res: ExecutionResult = await self.action_executor.execute_action(
+                    session,
+                    browser_action,
+                    actor_role=actor_role,
+                    actor_id=actor_id,
+                    task_id=state.task_id,
+                    snapshot_before=cur_snap,
+                    authorization=authorization,
+                    now=now,
+                )
+                trace_meta = self._resolve_trace_metadata(
+                    state,
+                    cur_snap,
+                    sub_dec,
+                    browser_action,
+                    forbidden_secrets,
+                    task_input_replacer=scrub_step_text,
+                )
+
+                # 1) 不可自愈安全违规：严禁回灌 LLM 重试绕行，立即硬终止
+                if exec_res.status in ("BLOCKED_ALLOWLIST", "HIGH_RISK_VIOLATION"):
+                    sec_err_msg = scrub_step_text(exec_res.error_message)
+                    sec_rec = StepTraceRecord(
                         step_index=breaker.steps_used,
-                        phase=l3_res.phase_after,
-                        decision=dec.decision,
+                        phase=exec_res.phase_after,
+                        decision=sub_dec.decision,
                         action=browser_action.action,
                         target_id=browser_action.target_id,
-                        execution_status="DECIMAL_MISMATCH",
+                        execution_status=exec_res.status,
+                        action_level=exec_res.action_level,
+                        url_before=exec_res.url_before,
+                        url_after=exec_res.url_after,
+                        dom_hash_before=exec_res.dom_hash_before,
+                        dom_hash_after=exec_res.dom_hash_after,
+                        used_vision=sub_used_vision,
+                        prompt_tokens=sub_p_tok,
+                        vision_tokens=sub_v_tok,
+                        completion_tokens=sub_c_tok,
+                        cost_rmb=sub_cost,
+                        note=sec_err_msg,
+                        **sub_cost_fields,
+                        **trace_meta,
+                    )
+                    state = replace(state, trace=(*state.trace, sec_rec))
+                    await _emit_step_trace(sec_rec)
+                    out_state = self._sync_breaker_to_state(
+                        state,
+                        breaker,
+                        status="TERMINATED_SECURITY",
+                        security_reason=sec_err_msg,
+                        error_message=sec_err_msg,
+                    )
+                    await _emit_event(
+                        on_event,
+                        "security_alert",
+                        task_id=state.task_id,
+                        reason="TERMINATED_SECURITY",
+                        execution_status=exec_res.status,
+                        error_message=sec_err_msg,
+                    )
+                    return out_state
+
+                # 2) 反机器人/验证码人工接管挂起：严禁送 VLM 或自动绕过
+                if exec_res.status == "WAITING_HUMAN_TAKEOVER":
+                    tk_err_msg = scrub_step_text(exec_res.error_message)
+                    tk_rec = StepTraceRecord(
+                        step_index=breaker.steps_used,
+                        phase=exec_res.phase_after,
+                        decision=sub_dec.decision,
+                        action=browser_action.action,
+                        target_id=browser_action.target_id,
+                        execution_status=exec_res.status,
+                        action_level=exec_res.action_level,
+                        url_before=exec_res.url_before,
+                        url_after=exec_res.url_after,
+                        dom_hash_before=exec_res.dom_hash_before,
+                        dom_hash_after=exec_res.dom_hash_after,
+                        used_vision=sub_used_vision,
+                        prompt_tokens=sub_p_tok,
+                        vision_tokens=sub_v_tok,
+                        completion_tokens=sub_c_tok,
+                        cost_rmb=sub_cost,
+                        note=tk_err_msg,
+                        **sub_cost_fields,
+                        **trace_meta,
+                    )
+                    state = replace(state, trace=(*state.trace, tk_rec))
+                    await _emit_step_trace(tk_rec)
+                    out_state = self._sync_breaker_to_state(
+                        state,
+                        breaker,
+                        status="WAITING_HUMAN_TAKEOVER",
+                        pending_takeover_packet=exec_res.takeover_packet,
+                        error_message=exec_res.error_message,
+                    )
+                    await _emit_event(
+                        on_event,
+                        "takeover_required",
+                        task_id=state.task_id,
+                        takeover_id=exec_res.takeover_packet.takeover_id if exec_res.takeover_packet else "",
+                        page_url=exec_res.url_after,
+                        reason=exec_res.error_message,
+                    )
+                    return out_state
+
+                # 3) L3 高危拦截挂起：先附带确定性 expected_fields 做全表单 Decimal 反读核对
+                if exec_res.status == "PENDING_HUMAN_APPROVAL":
+                    l3_res = exec_res
+                    is_login_or_auth_phase = (
+                        phase == "AUTH"
+                        or exec_res.phase_after == "AUTH"
+                        or match_trusted_login_url(cur_snap.url, _DEFAULT_LOGIN_URL_PATTERNS)
+                    )
+                    if (
+                        state.expected_fields
+                        and not is_login_or_auth_phase
+                        and (l3_res.l3_packet is None or not l3_res.l3_packet.reconciliation.comparisons)
+                    ):
+                        amt_hint = self._infer_amount_hint(state.expected_fields, state.attachments)
+                        enriched_action = replace(
+                            browser_action,
+                            expected_fields=state.expected_fields,
+                            amount_yuan_hint=amt_hint,
+                        )
+                        l3_res = await self.action_executor.execute_action(
+                            session,
+                            enriched_action,
+                            actor_role=actor_role,
+                            actor_id=actor_id,
+                            task_id=state.task_id,
+                            snapshot_before=cur_snap,
+                            authorization=authorization,
+                            now=now,
+                        )
+
+                    l3_pkt = l3_res.l3_packet
+                    if l3_pkt is not None and not l3_pkt.reconciliation.all_matched:
+                        comps = l3_pkt.reconciliation.comparisons
+                        expected_map = {f.field_key: f for f in state.expected_fields}
+                        has_decimal_or_amount = bool(state.amount_columns) or any(
+                            (expected_map.get(c.field_key) is not None and expected_map[c.field_key].kind == "decimal")
+                            for c in comps
+                        )
+                        has_any_dom_match = any(bool((c.actual_value or "").strip()) for c in comps)
+                        should_heal_decimal = not is_login_or_auth_phase and (has_decimal_or_amount or has_any_dom_match)
+                    else:
+                        should_heal_decimal = False
+                    if l3_pkt is not None and not l3_pkt.reconciliation.all_matched and should_heal_decimal:
+                        mismatch_details = "; ".join(
+                            f"{c.label}({c.field_key}): 期望={scrub_step_text(c.expected_value)}, 页面={scrub_step_text(c.actual_value)} ({scrub_step_text(c.error)})"
+                            for c in l3_pkt.reconciliation.comparisons
+                            if not c.matched
+                        )
+                        hf = HealFeedback(
+                            round_no=breaker.consecutive_heals + 1,
+                            error_source="DECIMAL_MISMATCH",
+                            message=f"L3 提交前确定性 DOM Decimal 反读对账不一致，请修正表单后再提交: {mismatch_details}",
+                            page_url=cur_snap.url,
+                            dom_hash=cur_snap.dom_hash,
+                            mismatched_fields=l3_pkt.reconciliation.mismatched_fields,
+                            used_vision=sub_used_vision,
+                        )
+                        breaker.record_heal_or_progress(progressed=False, heal_triggered=True)
+                        pending_heal = hf
+                        mis_rec = StepTraceRecord(
+                            step_index=breaker.steps_used,
+                            phase=l3_res.phase_after,
+                            decision=sub_dec.decision,
+                            action=browser_action.action,
+                            target_id=browser_action.target_id,
+                            execution_status="DECIMAL_MISMATCH",
+                            action_level="L3",
+                            url_before=l3_res.url_before,
+                            url_after=l3_res.url_after,
+                            dom_hash_before=l3_res.dom_hash_before,
+                            dom_hash_after=l3_res.dom_hash_after,
+                            used_vision=sub_used_vision,
+                            prompt_tokens=sub_p_tok,
+                            vision_tokens=sub_v_tok,
+                            completion_tokens=sub_c_tok,
+                            cost_rmb=sub_cost,
+                            heal_feedback=hf,
+                            note=mismatch_details,
+                            **sub_cost_fields,
+                            **trace_meta,
+                        )
+                        state = replace(
+                            state,
+                            heal_history=(*state.heal_history, hf),
+                            trace=(*state.trace, mis_rec),
+                        )
+                        if last_exec_res is not None:
+                            last_alerts = tuple(scrub_step_text(a) for a in last_exec_res.page_alerts)
+                            last_notices = tuple(scrub_step_text(n) for n in last_exec_res.status_notices)
+                            state = replace(
+                                state,
+                                recent_dom_hashes=(*state.recent_dom_hashes, last_exec_res.dom_hash_after)[-6:],
+                                recent_urls=(*state.recent_urls, last_exec_res.url_after)[-6:],
+                            )
+                        await _emit_step_trace(mis_rec)
+                        await _emit_event(
+                            on_event,
+                            "heal_feedback",
+                            task_id=state.task_id,
+                            round_no=hf.round_no,
+                            error_source=hf.error_source,
+                            message=hf.message,
+                        )
+                        need_heal_continue = True
+                        break
+
+                    l3_err_msg = scrub_step_text(l3_res.error_message)
+                    l3_rec = StepTraceRecord(
+                        step_index=breaker.steps_used,
+                        phase=l3_res.phase_after,
+                        decision=sub_dec.decision,
+                        action=browser_action.action,
+                        target_id=browser_action.target_id,
+                        execution_status="PENDING_HUMAN_APPROVAL",
                         action_level="L3",
                         url_before=l3_res.url_before,
                         url_after=l3_res.url_after,
                         dom_hash_before=l3_res.dom_hash_before,
                         dom_hash_after=l3_res.dom_hash_after,
-                        used_vision=use_vision,
-                        prompt_tokens=p_tok,
-                        vision_tokens=v_tok,
-                        completion_tokens=c_tok,
-                        cost_rmb=cost,
-                        heal_feedback=hf,
-                        note=mismatch_details,
-                        **step_cost_fields,
+                        used_vision=sub_used_vision,
+                        prompt_tokens=sub_p_tok,
+                        vision_tokens=sub_v_tok,
+                        completion_tokens=sub_c_tok,
+                        cost_rmb=sub_cost,
+                        note=l3_err_msg,
+                        **sub_cost_fields,
                         **trace_meta,
                     )
+                    state = replace(state, trace=(*state.trace, l3_rec))
+                    await _emit_step_trace(l3_rec)
+                    out_state = self._sync_breaker_to_state(
+                        state,
+                        breaker,
+                        status="PENDING_HUMAN_APPROVAL",
+                        pending_l3_packet=l3_pkt,
+                        error_message=l3_err_msg,
+                    )
+                    await _emit_event(
+                        on_event,
+                        "l3_approval_required",
+                        task_id=state.task_id,
+                        approval_id=l3_pkt.challenge.approval_id if l3_pkt else "",
+                        page_url=l3_res.url_after,
+                        target_label=l3_pkt.gate_decision.target_label if l3_pkt else "",
+                    )
+                    return out_state
+
+                # 4) 执行失败或页面弹出校验红字：构造 HealFeedback 回灌大模型自愈
+                last_exec_res = exec_res
+                cur_alerts = tuple(scrub_step_text(a) for a in exec_res.page_alerts)
+                cur_notices = tuple(scrub_step_text(n) for n in exec_res.status_notices)
+
+                if exec_res.status == "FAILED":
+                    last_alerts = cur_alerts
+                    last_notices = cur_notices
                     state = replace(
                         state,
-                        heal_history=(*state.heal_history, hf),
-                        trace=(*state.trace, mis_rec),
+                        recent_dom_hashes=(*state.recent_dom_hashes, exec_res.dom_hash_after)[-6:],
+                        recent_urls=(*state.recent_urls, exec_res.url_after)[-6:],
                     )
-                    await _emit_step_trace(mis_rec)
+                    scrubbed_err = scrub_step_text(exec_res.error_message or "动作执行失败")
+                    hf = HealFeedback(
+                        round_no=breaker.consecutive_heals + 1,
+                        error_source="ACTION_FAILED",
+                        message=scrubbed_err,
+                        page_url=exec_res.url_after,
+                        dom_hash=exec_res.dom_hash_after,
+                        page_alerts=last_alerts,
+                        used_vision=sub_used_vision,
+                    )
+                    breaker.record_heal_or_progress(progressed=False, heal_triggered=True)
+                    pending_heal = hf
+                    fail_rec = StepTraceRecord(
+                        step_index=breaker.steps_used,
+                        phase=exec_res.phase_after,
+                        decision=sub_dec.decision,
+                        action=browser_action.action,
+                        target_id=browser_action.target_id,
+                        execution_status="FAILED",
+                        action_level=exec_res.action_level,
+                        url_before=exec_res.url_before,
+                        url_after=exec_res.url_after,
+                        dom_hash_before=exec_res.dom_hash_before,
+                        dom_hash_after=exec_res.dom_hash_after,
+                        used_vision=sub_used_vision,
+                        prompt_tokens=sub_p_tok,
+                        vision_tokens=sub_v_tok,
+                        completion_tokens=sub_c_tok,
+                        cost_rmb=sub_cost,
+                        heal_feedback=hf,
+                        note=scrubbed_err,
+                        **sub_cost_fields,
+                        **trace_meta,
+                    )
+                    state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, fail_rec))
+                    await _emit_step_trace(fail_rec)
                     await _emit_event(
                         on_event,
                         "heal_feedback",
@@ -1916,202 +2145,133 @@ class AgentOrchestrator:
                         error_source=hf.error_source,
                         message=hf.message,
                     )
-                    continue
+                    need_heal_continue = True
+                    break
 
-                l3_err_msg = scrub_step_text(l3_res.error_message)
-                l3_rec = StepTraceRecord(
-                    step_index=breaker.steps_used,
-                    phase=l3_res.phase_after,
-                    decision=dec.decision,
-                    action=browser_action.action,
-                    target_id=browser_action.target_id,
-                    execution_status="PENDING_HUMAN_APPROVAL",
-                    action_level="L3",
-                    url_before=l3_res.url_before,
-                    url_after=l3_res.url_after,
-                    dom_hash_before=l3_res.dom_hash_before,
-                    dom_hash_after=l3_res.dom_hash_after,
-                    used_vision=use_vision,
-                    prompt_tokens=p_tok,
-                    vision_tokens=v_tok,
-                    completion_tokens=c_tok,
-                    cost_rmb=cost,
-                    note=l3_err_msg,
-                    **step_cost_fields,
-                    **trace_meta,
-                )
-                state = replace(state, trace=(*state.trace, l3_rec))
-                await _emit_step_trace(l3_rec)
-                out_state = self._sync_breaker_to_state(
-                    state,
-                    breaker,
-                    status="PENDING_HUMAN_APPROVAL",
-                    pending_l3_packet=l3_pkt,
-                    error_message=l3_err_msg,
-                )
-                await _emit_event(
-                    on_event,
-                    "l3_approval_required",
-                    task_id=state.task_id,
-                    approval_id=l3_pkt.challenge.approval_id if l3_pkt else "",
-                    page_url=l3_res.url_after,
-                    target_label=l3_pkt.gate_decision.target_label if l3_pkt else "",
-                )
-                return out_state
+                if cur_alerts:
+                    last_alerts = cur_alerts
+                    last_notices = cur_notices
+                    state = replace(
+                        state,
+                        recent_dom_hashes=(*state.recent_dom_hashes, exec_res.dom_hash_after)[-6:],
+                        recent_urls=(*state.recent_urls, exec_res.url_after)[-6:],
+                    )
+                    joined_alerts = " | ".join(last_alerts)
+                    hf = HealFeedback(
+                        round_no=breaker.consecutive_heals + 1,
+                        error_source="PAGE_ALERT",
+                        message=f"页面弹出校验错误提示: {joined_alerts}",
+                        page_url=exec_res.url_after,
+                        dom_hash=exec_res.dom_hash_after,
+                        page_alerts=last_alerts,
+                        used_vision=sub_used_vision,
+                    )
+                    breaker.record_heal_or_progress(progressed=False, heal_triggered=True)
+                    pending_heal = hf
+                    alert_rec = StepTraceRecord(
+                        step_index=breaker.steps_used,
+                        phase=exec_res.phase_after,
+                        decision=sub_dec.decision,
+                        action=browser_action.action,
+                        target_id=browser_action.target_id,
+                        execution_status="PAGE_ALERT",
+                        action_level=exec_res.action_level,
+                        url_before=exec_res.url_before,
+                        url_after=exec_res.url_after,
+                        dom_hash_before=exec_res.dom_hash_before,
+                        dom_hash_after=exec_res.dom_hash_after,
+                        used_vision=sub_used_vision,
+                        prompt_tokens=sub_p_tok,
+                        vision_tokens=sub_v_tok,
+                        completion_tokens=sub_c_tok,
+                        cost_rmb=sub_cost,
+                        heal_feedback=hf,
+                        note=joined_alerts,
+                        **sub_cost_fields,
+                        **trace_meta,
+                    )
+                    state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, alert_rec))
+                    await _emit_step_trace(alert_rec)
+                    await _emit_event(
+                        on_event,
+                        "heal_feedback",
+                        task_id=state.task_id,
+                        round_no=hf.round_no,
+                        error_source=hf.error_source,
+                        message=hf.message,
+                    )
+                    need_heal_continue = True
+                    break
 
-            # 4) 执行失败或页面弹出校验红字：构造 HealFeedback 回灌大模型自愈
-            last_alerts = tuple(scrub_step_text(a) for a in exec_res.page_alerts)
-            last_notices = tuple(scrub_step_text(n) for n in exec_res.status_notices)
-            state = replace(
-                state,
-                recent_dom_hashes=(*state.recent_dom_hashes, exec_res.dom_hash_after)[-6:],
-                recent_urls=(*state.recent_urls, exec_res.url_after)[-6:],
-            )
-
-            if exec_res.status == "FAILED":
-                scrubbed_err = scrub_step_text(exec_res.error_message or "动作执行失败")
-                hf = HealFeedback(
-                    round_no=breaker.consecutive_heals + 1,
-                    error_source="ACTION_FAILED",
-                    message=scrubbed_err,
-                    page_url=exec_res.url_after,
-                    dom_hash=exec_res.dom_hash_after,
-                    page_alerts=last_alerts,
-                    used_vision=use_vision,
+                # 5) 常规步执行成功
+                step_progressed = exec_res.dom_changed or browser_action.action in (
+                    "fill",
+                    "select_option",
+                    "upload_file",
                 )
-                breaker.record_heal_or_progress(progressed=False, heal_triggered=True)
-                pending_heal = hf
-                fail_rec = StepTraceRecord(
+                batch_progressed = batch_progressed or step_progressed
+                ok_rec = StepTraceRecord(
                     step_index=breaker.steps_used,
                     phase=exec_res.phase_after,
-                    decision=dec.decision,
+                    decision=sub_dec.decision,
                     action=browser_action.action,
                     target_id=browser_action.target_id,
-                    execution_status="FAILED",
+                    execution_status=exec_res.status,
                     action_level=exec_res.action_level,
                     url_before=exec_res.url_before,
                     url_after=exec_res.url_after,
                     dom_hash_before=exec_res.dom_hash_before,
                     dom_hash_after=exec_res.dom_hash_after,
-                    used_vision=use_vision,
-                    prompt_tokens=p_tok,
-                    vision_tokens=v_tok,
-                    completion_tokens=c_tok,
-                    cost_rmb=cost,
-                    heal_feedback=hf,
-                    note=scrubbed_err,
-                    **step_cost_fields,
+                    used_vision=sub_used_vision,
+                    prompt_tokens=sub_p_tok,
+                    vision_tokens=sub_v_tok,
+                    completion_tokens=sub_c_tok,
+                    cost_rmb=sub_cost,
+                    note=scrub_step_text(dec.thought),
+                    **sub_cost_fields,
                     **trace_meta,
                 )
-                state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, fail_rec))
-                await _emit_step_trace(fail_rec)
-                await _emit_event(
-                    on_event,
-                    "heal_feedback",
-                    task_id=state.task_id,
-                    round_no=hf.round_no,
-                    error_source=hf.error_source,
-                    message=hf.message,
-                )
-                continue
+                state = replace(state, trace=(*state.trace, ok_rec))
+                await _emit_step_trace(ok_rec)
+                if exec_res.receipt_summary.get("receipt_no"):
+                    breaker.record_heal_or_progress(progressed=batch_progressed, heal_triggered=False)
+                    out_state = self._sync_breaker_to_state(
+                        state,
+                        breaker,
+                        status="COMPLETED",
+                        receipt_summary=exec_res.receipt_summary,
+                    )
+                    await _emit_event(
+                        on_event,
+                        "task_completed",
+                        task_id=state.task_id,
+                        receipt_summary=dict(out_state.receipt_summary),
+                        prompt_tokens=out_state.total_prompt_tokens,
+                        vision_tokens=out_state.total_vision_tokens,
+                        completion_tokens=out_state.total_completion_tokens,
+                        total_tokens=(
+                            out_state.total_prompt_tokens
+                            + out_state.total_vision_tokens
+                            + out_state.total_completion_tokens
+                        ),
+                        total_cost_rmb=str(out_state.total_cost_rmb),
+                    )
+                    return out_state
+                if exec_res.url_after != exec_res.url_before:
+                    break
+                cur_snap = exec_res.snapshot_after or cur_snap
 
-            if last_alerts:
-                joined_alerts = " | ".join(last_alerts)
-                hf = HealFeedback(
-                    round_no=breaker.consecutive_heals + 1,
-                    error_source="PAGE_ALERT",
-                    message=f"页面弹出校验错误提示: {joined_alerts}",
-                    page_url=exec_res.url_after,
-                    dom_hash=exec_res.dom_hash_after,
-                    page_alerts=last_alerts,
-                    used_vision=use_vision,
-                )
-                breaker.record_heal_or_progress(progressed=False, heal_triggered=True)
-                pending_heal = hf
-                alert_rec = StepTraceRecord(
-                    step_index=breaker.steps_used,
-                    phase=exec_res.phase_after,
-                    decision=dec.decision,
-                    action=browser_action.action,
-                    target_id=browser_action.target_id,
-                    execution_status="PAGE_ALERT",
-                    action_level=exec_res.action_level,
-                    url_before=exec_res.url_before,
-                    url_after=exec_res.url_after,
-                    dom_hash_before=exec_res.dom_hash_before,
-                    dom_hash_after=exec_res.dom_hash_after,
-                    used_vision=use_vision,
-                    prompt_tokens=p_tok,
-                    vision_tokens=v_tok,
-                    completion_tokens=c_tok,
-                    cost_rmb=cost,
-                    heal_feedback=hf,
-                    note=joined_alerts,
-                    **step_cost_fields,
-                    **trace_meta,
-                )
-                state = replace(state, heal_history=(*state.heal_history, hf), trace=(*state.trace, alert_rec))
-                await _emit_step_trace(alert_rec)
-                await _emit_event(
-                    on_event,
-                    "heal_feedback",
-                    task_id=state.task_id,
-                    round_no=hf.round_no,
-                    error_source=hf.error_source,
-                    message=hf.message,
-                )
-                continue
-
-            # 5) 常规步执行成功：清空连续自愈计数并继续下一轮感知
-            progressed = exec_res.dom_changed or browser_action.action in ("fill", "select_option", "upload_file")
-            breaker.record_heal_or_progress(progressed=progressed, heal_triggered=False)
-            pending_heal = None
-            ok_rec = StepTraceRecord(
-                step_index=breaker.steps_used,
-                phase=exec_res.phase_after,
-                decision=dec.decision,
-                action=browser_action.action,
-                target_id=browser_action.target_id,
-                execution_status=exec_res.status,
-                action_level=exec_res.action_level,
-                url_before=exec_res.url_before,
-                url_after=exec_res.url_after,
-                dom_hash_before=exec_res.dom_hash_before,
-                dom_hash_after=exec_res.dom_hash_after,
-                used_vision=use_vision,
-                prompt_tokens=p_tok,
-                vision_tokens=v_tok,
-                completion_tokens=c_tok,
-                cost_rmb=cost,
-                note=scrub_step_text(dec.thought),
-                **step_cost_fields,
-                **trace_meta,
-            )
-            state = replace(state, trace=(*state.trace, ok_rec))
-            await _emit_step_trace(ok_rec)
-            if exec_res.receipt_summary.get("receipt_no"):
-                out_state = self._sync_breaker_to_state(
-                    state,
-                    breaker,
-                    status="COMPLETED",
-                    receipt_summary=exec_res.receipt_summary,
-                )
-                await _emit_event(
-                    on_event,
-                    "task_completed",
-                    task_id=state.task_id,
-                    receipt_summary=dict(out_state.receipt_summary),
-                    prompt_tokens=out_state.total_prompt_tokens,
-                    vision_tokens=out_state.total_vision_tokens,
-                    completion_tokens=out_state.total_completion_tokens,
-                    total_tokens=(
-                        out_state.total_prompt_tokens
-                        + out_state.total_vision_tokens
-                        + out_state.total_completion_tokens
-                    ),
-                    total_cost_rmb=str(out_state.total_cost_rmb),
-                )
-                return out_state
+            if not need_heal_continue:
+                breaker.record_heal_or_progress(progressed=batch_progressed, heal_triggered=False)
+                pending_heal = None
+                if last_exec_res is not None:
+                    last_alerts = tuple(scrub_step_text(a) for a in last_exec_res.page_alerts)
+                    last_notices = tuple(scrub_step_text(n) for n in last_exec_res.status_notices)
+                    state = replace(
+                        state,
+                        recent_dom_hashes=(*state.recent_dom_hashes, last_exec_res.dom_hash_after)[-6:],
+                        recent_urls=(*state.recent_urls, last_exec_res.url_after)[-6:],
+                    )
 
     def _prepare_attachments(
         self,

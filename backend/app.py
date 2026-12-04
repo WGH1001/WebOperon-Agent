@@ -17,7 +17,7 @@ import shutil
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import parse_qsl, quote_plus
+from urllib.parse import parse_qsl, quote_plus, urlsplit
 
 from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -3521,6 +3521,7 @@ def create_backend_app(
     async def clarify_task(
         task_id: str,
         request: Request,
+        wait_for_completion: bool = Query(default=True),
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
         assert_permission(user, PERM_TASK_CLARIFY)
@@ -3597,6 +3598,7 @@ def create_backend_app(
                 task_id=task_id,
                 answers=answers_val,
                 extra_attachments=saved_files,
+                wait_for_completion=wait_for_completion,
             )
         except KeyError:
             _cleanup_upload()
@@ -3661,14 +3663,19 @@ def create_backend_app(
     @app.post("/api/v1/tasks/{task_id}/takeover/complete")
     async def complete_takeover(
         task_id: str,
-        _req: TakeoverCompleteRequest,
         request: Request,
+        _req: TakeoverCompleteRequest | None = Body(default=None),
+        wait_for_completion: bool = Query(default=True),
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
         assert_permission(user, PERM_TASK_TAKEOVER)
         cur_ctx = _get_ctx(request)
         try:
-            summary = await cur_ctx.task_manager.complete_takeover(user=user, task_id=task_id)
+            summary = await cur_ctx.task_manager.complete_takeover(
+                user=user,
+                task_id=task_id,
+                wait_for_completion=wait_for_completion,
+            )
         except KeyError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
         except TenantIsolationViolationError as exc:
@@ -4478,11 +4485,35 @@ def create_backend_app(
         cur_ctx = _get_ctx(request)
         return _build_tenant_model_config_response(cur_ctx, user.tenant_id)
 
+    def _normalize_endpoint_url_lexical(raw_url: str | None) -> str | None:
+        """纯词法规范化端点 URL（小写 scheme/host、保留端口、去除路径尾斜杠），绝不触发 DNS 解析。"""
+        clean = str(raw_url or "").strip()
+        if not clean:
+            return None
+        try:
+            parsed = urlsplit(clean)
+        except ValueError:
+            return clean.rstrip("/") or None
+        scheme = (parsed.scheme or "").strip().lower()
+        host = (parsed.hostname or "").strip().lower()
+        if not scheme or not host:
+            return clean.rstrip("/") or None
+        try:
+            port = parsed.port
+        except ValueError:
+            return clean.rstrip("/") or None
+        host_netloc = f"[{host}]" if ":" in host else host
+        if port is not None:
+            host_netloc = f"{host_netloc}:{port}"
+        norm_path = (parsed.path or "").rstrip("/")
+        return f"{scheme}://{host_netloc}{norm_path}"
+
     def _validate_model_config_update(
         cur_ctx: BackendContext,
         req: TenantModelConfigUpdateRequest | UserModelConfigUpdateRequest,
         *,
         old_key: str | None,
+        old_custom_base_url: str | None = None,
         owner_label: str,
     ) -> tuple[str, str | None, str | None, str | None] | JSONResponse:
         """租户 PUT / 个人 PUT / 管理员管用户 PUT 共用的确定性校验。
@@ -4522,6 +4553,14 @@ def create_backend_app(
                 )
             except CustomBaseUrlValidationError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+            if (
+                api_key_action == "keep"
+                and _normalize_endpoint_url_lexical(old_custom_base_url) != norm_custom_url
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="自定义接口地址已变更，请重新填写新服务商对应的接口密钥，禁止沿用旧密钥",
+                )
             if not eff_new_key:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -4778,6 +4817,15 @@ def create_backend_app(
                 )
             except CustomBaseUrlValidationError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+            has_explicit_req_key = bool(req.api_key is not None and req.api_key.strip())
+            old_norm_url = _normalize_endpoint_url_lexical(
+                existing.custom_base_url if existing else None
+            )
+            if not has_explicit_req_key and old_norm_url != norm_url:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="自定义接口地址已变更，请重新填写新服务商对应的接口密钥后再测试连通性，禁止沿用旧密钥",
+                )
             if not cand_key:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -4870,6 +4918,7 @@ def create_backend_app(
             cur_ctx,
             req,
             old_key=old_key,
+            old_custom_base_url=(existing.custom_base_url if existing else None),
             owner_label="租户",
         )
         if isinstance(validated, JSONResponse):
@@ -5032,6 +5081,7 @@ def create_backend_app(
             cur_ctx,
             req,
             old_key=old_key,
+            old_custom_base_url=(existing.custom_base_url if existing else None),
             owner_label="个人",
         )
         if isinstance(validated, JSONResponse):
@@ -5274,6 +5324,7 @@ def create_backend_app(
             cur_ctx,
             req,
             old_key=old_key,
+            old_custom_base_url=(existing.custom_base_url if existing else None),
             owner_label="个人",
         )
         if isinstance(validated, JSONResponse):

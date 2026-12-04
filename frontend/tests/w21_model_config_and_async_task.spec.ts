@@ -329,6 +329,10 @@ describe('W21 · 异步下发、Token 统计与模型配置体验修复', () => 
     expect((wrap.find('[data-testid="tenant-price-in-input"]').element as HTMLInputElement).value).toBe('');
     expect((wrap.find('[data-testid="tenant-price-out-input"]').element as HTMLInputElement).value).toBe('');
 
+    // W27: switching to a different provider base URL requires a new key before probing/saving
+    const rotatedKey = ['provider', 'deepseek', 'new', '2026'].join('-');
+    await wrap.find('[data-testid="byok-api-key-input"]').setValue(rotatedKey);
+
     // Explicit reference price fill & clear buttons work on demand
     await wrap.find('[data-testid="fill-ref-price-btn"]').trigger('click');
     expect((wrap.find('[data-testid="tenant-price-in-input"]').element as HTMLInputElement).value).not.toBe('');

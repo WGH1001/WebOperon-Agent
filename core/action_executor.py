@@ -480,15 +480,37 @@ class ActionExecutor:
         el = handle.as_element() if handle else None
         return frame, el
 
-    async def _settle_page(self, page: Any) -> None:
+    async def _settle_page(
+        self,
+        page: Any,
+        *,
+        url_before: str | None = None,
+        light_settle: bool = False,
+    ) -> None:
         wait_load = getattr(page, "wait_for_load_state", None)
+        if light_settle:
+            await asyncio.sleep(0.08)
+            if callable(wait_load):
+                with suppress(Exception):
+                    await wait_load("domcontentloaded", timeout=500)
+            return
+        if url_before is not None:
+            await asyncio.sleep(0.08)
+            url_after = str(getattr(page, "url", "") or "")
+            if url_after != url_before and callable(wait_load):
+                with suppress(Exception):
+                    await wait_load("networkidle", timeout=1500)
+            if callable(wait_load):
+                with suppress(Exception):
+                    await wait_load("domcontentloaded", timeout=500)
+            return
         if callable(wait_load):
             with suppress(Exception):
-                await wait_load("networkidle", timeout=2500)
+                await wait_load("networkidle", timeout=1500)
         await asyncio.sleep(0.08)
         if callable(wait_load):
             with suppress(Exception):
-                await wait_load("domcontentloaded", timeout=2000)
+                await wait_load("domcontentloaded", timeout=500)
 
     async def _collect_feedback(self, page: Any) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, str], str]:
         main_fr = getattr(page, "main_frame", page)
@@ -592,9 +614,17 @@ class ActionExecutor:
                 f"Unable to locate DOM element for action={action.action!r} target_id={action.target_id!r}"
             )
 
+        light_form_roles = {"radio", "checkbox", "switch", "option", "textbox"}
+        is_light_form = node is not None and node.role.lower() in light_form_roles
+
         if action.action == "click":
+            url_before = str(getattr(session.page, "url", "") or "")
             await el.click(timeout=max(1000, int(action.wait_timeout_ms)))
-            await self._settle_page(session.page)
+            await self._settle_page(
+                session.page,
+                url_before=url_before,
+                light_settle=is_light_form,
+            )
             session.touch()
             return None, ()
 
@@ -659,6 +689,7 @@ class ActionExecutor:
             choice = (action.option_label or action.value).strip()
             if not choice:
                 raise ValueError("select_option requires non-empty option_label or value")
+            url_before = str(getattr(session.page, "url", "") or "")
             tag_lower = (node.tag_name if node is not None else "").lower()
             if tag_lower == "select":
                 try:
@@ -671,7 +702,11 @@ class ActionExecutor:
                 picked = await frame.evaluate(_SELECT_CUSTOM_OPTION_JS, choice)
                 if not picked:
                     raise RuntimeError(f"Option {choice!r} not found in custom combobox/listbox")
-            await self._settle_page(session.page)
+            await self._settle_page(
+                session.page,
+                url_before=url_before,
+                light_settle=is_light_form,
+            )
             session.touch()
             return None, ()
 

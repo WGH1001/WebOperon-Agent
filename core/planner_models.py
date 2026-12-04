@@ -102,6 +102,29 @@ class TaskPlanSchema(BaseModel):
         return self
 
 
+BatchSubActionKind = Literal["click", "fill", "select_option", "scroll"]
+
+
+class BatchSubActionSchema(BaseModel):
+    """单步同页批量安全动作子项（严禁包含跳转、上传、切页或绕过安全闸门字段）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: BatchSubActionKind
+    target_id: int | None = Field(default=None, ge=1)
+    value: str = ""
+    option_label: str = ""
+    scroll_dx: int = 0
+    scroll_dy: int = 400
+    target_field_key: str = ""
+
+    @model_validator(mode="after")
+    def _validate_sub_action(self) -> "BatchSubActionSchema":
+        if self.action in ("click", "fill", "select_option") and self.target_id is None:
+            raise ValueError(f"批量子动作 {self.action!r} 必须提供有效的 target_id")
+        return self
+
+
 class NextActionDecisionSchema(BaseModel):
     """单步感知决策结构化输出契约（物理锁死：禁止携带任何绕过或降级安全闸门字段）。"""
 
@@ -119,11 +142,22 @@ class NextActionDecisionSchema(BaseModel):
     tab_index: int | None = Field(default=None, ge=0)
     reason: str = ""
     target_field_key: str = ""
+    batch_actions: list[BatchSubActionSchema] = Field(default_factory=list, max_length=10)
 
     @model_validator(mode="after")
     def _validate_act_payload(self) -> "NextActionDecisionSchema":
-        if self.decision == "ACT" and self.action is None:
-            raise ValueError("decision='ACT' 时必须指定具体的 action 类型")
+        if self.decision == "ACT":
+            has_single = self.action is not None
+            has_batch = bool(self.batch_actions)
+            if not has_single and not has_batch:
+                raise ValueError("decision='ACT' 时必须指定具体的 action 类型或非空 batch_actions")
+            if has_single and has_batch:
+                raise ValueError("decision='ACT' 时 action 与 batch_actions 不能同时非空")
+        elif self.batch_actions:
+            raise ValueError("非 ACT 决策禁止携带非空 batch_actions")
+        for idx, sub in enumerate(self.batch_actions):
+            if sub.action == "scroll" and idx != len(self.batch_actions) - 1:
+                raise ValueError("scroll 仅允许出现在 batch_actions 的最后一项")
         if self.decision in ("ASK_HUMAN", "ABSTAIN") and not (self.reason.strip() or self.thought.strip()):
             raise ValueError("ASK_HUMAN / ABSTAIN 必须说明理由")
         return self

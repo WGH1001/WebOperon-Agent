@@ -87,6 +87,7 @@ class AXNode:
     parent_bbox: BoundingBox | None = None
     is_semantic_vacuum: bool = False
     css_selector: str = ""
+    checked: bool | None = None
 
     def format_compact_line(self) -> str:
         safe_name = self.name.replace('"', '\\"')
@@ -103,6 +104,8 @@ class AXNode:
             attrs.append(f"expanded={'true' if self.expanded else 'false'}")
         if self.selected is not None:
             attrs.append(f"selected={'true' if self.selected else 'false'}")
+        if self.checked is not None:
+            attrs.append(f"checked={'true' if self.checked else 'false'}")
         if self.action_level_hint:
             attrs.append(f"level={self.action_level_hint}")
         if self.frame_id != "main":
