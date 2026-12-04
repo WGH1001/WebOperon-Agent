@@ -1016,7 +1016,7 @@ class LLMGateway:
         eff_steps = spec.max_steps
         steps_src: FieldSourceKind = "DEFAULT_FALLBACK"
         if ov.get("default_max_steps") is not None:
-            eff_steps = min(spec.max_steps, int(ov["default_max_steps"]))
+            eff_steps = int(ov["default_max_steps"])
             steps_src = (
                 tenant_llm_context.source_for("default_max_steps") if tenant_llm_context else "TENANT_CUSTOM"
             )
@@ -1024,7 +1024,7 @@ class LLMGateway:
         eff_vis_calls = spec.max_vision_calls
         vis_calls_src: FieldSourceKind = "DEFAULT_FALLBACK"
         if ov.get("default_max_vision_calls") is not None:
-            eff_vis_calls = min(spec.max_vision_calls, int(ov["default_max_vision_calls"]))
+            eff_vis_calls = int(ov["default_max_vision_calls"])
             vis_calls_src = (
                 tenant_llm_context.source_for("default_max_vision_calls")
                 if tenant_llm_context

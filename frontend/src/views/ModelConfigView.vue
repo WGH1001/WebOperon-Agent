@@ -39,8 +39,10 @@ import {
   formatLocalDateTime,
   formatModelSource,
   formatRoleLabel,
+  formatStepBudgetLimit,
   formatTierMode,
   formatTokenBudgetLimit,
+  formatVisionBudgetLimit,
   formatVisionRouteSource,
 } from '../utils/formatters';
 
@@ -84,7 +86,9 @@ interface ModelConfigDraft {
   require_byok_vision: boolean;
   default_tier: '' | TierMode;
   default_max_steps: string;
+  unlimited_max_steps: boolean;
   default_max_vision_calls: string;
+  unlimited_max_vision_calls: boolean;
   default_max_total_tokens: string;
   unlimited_max_tokens: boolean;
   default_max_cost_rmb: string;
@@ -147,7 +151,9 @@ function createEmptyDraft(): ModelConfigDraft {
     require_byok_vision: false,
     default_tier: '',
     default_max_steps: '',
+    unlimited_max_steps: false,
     default_max_vision_calls: '',
+    unlimited_max_vision_calls: false,
     default_max_total_tokens: '',
     unlimited_max_tokens: false,
     default_max_cost_rmb: '',
@@ -370,9 +376,21 @@ function syncDraftFromStored(target: ModelConfigDraft, s: TenantModelConfigStore
   target.clear_api_key = false;
   target.require_byok_vision = Boolean(s.require_byok_vision);
   target.default_tier = s.default_tier ?? '';
-  target.default_max_steps = s.default_max_steps != null ? String(s.default_max_steps) : '';
-  target.default_max_vision_calls =
-    s.default_max_vision_calls != null ? String(s.default_max_vision_calls) : '';
+  if (s.default_max_steps === 0) {
+    target.unlimited_max_steps = true;
+    target.default_max_steps = '';
+  } else {
+    target.unlimited_max_steps = false;
+    target.default_max_steps = s.default_max_steps != null ? String(s.default_max_steps) : '';
+  }
+  if (s.default_max_vision_calls === 0) {
+    target.unlimited_max_vision_calls = true;
+    target.default_max_vision_calls = '';
+  } else {
+    target.unlimited_max_vision_calls = false;
+    target.default_max_vision_calls =
+      s.default_max_vision_calls != null ? String(s.default_max_vision_calls) : '';
+  }
   if (s.default_max_total_tokens === 0) {
     target.unlimited_max_tokens = true;
     target.default_max_total_tokens = '';
@@ -390,6 +408,34 @@ function syncDraftFromStored(target: ModelConfigDraft, s: TenantModelConfigStore
   }
   target.tenant_price_in_per_1k = s.tenant_price_in_per_1k ?? '';
   target.tenant_price_out_per_1k = s.tenant_price_out_per_1k ?? '';
+}
+
+function applyAllUnlimitedLimits(target: ModelConfigDraft): void {
+  target.unlimited_max_steps = true;
+  target.default_max_steps = '';
+  target.unlimited_max_vision_calls = true;
+  target.default_max_vision_calls = '';
+  target.unlimited_max_tokens = true;
+  target.default_max_total_tokens = '';
+  target.unlimited_max_cost = true;
+  target.default_max_cost_rmb = '';
+}
+
+function buildBudgetPayloadFields(draft: ModelConfigDraft) {
+  const stepsStr = String(draft.default_max_steps ?? '').trim();
+  const visionStr = String(draft.default_max_vision_calls ?? '').trim();
+  const tokensStr = String(draft.default_max_total_tokens ?? '').trim();
+  const costStr = String(draft.default_max_cost_rmb ?? '').trim();
+  return {
+    default_max_steps: draft.unlimited_max_steps ? 0 : stepsStr ? Number(stepsStr) : null,
+    default_max_vision_calls: draft.unlimited_max_vision_calls
+      ? 0
+      : visionStr
+        ? Number(visionStr)
+        : null,
+    default_max_total_tokens: draft.unlimited_max_tokens ? 0 : tokensStr ? Number(tokensStr) : null,
+    default_max_cost_rmb: draft.unlimited_max_cost ? '0.0000' : costStr || null,
+  };
 }
 
 async function loadData(): Promise<void> {
@@ -497,20 +543,7 @@ async function handleSaveAdminUser(): Promise<void> {
           : null,
       api_key: apiKeyPayload,
       default_tier: adminUserForm.default_tier || null,
-      default_max_steps: adminUserForm.default_max_steps.trim()
-        ? Number(adminUserForm.default_max_steps.trim())
-        : null,
-      default_max_vision_calls: adminUserForm.default_max_vision_calls.trim()
-        ? Number(adminUserForm.default_max_vision_calls.trim())
-        : null,
-      default_max_total_tokens: adminUserForm.unlimited_max_tokens
-        ? 0
-        : adminUserForm.default_max_total_tokens.trim()
-          ? Number(adminUserForm.default_max_total_tokens.trim())
-          : null,
-      default_max_cost_rmb: adminUserForm.unlimited_max_cost
-        ? '0.0000'
-        : adminUserForm.default_max_cost_rmb.trim() || null,
+      ...buildBudgetPayloadFields(adminUserForm),
       tenant_price_in_per_1k: adminUserForm.tenant_price_in_per_1k.trim() || null,
       tenant_price_out_per_1k: adminUserForm.tenant_price_out_per_1k.trim() || null,
     });
@@ -702,14 +735,7 @@ async function handleSave(): Promise<void> {
     } else if (form.api_key.trim()) {
       apiKeyPayload = form.api_key.trim();
     }
-    const maxTotalTokensPayload = form.unlimited_max_tokens
-      ? 0
-      : form.default_max_total_tokens.trim()
-        ? Number(form.default_max_total_tokens.trim())
-        : null;
-    const maxCostPayload = form.unlimited_max_cost
-      ? '0.0000'
-      : form.default_max_cost_rmb.trim() || null;
+    const budgetFields = buildBudgetPayloadFields(form);
 
     if (isAdmin.value) {
       const res = await updateTenantModelConfig({
@@ -723,14 +749,7 @@ async function handleSave(): Promise<void> {
           form.model_source === 'BYOK' ? (form.custom_base_url.trim() || null) : null,
         api_key: apiKeyPayload,
         default_tier: form.default_tier || null,
-        default_max_steps: form.default_max_steps.trim()
-          ? Number(form.default_max_steps.trim())
-          : null,
-        default_max_vision_calls: form.default_max_vision_calls.trim()
-          ? Number(form.default_max_vision_calls.trim())
-          : null,
-        default_max_total_tokens: maxTotalTokensPayload,
-        default_max_cost_rmb: maxCostPayload,
+        ...budgetFields,
         tenant_price_in_per_1k: form.tenant_price_in_per_1k.trim() || null,
         tenant_price_out_per_1k: form.tenant_price_out_per_1k.trim() || null,
       });
@@ -749,14 +768,7 @@ async function handleSave(): Promise<void> {
           form.model_source === 'BYOK' ? (form.custom_base_url.trim() || null) : null,
         api_key: apiKeyPayload,
         default_tier: form.default_tier || null,
-        default_max_steps: form.default_max_steps.trim()
-          ? Number(form.default_max_steps.trim())
-          : null,
-        default_max_vision_calls: form.default_max_vision_calls.trim()
-          ? Number(form.default_max_vision_calls.trim())
-          : null,
-        default_max_total_tokens: maxTotalTokensPayload,
-        default_max_cost_rmb: maxCostPayload,
+        ...budgetFields,
       });
       userConfigData.value = res;
       syncDraftFromStored(form, res.stored);
@@ -982,7 +994,7 @@ onMounted(() => {
                       视觉={{ item.effective.vision_model }}（{{ formatVisionRouteSource(item.effective.vision_route_source) }}）
                     </div>
                     <div class="muted-text">
-                      Token {{ formatTokenBudgetLimit(item.effective.default_max_total_tokens) }} · 费用 {{ formatCostBudgetLimit(item.effective.default_max_cost_rmb) }}
+                      步数 {{ formatStepBudgetLimit(item.effective.default_max_steps) }} · 看图 {{ formatVisionBudgetLimit(item.effective.default_max_vision_calls) }} · Token {{ formatTokenBudgetLimit(item.effective.default_max_total_tokens) }} · 费用 {{ formatCostBudgetLimit(item.effective.default_max_cost_rmb) }}
                     </div>
                   </td>
                   <td class="mono">{{ item.stored.api_key_masked || '未配置' }}</td>
@@ -1221,6 +1233,66 @@ onMounted(() => {
                 <option value="balanced">均衡模式 (balanced)</option>
                 <option value="precision">高精度看图 (precision)</option>
               </select>
+            </div>
+
+            <div class="field-row field-span-2">
+              <div class="price-helper-row">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  data-testid="admin-user-unlimited-all-btn"
+                  @click="applyAllUnlimitedLimits(adminUserForm)"
+                >
+                  一键取消全部上限
+                </button>
+                <span class="muted-text">一键将步数、看图次数、Token 与费用上限全部设为不限。</span>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-steps">单任务最大步数（留空继承）</label>
+              <input
+                id="admin-u-steps"
+                v-model="adminUserForm.default_max_steps"
+                type="number"
+                min="1"
+                max="10000"
+                class="input-control mono"
+                :disabled="adminUserForm.unlimited_max_steps"
+                placeholder="如 100"
+                data-testid="admin-user-max-steps-input"
+              />
+              <label class="checkbox-row inline-check">
+                <input
+                  v-model="adminUserForm.unlimited_max_steps"
+                  type="checkbox"
+                  data-testid="admin-user-unlimited-steps"
+                />
+                <span>不设单任务步数上限</span>
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="admin-u-vision">单任务最大看图次数（留空继承）</label>
+              <input
+                id="admin-u-vision"
+                v-model="adminUserForm.default_max_vision_calls"
+                type="number"
+                min="1"
+                max="5000"
+                class="input-control mono"
+                :disabled="adminUserForm.unlimited_max_vision_calls"
+                placeholder="如 20"
+                data-testid="admin-user-max-vision-calls-input"
+              />
+              <label class="checkbox-row inline-check">
+                <input
+                  v-model="adminUserForm.unlimited_max_vision_calls"
+                  type="checkbox"
+                  data-testid="admin-user-unlimited-vision"
+                />
+                <span>不设单任务看图次数上限</span>
+              </label>
             </div>
 
             <div class="field-row">
@@ -1555,6 +1627,20 @@ onMounted(() => {
                     <option value="precision">高精度看图</option>
                   </select>
                 </div>
+                <div class="field-row field-span-2">
+                  <div class="price-helper-row">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :disabled="!canEditMainForm"
+                      data-testid="unlimited-all-limits-btn"
+                      @click="applyAllUnlimitedLimits(form)"
+                    >
+                      一键取消全部上限
+                    </button>
+                    <span class="muted-text">将步数、看图次数、Token 与费用上限全部设为不限。</span>
+                  </div>
+                </div>
                 <div class="field-row">
                   <label class="field-label" for="default-max-cost">单任务费用上限（元，留空继承）</label>
                   <input
@@ -1606,12 +1692,21 @@ onMounted(() => {
                     v-model="form.default_max_steps"
                     type="number"
                     min="1"
-                    max="200"
+                    max="10000"
                     class="input-control mono"
-                    :disabled="!canEditMainForm"
+                    :disabled="!canEditMainForm || form.unlimited_max_steps"
                     placeholder="留空继承档位默认"
                     data-testid="default-max-steps-input"
                   />
+                  <label class="checkbox-row inline-check">
+                    <input
+                      v-model="form.unlimited_max_steps"
+                      type="checkbox"
+                      :disabled="!canEditMainForm"
+                      data-testid="unlimited-max-steps-checkbox"
+                    />
+                    <span>不设单任务步数上限</span>
+                  </label>
                 </div>
                 <div class="field-row">
                   <label class="field-label" for="default-max-vision-calls">单任务最大看图次数（留空继承）</label>
@@ -1619,13 +1714,22 @@ onMounted(() => {
                     id="default-max-vision-calls"
                     v-model="form.default_max_vision_calls"
                     type="number"
-                    min="0"
-                    max="100"
+                    min="1"
+                    max="5000"
                     class="input-control mono"
-                    :disabled="!canEditMainForm"
+                    :disabled="!canEditMainForm || form.unlimited_max_vision_calls"
                     placeholder="留空继承档位默认"
                     data-testid="default-max-vision-calls-input"
                   />
+                  <label class="checkbox-row inline-check">
+                    <input
+                      v-model="form.unlimited_max_vision_calls"
+                      type="checkbox"
+                      :disabled="!canEditMainForm"
+                      data-testid="unlimited-max-vision-calls-checkbox"
+                    />
+                    <span>不设单任务看图次数上限</span>
+                  </label>
                 </div>
               </div>
             </div>
@@ -1830,6 +1934,8 @@ onMounted(() => {
                 <th>默认档位 / 预算上限</th>
                 <td class="mono" data-testid="effective-budget-cell">
                   {{ formatTierMode(activeEffective.default_tier) }} /
+                  步数 {{ formatStepBudgetLimit(activeEffective.default_max_steps) }} /
+                  看图 {{ formatVisionBudgetLimit(activeEffective.default_max_vision_calls) }} /
                   Token {{ formatTokenBudgetLimit(activeEffective.default_max_total_tokens) }} /
                   费用 {{ formatCostBudgetLimit(activeEffective.default_max_cost_rmb) }}
                   <span
@@ -1858,6 +1964,8 @@ onMounted(() => {
             </div>
             <div class="mono muted-text">
               档位={{ formatTierMode(userConfigData.tenant_default.default_tier) }} |
+              步数 {{ formatStepBudgetLimit(userConfigData.tenant_default.default_max_steps) }} |
+              看图 {{ formatVisionBudgetLimit(userConfigData.tenant_default.default_max_vision_calls) }} |
               Token {{ formatTokenBudgetLimit(userConfigData.tenant_default.default_max_total_tokens) }} |
               费用 {{ formatCostBudgetLimit(userConfigData.tenant_default.default_max_cost_rmb) }}
             </div>

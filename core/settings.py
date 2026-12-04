@@ -105,10 +105,10 @@ class AppSettings(BaseModel):
 
     # 批量队列调度、预算熔断与 PDF 导出独立并发配额（W13）
     batch_max_concurrency: int = Field(default=1, ge=1)
-    batch_max_rows: int = Field(default=500, ge=1, le=5000)
+    batch_max_rows: int = Field(default=500, ge=0, le=100000)
     batch_row_max_retries: int = Field(default=2, ge=0, le=10)
     batch_offpeak_poll_interval_sec: int = Field(default=15, ge=1)
-    batch_max_cost_rmb: Decimal = Field(default=Decimal("100.0000"), gt=Decimal("0"))
+    batch_max_cost_rmb: Decimal = Field(default=Decimal("100.0000"), ge=Decimal("0.0000"))
     batch_parked_ttl_sec: int = Field(default=604800, ge=3600)
     export_pdf_max_concurrency: int = Field(default=1, ge=1, le=4)
     export_pdf_timeout_sec: int = Field(default=60, ge=10, le=300)
@@ -146,8 +146,8 @@ class AppSettings(BaseModel):
             dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
         except (InvalidOperation, ValueError):
             raise ValueError(f"非法 BATCH_MAX_COST_RMB 配置: {value!r}") from None
-        if not dec.is_finite() or dec <= Decimal("0"):
-            raise ValueError(f"BATCH_MAX_COST_RMB 必须为正有限 Decimal，收到: {value!r}")
+        if not dec.is_finite() or dec < Decimal("0"):
+            raise ValueError(f"BATCH_MAX_COST_RMB 必须为非负有限 Decimal，收到: {value!r}")
         return dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
     @field_validator("offpeak_start_hhmm", "offpeak_end_hhmm")

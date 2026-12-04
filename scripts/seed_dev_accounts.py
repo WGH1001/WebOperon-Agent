@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 from pathlib import Path
 import sys
 from typing import Sequence
@@ -76,6 +77,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             existing = existing_map[uname]
             print(f"exists {existing.tenant_id} {existing.username} {existing.role}")
             summary_rows.append((existing.tenant_id, existing.username, existing.role))
+
+    if store.get_tenant_model_config(tenant_id) is None:
+        store.upsert_tenant_model_config(
+            tenant_id=tenant_id,
+            enabled=True,
+            model_source=None,
+            default_max_steps=0,
+            default_max_vision_calls=0,
+            default_max_total_tokens=0,
+            default_max_cost_rmb=Decimal("0.0000"),
+            updated_by="seed_dev_accounts",
+        )
 
     print(f"SUMMARY total={len(summary_rows)} tenant={tenant_id}")
     for tid, uname, role in summary_rows:

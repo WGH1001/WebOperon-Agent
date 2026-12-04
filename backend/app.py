@@ -4555,23 +4555,6 @@ def create_backend_app(
                     detail=f"平台内置通道 ({eff_env}/vision) 未登记模型 {req.vision_model!r}",
                 )
 
-        policy_store = TierPolicyStore(cur_ctx.settings.tier_budgets_path)
-        eff_tier_for_ceiling: TierMode = req.default_tier or cur_ctx.settings.default_tier
-        tier_spec = policy_store.get_spec(eff_tier_for_ceiling)
-        if req.default_max_steps is not None and req.default_max_steps > tier_spec.max_steps:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"default_max_steps={req.default_max_steps} 超出 {eff_tier_for_ceiling} 档上限 {tier_spec.max_steps}",
-            )
-        if req.default_max_vision_calls is not None and req.default_max_vision_calls > tier_spec.max_vision_calls:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=(
-                    f"default_max_vision_calls={req.default_max_vision_calls} "
-                    f"超出 {eff_tier_for_ceiling} 档上限 {tier_spec.max_vision_calls}"
-                ),
-            )
-
         if req.require_byok_vision:
             missing_parts: list[str] = []
             if not req.enabled:

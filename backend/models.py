@@ -964,8 +964,8 @@ class TenantModelConfigUpdateRequest(BaseModel):
     custom_base_url: str | None = Field(default=None, max_length=512)
     api_key: str | None = Field(default=None, max_length=512)
     default_tier: TierMode | None = None
-    default_max_steps: int | None = Field(default=None, ge=1, le=200)
-    default_max_vision_calls: int | None = Field(default=None, ge=0, le=100)
+    default_max_steps: int | None = Field(default=None, ge=0, le=10000)
+    default_max_vision_calls: int | None = Field(default=None, ge=0, le=5000)
     default_max_total_tokens: int | None = None
     default_max_cost_rmb: str | int | Decimal | None = None
     tenant_price_in_per_1k: str | int | Decimal | None = None
@@ -1071,8 +1071,8 @@ class UserModelConfigUpdateRequest(BaseModel):
     custom_base_url: str | None = Field(default=None, max_length=512)
     api_key: str | None = Field(default=None, max_length=512)
     default_tier: TierMode | None = None
-    default_max_steps: int | None = Field(default=None, ge=1, le=200)
-    default_max_vision_calls: int | None = Field(default=None, ge=0, le=100)
+    default_max_steps: int | None = Field(default=None, ge=0, le=10000)
+    default_max_vision_calls: int | None = Field(default=None, ge=0, le=5000)
     default_max_total_tokens: int | None = None
     default_max_cost_rmb: str | int | Decimal | None = None
 
@@ -1189,8 +1189,8 @@ class BatchResumeRequest(BaseModel):
     @classmethod
     def _validate_max_cost(cls, val: Any) -> Decimal | None:
         parsed = parse_optional_decimal_cost(val)
-        if parsed is not None and parsed <= Decimal("0"):
-            raise ValueError("批次成本上限 max_cost_rmb 必须大于 0")
+        if parsed is not None and parsed < Decimal("0"):
+            raise ValueError("批次成本上限 max_cost_rmb 不能为负数")
         return parsed
 
 

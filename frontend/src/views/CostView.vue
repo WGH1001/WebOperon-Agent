@@ -23,10 +23,12 @@ import {
   formatCostSource,
   formatCostStatus,
   formatLocalDate,
+  formatStepBudgetLimit,
   formatTaskStatus,
   formatTierMode,
   formatTokenBudgetLimit,
   formatTokenCount,
+  formatVisionBudgetLimit,
   formatVisionMode,
 } from '../utils/formatters';
 
@@ -459,8 +461,8 @@ onMounted(() => {
                     </span>
                   </td>
                   <td>{{ tp.description }}</td>
-                  <td class="mono">{{ tp.max_steps }}</td>
-                  <td class="mono">{{ tp.max_vision_calls }}</td>
+                  <td class="mono">{{ formatStepBudgetLimit(tp.max_steps) }}</td>
+                  <td class="mono">{{ formatVisionBudgetLimit(tp.max_vision_calls) }}</td>
                   <td class="mono">{{ tp.max_consecutive_heals }}</td>
                   <td class="mono">{{ formatTokenBudgetLimit(tp.max_total_tokens) }}</td>
                   <td class="mono">{{ formatCostBudgetLimit(tp.max_cost_rmb) }}</td>

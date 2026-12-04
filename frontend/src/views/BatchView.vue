@@ -48,6 +48,7 @@ import {
   formatBatchMode,
   formatBatchSchedule,
   formatBatchStatus,
+  formatCostBudgetLimit,
   formatCostSource,
   formatCostStatus,
   formatLocalDateTime,
@@ -113,10 +114,12 @@ const form = reactive({
   instruction_column: '',
   instruction_template: '',
   max_cost_rmb: '',
+  unlimited_max_cost: false,
 });
 
 const resumeRetryFailed = ref(false);
 const resumeMaxCost = ref('');
+const resumeUnlimitedCost = ref(false);
 
 const parkedModal = ref<ParkedSnapshotResponse | null>(null);
 const parkedLoading = ref(false);
@@ -338,7 +341,9 @@ async function handleCreateBatch(): Promise<void> {
     if (form.start_url.trim()) {
       fd.append('start_url', form.start_url.trim());
     }
-    if (form.max_cost_rmb.trim()) {
+    if (form.unlimited_max_cost) {
+      fd.append('max_cost_rmb', '0.0000');
+    } else if (form.max_cost_rmb.trim()) {
       fd.append('max_cost_rmb', form.max_cost_rmb.trim());
     }
     const created = await createBatchJob(fd);
@@ -406,7 +411,7 @@ async function handleResume(): Promise<void> {
   try {
     const detail = await resumeBatchJob(selectedBatch.value.batch_id, {
       retry_failed: resumeRetryFailed.value,
-      max_cost_rmb: resumeMaxCost.value.trim() || null,
+      max_cost_rmb: resumeUnlimitedCost.value ? '0.0000' : resumeMaxCost.value.trim() || null,
     });
     selectedBatch.value = detail;
     successMsg.value = `批次 ${detail.batch_id} 已触发断点续跑（${formatBatchStatus(detail.status)}）`;
@@ -701,9 +706,18 @@ onBeforeUnmount(() => {
               v-model="form.max_cost_rmb"
               type="text"
               class="input-control mono"
+              :disabled="form.unlimited_max_cost"
               placeholder="留空则使用平台默认上限"
               data-testid="batch-max-cost-input"
             />
+            <label class="checkbox-inline" style="margin-top: 6px;">
+              <input
+                v-model="form.unlimited_max_cost"
+                type="checkbox"
+                data-testid="batch-unlimited-cost-checkbox"
+              />
+              <span>不设批次费用上限</span>
+            </label>
           </div>
         </div>
 
@@ -933,7 +947,7 @@ onBeforeUnmount(() => {
                 <span v-if="selectedBatch.script_id"> | 绑定模板：{{ selectedBatch.script_id }} v{{ selectedBatch.script_version }}</span>
               </div>
               <div class="mono muted-text" data-testid="batch-detail-cost">
-                平台累计：¥{{ selectedBatch.platform_cost_rmb }} / 上限：¥{{ selectedBatch.max_cost_rmb }} |
+                平台累计：¥{{ selectedBatch.platform_cost_rmb }} / 上限：{{ formatCostBudgetLimit(selectedBatch.max_cost_rmb) }} |
                 自建估算：{{ selectedBatch.tenant_cost_rmb ? `¥${selectedBatch.tenant_cost_rmb} (${formatCostSource(selectedBatch.tenant_cost_source)})` : formatCostStatus(selectedBatch.tenant_cost_status) }}
               </div>
             </div>
@@ -989,9 +1003,18 @@ onBeforeUnmount(() => {
               type="text"
               class="input-control mono"
               style="width: 150px;"
+              :disabled="resumeUnlimitedCost"
               placeholder="调高费用上限 (元)"
               data-testid="resume-max-cost-input"
             />
+            <label class="checkbox-inline">
+              <input
+                v-model="resumeUnlimitedCost"
+                type="checkbox"
+                data-testid="resume-unlimited-cost-checkbox"
+              />
+              <span>不设上限</span>
+            </label>
             <button
               type="button"
               class="btn btn-sm btn-primary"

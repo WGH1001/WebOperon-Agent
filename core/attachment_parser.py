@@ -34,7 +34,7 @@ def _parse_max_upload_mb() -> int:
 _MAX_UPLOAD_MB = _parse_max_upload_mb()
 MAX_ATTACHMENT_BYTES = _MAX_UPLOAD_MB * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED_BYTES = max(400 * 1024 * 1024, MAX_ATTACHMENT_BYTES * 2)
-MAX_TABLE_ROWS = 50_000
+MAX_TABLE_ROWS = 100_000
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 MAX_IMAGE_EDGE_PX = 8192
 MAX_IMAGE_PIXELS = MAX_IMAGE_EDGE_PX * MAX_IMAGE_EDGE_PX
@@ -140,7 +140,11 @@ def _safe_open_zip(raw_bytes: bytes) -> zipfile.ZipFile:
     return zf
 
 
-def _parse_csv_rows_with_encoding(raw_bytes: bytes) -> tuple[list[list[str]], str]:
+def _parse_csv_rows_with_encoding(
+    raw_bytes: bytes,
+    *,
+    max_total_rows: int | None = MAX_TABLE_ROWS,
+) -> tuple[list[list[str]], str]:
     decoded: str | None = None
     matched_encoding = ""
     for enc in ("utf-8-sig", "gb18030"):
@@ -154,8 +158,8 @@ def _parse_csv_rows_with_encoding(raw_bytes: bytes) -> tuple[list[list[str]], st
         raise AttachmentParseError("CSV 编码无法识别，仅支持 UTF-8 或 GB18030")
     reader = csv.reader(io.StringIO(decoded))
     rows = [[cell.strip() for cell in row] for row in reader if any(c.strip() for c in row)]
-    if len(rows) > MAX_TABLE_ROWS:
-        raise AttachmentParseError(f"CSV 行数 {len(rows)} 超过上限 {MAX_TABLE_ROWS}")
+    if max_total_rows is not None and max_total_rows > 0 and len(rows) > max_total_rows:
+        raise AttachmentParseError(f"CSV 行数 {len(rows)} 超过上限 {max_total_rows}")
     return rows, matched_encoding
 
 
@@ -196,7 +200,11 @@ def _parse_xlsx_styles_date_flags(zf: zipfile.ZipFile) -> dict[int, bool]:
     return date_flags
 
 
-def _parse_xlsx_grid(raw_bytes: bytes) -> tuple[list[list[str]], list[list[bool]]]:
+def _parse_xlsx_grid(
+    raw_bytes: bytes,
+    *,
+    max_total_rows: int | None = MAX_TABLE_ROWS,
+) -> tuple[list[list[str]], list[list[bool]]]:
     """严格对齐 range/mock_portal.py:_parse_xlsx_rows 口径，并标记每个单元格是否属于日期样式。"""
     with _safe_open_zip(raw_bytes) as zf:
         date_flags = _parse_xlsx_styles_date_flags(zf)
@@ -298,8 +306,8 @@ def _parse_xlsx_grid(raw_bytes: bytes) -> tuple[list[list[str]], list[list[bool]
                 if any(c != "" for c in row_list):
                     rows_out.append(row_list)
                     date_grid.append(date_list)
-                    if len(rows_out) > MAX_TABLE_ROWS:
-                        raise AttachmentParseError(f"XLSX 行数超过上限 {MAX_TABLE_ROWS}")
+                    if max_total_rows is not None and max_total_rows > 0 and len(rows_out) > max_total_rows:
+                        raise AttachmentParseError(f"XLSX 行数超过上限 {max_total_rows}")
 
         return rows_out, date_grid
 
@@ -672,13 +680,16 @@ def parse_tabular_rows_for_batch(
             sha256=sha256,
         )
 
+    req_max_rows = int(max_rows)
+    parse_total_cap: int | None = (MAX_TABLE_ROWS + 1) if req_max_rows > 0 else None
+
     if suffix == ".csv":
-        raw_rows, enc = _parse_csv_rows_with_encoding(raw_bytes)
+        raw_rows, enc = _parse_csv_rows_with_encoding(raw_bytes, max_total_rows=parse_total_cap)
         file_format: Literal["csv", "xlsx"] = "csv"
         detected_encoding = enc
         raw_dates: list[list[bool]] | None = None
     else:
-        raw_rows, raw_dates = _parse_xlsx_grid(raw_bytes)
+        raw_rows, raw_dates = _parse_xlsx_grid(raw_bytes, max_total_rows=parse_total_cap)
         file_format = "xlsx"
         detected_encoding = "ooxml"
 
@@ -694,9 +705,10 @@ def parse_tabular_rows_for_batch(
 
     headers = tuple(str(c).strip() for c in raw_rows[0])
     data_raw = raw_rows[1:]
-    cap = min(MAX_TABLE_ROWS, max(1, int(max_rows)))
-    if len(data_raw) > cap:
-        raise AttachmentParseError(f"数据行数 {len(data_raw)} 超过上限 {cap}")
+    if req_max_rows > 0:
+        cap = min(MAX_TABLE_ROWS, req_max_rows)
+        if len(data_raw) > cap:
+            raise AttachmentParseError(f"数据行数 {len(data_raw)} 超过上限 {cap}")
 
     col_count = len(headers)
     norm_rows: list[tuple[str, ...]] = []

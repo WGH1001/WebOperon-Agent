@@ -425,6 +425,26 @@ export function formatCostBudgetLimit(rmb: string | number | null | undefined): 
   return `¥${clean}`;
 }
 
+export function formatStepBudgetLimit(steps: number | null | undefined): string {
+  if (steps == null || !Number.isFinite(steps)) {
+    return '—';
+  }
+  if (steps <= 0) {
+    return '不限';
+  }
+  return `${Math.trunc(steps)} 步`;
+}
+
+export function formatVisionBudgetLimit(calls: number | null | undefined): string {
+  if (calls == null || !Number.isFinite(calls)) {
+    return '—';
+  }
+  if (calls <= 0) {
+    return '不限';
+  }
+  return `${Math.trunc(calls)} 次`;
+}
+
 const FIELD_SOURCE_LABELS: Record<string, string> = {
   GLOBAL_LOCK: '内网强制锁定',
   TASK_OVERRIDE: '任务指定',

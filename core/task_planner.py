@@ -671,12 +671,12 @@ class AgentOrchestrator:
         base = self.tier_policy_store.get_spec(state.tier)
         ov = self._get_runtime_budget_overrides(state, explicit=budget_overrides)
         eff_steps = (
-            min(base.max_steps, int(ov["default_max_steps"]))
+            int(ov["default_max_steps"])
             if ov.get("default_max_steps") is not None
             else base.max_steps
         )
         eff_vis = (
-            min(base.max_vision_calls, int(ov["default_max_vision_calls"]))
+            int(ov["default_max_vision_calls"])
             if ov.get("default_max_vision_calls") is not None
             else base.max_vision_calls
         )

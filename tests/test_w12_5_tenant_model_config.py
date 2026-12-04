@@ -1059,11 +1059,11 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
         op_b = _login(client, "tb", *u_b["OPERATOR"])
         aud_b = _login(client, "tb", *u_b["AUDITOR"])
 
-        # 配额超全球天花板必须 422
+        # 配额超请求硬上限 (10000) 必须 422
         over_ceil = client.put(
             "/api/v1/tenant/model-config",
             headers=_headers(adm_a),
-            json={"default_tier": "fast", "default_max_steps": 999},
+            json={"default_tier": "fast", "default_max_steps": 10001},
         )
         assert over_ceil.status_code == 422
 

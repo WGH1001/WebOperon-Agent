@@ -79,7 +79,7 @@ class TierPolicyStore:
             max_heals_v = int(cfg["max_consecutive_heals"])
             max_tok_v = int(cfg["max_total_tokens"])
             max_cost_v = _quant_cost(Decimal(str(cfg["max_cost_rmb"])))
-            if max_steps_v <= 0 or max_heals_v <= 0 or max_vis_v < 0:
+            if max_steps_v < 0 or max_heals_v <= 0 or max_vis_v < 0:
                 raise ValueError(f"Invalid step/heal/vision threshold for tier {key!r}")
             if max_tok_v < 0:
                 raise ValueError(f"max_total_tokens for tier {key!r} must be >= 0")
@@ -137,7 +137,7 @@ class TierCircuitBreaker:
         return self.total_prompt_tokens + self.total_vision_tokens + self.total_completion_tokens
 
     def check_before_step(self) -> CircuitBreakDecision:
-        if self.steps_used >= self.spec.max_steps:
+        if self.spec.max_steps > 0 and self.steps_used >= self.spec.max_steps:
             return CircuitBreakDecision(
                 broken=True,
                 reason="STEP_LIMIT",
@@ -191,7 +191,7 @@ class TierCircuitBreaker:
         if not wants_vision:
             return False, CircuitBreakDecision(broken=False, reason="NONE", message="")
 
-        if self.vision_calls_used >= self.spec.max_vision_calls:
+        if self.spec.max_vision_calls > 0 and self.vision_calls_used >= self.spec.max_vision_calls:
             return False, CircuitBreakDecision(
                 broken=True,
                 reason="VISION_LIMIT",

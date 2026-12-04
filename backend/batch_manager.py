@@ -141,8 +141,22 @@ def to_batch_item_response(row: BatchItemModel) -> BatchItemResponse:
     )
 
 
+def _resolve_batch_budget_cap(raw_cost: Decimal | str | None, *, plat_cap: Decimal) -> Decimal:
+    """解析生效批次费用上限：0.0000 表示不限；当平台存在正数上限时自动钳位至平台上限。"""
+    norm_plat = _quant_cost(plat_cap)
+    if raw_cost is None:
+        return norm_plat
+    norm_job = _quant_cost(raw_cost)
+    if norm_job <= Decimal("0.0000"):
+        return norm_plat if norm_plat > Decimal("0.0000") else Decimal("0.0000")
+    if norm_plat > Decimal("0.0000"):
+        return min(norm_plat, norm_job)
+    return norm_job
+
+
 def to_batch_job_summary(job: BatchJobModel, *, default_max_cost_rmb: Decimal) -> BatchJobSummaryResponse:
-    max_cost = str(job.max_cost_rmb) if job.max_cost_rmb is not None else f"{_quant_cost(default_max_cost_rmb):.4f}"
+    eff_cap = _resolve_batch_budget_cap(job.max_cost_rmb, plat_cap=default_max_cost_rmb)
+    max_cost = f"{eff_cap:.4f}"
     t_status = job.tenant_cost_status or "UNKNOWN"
     t_cost = job.tenant_cost_rmb
     t_source = "SELF_REPORTED" if (t_status == "MEASURED" and t_cost is not None) else None
@@ -234,10 +248,7 @@ class BatchManager:
         return max(1, min(int(self.settings.browser_pool_max_sessions), int(self.settings.batch_max_concurrency)))
 
     def _effective_batch_budget(self, job: BatchJobModel) -> Decimal:
-        plat_cap = _quant_cost(self.settings.batch_max_cost_rmb)
-        if job.max_cost_rmb is None:
-            return plat_cap
-        return min(plat_cap, _quant_cost(job.max_cost_rmb))
+        return _resolve_batch_budget_cap(job.max_cost_rmb, plat_cap=self.settings.batch_max_cost_rmb)
 
     def _collect_forbidden_secrets(
         self,
@@ -762,19 +773,20 @@ class BatchManager:
                     error_code="INVALID_BATCH_BUDGET",
                     detail=f"max_cost_rmb 格式非法: {max_cost_rmb_raw!r}",
                 ) from None
-            if not parsed_cost.is_finite() or parsed_cost <= Decimal("0"):
+            if not parsed_cost.is_finite() or parsed_cost < Decimal("0"):
                 raise BatchValidationError(
                     status_code=422,
                     error_code="INVALID_BATCH_BUDGET",
-                    detail="max_cost_rmb 必须为正有限小数字符串",
+                    detail="max_cost_rmb 必须为非负有限小数字符串",
                 )
-            eff_max_cost = _quant_cost(parsed_cost)
-            if eff_max_cost > plat_cap:
+            req_cost = _quant_cost(parsed_cost)
+            if plat_cap > Decimal("0.0000") and req_cost > plat_cap:
                 raise BatchValidationError(
                     status_code=422,
                     error_code="BATCH_BUDGET_EXCEEDS_PLATFORM_CAP",
-                    detail=f"批次预算 {eff_max_cost:.4f} 不得超过平台上限 {plat_cap:.4f}",
+                    detail=f"批次预算 {req_cost:.4f} 不得超过平台上限 {plat_cap:.4f}",
                 )
+            eff_max_cost = _resolve_batch_budget_cap(req_cost, plat_cap=plat_cap)
 
         (
             _preview,
@@ -1081,21 +1093,24 @@ class BatchManager:
                 detail="批量任务已取消，不允许续跑",
             )
 
+        resume_max_cost = max_cost_rmb
         if max_cost_rmb is not None:
             plat_cap = _quant_cost(self.settings.batch_max_cost_rmb)
-            eff_cap = _quant_cost(max_cost_rmb)
-            if eff_cap <= Decimal("0"):
+            req_cap = _quant_cost(max_cost_rmb)
+            if req_cap < Decimal("0.0000"):
                 raise BatchValidationError(
                     status_code=422,
                     error_code="INVALID_BATCH_BUDGET",
-                    detail="max_cost_rmb 必须大于 0",
+                    detail="max_cost_rmb 不能为负数",
                 )
-            if eff_cap > plat_cap:
+            if plat_cap > Decimal("0.0000") and req_cap > plat_cap:
                 raise BatchValidationError(
                     status_code=422,
                     error_code="BATCH_BUDGET_EXCEEDS_PLATFORM_CAP",
-                    detail=f"调整后预算 {eff_cap:.4f} 不得超过平台上限 {plat_cap:.4f}",
+                    detail=f"调整后预算 {req_cap:.4f} 不得超过平台上限 {plat_cap:.4f}",
                 )
+            eff_cap = _resolve_batch_budget_cap(req_cap, plat_cap=plat_cap)
+            resume_max_cost = eff_cap
             self._append_batch_audit(
                 tenant_id=user.tenant_id,
                 batch_id=batch_id,
@@ -1104,7 +1119,9 @@ class BatchManager:
                 event_kind=AuditEventKind.ACTION_PLANNED,
                 payload={
                     "batch_event": "BATCH_BUDGET_UPDATED",
-                    "old_max_cost_rmb": str(job.max_cost_rmb or f"{plat_cap:.4f}"),
+                    "old_max_cost_rmb": (
+                        str(job.max_cost_rmb) if job.max_cost_rmb is not None else f"{plat_cap:.4f}"
+                    ),
                     "new_max_cost_rmb": f"{eff_cap:.4f}",
                 },
                 now=now_utc,
@@ -1114,7 +1131,7 @@ class BatchManager:
             batch_id,
             tenant_id=user.tenant_id,
             retry_failed=retry_failed,
-            max_cost_rmb=max_cost_rmb,
+            max_cost_rmb=resume_max_cost,
             now=now_utc,
         )
         self._append_batch_audit(
@@ -1448,7 +1465,7 @@ class BatchManager:
             )
 
         budget_cap = self._effective_batch_budget(job)
-        if _quant_cost(job.platform_cost_rmb) >= budget_cap:
+        if budget_cap > Decimal("0.0000") and _quant_cost(job.platform_cost_rmb) >= budget_cap:
             self.state_store.recompute_batch_job_aggregates(job.batch_id, force_status="PENDING_BUDGET", now=now_utc)
             raise BatchValidationError(
                 status_code=409,
@@ -1643,9 +1660,9 @@ class BatchManager:
                 now=now,
             )
 
-        # 批次预算熔断检查：达上限且仍有待开始行时转 PENDING_BUDGET
+        # 批次预算熔断检查：仅在存在正数上限时触发；达上限且仍有待开始行时转 PENDING_BUDGET
         budget_cap = self._effective_batch_budget(job)
-        if _quant_cost(job.platform_cost_rmb) >= budget_cap and job.pending_rows > 0:
+        if budget_cap > Decimal("0.0000") and _quant_cost(job.platform_cost_rmb) >= budget_cap and job.pending_rows > 0:
             job = self.state_store.recompute_batch_job_aggregates(
                 job.batch_id,
                 force_status="PENDING_BUDGET",
@@ -1705,7 +1722,7 @@ class BatchManager:
                     continue
 
                 budget_cap = self._effective_batch_budget(job)
-                if _quant_cost(job.platform_cost_rmb) >= budget_cap:
+                if budget_cap > Decimal("0.0000") and _quant_cost(job.platform_cost_rmb) >= budget_cap:
                     if job.pending_rows > 0:
                         prev_st = str(job.status or "")
                         bud_job = self.state_store.recompute_batch_job_aggregates(
