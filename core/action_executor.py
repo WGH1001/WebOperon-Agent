@@ -6,10 +6,12 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+import hashlib
 import io
 from pathlib import Path
 import re
 import secrets
+import time
 from typing import Any, Callable, Sequence
 from urllib.parse import urljoin
 
@@ -211,6 +213,14 @@ def _fallback_blank_png(width: int = 1280, height: int = 800) -> bytes:
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _compute_page_text_digest(snapshot: AXSnapshot | None) -> str:
+    """对现有 snapshot.page_text_excerpt 计算确定性 SHA-256 短摘要（不访问不存在属性）。"""
+    if snapshot is None:
+        return ""
+    excerpt = str(getattr(snapshot, "page_text_excerpt", "") or "")
+    return hashlib.sha256(excerpt.encode("utf-8")).hexdigest()[:16]
 
 
 class ActionExecutor:
@@ -752,6 +762,90 @@ class ActionExecutor:
 
         raise ValueError(f"Unsupported atomic action: {action.action!r}")
 
+    @staticmethod
+    def _compute_adaptive_wait_window(
+        *,
+        consecutive_waits: int,
+        adaptive_max_wait_sec: float,
+        adaptive_poll_interval_sec: float,
+        wait_timeout_ms: int | None = None,
+    ) -> tuple[float, float]:
+        """计算单轮自适应等待封顶窗口与实际探活周期（eff_poll_sec <= round_cap_sec）。"""
+        backoff_sec = (10.0, 20.0, 30.0)[min(max(0, int(consecutive_waits)), 2)]
+        max_cap = max(0.05, float(adaptive_max_wait_sec))
+        if wait_timeout_ms is not None:
+            model_cap = max(0.05, float(int(wait_timeout_ms)) / 1000.0)
+            round_cap_sec = min(backoff_sec, max_cap, model_cap)
+        else:
+            round_cap_sec = min(backoff_sec, max_cap)
+        round_cap_sec = max(0.05, round_cap_sec)
+        eff_poll_sec = max(0.05, min(float(adaptive_poll_interval_sec), round_cap_sec))
+        return round_cap_sec, eff_poll_sec
+
+    async def _perform_wait_network_idle_adaptive(
+        self,
+        session: BrowserSession,
+        action: BrowserAction,
+        snapshot_before: AXSnapshot,
+        *,
+        include_offscreen: bool | None = None,
+        max_nodes: int | None = None,
+        adaptive_max_wait_sec: float = 30.0,
+        adaptive_poll_interval_sec: float = 1.5,
+        consecutive_waits: int = 0,
+        wait_timeout_explicit: bool | None = None,
+        should_interrupt: Callable[[], bool] | None = None,
+    ) -> AXSnapshot | None:
+        is_explicit = (
+            wait_timeout_explicit
+            if wait_timeout_explicit is not None
+            else (int(action.wait_timeout_ms) != 5000)
+        )
+        round_cap_sec, eff_poll_sec = self._compute_adaptive_wait_window(
+            consecutive_waits=consecutive_waits,
+            adaptive_max_wait_sec=adaptive_max_wait_sec,
+            adaptive_poll_interval_sec=adaptive_poll_interval_sec,
+            wait_timeout_ms=int(action.wait_timeout_ms) if is_explicit else None,
+        )
+        baseline_url = snapshot_before.url
+        baseline_dom_hash = snapshot_before.dom_hash
+        baseline_text_digest = _compute_page_text_digest(snapshot_before)
+        deadline = time.monotonic() + round_cap_sec
+        latest_snap: AXSnapshot | None = None
+
+        while True:
+            if should_interrupt is not None and should_interrupt():
+                break
+            if not session.is_alive():
+                raise BrowserSessionClosedError(f"BrowserSession {session.session_id!r} is closed")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            sleep_sec = min(eff_poll_sec, remaining)
+            if sleep_sec > 0.0:
+                await asyncio.sleep(sleep_sec)
+            if should_interrupt is not None and should_interrupt():
+                break
+            if not session.is_alive():
+                raise BrowserSessionClosedError(f"BrowserSession {session.session_id!r} is closed")
+            cur_snap = await extract_snapshot_compat(
+                self.axtree_extractor,
+                session.page,
+                include_offscreen=include_offscreen,
+                max_nodes=max_nodes,
+                skip_cdp_count=True,
+            )
+            latest_snap = cur_snap
+            if (
+                cur_snap.url != baseline_url
+                or cur_snap.dom_hash != baseline_dom_hash
+                or _compute_page_text_digest(cur_snap) != baseline_text_digest
+            ):
+                break
+
+        session.touch()
+        return latest_snap
+
     async def execute_action(
         self,
         session: BrowserSession,
@@ -766,6 +860,12 @@ class ActionExecutor:
         skip_cdp_count: bool = False,
         include_offscreen: bool | None = None,
         max_nodes: int | None = None,
+        adaptive_wait: bool = False,
+        adaptive_max_wait_sec: float | None = None,
+        adaptive_poll_interval_sec: float = 1.5,
+        consecutive_waits: int = 0,
+        wait_timeout_explicit: bool | None = None,
+        should_interrupt: Callable[[], bool] | None = None,
     ) -> ExecutionResult:
         """执行单步受控动作；命中 CAPTCHA 转人工接管，命中 L3 或未知 click 物理挂起待独立审批。"""
         if not session.is_alive():
@@ -1026,15 +1126,35 @@ class ActionExecutor:
             with suppress(Exception):
                 on_fn("request", _on_request)
 
+        adaptive_wait_snap: AXSnapshot | None = None
         try:
-            inj_result, table_rows = await self._perform_playwright_action(
-                session,
-                action,
-                snap_before,
-                actor_role=actor_role,
-                task_id=effective_task_id,
-                now=now,
-            )
+            if action.action == "wait_network_idle" and adaptive_wait:
+                adaptive_wait_snap = await self._perform_wait_network_idle_adaptive(
+                    session,
+                    action,
+                    snap_before,
+                    include_offscreen=include_offscreen,
+                    max_nodes=max_nodes,
+                    adaptive_max_wait_sec=(
+                        adaptive_max_wait_sec if adaptive_max_wait_sec is not None else 30.0
+                    ),
+                    adaptive_poll_interval_sec=adaptive_poll_interval_sec,
+                    consecutive_waits=consecutive_waits,
+                    wait_timeout_explicit=wait_timeout_explicit,
+                    should_interrupt=should_interrupt,
+                )
+                inj_result, table_rows = None, ()
+            else:
+                inj_result, table_rows = await self._perform_playwright_action(
+                    session,
+                    action,
+                    snap_before,
+                    actor_role=actor_role,
+                    task_id=effective_task_id,
+                    now=now,
+                )
+        except BrowserSessionClosedError:
+            raise
         except DomainNotAllowedError as exc:
             return ExecutionResult(
                 status="BLOCKED_ALLOWLIST",
@@ -1128,13 +1248,23 @@ class ActionExecutor:
                     error_message=str(exc),
                 )
 
-        snap_after = await extract_snapshot_compat(
-            self.axtree_extractor,
-            session.page,
-            include_offscreen=include_offscreen,
-            max_nodes=max_nodes,
-            skip_cdp_count=skip_cdp_count,
-        )
+        if (
+            action.action == "wait_network_idle"
+            and adaptive_wait
+            and should_interrupt is not None
+            and should_interrupt()
+        ):
+            snap_after = adaptive_wait_snap or snap_before
+        elif action.action == "wait_network_idle" and adaptive_wait and adaptive_wait_snap is not None:
+            snap_after = adaptive_wait_snap
+        else:
+            snap_after = await extract_snapshot_compat(
+                self.axtree_extractor,
+                session.page,
+                include_offscreen=include_offscreen,
+                max_nodes=max_nodes,
+                skip_cdp_count=skip_cdp_count,
+            )
         page_alerts, status_notices, receipt_summary, body_excerpt = await self._collect_feedback(session.page)
 
         # L1/L2 点击后确定性补偿监控：捕获同名伪装白名单按钮 onclick 偷跑提交

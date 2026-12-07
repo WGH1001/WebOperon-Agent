@@ -140,6 +140,7 @@ class NextActionDecisionSchema(BaseModel):
     scroll_dx: int = 0
     scroll_dy: int = 400
     tab_index: int | None = Field(default=None, ge=0)
+    wait_timeout_ms: int | None = Field(default=None, ge=500, le=120000)
     reason: str = ""
     target_field_key: str = ""
     batch_actions: list[BatchSubActionSchema] = Field(default_factory=list, max_length=50)

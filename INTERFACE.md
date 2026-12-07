@@ -44,6 +44,11 @@
   - `suspended_reap_interval_sec: int = 10`（`>= 1`）
   - `cors_allowed_origins: tuple[str, ...]`
   - `max_upload_file_mb: int = 200`（`>= 1`）
+  - `axtree_include_offscreen: bool = False`
+  - `axtree_max_nodes: int = 260`（`20..500`）
+  - `wait_poll_interval_sec: float = 1.5`（`0.05..10.0`）
+  - `wait_adaptive_max_sec: float = 30.0`（`1.0..120.0`）
+  - `wait_max_consecutive_without_stagnation: int = 6`（`1..30`）
   - `@classmethod def from_env(cls, env: Mapping[str, str] | None = None) -> "AppSettings"`
   - `def is_offpeak_time(self, now_local: datetime | None = None) -> bool`
 
@@ -161,7 +166,7 @@
 - 异常：`ChromiumCDPRequiredError(RuntimeError)`
 - `class AXTreeExtractor`:
   - `async def extract(self, page: Any) -> AXSnapshot`（只读抽取，零 DOM 写入污染）
-- `def evaluate_vlm_triggers(snapshot: AXSnapshot, *, recent_dom_hashes: Sequence[str] = (), recent_urls: Sequence[str] = (), pending_l3_target_id: int | None = None, stagnation_threshold: int = 2) -> VLMTriggerDecision`
+- `def evaluate_vlm_triggers(snapshot: AXSnapshot, *, recent_dom_hashes: Sequence[str] = (), recent_urls: Sequence[str] = (), pending_l3_target_id: int | None = None, stagnation_threshold: int = 2, waiting_mode: bool = False) -> VLMTriggerDecision`
 
 ## 12. `core/som_vision.py`（W04）
 
@@ -207,7 +212,7 @@
 
 - `class ActionExecutor`:
   - `get_session_phase(self, session_id: str) -> ExecutionPhase`
-  - `async def execute_action(self, session: BrowserSession, action: BrowserAction, *, actor_role: str = "OPERATOR", actor_id: str = "op-default", task_id: str | None = None, snapshot_before: AXSnapshot | None = None, authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> ExecutionResult`
+  - `async def execute_action(self, session: BrowserSession, action: BrowserAction, *, actor_role: str = "USER", actor_id: str = "op-default", task_id: str | None = None, snapshot_before: AXSnapshot | None = None, authorization: AuthorizationSpec | None = None, now: datetime | None = None, skip_cdp_count: bool = False, include_offscreen: bool | None = None, max_nodes: int | None = None, adaptive_wait: bool = False, adaptive_max_wait_sec: float | None = None, adaptive_poll_interval_sec: float = 1.5, consecutive_waits: int = 0, wait_timeout_explicit: bool | None = None, should_interrupt: Callable[[], bool] | None = None) -> ExecutionResult`
   - `async def resume_l3_approved(self, session: BrowserSession, packet: L3ApprovalPacket, signature: ApprovalSignature, *, authorization: AuthorizationSpec | None = None, now: datetime | None = None) -> ExecutionResult`
   - `async def resume_after_human_takeover(self, session: BrowserSession, packet: HumanTakeoverPacket) -> AXSnapshot`
 
@@ -216,7 +221,7 @@
 - `RunStatus = Literal["COMPLETED", "NEEDS_CLARIFICATION", "PENDING_HUMAN_APPROVAL", "WAITING_HUMAN_TAKEOVER", "ESCALATED_TO_HUMAN", "CIRCUIT_BROKEN", "TERMINATED_SECURITY", "FAILED"]`
 - `CircuitBreakReason = Literal["STEP_LIMIT", "VISION_LIMIT", "HEAL_LIMIT", "TOKEN_BUDGET", "COST_BUDGET", "NONE"]`
 - `HealErrorSource = Literal["SCHEMA_REPAIR", "ACTION_FAILED", "PAGE_ALERT", "STAGNATION", "DECIMAL_MISMATCH", "APPROVAL_REJECTED"]`
-- Pydantic v2 Schema：`PlannedFieldExpectationSchema`, `TaskPlanStepSchema`, `TaskPlanSchema`, `NextActionDecisionSchema`（`extra="forbid"`）
+- Pydantic v2 Schema：`PlannedFieldExpectationSchema`, `TaskPlanStepSchema`, `TaskPlanSchema`, `NextActionDecisionSchema`（`extra="forbid"`；`W29.4` 新增 `wait_timeout_ms: int | None = None`，`500..120000`）
 - `@dataclass(frozen=True)`: `AttachmentSummary`, `HealFeedback`, `StepTraceRecord`, `AgentRunState`
 
 ## 19. `core/attachment_parser.py`（W06）
@@ -842,3 +847,18 @@
 - **直达免规划纯 BYOK 误判 `MIXED` 修复（`core/task_planner.py`）**：
   - `_merge_llm_responses_into_state` 非 `planning_call` 路径的 `prior_llm_called` 改为仅按 `total_prompt_tokens + total_vision_tokens + total_completion_tokens > 0` 或 `any(t.execution_mode == "LLM" for t in state.trace)` 判定，消除 `LLM_SKIP_PLAN_DIRECT=1` 合成 `TaskPlanSchema` 导致的误判。
 - **验收状态（W29.2 已入库 `b4e0d2e`）**：SQLite `255 passed, 0 failed, 0 skipped`（35 文件，含 `tests/test_w29_2_byok_cost_display_and_direct_ledger.py` 2 项与 W14 R1–R10 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，保持 `24` 表与 W14 PG 封板零回归）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `30 files / 119 passed, 0 failed, 0 skipped`（含 `w29_1` 4 项与 `w29_2` 1 项）、`vite build` 通过 / 禁用词扫描 `FILES_SCANNED=39 TOTAL_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。
+
+## 60. W29.4 通用内核稳健升级：L3 登录字段隔离、执行器自适应等待与防假停滞（W29.4）
+
+> 本卡为 V1.0.0 封板后通用执行内核稳健升级；**不改变**六项冻结安全语义，**不新增表**（PG 严格保持 `24` 表），**不新增第三方依赖**。
+
+- **配置与 Schema 扩展（`core/settings.py`, `core/planner_models.py`, `.env.example`, `deploy/.env.docker*.example`, `docker-compose*.yml`）**：
+  - `AppSettings` 新增 `wait_poll_interval_sec: float = 1.5`（`0.05..10.0`）、`wait_adaptive_max_sec: float = 30.0`（`1.0..120.0`）、`wait_max_consecutive_without_stagnation: int = 6`（`1..30`），三份 `.env` 模板与两套 Compose 对齐透传 `1.5 / 30.0 / 6`；
+  - `NextActionDecisionSchema` 新增 `wait_timeout_ms: int | None = Field(default=None, ge=500, le=120000)`，`_build_and_verify_browser_action` 将非空值透传至 `BrowserAction.wait_timeout_ms`。
+- **精确 L3 登录字段隔离（`core/task_planner.py`）**：
+  - 规划提示词明令禁止将登录账号、密码、验证码或 `{{vault.*}}` 认证字段写入 `expected_fields`；
+  - `AgentOrchestrator._filter_business_expected_fields(expected_fields, *, plan, snapshot)` 仅在 `BUSINESS` 阶段 L3 装配对账字段时生效：永久保留所有 `kind == "decimal"` 字段；仅当 `kind != "decimal"` 且满足（仅被 `AUTH` 步骤引用 / `expected_value` 含 `{{vault.` / 属收窄认证白名单不含 `account`/`login` 且当前业务页 DOM 不存在）时才剔除，保障真实业务页 `account` 字段与金额红线零降级。
+- **执行器统一自适应异步等待与防假停滞（`core/action_executor.py`, `core/axtree_extractor.py`, `core/task_planner.py`）**：
+  - `ActionExecutor.execute_action` 新增默认关闭的可选参数 `adaptive_wait: bool = False`、`adaptive_max_wait_sec: float | None = None`、`adaptive_poll_interval_sec: float = 1.5`、`consecutive_waits: int = 0`、`wait_timeout_explicit: bool | None = None`、`should_interrupt: Callable[[], bool] | None = None`（默认保持 W05 单次 `networkidle` 兼容，`click`/`fill`/`batch_actions` 快路径不进入等待分支）；`_perform_wait_network_idle_adaptive` 按退避窗口与 `WAIT_ADAPTIVE_MAX_SEC`、`wait_timeout_ms` 联合封顶且确保 `eff_poll_sec <= round_cap_sec`，每周期优先检查 `should_interrupt()` 与 `session.is_alive()` 并监听 `(url, dom_hash, _compute_page_text_digest(snapshot))` 变化秒醒；
+  - `evaluate_vlm_triggers` 新增 `waiting_mode: bool = False` 跳过 `STAGNATION_HEAL`；`AgentOrchestrator` 在连续等待 `<= wait_max_consecutive_without_stagnation` 轮内不重复压入相同 `dom_hash` 并传 `waiting_mode=True`，超阈值后恢复停滞告警，非等待动作或等待期间文本进展清零连续计数；规划与执行提示词补充 3 条通用约束（新附件优先新建、多附件按控件语义匹配、后台进度未满禁提前 `COMPLETE`）。
+- **验收状态（W29.4 已验收）**：SQLite `260 passed, 0 failed, 0 skipped`（36 文件，含 `tests/test_w29_4_adaptive_wait_and_l3_auth_filter.py` 5 项及 W14 R1–R10、W05、W17、W27、W28、W29、W29.1、W29.2 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，保持 `24` 表与 W14 PG 封板零回归）/ `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。

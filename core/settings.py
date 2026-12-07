@@ -50,6 +50,11 @@ class AppSettings(BaseModel):
     axtree_include_offscreen: bool = Field(default=False)
     axtree_max_nodes: int = Field(default=260, ge=20, le=500)
 
+    # W29.4 自适应异步等待与防假停滞配置
+    wait_poll_interval_sec: float = Field(default=1.5, ge=0.05, le=10.0)
+    wait_adaptive_max_sec: float = Field(default=30.0, ge=1.0, le=120.0)
+    wait_max_consecutive_without_stagnation: int = Field(default=6, ge=1, le=30)
+
     # 服务器并发与 Chromium 实例池（4C8G 起步建议 1~2 并发，按服务器配置动态扩缩）
     browser_pool_max_sessions: int = Field(default=2, ge=1)
     browser_headless: bool = Field(default=True)
@@ -191,6 +196,11 @@ class AppSettings(BaseModel):
             llm_skip_plan_direct=_parse_bool(src.get("LLM_SKIP_PLAN_DIRECT"), False),
             axtree_include_offscreen=_parse_bool(src.get("AXTREE_INCLUDE_OFFSCREEN"), False),
             axtree_max_nodes=int((src.get("AXTREE_MAX_NODES") or "260").strip()),
+            wait_poll_interval_sec=float((src.get("WAIT_POLL_INTERVAL_SEC") or "1.5").strip()),
+            wait_adaptive_max_sec=float((src.get("WAIT_ADAPTIVE_MAX_SEC") or "30.0").strip()),
+            wait_max_consecutive_without_stagnation=int(
+                (src.get("WAIT_MAX_CONSECUTIVE_WITHOUT_STAGNATION") or "6").strip()
+            ),
             browser_pool_max_sessions=int((src.get("BROWSER_POOL_MAX_SESSIONS") or "2").strip()),
             browser_headless=_parse_bool(src.get("BROWSER_HEADLESS"), True),
             browser_ws_endpoint=(src.get("BROWSER_WS_ENDPOINT") or "").strip(),

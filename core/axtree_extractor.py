@@ -865,6 +865,7 @@ def evaluate_vlm_triggers(
     recent_urls: Sequence[str] = (),
     pending_l3_target_id: int | None = None,
     stagnation_threshold: int = 2,
+    waiting_mode: bool = False,
 ) -> VLMTriggerDecision:
     """严格判断 4 类按需视觉感知条件；常规步未命中则走 0 视觉 Token 纯文本 AXTree 主通道。"""
     reasons: list[VLMTriggerReason] = []
@@ -874,7 +875,7 @@ def evaluate_vlm_triggers(
         reasons.append("SEMANTIC_VACUUM")
         focus_ids.extend(snapshot.semantic_vacuum_ids)
 
-    if len(recent_dom_hashes) >= stagnation_threshold:
+    if not waiting_mode and len(recent_dom_hashes) >= stagnation_threshold:
         tail_hashes = list(recent_dom_hashes[-stagnation_threshold:])
         url_unchanged = True
         if len(recent_urls) >= stagnation_threshold:
