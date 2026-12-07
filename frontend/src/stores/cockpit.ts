@@ -462,10 +462,13 @@ export const useCockpitStore = defineStore('cockpit', () => {
       ) {
         await selectTask(activeInList.task_id);
       }
-    } else if (!activeTaskId.value && tasks.value.length > 0) {
+    } else if (tasks.value.length > 0) {
       await selectTask(tasks.value[0].task_id);
-    } else if (activeTaskId.value && tasks.value.length > 0 && !activeTask.value) {
-      await selectTask(tasks.value[0].task_id);
+    } else if (activeTaskId.value || activeTask.value) {
+      cleanupStreams();
+      resetMemoryTelemetry();
+      activeTaskId.value = null;
+      activeTask.value = null;
     }
     if (entryCleanupSeq !== streamCleanupSeq) {
       return;

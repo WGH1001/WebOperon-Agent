@@ -827,4 +827,18 @@
 - **前端工作台切页续连与终态兜底核对（`frontend/src/stores/cockpit.ts`）**：
   - `cleanupStreams()` 递增清理序号与 `selectTaskSeq` 并取消终态兜底定时器，`ensureLiveWS()` 与 `selectTask()` 增加序号及当前实例一致性校验；
   - `loadInitialWorkspace()` 切回工作台后对已选中的 `activeTaskId` 按列表最新状态自动续连 SSE/WS（连接尚未就绪时）或切入终态历史加载；`onEvent` 收到终态事件断流后仅当首轮 `getTask` 仍未呈终态时按 `250ms / 500ms / 1000ms` 有界重试最多 3 次。
-- **验收状态（W29.1 已验收待提交）**：SQLite `253 passed, 0 failed, 0 skipped`（34 文件，含 `tests/test_w29_1_complete_guard_sse_race_and_validation.py` 3 项及 W14 R1–R10、W28、W29 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，保持 `24` 表与 W14 PG 封板零回归）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `29 files / 117 passed, 0 failed, 0 skipped`（含 `frontend/tests/w29_1_cockpit_switch_and_terminal_sync.spec.ts` 3 项）、`vite build` 通过 / 禁用词扫描 `FILES_SCANNED=39 TOTAL_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。
+- **验收状态（W29.1 已入库 `6be4268`）**：SQLite `253 passed, 0 failed, 0 skipped`（34 文件，含 `tests/test_w29_1_complete_guard_sse_race_and_validation.py` 3 项及 W14 R1–R10、W28、W29 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，保持 `24` 表与 W14 PG 封板零回归）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `29 files / 117 passed, 0 failed, 0 skipped`（含 `frontend/tests/w29_1_cockpit_switch_and_terminal_sync.spec.ts` 3 项）、`vite build` 通过 / 禁用词扫描 `FILES_SCANNED=39 TOTAL_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。
+
+## 59. W29.2 实机展示与直达记账补丁：切页兜底、BYOK 工作台/时间线费用显示与纯 BYOK 标记修复（W29.2）
+
+> 本卡为 V1.0.0 封板后实机展示与直达记账补丁卡；**不改变**六项冻结安全语义，**不新增表**（PG 严格保持 `24` 表），**不新增第三方依赖**。
+
+- **工作台切页失效任务兜底（`frontend/src/stores/cockpit.ts`）**：
+  - `loadInitialWorkspace()` 当原 `activeTaskId` 不在最新 `tasks` 列表中：列表非空时自动切换选中首条任务（不受遗留 `activeTask` 阻塞），列表为空时断流清内存指标并清空过期 `activeTaskId`/`activeTask`。
+- **任务摘要、SSE 与审计透传租户自备估算费用（`backend/models.py`, `backend/task_manager.py`, `backend/app.py`, `core/task_planner.py`, `core/hybrid_replay.py`, `frontend/src/`）**：
+  - `TaskSummaryResponse` 与前端 `TaskSummary` 尾部新增可选只读字段 `model_source`、`tenant_cost_rmb`、`tenant_cost_status`（维持 `total_cost_rmb` 为平台费用口径，无台账记录时返回 `None` 保向后兼容）；
+  - `to_task_summary(row, *, cost_ledger=None)` 与 `BackendTaskManager._to_task_summary`、`/api/v1/tasks`（批量 `list_task_cost_ledgers_map` 零 N+1）及 `/api/v1/tasks/{task_id}` 关联 `TaskCostLedgerModel`；`core/task_planner.py`（3 处）、`core/hybrid_replay.py` 的 `task_completed` SSE 与 `AuditEventKind.TASK_COMPLETED` 载荷同步附带该三字段。
+  - `LiveCanvasPanel.vue` 与 `ExecutionTimeline.vue` 对 `BYOK` / `MIXED`（及运行中实时 `step_trace` 聚合）优先展示「自备估算 ¥x.xxxx」或「自备未计量」，`CATALOG` 维持既有文案。
+- **直达免规划纯 BYOK 误判 `MIXED` 修复（`core/task_planner.py`）**：
+  - `_merge_llm_responses_into_state` 非 `planning_call` 路径的 `prior_llm_called` 改为仅按 `total_prompt_tokens + total_vision_tokens + total_completion_tokens > 0` 或 `any(t.execution_mode == "LLM" for t in state.trace)` 判定，消除 `LLM_SKIP_PLAN_DIRECT=1` 合成 `TaskPlanSchema` 导致的误判。
+- **验收状态（W29.2 已验收待提交）**：SQLite `255 passed, 0 failed, 0 skipped`（35 文件，含 `tests/test_w29_2_byok_cost_display_and_direct_ledger.py` 2 项与 W14 R1–R10 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，保持 `24` 表与 W14 PG 封板零回归）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `30 files / 119 passed, 0 failed, 0 skipped`（含 `w29_1` 4 项与 `w29_2` 1 项）、`vite build` 通过 / 禁用词扫描 `FILES_SCANNED=39 TOTAL_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。

@@ -57,6 +57,59 @@ const isActiveTaskTerminal = computed(() =>
   isTerminalTaskStatus(cockpit.activeTask?.status),
 );
 
+const liveTaskCostText = computed(() => {
+  const task = cockpit.activeTask;
+  if (!task) return '';
+  const ms = task.model_source;
+  const rawTenantCost =
+    typeof task.tenant_cost_rmb === 'string' && task.tenant_cost_rmb.trim()
+      ? task.tenant_cost_rmb.trim()
+      : '';
+  if (ms === 'BYOK') {
+    return rawTenantCost ? `自备估算 ¥${rawTenantCost}` : '自备未计量';
+  }
+  if (ms === 'MIXED') {
+    const byokPart = rawTenantCost ? `自备估算 ¥${rawTenantCost}` : '自备未计量';
+    return `平台 ¥${task.total_cost_rmb} + ${byokPart}`;
+  }
+  if (!ms) {
+    // 运行中尚未落表前，如已有实时 step_trace 带出自备路由信息，提前聚合展示
+    const stepTraces = cockpit.sseEvents.filter(
+      (evt) => evt.event === 'step_trace' && typeof evt.payload?.model_source === 'string',
+    );
+    if (stepTraces.length > 0) {
+      let hasByok = false;
+      let hasCatalog = false;
+      let unmetered = false;
+      let tenantSumMicro = 0;
+      for (const st of stepTraces) {
+        const src = String(st.payload.model_source || '');
+        if (src === 'BYOK') {
+          hasByok = true;
+          const tc = st.payload.tenant_cost_rmb;
+          if (typeof tc === 'string' && tc.trim() && Number.isFinite(Number(tc))) {
+            tenantSumMicro += Math.round(Number(tc) * 10000);
+          } else {
+            unmetered = true;
+          }
+        } else if (src === 'CATALOG') {
+          hasCatalog = true;
+        }
+      }
+      if (hasByok && !hasCatalog) {
+        return unmetered ? '自备未计量' : `自备估算 ¥${(tenantSumMicro / 10000).toFixed(4)}`;
+      }
+      if (hasByok && hasCatalog) {
+        const byokPart = unmetered
+          ? '自备未计量'
+          : `自备估算 ¥${(tenantSumMicro / 10000).toFixed(4)}`;
+        return `平台 ¥${task.total_cost_rmb} + ${byokPart}`;
+      }
+    }
+  }
+  return `费用 ¥${task.total_cost_rmb}`;
+});
+
 const canRequestManualTakeover = computed(() => {
   const task = cockpit.activeTask;
   if (!task || cockpit.isTakeoverUnlocked) {
@@ -241,7 +294,7 @@ function handleSendText(): void {
           <span class="mono meta-text">
             已执行 {{ cockpit.activeTask.steps_used }} 步 | 看图 {{ cockpit.activeTask.vision_calls_used }} 次 |
             <span data-testid="live-task-tokens">Token {{ formatTokenCount(cockpit.activeTask.total_tokens) }}</span> |
-            费用 ¥{{ cockpit.activeTask.total_cost_rmb }}
+            <span data-testid="live-task-cost">{{ liveTaskCostText }}</span>
           </span>
         </div>
       </div>

@@ -34,6 +34,7 @@ from backend.state_store import (
     BackendApprovalModel,
     BackendStateStore,
     BackendTaskModel,
+    TaskCostLedgerModel,
     TenantAuditGateway,
     TenantIsolationViolationError,
 )
@@ -546,7 +547,11 @@ def resolve_effective_model_snapshot(
     )
 
 
-def to_task_summary(row: BackendTaskModel) -> TaskSummaryResponse:
+def to_task_summary(
+    row: BackendTaskModel,
+    *,
+    cost_ledger: TaskCostLedgerModel | None = None,
+) -> TaskSummaryResponse:
     return TaskSummaryResponse(
         task_id=row.task_id,
         tenant_id=row.tenant_id,
@@ -570,6 +575,9 @@ def to_task_summary(row: BackendTaskModel) -> TaskSummaryResponse:
         clarification_questions=json.loads(row.clarification_questions_json or "[]"),
         created_at_iso=row.created_at_iso,
         updated_at_iso=row.updated_at_iso,
+        model_source=(cost_ledger.model_source if cost_ledger is not None else None),  # type: ignore[arg-type]
+        tenant_cost_rmb=(cost_ledger.tenant_cost_rmb if cost_ledger is not None else None),
+        tenant_cost_status=(cost_ledger.tenant_cost_status if cost_ledger is not None else None),  # type: ignore[arg-type]
     )
 
 
@@ -666,6 +674,18 @@ class BackendTaskManager:
         self._batch_now_local_by_task: dict[str, datetime | None] = {}
         self._mem_status_by_task: dict[str, tuple[str, str]] = {}
         self._deferred_terminal_sse_by_task: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+
+    def _to_task_summary(
+        self,
+        row: BackendTaskModel,
+        *,
+        cost_ledger: TaskCostLedgerModel | None = None,
+    ) -> TaskSummaryResponse:
+        ledger = cost_ledger
+        if ledger is None:
+            with suppress(Exception):
+                ledger = self.state_store.get_task_cost_ledger(row.task_id)
+        return to_task_summary(row, cost_ledger=ledger)
 
     def _update_task_and_sync_takeover(self, task_id: str, **kwargs: Any) -> BackendTaskModel:
         """先持久化任务状态，再于短锁 self._lock 中同步状态缓存并清理终态人工接管登记。"""
@@ -1776,7 +1796,7 @@ class BackendTaskManager:
             park_on_l3 = state.task_id in self._batch_park_l3_tasks
         is_offpeak_routed = self.orchestrator.was_task_offpeak_routed(state.task_id)
 
-        self.state_store.upsert_task_cost_ledger(
+        ledger_row = self.state_store.upsert_task_cost_ledger(
             task_id=state.task_id,
             tenant_id=tenant_id,
             model_source=state.model_source,
@@ -1873,7 +1893,7 @@ class BackendTaskManager:
                     is_offpeak_routed=is_offpeak_routed,
                     now=now_dt,
                 )
-                return to_task_summary(updated)
+                return self._to_task_summary(updated, cost_ledger=ledger_row)
 
             updated = self._update_task_and_sync_takeover(
                 state.task_id,
@@ -1918,7 +1938,7 @@ class BackendTaskManager:
                 forbidden_secrets=forbidden,
                 now=now_dt,
             )
-            return to_task_summary(updated)
+            return self._to_task_summary(updated, cost_ledger=ledger_row)
 
         if state.status == "WAITING_HUMAN_TAKEOVER":
             takeover_input_kind = (
@@ -1979,7 +1999,7 @@ class BackendTaskManager:
                 forbidden_secrets=forbidden,
                 now=now_dt,
             )
-            return to_task_summary(updated)
+            return self._to_task_summary(updated, cost_ledger=ledger_row)
 
         if state.status == "NEEDS_CLARIFICATION":
             self._discard_deferred_terminal_sse(state.task_id)
@@ -2018,7 +2038,7 @@ class BackendTaskManager:
                 forbidden_secrets=forbidden,
                 now=now_dt,
             )
-            return to_task_summary(updated)
+            return self._to_task_summary(updated, cost_ledger=ledger_row)
 
         # 终局态（COMPLETED / CIRCUIT_BROKEN / TERMINATED_SECURITY / ESCALATED_TO_HUMAN / FAILED）：先取 final_url 与落帧写链，再释放会话写投影
         final_url = session.current_url if session and session.is_alive() else ""
@@ -2049,6 +2069,13 @@ class BackendTaskManager:
                     "completion_tokens": c_tok,
                     "total_tokens": state_total_tokens,
                     "total_cost_rmb": str(state.total_cost_rmb),
+                    "model_source": state.model_source,
+                    "tenant_cost_rmb": (
+                        f"{state.tenant_cost_rmb:.4f}"
+                        if state.tenant_cost_rmb is not None
+                        else None
+                    ),
+                    "tenant_cost_status": state.tenant_cost_status,
                 },
                 forbidden_secrets=forbidden,
                 created_at=now_dt,
@@ -2195,7 +2222,7 @@ class BackendTaskManager:
             forbidden_secrets=forbidden,
             now=now_dt,
         )
-        return to_task_summary(updated)
+        return self._to_task_summary(updated, cost_ledger=ledger_row)
 
     async def _extract_semantic_fingerprint(
         self,
@@ -3039,7 +3066,7 @@ class BackendTaskManager:
         bg = asyncio.create_task(_runner(), name=f"backend-task-{task_id}")
         with self._lock:
             self._bg_tasks[task_id] = bg
-        return to_task_summary(self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id))
+        return self._to_task_summary(self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id))
 
     async def submit_clarification(
         self,
@@ -3863,7 +3890,7 @@ class BackendTaskManager:
                 error_message=reason,
                 now=now,
             )
-            return to_task_summary(updated)
+            return self._to_task_summary(updated)
 
     async def _relocalize_and_reissue_l3(
         self,

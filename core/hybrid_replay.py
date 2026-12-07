@@ -943,6 +943,13 @@ class HybridReplayRunner:
             task_id=run_state.task_id,
             receipt_summary=dict(out_run.receipt_summary),
             total_cost_rmb=str(out_run.total_cost_rmb),
+            model_source=out_run.model_source,
+            tenant_cost_rmb=(
+                f"{out_run.tenant_cost_rmb:.4f}"
+                if out_run.tenant_cost_rmb is not None
+                else None
+            ),
+            tenant_cost_status=out_run.tenant_cost_status,
         )
         return replace(replay_state, run_state=out_run)
 

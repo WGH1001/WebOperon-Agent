@@ -27,6 +27,40 @@ const isTerminalTask = computed(() =>
   isTerminalTaskStatus(cockpit.activeTask?.status ?? ''),
 );
 
+function formatStepCostSuffix(p: Record<string, any>): string {
+  const ms = typeof p.model_source === 'string' ? p.model_source : '';
+  const tCost = typeof p.tenant_cost_rmb === 'string' && p.tenant_cost_rmb.trim() ? p.tenant_cost_rmb.trim() : '';
+  if (ms === 'BYOK') {
+    return tCost ? ` | 步费 自备估算 ¥${tCost}` : ' | 步费 自备未计量';
+  }
+  if (ms === 'MIXED') {
+    const byokPart = tCost ? `自备估算 ¥${tCost}` : '自备未计量';
+    const platPart = typeof p.cost_rmb === 'string' && p.cost_rmb ? `平台 ¥${p.cost_rmb} + ` : '';
+    return ` | 步费 ${platPart}${byokPart}`;
+  }
+  return typeof p.cost_rmb === 'string' ? ` | 步费 ¥${p.cost_rmb}` : '';
+}
+
+function formatCompletedCostSuffix(p: Record<string, any>): string {
+  const ms = typeof p.model_source === 'string' ? p.model_source : '';
+  const tCost = typeof p.tenant_cost_rmb === 'string' && p.tenant_cost_rmb.trim() ? p.tenant_cost_rmb.trim() : '';
+  const tStatus = typeof p.tenant_cost_status === 'string' ? p.tenant_cost_status : '';
+  const platCost = typeof p.total_cost_rmb === 'string' && p.total_cost_rmb ? p.total_cost_rmb : '';
+  if (ms === 'BYOK') {
+    return tCost ? ` | 总费用 自备估算 ¥${tCost}` : ' | 总费用 自备未计量';
+  }
+  if (ms === 'MIXED') {
+    const byokPart = tCost ? `自备估算 ¥${tCost}` : (tStatus === 'UNMETERED' || !tCost ? '自备未计量' : '');
+    if (platCost && byokPart) {
+      return ` | 总费用 平台 ¥${platCost} + ${byokPart}`;
+    }
+    if (byokPart) {
+      return ` | 总费用 ${byokPart}`;
+    }
+  }
+  return platCost ? ` | 总费用 ¥${platCost}` : '';
+}
+
 function formatEventSummary(item: SSEEventItem): string {
   const p = (item.payload || {}) as Record<string, any>;
   if (item.event === 'step_trace') {
@@ -38,7 +72,7 @@ function formatEventSummary(item: SSEEventItem): string {
     const detail = typeof p.note === 'string' && p.note
       ? p.note
       : (typeof p.thought === 'string' ? p.thought : '');
-    const cost = typeof p.cost_rmb === 'string' ? ` | 步费 ¥${p.cost_rmb}` : '';
+    const cost = formatStepCostSuffix(p);
     return `${action}${target}${statusText}${detail ? ` · ${detail}` : ''}${cost}`;
   }
   if (item.event === 'heal_feedback') {
@@ -100,7 +134,7 @@ function formatEventSummary(item: SSEEventItem): string {
   if (item.event === 'task_completed') {
     const rcpt = (p.receipt_summary && typeof p.receipt_summary === 'object') ? p.receipt_summary : {};
     const summaryText = rcpt.receipt_no ? `回执号 ${String(rcpt.receipt_no)}` : (rcpt.summary ? String(rcpt.summary) : '已完成');
-    const cost = typeof p.total_cost_rmb === 'string' ? ` | 总费用 ¥${p.total_cost_rmb}` : '';
+    const cost = formatCompletedCostSuffix(p);
     return `任务完成：${summaryText}${cost}`;
   }
   if (item.event === 'task_failed') {

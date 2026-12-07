@@ -897,7 +897,12 @@ class AgentOrchestrator:
         if planning_call:
             prior_llm_called = False
         else:
-            prior_llm_called = (state.plan is not None) or any(
+            prior_tokens = (
+                int(state.total_prompt_tokens)
+                + int(state.total_vision_tokens)
+                + int(state.total_completion_tokens)
+            )
+            prior_llm_called = (prior_tokens > 0) or any(
                 t.execution_mode == "LLM" for t in state.trace
             )
 
@@ -1869,6 +1874,13 @@ class AgentOrchestrator:
                         + out_state.total_completion_tokens
                     ),
                     total_cost_rmb=str(out_state.total_cost_rmb),
+                    model_source=out_state.model_source,
+                    tenant_cost_rmb=(
+                        f"{out_state.tenant_cost_rmb:.4f}"
+                        if out_state.tenant_cost_rmb is not None
+                        else None
+                    ),
+                    tenant_cost_status=out_state.tenant_cost_status,
                 )
                 return out_state
 
@@ -2527,6 +2539,13 @@ class AgentOrchestrator:
                             + out_state.total_completion_tokens
                         ),
                         total_cost_rmb=str(out_state.total_cost_rmb),
+                        model_source=out_state.model_source,
+                        tenant_cost_rmb=(
+                            f"{out_state.tenant_cost_rmb:.4f}"
+                            if out_state.tenant_cost_rmb is not None
+                            else None
+                        ),
+                        tenant_cost_status=out_state.tenant_cost_status,
                     )
                     return out_state
                 if exec_res.url_after != exec_res.url_before:
@@ -3510,6 +3529,13 @@ class AgentOrchestrator:
                     + out_state.total_completion_tokens
                 ),
                 total_cost_rmb=str(out_state.total_cost_rmb),
+                model_source=out_state.model_source,
+                tenant_cost_rmb=(
+                    f"{out_state.tenant_cost_rmb:.4f}"
+                    if out_state.tenant_cost_rmb is not None
+                    else None
+                ),
+                tenant_cost_status=out_state.tenant_cost_status,
             )
             return out_state
 

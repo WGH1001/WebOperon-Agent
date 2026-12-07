@@ -520,6 +520,10 @@ class CancelTaskRequest(BaseModel):
     reason: str = Field(default="操作员主动取消任务", max_length=256)
 
 
+TaskModelSourceKind = Literal["CATALOG", "BYOK", "MIXED"]
+TenantCostStatusKind = Literal["MEASURED", "UNMETERED", "UNKNOWN"]
+
+
 class TaskSummaryResponse(BaseModel):
     task_id: str
     tenant_id: str
@@ -543,6 +547,9 @@ class TaskSummaryResponse(BaseModel):
     clarification_questions: list[str] = Field(default_factory=list)
     created_at_iso: str
     updated_at_iso: str
+    model_source: TaskModelSourceKind | None = None
+    tenant_cost_rmb: str | None = None
+    tenant_cost_status: TenantCostStatusKind | None = None
 
 
 class CreateTaskResponse(BaseModel):
@@ -729,7 +736,6 @@ class ScriptVersionResponse(BaseModel):
 
 
 VaultAuthorizationStatus = Literal["ACTIVE", "REVOKED", "EXPIRED", "NOT_YET_VALID"]
-TenantCostStatusKind = Literal["MEASURED", "UNMETERED", "UNKNOWN"]
 TenantCostSourceKind = Literal["SELF_REPORTED"]
 
 

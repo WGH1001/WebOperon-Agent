@@ -294,6 +294,9 @@ export interface TaskSummary {
   clarification_questions: string[];
   created_at_iso: string;
   updated_at_iso: string;
+  model_source?: 'CATALOG' | 'BYOK' | 'MIXED' | null;
+  tenant_cost_rmb?: string | null;
+  tenant_cost_status?: 'MEASURED' | 'UNMETERED' | 'UNKNOWN' | null;
 }
 
 export interface ApprovalSummary {

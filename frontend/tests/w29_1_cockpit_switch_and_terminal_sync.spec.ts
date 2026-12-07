@@ -278,4 +278,43 @@ describe('W29.1 · 工作台切页自动续连 SSE/WS 与终态状态兜底同�
     await vi.advanceTimersByTimeAsync(2000);
     expect(getTaskSpy.mock.calls.length).toBe(callsAfterCompleted);
   });
+
+  it('切回工作台时若原 activeTaskId 已不在列表且 activeTask 仍残留，有任务则切回首条，无任务则清空过期选中', async () => {
+    const auth = seedAuth();
+    const cockpit = useCockpitStore();
+
+    let serverList: TaskSummary[] = [makeTask('tk_new_1', 'COMPLETED')];
+    vi.spyOn(auth.client, 'listAllowlistProfiles').mockResolvedValue([]);
+    vi.spyOn(auth.client, 'listPendingApprovals').mockResolvedValue([]);
+    vi.spyOn(auth.client, 'getTenantPolicy').mockResolvedValue({
+      tenant_id: 'tenant_a',
+      strict_admin_approval: false,
+      allow_user_byok: true,
+      free_browse_allow_private_ip: true,
+    } as never);
+    vi.spyOn(auth.client, 'listScripts').mockResolvedValue([]);
+    vi.spyOn(auth.client, 'listCredentialOptions').mockResolvedValue([]);
+    vi.spyOn(auth.client, 'listTasks').mockImplementation(async () => serverList);
+    vi.spyOn(auth.client, 'getTask').mockImplementation(async (id: string) => makeTask(id, 'COMPLETED'));
+    vi.spyOn(auth.client, 'getTaskAuditBundle').mockResolvedValue({
+      task_id: 'tk_new_1',
+      chain_verification: { valid: true },
+      entries: [],
+    });
+
+    // 1) 原 activeTaskId='tk_removed' 且 activeTask 仍保留旧对象 -> 列表返回 tk_new_1 时切回 tk_new_1
+    cockpit.activeTaskId = 'tk_removed';
+    cockpit.activeTask = makeTask('tk_removed', 'RUNNING');
+    await cockpit.loadInitialWorkspace();
+    await flushPromises();
+    expect(cockpit.activeTaskId).toBe('tk_new_1');
+    expect(cockpit.activeTask?.task_id).toBe('tk_new_1');
+
+    // 2) 切回时列表已彻底为空 -> 清空过期的 activeTaskId 与 activeTask
+    serverList = [];
+    await cockpit.loadInitialWorkspace();
+    await flushPromises();
+    expect(cockpit.activeTaskId).toBeNull();
+    expect(cockpit.activeTask).toBeNull();
+  });
 });

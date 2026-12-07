@@ -3513,7 +3513,8 @@ def create_backend_app(
         eff_scope = resolve_query_scope(user, scope)
         initiator_filter = user.user_id if eff_scope == "own" else None
         eff_status = status_filter or status_param
-        rows = _get_ctx(request).state_store.list_tasks(
+        cur_ctx = _get_ctx(request)
+        rows = cur_ctx.state_store.list_tasks(
             user.tenant_id,
             status_filter=eff_status,
             initiator_id=initiator_filter,
@@ -3522,7 +3523,11 @@ def create_backend_app(
             sort_by=sort_by,
             sort_order=sort_order,
         )
-        return [to_task_summary(r).model_dump() for r in rows]
+        ledger_map = cur_ctx.state_store.list_task_cost_ledgers_map(
+            user.tenant_id,
+            task_ids=[r.task_id for r in rows],
+        )
+        return [to_task_summary(r, cost_ledger=ledger_map.get(r.task_id)).model_dump() for r in rows]
 
     @app.get("/api/v1/tasks/{task_id}")
     def get_task(task_id: str, request: Request, user=Depends(authenticate_bearer_request)) -> dict[str, Any]:
@@ -3535,7 +3540,8 @@ def create_backend_app(
         except TenantIsolationViolationError as exc:
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
         assert_owner_or_admin(user, row.initiator_id, resource_label="任务", resource_id=row.task_id)
-        return to_task_summary(row).model_dump()
+        ledger = cur_ctx.state_store.get_task_cost_ledger(row.task_id)
+        return to_task_summary(row, cost_ledger=ledger).model_dump()
 
     @app.post("/api/v1/tasks/{task_id}/clarify")
     async def clarify_task(
