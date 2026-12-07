@@ -18,6 +18,22 @@ const isAdmin = computed(() => auth.role === 'ADMIN');
 const activeTab = ref<'allowlist' | 'audit' | 'vault' | 'traffic'>(isAdmin.value ? 'allowlist' : 'audit');
 const vaultRefreshSeq = ref(0);
 
+const modeBadgeText = computed(() => {
+  if (!isAdmin.value) {
+    return '安全记录只读模式';
+  }
+  switch (activeTab.value) {
+    case 'allowlist':
+      return '内置规则只读 · 租户规则可维护';
+    case 'audit':
+      return '防篡改操作记录只读';
+    case 'vault':
+      return '登录账号只读托管 · 管理员可维护';
+    case 'traffic':
+      return '接口流量日志只读';
+  }
+});
+
 watch(
   isAdmin,
   (adminVal) => {
@@ -46,7 +62,7 @@ async function handleLogout(): Promise<void> {
           </p>
         </div>
         <span class="badge badge-sky" data-testid="compliance-mode-badge">
-          {{ isAdmin ? '登录账号摘要只读 · 管理员可维护' : '安全记录只读模式' }}
+          {{ modeBadgeText }}
         </span>
       </div>
 
@@ -94,7 +110,7 @@ async function handleLogout(): Promise<void> {
       <AllowlistManagementPanel v-if="isAdmin" v-show="activeTab === 'allowlist'" />
       <AuditTimelinePanel v-show="activeTab === 'audit'" />
       <VaultManagementPanel v-if="isAdmin" v-show="activeTab === 'vault'" @changed="vaultRefreshSeq += 1" />
-      <VaultSummaryPanel v-show="activeTab === 'vault'" :show-allowlist="!isAdmin" :refresh-seq="vaultRefreshSeq" />
+      <VaultSummaryPanel v-if="!isAdmin" v-show="activeTab === 'vault'" :show-allowlist="true" :refresh-seq="vaultRefreshSeq" />
       <TrafficLogPanel v-if="isAdmin && activeTab === 'traffic'" />
     </main>
   </div>

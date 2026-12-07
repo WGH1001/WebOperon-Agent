@@ -44,7 +44,27 @@ function formatStepCostSuffix(p: Record<string, any>): string {
     }
     return byokPart ? ` | 步费 ${byokPart}` : '';
   }
-  return typeof p.cost_rmb === 'string' ? ` | 步费 ¥${p.cost_rmb}` : '';
+  const rawCost = typeof p.cost_rmb === 'string' ? p.cost_rmb.trim() : '';
+  if (!rawCost || (!ms && rawCost === '0.0000')) {
+    return '';
+  }
+  return ` | 步费 ¥${rawCost}`;
+}
+
+function formatStepNote(rawNote: string): string {
+  const trimmed = rawNote.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const match = /^approver=(\S+)\s+receipt=(.*)$/.exec(trimmed);
+  if (match) {
+    const approverId = match[1];
+    const receiptVal = match[2].trim();
+    return receiptVal
+      ? `人工确认放行（确认人 ${approverId} · 回执 ${receiptVal}）`
+      : `人工确认放行（确认人 ${approverId}）`;
+  }
+  return rawNote;
 }
 
 function formatCompletedCostSuffix(p: Record<string, any>): string {
@@ -80,9 +100,10 @@ function formatEventSummary(item: SSEEventItem): string {
     const target = p.target_id !== undefined && p.target_id !== null ? ` #${String(p.target_id)}` : '';
     const rawStatus = typeof p.execution_status === 'string' && p.execution_status ? p.execution_status : '';
     const statusText = rawStatus ? ` [${formatExecutionStatus(rawStatus)}]` : '';
-    const detail = typeof p.note === 'string' && p.note
+    const rawDetail = typeof p.note === 'string' && p.note
       ? p.note
       : (typeof p.thought === 'string' ? p.thought : '');
+    const detail = formatStepNote(rawDetail);
     const cost = formatStepCostSuffix(p);
     return `${action}${target}${statusText}${detail ? ` · ${detail}` : ''}${cost}`;
   }

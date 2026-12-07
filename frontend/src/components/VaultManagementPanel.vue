@@ -460,6 +460,8 @@ onMounted(() => {
             <th>账号编号</th>
             <th>显示名称</th>
             <th>关联网站规则</th>
+            <th>电子授权编号</th>
+            <th>登录入口路径</th>
             <th>可用角色</th>
             <th>当前状态</th>
             <th>操作</th>
@@ -470,6 +472,8 @@ onMounted(() => {
             <td class="mono">{{ cred.credential_id }}</td>
             <td>{{ cred.display_name }}</td>
             <td class="mono">{{ cred.allowlist_profile_id }}</td>
+            <td class="mono">{{ cred.authorization_id || '—' }}</td>
+            <td class="mono">{{ cred.login_url_pattern || '/' }}</td>
             <td>{{ cred.allowed_roles.map((r) => formatRoleLabel(r)).join('、') }}</td>
             <td>
               <span :class="cred.authorization_status === 'ACTIVE' ? 'badge badge-ok' : 'badge badge-danger'">

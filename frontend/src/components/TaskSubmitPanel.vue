@@ -1215,7 +1215,7 @@ function switchScope(next: 'own' | 'all'): void {
           <option value="desc">降序</option>
           <option value="asc">正序</option>
         </select>
-        <button type="submit" class="btn btn-xs" :disabled="searchingTasks" data-testid="task-search-btn">查</button>
+        <button type="submit" class="btn btn-xs" :disabled="searchingTasks" data-testid="task-search-btn">查找</button>
       </form>
 
       <div class="task-queue">
@@ -1553,7 +1553,7 @@ function switchScope(next: 'own' | 'all'): void {
 
 .task-id {
   font-size: 11px;
-  color: var(--accent-sky);
+  color: var(--accent-text);
 }
 
 .task-inst {

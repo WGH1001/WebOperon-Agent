@@ -54,6 +54,19 @@ function switchSeriesMetric(metric: 'platform' | 'tenant' | 'count'): void {
   seriesMetric.value = metric;
 }
 
+function formatTierDescription(raw: string): string {
+  if (!raw) {
+    return '';
+  }
+  return raw
+    .replace(/ROI\s+SoM/gi, '局部标注')
+    .replace(/\bAXTree\b/gi, '文本结构')
+    .replace(/\bCanvas\b/gi, '画布')
+    .replace(/\bROI\b/gi, '局部')
+    .replace(/\bSoM\b/gi, '元素标注')
+    .replace(/\bTokens?\b/gi, '用量');
+}
+
 function switchCostScope(next: 'own' | 'all'): void {
   costScope.value = isAdmin.value ? next : 'own';
   void loadCostBoard();
@@ -526,7 +539,7 @@ onMounted(() => {
                       默认
                     </span>
                   </td>
-                  <td>{{ tp.description }}</td>
+                  <td :title="tp.description">{{ formatTierDescription(tp.description) }}</td>
                   <td class="mono">{{ formatStepBudgetLimit(tp.max_steps) }}</td>
                   <td class="mono">{{ formatVisionBudgetLimit(tp.max_vision_calls) }}</td>
                   <td class="mono">{{ tp.max_consecutive_heals }}</td>
@@ -566,7 +579,7 @@ onMounted(() => {
 
 .kpi-grid-5 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -574,9 +587,15 @@ onMounted(() => {
   margin-left: 10px;
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 1024px) {
   .kpi-grid-5 {
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .kpi-grid-5 {
+    grid-template-columns: 1fr;
   }
 }
 

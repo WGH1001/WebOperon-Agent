@@ -179,7 +179,7 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
           </span>
         </div>
 
-        <table class="reconcile-table mono" data-testid="reconciliation-table">
+        <table v-if="comparisons.length > 0" class="reconcile-table mono" data-testid="reconciliation-table">
           <thead>
             <tr>
               <th>字段</th>
@@ -201,6 +201,9 @@ async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
             </tr>
           </tbody>
         </table>
+        <div v-else class="empty-tip" data-testid="reconciliation-empty-hint">
+          本次高风险操作不涉及特定金额或字段回读比对，请重点核验上方操作位置局部截图
+        </div>
       </div>
 
       <div v-if="!auth.canDecideApproval" class="sub-panel role-hint" data-testid="approval-role-guard">

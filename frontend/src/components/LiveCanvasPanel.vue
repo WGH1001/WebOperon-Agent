@@ -31,6 +31,17 @@ const viewModes: Array<{ value: LiveViewMode; label: string; tip: string }> = [
   { value: 'axtree', label: '页面结构', tip: 'AXTree 脱敏无障碍结构快照' },
 ];
 
+const RECEIPT_KEY_LABELS: Record<string, string> = {
+  summary: '执行结果',
+  receipt_no: '回执编号',
+  status: '状态',
+  message: '说明',
+};
+
+function formatReceiptKey(key: string): string {
+  return RECEIPT_KEY_LABELS[key] ?? key;
+}
+
 const statusBadgeClass = computed(() => {
   const st = cockpit.activeTask?.status;
   if (st === 'COMPLETED') return 'badge-ok';
@@ -507,8 +518,8 @@ function handleSendText(): void {
     <div v-if="cockpit.activeTask?.receipt_summary && Object.keys(cockpit.activeTask.receipt_summary).length > 0" class="sub-panel receipt-panel" data-testid="task-receipt-panel">
       <div class="field-label">任务完成结果摘要</div>
       <div class="receipt-grid mono">
-        <div v-for="(val, key) in cockpit.activeTask.receipt_summary" :key="key">
-          {{ key }}: {{ val }}
+        <div v-for="(val, key) in cockpit.activeTask.receipt_summary" :key="key" :title="String(key)">
+          {{ formatReceiptKey(String(key)) }}: {{ val }}
         </div>
       </div>
     </div>

@@ -450,11 +450,6 @@ onMounted(() => {
             data-testid="allowlist-default-start-url-input"
           />
         </div>
-
-        <div class="field-row span-2">
-          <label class="field-label" for="allowlist-current-password">当前登录密码（安全二次确认）</label>
-          <input id="allowlist-current-password" v-model="form.current_password" type="password" autocomplete="new-password" class="input-control" placeholder="请输入当前管理员登录密码" data-testid="allowlist-current-password-input" />
-        </div>
       </div>
 
       <div class="rules-section">
@@ -481,6 +476,11 @@ onMounted(() => {
           <button type="button" class="btn btn-sm btn-danger" :disabled="redirectRules.length <= 1" @click="redirectRules.splice(idx, 1)">删除</button>
         </div>
         <button type="button" class="btn btn-sm" data-testid="allowlist-add-redirect-btn" @click="redirectRules.push(emptyRule())">+ 增加跳转域名</button>
+      </div>
+
+      <div class="field-row">
+        <label class="field-label" for="allowlist-current-password">当前登录密码（安全二次确认）</label>
+        <input id="allowlist-current-password" v-model="form.current_password" type="password" autocomplete="new-password" class="input-control" placeholder="请输入当前管理员登录密码" data-testid="allowlist-current-password-input" />
       </div>
 
       <div class="action-bar">
@@ -827,7 +827,7 @@ onMounted(() => {
 
 .url-test-grid {
   display: grid;
-  grid-template-columns: 240px 1fr auto;
+  grid-template-columns: minmax(280px, 340px) 1fr auto;
   gap: 10px;
   align-items: end;
 }

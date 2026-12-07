@@ -793,7 +793,7 @@ onMounted(() => {
                 <td>
                   <span class="mono">{{ u.username }}</span>
                   <span v-if="u.user_id === auth.user?.user_id" class="field-hint">（当前账号）</span>
-                  <div class="field-hint">{{ u.display_name }}</div>
+                  <div v-if="u.display_name && u.display_name.trim() !== u.username" class="field-hint">{{ u.display_name }}</div>
                 </td>
                 <td>
                   <select
@@ -834,7 +834,9 @@ onMounted(() => {
                   <span v-else class="mono muted-text">{{ u.position_code || '—' }}</span>
                 </td>
                 <td :data-testid="`admin-status-${u.username}`">
-                  {{ u.active ? '启用' : '已停用' }}
+                  <span class="badge" :class="u.active ? 'badge-ok' : 'badge-warn'">
+                    {{ u.active ? '启用' : '已停用' }}
+                  </span>
                   <span v-if="u.role === 'ADMIN' && u.active && adminCount <= 1" class="field-hint">
                     · 最后一个管理员
                   </span>

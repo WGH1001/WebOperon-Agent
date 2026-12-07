@@ -490,16 +490,30 @@ onBeforeUnmount(() => {
 }
 
 .filter-bar {
-  display: grid;
-  grid-template-columns: auto 150px 1fr 220px auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
   gap: 10px;
-  align-items: end;
   margin-bottom: 12px;
 }
 
-@media (max-width: 960px) {
-  .filter-bar {
-    grid-template-columns: 1fr;
+.filter-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 160px;
+  min-width: 145px;
+}
+
+.filter-submit {
+  display: flex;
+  align-items: flex-end;
+}
+
+@media (max-width: 680px) {
+  .filter-item,
+  .filter-submit {
+    flex: 1 1 100%;
   }
 }
 

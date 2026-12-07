@@ -234,6 +234,17 @@ const pendingApprovalByTaskId = computed(() => {
   return map;
 });
 
+function syncPublishedScripts(list: DistilledScriptSummary[]): void {
+  scripts.value = list.filter((s) => s.published_version !== null);
+  if (scripts.value.length === 0) {
+    form.script_id = '';
+    return;
+  }
+  if (!form.script_id || !scripts.value.some((s) => s.script_id === form.script_id)) {
+    form.script_id = scripts.value[0].script_id;
+  }
+}
+
 function clearColumnMapping(): void {
   for (const k of Object.keys(columnMapping)) {
     delete columnMapping[k];
@@ -587,12 +598,7 @@ async function initPage(): Promise<void> {
         fetchBatchCredentials().then((list) => {
           credentials.value = list;
         }),
-        fetchBatchScripts().then((list) => {
-          scripts.value = list.filter((s) => s.published_version !== null);
-          if (!form.script_id && scripts.value[0]) {
-            form.script_id = scripts.value[0].script_id;
-          }
-        }),
+        fetchBatchScripts().then(syncPublishedScripts),
       );
     }
     if (canDecideLiveApproval.value) {
@@ -728,6 +734,9 @@ onBeforeUnmount(() => {
               class="select-control"
               data-testid="batch-script-select"
             >
+              <option v-if="scripts.length === 0" value="" disabled>
+                （暂无已发布模板，请先在「操作模板」页发布）
+              </option>
               <option v-for="s in scripts" :key="s.script_id" :value="s.script_id">
                 {{ s.name || s.script_id }} (v{{ s.published_version }})
               </option>
@@ -879,7 +888,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <div class="batch-split">
+      <div class="batch-split" :class="{ 'batch-split-single': !selectedBatch }">
         <section class="panel-card">
           <div class="list-head">
             <h2 class="panel-title">
@@ -1376,6 +1385,10 @@ onBeforeUnmount(() => {
   grid-template-columns: 0.9fr 1.5fr;
   gap: 14px;
   margin-top: 14px;
+}
+
+.batch-split.batch-split-single {
+  grid-template-columns: 1fr;
 }
 
 .batch-split > * {

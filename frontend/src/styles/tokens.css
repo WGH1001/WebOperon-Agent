@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   /* 标书式浅色企业风核心色彩令牌（W12 全站统一） */
   --bg-app: #f5f7fa;
   --bg-card: #ffffff;
@@ -50,13 +51,14 @@
 
 /* 深色专业风 */
 :root[data-theme='dark'] {
-  --bg-app: #0b1120;
-  --bg-card: #111827;
-  --bg-panel: #1e293b;
-  --bg-table-head: #1e293b;
-  --bg-input: #0f172a;
-  --border-subtle: #334155;
-  --border-strong: #475569;
+  color-scheme: dark;
+  --bg-app: #0f141c;
+  --bg-card: #161d29;
+  --bg-panel: #1d2636;
+  --bg-table-head: #1b2433;
+  --bg-input: #0e141d;
+  --border-subtle: #2a3548;
+  --border-strong: #3d4d66;
 
   --text-primary: #f1f5f9;
   --text-secondary: #cbd5e1;
@@ -93,6 +95,7 @@
 
 /* 商务蓝绿主题 */
 :root[data-theme='slate'] {
+  color-scheme: light;
   --bg-app: #f0f5f7;
   --bg-card: #ffffff;
   --bg-panel: #f4f8fa;

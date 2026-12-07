@@ -651,13 +651,14 @@ export const useCockpitStore = defineStore('cockpit', () => {
 
   async function loadInitialWorkspace(): Promise<void> {
     const entryLoadEpoch = ++workspaceLoadEpoch;
+    const hasPendingFocus = Boolean(pendingNotificationFocus.value);
     syncHiddenTasksFromStorage();
     const calls: Promise<unknown>[] = [
       auth.client.listAllowlistProfiles().then((res) => {
         allowlistProfiles.value = res;
       }),
       refreshTasks(),
-      refreshPendingApprovals(),
+      refreshPendingApprovals(undefined, undefined, { autoSelectFirst: !hasPendingFocus }),
       loadTenantPolicy(),
     ];
     if (typeof auth.client.listScripts === 'function') {
@@ -716,7 +717,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     if (entryLoadEpoch !== workspaceLoadEpoch) {
       return;
     }
-    if (auth.canDecideApproval && !activeApprovalId.value && pendingApprovals.value.length > 0) {
+    if (!pendingNotificationFocus.value && auth.canDecideApproval && !activeApprovalId.value && pendingApprovals.value.length > 0) {
       await selectApproval(pendingApprovals.value[0].approval_id);
     }
     if (entryLoadEpoch !== workspaceLoadEpoch) {
@@ -733,16 +734,17 @@ export const useCockpitStore = defineStore('cockpit', () => {
     }
     if (rel === 'task') {
       await selectTask(relId);
+      await refreshPendingApprovals(relId, undefined, { clearIfNoMatch: true });
       return;
     }
     if (rel === 'approval') {
-      await refreshPendingApprovals();
+      await refreshPendingApprovals(undefined, relId, { clearIfNoMatch: true });
       const matched = pendingApprovals.value.find((a) => a.approval_id === relId);
       if (matched) {
         if (matched.task_id && matched.task_id !== activeTaskId.value) {
           await selectTask(matched.task_id);
+          await selectApproval(relId);
         }
-        await selectApproval(relId);
       }
     }
   }
@@ -793,7 +795,10 @@ export const useCockpitStore = defineStore('cockpit', () => {
   async function refreshPendingApprovals(
     preferredTaskId?: string,
     preferredApprovalId?: string,
+    options?: { clearIfNoMatch?: boolean; autoSelectFirst?: boolean },
   ): Promise<void> {
+    const clearIfNoMatch = options?.clearIfNoMatch ?? false;
+    const autoSelectFirst = options?.autoSelectFirst ?? true;
     const reqCleanupSeq = streamCleanupSeq;
     const reqSelectSeq = selectTaskSeq;
     const list = await auth.client.listPendingApprovals();
@@ -808,21 +813,28 @@ export const useCockpitStore = defineStore('cockpit', () => {
       if (
         activeApprovalId.value !== preferred.approval_id ||
         !activeApprovalDetail.value ||
-        activeApprovalDetail.value.approval.approval_id !== preferred.approval_id
+        activeApprovalDetail.value.approval_id !== preferred.approval_id
       ) {
         await selectApproval(preferred.approval_id);
       }
       return;
     }
+    if (clearIfNoMatch) {
+      activeApprovalId.value = null;
+      activeApprovalDetail.value = null;
+      return;
+    }
     if (activeApprovalId.value) {
       const stillPresent = list.some((a) => a.approval_id === activeApprovalId.value);
-      if (!stillPresent && list.length > 0) {
-        await selectApproval(list[0].approval_id);
-      } else if (!stillPresent && list.length === 0) {
-        activeApprovalId.value = null;
-        activeApprovalDetail.value = null;
+      if (!stillPresent) {
+        if (autoSelectFirst && list.length > 0) {
+          await selectApproval(list[0].approval_id);
+        } else {
+          activeApprovalId.value = null;
+          activeApprovalDetail.value = null;
+        }
       }
-    } else if (list.length > 0) {
+    } else if (autoSelectFirst && list.length > 0) {
       await selectApproval(list[0].approval_id);
     }
   }

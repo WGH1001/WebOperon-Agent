@@ -191,24 +191,24 @@ onMounted(() => {
       <table class="data-table" data-testid="traffic-log-table">
         <thead>
           <tr>
-            <th>时间</th>
+            <th class="col-nowrap">时间</th>
             <th>方法与路径</th>
-            <th>状态码</th>
-            <th>耗时</th>
-            <th>来源 IP</th>
-            <th>操作人</th>
-            <th>请求/响应大小</th>
+            <th class="col-nowrap">状态码</th>
+            <th class="col-nowrap">耗时</th>
+            <th class="col-nowrap">来源 IP</th>
+            <th class="col-actor">操作人</th>
+            <th class="col-nowrap">请求/响应大小</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="item in items" :key="item.log_id">
-            <td class="mono" :title="item.created_at_iso">{{ formatLocalDateTime(item.created_at_iso) }}</td>
+            <td class="mono col-nowrap" :title="item.created_at_iso">{{ formatLocalDateTime(item.created_at_iso) }}</td>
             <td class="mono">
               <span class="method-tag">{{ item.method }}</span>
               <span>{{ item.path }}</span>
               <span v-if="item.query_redacted" class="query-hint">?{{ item.query_redacted }}</span>
             </td>
-            <td>
+            <td class="col-nowrap">
               <span
                 class="badge"
                 :class="item.status_code >= 400 ? 'badge-danger' : 'badge-ok'"
@@ -216,13 +216,13 @@ onMounted(() => {
                 {{ item.status_code }}
               </span>
             </td>
-            <td class="mono">{{ item.latency_ms }} ms</td>
-            <td class="mono">{{ item.client_ip || '—' }}</td>
-            <td>
+            <td class="mono col-nowrap">{{ item.latency_ms }} ms</td>
+            <td class="mono col-nowrap">{{ item.client_ip || '—' }}</td>
+            <td class="col-actor">
               <span v-if="item.user_id">{{ item.user_id }} · {{ formatRoleLabel(item.actor_role) }}</span>
               <span v-else>—</span>
             </td>
-            <td class="mono">{{ formatByteSize(item.request_bytes) }} / {{ formatByteSize(item.response_bytes) }}</td>
+            <td class="mono col-nowrap">{{ formatByteSize(item.request_bytes) }} / {{ formatByteSize(item.response_bytes) }}</td>
           </tr>
           <tr v-if="!loading && items.length === 0">
             <td colspan="7" class="empty-cell">暂无匹配的接口流量日志</td>
@@ -309,14 +309,41 @@ onMounted(() => {
 }
 
 .filter-bar {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) 115px 96px minmax(165px, 1fr) minmax(165px, 1fr) auto auto;
   gap: 8px;
   align-items: center;
 }
 
+.filter-bar > .input-control,
+.filter-bar > .select-control {
+  min-width: 0;
+}
+
+@media (max-width: 1120px) {
+  .filter-bar {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .filter-bar {
+    grid-template-columns: 1fr;
+  }
+}
+
 .status-input {
-  width: 96px;
+  width: 100%;
+  min-width: 0;
+}
+
+.col-nowrap {
+  white-space: nowrap;
+}
+
+.col-actor {
+  min-width: 140px;
+  white-space: nowrap;
 }
 
 .method-tag {
