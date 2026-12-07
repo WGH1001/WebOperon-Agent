@@ -1201,8 +1201,8 @@ class AgentOrchestrator:
             "2) fill/select_option 匹配 expected_fields 时填 target_field_key，否则留空串；"
             "3) 凭证仅填占位符，上传须用授权路径，保留 {{task_input.*}} 原样；"
             "4) 结合 recent_steps 防重复；若需下翻暴露区域再 scroll（长页/长表单优先 scroll_dy=600～720），异步加载可用 wait_network_idle；"
-            "5) 单页存在多题或多字段时，优先置 action=null 并用 batch_actions（最多 50 项，仅 click/fill/select_option 及末尾可选 scroll）一次批量完成全部非提交安全动作，严禁将提交/确认/支付等高风险按钮混入 batch_actions；"
-            "6) 若任务缺失关键参数，可置 decision='ASK_HUMAN' 并填 clarification_questions；任务完成则 COMPLETE 并在 reason 汇总结果。"
+            "5) decision='ACT' 时 action 与 batch_actions 严格二选一，禁止同时非空：多题/多字段优先批量（最多 50 项，仅 click/fill/select_option 及末尾可选 scroll，且必须设 action=null、target_id=null，严禁混入提交/确认/支付等高风险按钮）；单步动作（含单独点击提交按钮）则必须置 batch_actions=[]；"
+            "6) 仅在全部操作（含提交/确认点击及完成状态核对）均已实际执行完毕后，方可置 decision='COMPLETE'（此时 action、target_id 必须为 null 且 batch_actions=[]），严禁尚未点击提交却提前 COMPLETE；若缺关键参数可置 decision='ASK_HUMAN' 并填 clarification_questions。"
         )
         _trace_status_labels = {
             "SUCCESS": "ok",

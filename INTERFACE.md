@@ -812,4 +812,19 @@
 - **免规划直达、澄清闭环、批量 50 扩容与 Prompt 瘦身（`core/planner_models.py`, `core/task_planner.py`）**：
   - `NextActionDecisionSchema.batch_actions` `max_length` 扩至 `50`，末尾新增 `clarification_questions: list[str] = Field(default_factory=list)`（仅 `decision == "ASK_HUMAN"` 允许非空）；
   - `AgentOrchestrator._plan_and_start_or_clarify` 在 `llm_skip_plan_direct=True`、`tier in ("fast", "balanced")`、无附件、无澄清回答且 `plan is None` 时跳过预览与 `create_plan` 并发出轻量 `plan_ready` 审计/SSE；`_run_execution_loop` 处理非空 `clarification_questions` 时写入 `AgentRunState.clarification_questions`、置 `plan=None`、补发 `clarification_required` 审计/SSE 并返回 `NEEDS_CLARIFICATION`（空列表保持 `ESCALATED_TO_HUMAN`）；`_build_step_messages` 剔除空上下文键、收敛 `recent_steps[-6:]`（`note <= 80` 字）、限制 `thought <= 35` 字，批内同页中间子动作透传 `skip_cdp_count=True`。
-- **验收状态（W29 v1.1 已验收待提交）**：SQLite `250 passed, 0 failed, 0 skipped`（33 文件，含 `tests/test_w29_turbo_thinking_budget_direct_and_fullpage_batch.py` 5 项及 W14 R1–R10 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，保持 `24` 表与 W14 PG 封板零回归）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `28 files / 114 passed, 0 failed, 0 skipped`、`vite build` 通过 / 禁用词扫描 `FILES_SCANNED=39 TOTAL_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。
+- **验收状态（W29 已入库 `cd64005`）**：SQLite `250 passed, 0 failed, 0 skipped`（33 文件，含 `tests/test_w29_turbo_thinking_budget_direct_and_fullpage_batch.py` 5 项及 W14 R1–R10 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，保持 `24` 表与 W14 PG 封板零回归）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `28 files / 114 passed, 0 failed, 0 skipped`、`vite build` 通过 / 禁用词扫描 `FILES_SCANNED=39 TOTAL_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。
+
+## 58. W29.1 实机闭环缺陷修复：防误 COMPLETE 漏提交、终态 SSE 竞态与切页重连（W29.1）
+
+> 本卡为 V1.0.0 封板后实机闭环热修卡；**不改变**六项冻结安全语义，**不新增表**（PG 严格保持 `24` 表），**不新增第三方依赖**。
+
+- **Schema 硬护栏与决策提示词约束（`core/planner_models.py`, `core/task_planner.py`）**：
+  - `NextActionDecisionSchema._validate_act_payload` 新增约束：当 `decision == "COMPLETE"` 时，禁止同时携带 `action is not None` 或 `target_id is not None`（触发 `ValidationError` 并提示改用 `decision='ACT'` 触发 `chat_structured_with_repair` 自愈）；同步优化 `decision == "ACT"` 下 `action` 与 `batch_actions` 同时非空的修复指引（明确 `action=null, target_id=null` vs `batch_actions=[]`）。
+  - `AgentOrchestrator._build_step_messages` 保留 `"clarification_questions": []` 与 `"600～720"` 等既有约束，并在规则 5–6 明确单步/批量二选一互斥及「仅全部操作实际执行完毕后才可置 `COMPLETE`」。
+- **终态 SSE 与数据库终态投影时序一致（`backend/task_manager.py`）**：
+  - `BackendTaskManager` 新增 `_deferred_terminal_sse_by_task`（受 `self._lock` 保护）、`_is_terminal_sse_event`、`_discard_deferred_terminal_sse` 与 `_pop_deferred_terminal_sse`；`_build_event_callback` 缓冲 `task_completed` / `circuit_broken` / `task_failed` 及 `status in _TERMINAL_TASK_STATUSES` 的 `task_status` 事件（非终态事件实时透传）。
+  - `_finalize_orchestrator_state` 在写链与源轨迹落盘并释放会话、完成 `_update_task_and_sync_takeover` 数据库更新后，统一按序发布缓冲终态事件、补发 `task_failed` 与最终 `task_status`；挂起状态分支、`_release_task_session(..., cleanup_state=True)`、`_escalate_on_audit_failure` 与 `cancel_task` 均清理缓冲区防过期广播。
+- **前端工作台切页续连与终态兜底核对（`frontend/src/stores/cockpit.ts`）**：
+  - `cleanupStreams()` 递增清理序号与 `selectTaskSeq` 并取消终态兜底定时器，`ensureLiveWS()` 与 `selectTask()` 增加序号及当前实例一致性校验；
+  - `loadInitialWorkspace()` 切回工作台后对已选中的 `activeTaskId` 按列表最新状态自动续连 SSE/WS（连接尚未就绪时）或切入终态历史加载；`onEvent` 收到终态事件断流后仅当首轮 `getTask` 仍未呈终态时按 `250ms / 500ms / 1000ms` 有界重试最多 3 次。
+- **验收状态（W29.1 已验收待提交）**：SQLite `253 passed, 0 failed, 0 skipped`（34 文件，含 `tests/test_w29_1_complete_guard_sse_race_and_validation.py` 3 项及 W14 R1–R10、W28、W29 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，保持 `24` 表与 W14 PG 封板零回归）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `29 files / 117 passed, 0 failed, 0 skipped`（含 `frontend/tests/w29_1_cockpit_switch_and_terminal_sync.spec.ts` 3 项）、`vite build` 通过 / 禁用词扫描 `FILES_SCANNED=39 TOTAL_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。

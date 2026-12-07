@@ -100,6 +100,13 @@ _TERMINAL_TASK_STATUSES: frozenset[str] = frozenset(
         "NEEDS_RERUN",
     }
 )
+_DEFERRED_TERMINAL_SSE_EVENTS: frozenset[str] = frozenset(
+    {
+        "task_completed",
+        "circuit_broken",
+        "task_failed",
+    }
+)
 
 
 class TaskConflictError(RuntimeError):
@@ -658,6 +665,7 @@ class BackendTaskManager:
         self._batch_is_batch_tasks: set[str] = set()
         self._batch_now_local_by_task: dict[str, datetime | None] = {}
         self._mem_status_by_task: dict[str, tuple[str, str]] = {}
+        self._deferred_terminal_sse_by_task: dict[str, list[tuple[str, dict[str, Any]]]] = {}
 
     def _update_task_and_sync_takeover(self, task_id: str, **kwargs: Any) -> BackendTaskModel:
         """先持久化任务状态，再于短锁 self._lock 中同步状态缓存并清理终态人工接管登记。"""
@@ -1230,6 +1238,7 @@ class BackendTaskManager:
                 self._batch_park_l3_tasks.discard(task_id)
                 self._batch_is_batch_tasks.discard(task_id)
                 self._batch_now_local_by_task.pop(task_id, None)
+                self._deferred_terminal_sse_by_task.pop(task_id, None)
                 self.orchestrator.clear_task_offpeak_routed(task_id)
                 self.orchestrator.clear_manual_takeover(task_id)
                 self.orchestrator.clear_task_inputs(task_id)
@@ -1492,6 +1501,21 @@ class BackendTaskManager:
                 self.frame_store.resolve_frame_path(art.rel_path).unlink(missing_ok=True)
             raise
 
+    def _is_terminal_sse_event(self, event_type: str, data: Mapping[str, Any]) -> bool:
+        if event_type in _DEFERRED_TERMINAL_SSE_EVENTS:
+            return True
+        if event_type == "task_status":
+            return str(data.get("status") or "").strip() in _TERMINAL_TASK_STATUSES
+        return False
+
+    def _discard_deferred_terminal_sse(self, task_id: str) -> None:
+        with self._lock:
+            self._deferred_terminal_sse_by_task.pop(task_id, None)
+
+    def _pop_deferred_terminal_sse(self, task_id: str) -> list[tuple[str, dict[str, Any]]]:
+        with self._lock:
+            return list(self._deferred_terminal_sse_by_task.pop(task_id, []))
+
     def _build_event_callback(
         self,
         *,
@@ -1500,7 +1524,7 @@ class BackendTaskManager:
         credential_id: str | None,
         user_id: str | None = None,
     ):
-        """SSE 专用 best-effort 事件回调：严禁在此写审计链。"""
+        """SSE 专用 best-effort 事件回调：终态类事件先缓冲，待 DB 终态落盘后统一发布。"""
         eff_uid = user_id
         if eff_uid is None:
             with suppress(Exception):
@@ -1508,10 +1532,16 @@ class BackendTaskManager:
                 if t_row is not None:
                     eff_uid = t_row.initiator_id
         forbidden = self._forbidden_secrets_for(credential_id, tenant_id=tenant_id, user_id=eff_uid)
+        self._discard_deferred_terminal_sse(task_id)
 
         async def _cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "task_status")
             data = {k: v for k, v in evt.items() if k != "event_type"}
+            if self._is_terminal_sse_event(etype, data):
+                with self._lock:
+                    bucket = self._deferred_terminal_sse_by_task.setdefault(task_id, [])
+                    bucket.append((etype, data))
+                return
             self.sse_bus.publish(
                 task_id,
                 tenant_id=tenant_id,
@@ -1758,6 +1788,7 @@ class BackendTaskManager:
         )
 
         if state.status in ("WAITING_HUMAN_TAKEOVER", "PENDING_HUMAN_APPROVAL"):
+            self._discard_deferred_terminal_sse(state.task_id)
             await self._capture_and_log_frame(
                 tenant_id=tenant_id,
                 task_id=state.task_id,
@@ -1951,6 +1982,7 @@ class BackendTaskManager:
             return to_task_summary(updated)
 
         if state.status == "NEEDS_CLARIFICATION":
+            self._discard_deferred_terminal_sse(state.task_id)
             updated = self._update_task_and_sync_takeover(
                 state.task_id,
                 status="NEEDS_CLARIFICATION",
@@ -2000,6 +2032,7 @@ class BackendTaskManager:
             forbidden_secrets=forbidden,
         )
 
+        emit_manager_task_failed = False
         if state.status == "COMPLETED":
             self._append_audit_strict(
                 tenant_id=tenant_id,
@@ -2061,6 +2094,7 @@ class BackendTaskManager:
                 created_at=now_dt,
             )
         else:
+            emit_manager_task_failed = True
             self._append_audit_strict(
                 tenant_id=tenant_id,
                 task_id=state.task_id,
@@ -2080,22 +2114,9 @@ class BackendTaskManager:
                 forbidden_secrets=forbidden,
                 created_at=now_dt,
             )
-            self.sse_bus.publish(
-                state.task_id,
-                tenant_id=tenant_id,
-                event_type="task_failed",
-                data={
-                    "reason": state.status,
-                    "error_message": state.error_message,
-                    "prompt_tokens": p_tok,
-                    "vision_tokens": v_tok,
-                    "completion_tokens": c_tok,
-                    "total_tokens": state_total_tokens,
-                },
-                forbidden_secrets=forbidden,
-            )
 
         self._persist_source_trace_best_effort(tenant_id=tenant_id, state=state, now=now_dt)
+        deferred_terminal = self._pop_deferred_terminal_sse(state.task_id)
         await self._release_task_session(state.task_id, cleanup_state=True)
         updated = self._update_task_and_sync_takeover(
             state.task_id,
@@ -2112,6 +2133,29 @@ class BackendTaskManager:
             security_reason=state.security_reason,
             now=now_dt,
         )
+        for deferred_type, deferred_data in deferred_terminal:
+            self.sse_bus.publish(
+                state.task_id,
+                tenant_id=tenant_id,
+                event_type=deferred_type,
+                data=deferred_data,
+                forbidden_secrets=forbidden,
+            )
+        if emit_manager_task_failed:
+            self.sse_bus.publish(
+                state.task_id,
+                tenant_id=tenant_id,
+                event_type="task_failed",
+                data={
+                    "reason": state.status,
+                    "error_message": state.error_message,
+                    "prompt_tokens": p_tok,
+                    "vision_tokens": v_tok,
+                    "completion_tokens": c_tok,
+                    "total_tokens": state_total_tokens,
+                },
+                forbidden_secrets=forbidden,
+            )
         self.sse_bus.publish(
             state.task_id,
             tenant_id=tenant_id,

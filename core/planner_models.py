@@ -153,9 +153,19 @@ class NextActionDecisionSchema(BaseModel):
             if not has_single and not has_batch:
                 raise ValueError("decision='ACT' 时必须指定具体的 action 类型或非空 batch_actions")
             if has_single and has_batch:
-                raise ValueError("decision='ACT' 时 action 与 batch_actions 不能同时非空")
-        elif self.batch_actions:
-            raise ValueError("非 ACT 决策禁止携带非空 batch_actions")
+                raise ValueError(
+                    "decision='ACT' 时 action 与 batch_actions 不能同时非空："
+                    "批量执行请置 action=null、target_id=null 并填 batch_actions，"
+                    "单步执行请置 batch_actions=[]"
+                )
+        else:
+            if self.batch_actions:
+                raise ValueError("非 ACT 决策禁止携带非空 batch_actions")
+            if self.decision == "COMPLETE" and (self.action is not None or self.target_id is not None):
+                raise ValueError(
+                    "decision='COMPLETE' 仅表示全部动作均已执行完毕，禁止同时携带 action 或 target_id；"
+                    "若仍需点击提交或继续操作，请改置 decision='ACT'"
+                )
         for idx, sub in enumerate(self.batch_actions):
             if sub.action == "scroll" and idx != len(self.batch_actions) - 1:
                 raise ValueError("scroll 仅允许出现在 batch_actions 的最后一项")

@@ -206,7 +206,57 @@ export const useCockpitStore = defineStore('cockpit', () => {
     await refreshTasks();
   }
 
+  let streamCleanupSeq = 0;
+  let terminalRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  const TERMINAL_REFRESH_RETRY_DELAYS_MS = [250, 500, 1000] as const;
+
+  function clearTerminalRefreshTimer(): void {
+    if (terminalRefreshTimer !== null) {
+      clearTimeout(terminalRefreshTimer);
+      terminalRefreshTimer = null;
+    }
+  }
+
+  function scheduleTerminalRefreshFallback(taskId: string, retryIdx = 0): void {
+    if (retryIdx >= TERMINAL_REFRESH_RETRY_DELAYS_MS.length) {
+      return;
+    }
+    clearTerminalRefreshTimer();
+    const expectedCleanupSeq = streamCleanupSeq;
+    const delayMs = TERMINAL_REFRESH_RETRY_DELAYS_MS[retryIdx];
+    terminalRefreshTimer = setTimeout(() => {
+      terminalRefreshTimer = null;
+      if (expectedCleanupSeq !== streamCleanupSeq || activeTaskId.value !== taskId) {
+        return;
+      }
+      if (
+        activeTask.value &&
+        (TERMINAL_TASK_STATUSES.has(activeTask.value.status) ||
+          isTerminalTaskStatus(activeTask.value.status))
+      ) {
+        return;
+      }
+      void (async () => {
+        await refreshActiveTask();
+        await refreshPendingApprovals();
+        if (
+          expectedCleanupSeq === streamCleanupSeq &&
+          activeTaskId.value === taskId &&
+          activeTask.value &&
+          !TERMINAL_TASK_STATUSES.has(activeTask.value.status) &&
+          !isTerminalTaskStatus(activeTask.value.status)
+        ) {
+          scheduleTerminalRefreshFallback(taskId, retryIdx + 1);
+        }
+      })();
+    }, delayMs);
+  }
+
   function cleanupStreams(): void {
+    // 切换页面或主动断流时递增序号，阻止在途连接与终态补查继续挂载后台通道
+    streamCleanupSeq += 1;
+    selectTaskSeq += 1;
+    clearTerminalRefreshTimer();
     if (sseClient) {
       sseClient.disconnect();
       sseClient = null;
@@ -357,6 +407,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   }
 
   async function loadInitialWorkspace(): Promise<void> {
+    const entryCleanupSeq = streamCleanupSeq;
     syncHiddenTasksFromStorage();
     const calls: Promise<unknown>[] = [
       auth.client.listAllowlistProfiles().then((res) => {
@@ -383,9 +434,41 @@ export const useCockpitStore = defineStore('cockpit', () => {
       credentialOptions.value = [];
     }
     await Promise.all(calls);
+    if (entryCleanupSeq !== streamCleanupSeq) {
+      return;
+    }
 
-    if (!activeTaskId.value && tasks.value.length > 0) {
+    // 切回工作台时，若当前仍保留 activeTaskId，自动按实时状态续连长连接或补载结束记录
+    const activeInList = activeTaskId.value
+      ? tasks.value.find((t) => t.task_id === activeTaskId.value)
+      : undefined;
+    if (activeInList) {
+      const targetIsTerminal =
+        TERMINAL_TASK_STATUSES.has(activeInList.status) || isTerminalTaskStatus(activeInList.status);
+      const streamsNeedReconnect =
+        !targetIsTerminal &&
+        (!sseClient ||
+          sseState.value === 'idle' ||
+          sseState.value === 'closed' ||
+          !wsClient ||
+          wsState.value === 'idle' ||
+          wsState.value === 'closed');
+      if (
+        streamsNeedReconnect ||
+        !activeTask.value ||
+        activeTask.value.task_id !== activeInList.task_id ||
+        activeTask.value.status !== activeInList.status ||
+        (targetIsTerminal && sseEvents.value.length === 0)
+      ) {
+        await selectTask(activeInList.task_id);
+      }
+    } else if (!activeTaskId.value && tasks.value.length > 0) {
       await selectTask(tasks.value[0].task_id);
+    } else if (activeTaskId.value && tasks.value.length > 0 && !activeTask.value) {
+      await selectTask(tasks.value[0].task_id);
+    }
+    if (entryCleanupSeq !== streamCleanupSeq) {
+      return;
     }
     if (auth.canDecideApproval && !activeApprovalId.value && pendingApprovals.value.length > 0) {
       await selectApproval(pendingApprovals.value[0].approval_id);
@@ -410,8 +493,12 @@ export const useCockpitStore = defineStore('cockpit', () => {
   }
 
   async function refreshActiveTask(): Promise<void> {
-    if (!activeTaskId.value) return;
-    const summary = await auth.client.getTask(activeTaskId.value);
+    const targetId = activeTaskId.value;
+    if (!targetId) return;
+    const summary = await auth.client.getTask(targetId);
+    if (activeTaskId.value !== targetId) {
+      return;
+    }
     activeTask.value = summary;
     syncManualTakeoverPending(summary);
     const idx = tasks.value.findIndex((t) => t.task_id === summary.task_id);
@@ -445,11 +532,13 @@ export const useCockpitStore = defineStore('cockpit', () => {
     activeApprovalDetail.value = await auth.client.getApprovalDetail(approvalId);
   }
 
-  async function ensureLiveWS(targetTaskId?: string): Promise<void> {
+  async function ensureLiveWS(targetTaskId?: string, expectedSelectSeq?: number): Promise<void> {
     const taskId = targetTaskId ?? activeTaskId.value;
     if (!taskId || !activeTask.value || TERMINAL_TASK_STATUSES.has(activeTask.value.status)) {
       return;
     }
+    const startSelectSeq = expectedSelectSeq ?? selectTaskSeq;
+    const startCleanupSeq = streamCleanupSeq;
     if (wsClient && (wsState.value === 'open' || wsState.value === 'connecting')) {
       return;
     }
@@ -461,12 +550,31 @@ export const useCockpitStore = defineStore('cockpit', () => {
       taskId,
       issueTicket: (id) => auth.client.issueStreamTicket(id, 'ws'),
       onStateChange: (st) => {
-        wsState.value = st;
+        if (
+          wsClient === ws &&
+          startSelectSeq === selectTaskSeq &&
+          startCleanupSeq === streamCleanupSeq
+        ) {
+          wsState.value = st;
+        }
       },
       onError: (msg) => {
-        streamNotice.value = msg;
+        if (
+          wsClient === ws &&
+          startSelectSeq === selectTaskSeq &&
+          startCleanupSeq === streamCleanupSeq
+        ) {
+          streamNotice.value = msg;
+        }
       },
       onMessage: (msg) => {
+        if (
+          wsClient !== ws ||
+          startSelectSeq !== selectTaskSeq ||
+          startCleanupSeq !== streamCleanupSeq
+        ) {
+          return;
+        }
         if (msg.type === 'live_frame') {
           latestFrame.value = msg;
           streamNotice.value = '';
@@ -487,11 +595,21 @@ export const useCockpitStore = defineStore('cockpit', () => {
     });
     wsClient = ws;
     await ws.connect();
+    if (
+      startSelectSeq !== selectTaskSeq ||
+      startCleanupSeq !== streamCleanupSeq ||
+      activeTaskId.value !== taskId
+    ) {
+      if (wsClient === ws) {
+        ws.disconnect();
+        wsClient = null;
+      }
+    }
   }
 
   async function selectTask(taskId: string): Promise<void> {
-    const reqSeq = ++selectTaskSeq;
     cleanupStreams();
+    const reqSeq = ++selectTaskSeq;
     resetMemoryTelemetry();
     takeoverRequesting.value = false;
     approvalNotice.value = '';
@@ -524,22 +642,22 @@ export const useCockpitStore = defineStore('cockpit', () => {
       taskId,
       issueTicket: (id) => auth.client.issueStreamTicket(id, 'sse'),
       onStateChange: (st) => {
-        if (reqSeq === selectTaskSeq) {
+        if (sseClient === sse && reqSeq === selectTaskSeq) {
           sseState.value = st;
         }
       },
       onError: (msg) => {
-        if (reqSeq === selectTaskSeq) {
+        if (sseClient === sse && reqSeq === selectTaskSeq) {
           streamNotice.value = msg;
         }
       },
       onReconnectSync: async () => {
-        if (reqSeq !== selectTaskSeq) return;
+        if (sseClient !== sse || reqSeq !== selectTaskSeq) return;
         await refreshActiveTask();
         await refreshPendingApprovals();
       },
       onEvent: (item) => {
-        if (reqSeq !== selectTaskSeq || activeTaskId.value !== taskId) {
+        if (sseClient !== sse || reqSeq !== selectTaskSeq || activeTaskId.value !== taskId) {
           return;
         }
         if (item.event === 'heartbeat') {
@@ -655,7 +773,20 @@ export const useCockpitStore = defineStore('cockpit', () => {
           (payloadStatus === 'RUNNING' ||
             TERMINAL_TASK_STATUSES.has(payloadStatus) ||
             isTerminalTaskStatus(payloadStatus));
-        if (
+        if (isTerminalEvent) {
+          const cleanupSeqAtTerminal = streamCleanupSeq;
+          void Promise.allSettled([refreshActiveTask(), refreshPendingApprovals()]).then(() => {
+            if (
+              cleanupSeqAtTerminal === streamCleanupSeq &&
+              activeTaskId.value === taskId &&
+              activeTask.value &&
+              !TERMINAL_TASK_STATUSES.has(activeTask.value.status) &&
+              !isTerminalTaskStatus(activeTask.value.status)
+            ) {
+              scheduleTerminalRefreshFallback(taskId, 0);
+            }
+          });
+        } else if (
           statusTriggeredRefresh ||
           item.event === 'security_alert' ||
           item.event === 'l3_approval_required' ||
@@ -683,7 +814,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
       return;
     }
 
-    await ensureLiveWS(taskId);
+    await ensureLiveWS(taskId, reqSeq);
   }
 
   function changeViewMode(mode: LiveViewMode): void {
