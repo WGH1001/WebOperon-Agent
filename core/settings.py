@@ -43,6 +43,12 @@ class AppSettings(BaseModel):
     llm_byok_timeout_sec: float = Field(default=180.0, gt=0.0, le=600.0)
     llm_transient_max_retries: int = Field(default=2, ge=0, le=5)
     llm_disable_thinking: bool = Field(default=False)
+    llm_thinking_budget: int = Field(default=0, ge=0, le=32768)
+    llm_param_fallback_cache: bool = Field(default=False)
+    llm_structured_max_tokens: int = Field(default=0, ge=0, le=16384)
+    llm_skip_plan_direct: bool = Field(default=False)
+    axtree_include_offscreen: bool = Field(default=False)
+    axtree_max_nodes: int = Field(default=260, ge=20, le=500)
 
     # 服务器并发与 Chromium 实例池（4C8G 起步建议 1~2 并发，按服务器配置动态扩缩）
     browser_pool_max_sessions: int = Field(default=2, ge=1)
@@ -179,6 +185,12 @@ class AppSettings(BaseModel):
             llm_byok_timeout_sec=float((src.get("LLM_BYOK_TIMEOUT_SEC") or "180.0").strip()),
             llm_transient_max_retries=int((src.get("LLM_TRANSIENT_MAX_RETRIES") or "2").strip()),
             llm_disable_thinking=_parse_bool(src.get("LLM_DISABLE_THINKING"), False),
+            llm_thinking_budget=int((src.get("LLM_THINKING_BUDGET") or "0").strip()),
+            llm_param_fallback_cache=_parse_bool(src.get("LLM_PARAM_FALLBACK_CACHE"), False),
+            llm_structured_max_tokens=int((src.get("LLM_STRUCTURED_MAX_TOKENS") or "0").strip()),
+            llm_skip_plan_direct=_parse_bool(src.get("LLM_SKIP_PLAN_DIRECT"), False),
+            axtree_include_offscreen=_parse_bool(src.get("AXTREE_INCLUDE_OFFSCREEN"), False),
+            axtree_max_nodes=int((src.get("AXTREE_MAX_NODES") or "260").strip()),
             browser_pool_max_sessions=int((src.get("BROWSER_POOL_MAX_SESSIONS") or "2").strip()),
             browser_headless=_parse_bool(src.get("BROWSER_HEADLESS"), True),
             browser_ws_endpoint=(src.get("BROWSER_WS_ENDPOINT") or "").strip(),

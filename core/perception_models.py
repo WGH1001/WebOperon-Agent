@@ -88,6 +88,8 @@ class AXNode:
     is_semantic_vacuum: bool = False
     css_selector: str = ""
     checked: bool | None = None
+    in_viewport: bool = True
+    group_label: str = ""
 
     def format_compact_line(self) -> str:
         safe_name = self.name.replace('"', '\\"')

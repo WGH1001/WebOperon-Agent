@@ -142,9 +142,10 @@ class SoMVisionRenderer:
 
         scale_x = out_w / float(max(1, snapshot.viewport_width))
         scale_y = out_h / float(max(1, snapshot.viewport_height))
+        visible_nodes = [n for n in snapshot.nodes if getattr(n, "in_viewport", True)]
         som_img = _draw_som_annotations(
             clean_resized,
-            snapshot.nodes,
+            visible_nodes,
             crop_origin=(0, 0),
             scale_x=scale_x,
             scale_y=scale_y,
@@ -161,7 +162,7 @@ class SoMVisionRenderer:
             source_size=(src_w, src_h),
             output_size=(out_w, out_h),
             crop_box=BoundingBox(0, 0, snapshot.viewport_width, snapshot.viewport_height),
-            visible_element_ids=tuple(n.element_id for n in snapshot.nodes),
+            visible_element_ids=tuple(n.element_id for n in visible_nodes),
             pixel_reduction_ratio=_quant_ratio(reduction),
         )
 
@@ -197,6 +198,8 @@ class SoMVisionRenderer:
 
         visible_nodes: list[AXNode] = []
         for node in snapshot.nodes:
+            if not getattr(node, "in_viewport", True):
+                continue
             cx, cy = node.bbox.center
             if roi_vp.x <= cx <= roi_vp.right and roi_vp.y <= cy <= roi_vp.bottom:
                 visible_nodes.append(node)

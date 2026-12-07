@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import hashlib
+import inspect
 import json
 from typing import Any, Sequence
 from urllib.parse import urlsplit
@@ -189,6 +190,18 @@ _FRAME_EXTRACT_JS = r"""
     'svg', 'path', 'g', 'rect', 'circle', 'polygon', 'polyline', 'line', 'br', 'hr'
   ]);
 
+  function isFixedPosition(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+      try {
+        const st = window.getComputedStyle(cur);
+        if (st && st.position === 'fixed') return true;
+      } catch (e) {}
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function buildCssSelector(el) {
     if (!el || el.nodeType !== 1) return '';
     try {
@@ -208,10 +221,25 @@ _FRAME_EXTRACT_JS = r"""
           if (document.querySelectorAll(sel).length === 1) return sel;
         }
       }
+      const nmAttr = el.getAttribute('name');
+      if (nmAttr) {
+        const selNm = `${tag0}[name="${CSS.escape(nmAttr)}"]`;
+        if (document.querySelectorAll(selNm).length === 1) return selNm;
+        if (el.hasAttribute('value') || tag0 === 'input') {
+          const valAttr = el.getAttribute('value') || '';
+          const selNmVal = `${tag0}[name="${CSS.escape(nmAttr)}"][value="${CSS.escape(valAttr)}"]`;
+          if (document.querySelectorAll(selNmVal).length === 1) return selNmVal;
+        }
+      }
+      const ariaAttr = cleanText(el.getAttribute('aria-label'));
+      if (ariaAttr && ariaAttr.length <= 80) {
+        const selAria = `${tag0}[aria-label="${CSS.escape(ariaAttr)}"]`;
+        if (document.querySelectorAll(selAria).length === 1) return selAria;
+      }
       const segs = [];
       let cur = el;
       let depth = 0;
-      while (cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 6) {
+      while (cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 14) {
         const cid = cur.getAttribute('id');
         if (cid && document.querySelectorAll(`#${CSS.escape(cid)}`).length === 1) {
           segs.unshift(`#${CSS.escape(cid)}`);
@@ -230,6 +258,59 @@ _FRAME_EXTRACT_JS = r"""
       }
       const full = segs.join(' > ');
       if (full && document.querySelector(full) === el) return full;
+    } catch (e) {}
+    return '';
+  }
+
+  function findGroupLabel(el, selfName) {
+    if (!el || !el.closest) return '';
+    try {
+      let scope = el.closest(
+        'fieldset, [role="group"], [role="radiogroup"], .field, .topic, .question, .el-form-item, .ant-form-item, tr'
+      );
+      if (!scope) {
+        let cur = el.parentElement;
+        let steps = 0;
+        while (cur && cur !== document.body && cur !== document.documentElement && steps < 4) {
+          const cls = typeof cur.className === 'string' ? cur.className : '';
+          if (/(question|topic|field|form-item)/i.test(cls)) {
+            const r = cur.getBoundingClientRect();
+            if (r && r.height < 1200) {
+              scope = cur;
+              break;
+            }
+          }
+          cur = cur.parentElement;
+          steps += 1;
+        }
+      }
+      if (!scope) return '';
+      const sAria = cleanText(scope.getAttribute('aria-label'));
+      if (sAria && sAria !== selfName) return sAria.slice(0, 48);
+      const sAriaBy = getLabelByIdRefs(scope);
+      if (sAriaBy && sAriaBy !== selfName) return sAriaBy.slice(0, 48);
+
+      const titleEl = scope.querySelector(
+        'legend, .el-form-item__label, .ant-form-item-label, .field-label, .question-title, .topic-title, .q-title, .title, h1, h2, h3, h4, h5, h6, [class*="title"], [class*="stem"]'
+      );
+      if (titleEl && !titleEl.contains(el)) {
+        const t = cleanText(titleEl.innerText || titleEl.textContent);
+        if (t && t !== selfName) return t.slice(0, 48);
+      }
+      if (scope.tagName && scope.tagName.toLowerCase() === 'tr') {
+        const th = scope.querySelector('th, td');
+        if (th && !th.contains(el)) {
+          const t = cleanText(th.innerText || th.textContent);
+          if (t && t !== selfName) return t.slice(0, 48);
+        }
+      }
+      for (const child of Array.from(scope.children || [])) {
+        if (child.contains(el)) continue;
+        if (child.matches && child.matches(INTERACTIVE_SELECTOR)) continue;
+        if (child.querySelector && child.querySelector(INTERACTIVE_SELECTOR)) continue;
+        const t = cleanText(child.innerText || child.textContent);
+        if (t && t !== selfName && t.length <= 80) return t.slice(0, 48);
+      }
     } catch (e) {}
     return '';
   }
@@ -324,6 +405,8 @@ _FRAME_EXTRACT_JS = r"""
       },
       parent_bbox: findParentBBox(el, rect),
       is_semantic_vacuum: isSemanticVacuum,
+      is_fixed: isFixedPosition(el),
+      group_label: findGroupLabel(el, name),
       nearby_text: nearbyText
     });
   }
@@ -513,33 +596,80 @@ def _looks_like_captcha(item: dict[str, Any]) -> bool:
     return False
 
 
+async def extract_snapshot_compat(
+    extractor: Any,
+    page: Any,
+    *,
+    include_offscreen: bool | None = None,
+    max_nodes: int | None = None,
+    skip_cdp_count: bool = False,
+) -> AXSnapshot:
+    """兼容调用 AXTreeExtractor 与单参测试桩（仅按目标签名透传支持的可选参数）。"""
+    extract_fn = extractor.extract
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(extract_fn)
+        params = sig.parameters
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if include_offscreen is not None and (accepts_varkw or "include_offscreen" in params):
+            kwargs["include_offscreen"] = include_offscreen
+        if max_nodes is not None and (accepts_varkw or "max_nodes" in params):
+            kwargs["max_nodes"] = max_nodes
+        if skip_cdp_count and (accepts_varkw or "skip_cdp_count" in params):
+            kwargs["skip_cdp_count"] = True
+    except (TypeError, ValueError):
+        pass
+    return await extract_fn(page, **kwargs)
+
+
 class AXTreeExtractor:
     """结合 Chromium CDP Accessibility Tree 与全框架可见布局的紧凑语义抽取器（仅支持 Chromium）。"""
 
-    async def extract(self, page: Any) -> AXSnapshot:
+    def __init__(
+        self,
+        *,
+        include_offscreen: bool = False,
+        max_nodes: int = 260,
+    ) -> None:
+        self.include_offscreen = bool(include_offscreen)
+        self.max_nodes = max(20, min(500, int(max_nodes)))
+
+    async def extract(
+        self,
+        page: Any,
+        *,
+        include_offscreen: bool | None = None,
+        max_nodes: int | None = None,
+        skip_cdp_count: bool = False,
+    ) -> AXSnapshot:
         """抽取主文档与同源/跨域 iframe 的统一编号无障碍快照；零 DOM 写入污染。"""
+        eff_offscreen = self.include_offscreen if include_offscreen is None else bool(include_offscreen)
+        eff_max_nodes = self.max_nodes if max_nodes is None else max(20, min(500, int(max_nodes)))
+
         cdp = None
         cdp_node_count = 0
-        try:
-            cdp = await page.context.new_cdp_session(page)
-        except Exception as exc:
-            raise ChromiumCDPRequiredError(
-                f"AXTreeExtractor requires a Chromium page with CDP session support: {exc}"
-            ) from exc
+        if not skip_cdp_count:
+            try:
+                cdp = await page.context.new_cdp_session(page)
+            except Exception as exc:
+                raise ChromiumCDPRequiredError(
+                    f"AXTreeExtractor requires a Chromium page with CDP session support: {exc}"
+                ) from exc
 
-        try:
-            with suppress(Exception):
-                await cdp.send("Accessibility.enable")
-            ax_resp = await cdp.send("Accessibility.getFullAXTree")
-            cdp_node_count = len(ax_resp.get("nodes") or ())
-        finally:
-            with suppress(Exception):
-                await cdp.detach()
+            try:
+                with suppress(Exception):
+                    await cdp.send("Accessibility.enable")
+                ax_resp = await cdp.send("Accessibility.getFullAXTree")
+                cdp_node_count = len(ax_resp.get("nodes") or ())
+            finally:
+                with suppress(Exception):
+                    await cdp.detach()
 
         main_data = await page.main_frame.evaluate(_FRAME_EXTRACT_JS)
         vp = getattr(page, "viewport_size", None) or {}
         vw = int(vp.get("width") or main_data.get("viewport_width") or 1280)
         vh = int(vp.get("height") or main_data.get("viewport_height") or 800)
+        main_scroll_y = int(main_data.get("scroll_y") or 0)
 
         collected_raw: list[tuple[int, str, dict[str, Any]]] = []
         frame_count = 0
@@ -572,33 +702,64 @@ class AXTreeExtractor:
                     width=int(raw_box["width"]),
                     height=int(raw_box["height"]),
                 )
-                # 仅保留落在主视口有效区域的可见控件
-                if shifted.right <= 0 or shifted.bottom <= 0 or shifted.x >= vw or shifted.y >= vh:
-                    continue
-                clamped_box = shifted.clamp(vw, vh)
+                in_viewport = not (
+                    shifted.right <= 0 or shifted.bottom <= 0 or shifted.x >= vw or shifted.y >= vh
+                )
+                if in_viewport:
+                    out_bbox = shifted.clamp(vw, vh)
+                else:
+                    if not eff_offscreen:
+                        continue
+                    # 仅保留横向位于主视口宽度内、纵距受控且具备唯一选择器的视口外交互控件
+                    if shifted.right <= 0 or shifted.x >= vw:
+                        continue
+                    if abs(shifted.y) > 15000:
+                        continue
+                    if not (str(item.get("css_selector") or "").strip() or str(item.get("testid") or "").strip()):
+                        continue
+                    out_bbox = shifted
 
                 p_raw = item.get("parent_bbox")
                 parent_box: BoundingBox | None = None
                 if isinstance(p_raw, dict):
-                    parent_box = BoundingBox(
+                    raw_parent = BoundingBox(
                         x=int(p_raw["x"]) + fx,
                         y=int(p_raw["y"]) + fy,
                         width=int(p_raw["width"]),
                         height=int(p_raw["height"]),
-                    ).clamp(vw, vh)
+                    )
+                    parent_box = raw_parent.clamp(vw, vh) if in_viewport else raw_parent
+
+                is_fixed = bool(item.get("is_fixed", False))
+                sort_y = shifted.y if (not eff_offscreen or is_fixed) else (shifted.y + main_scroll_y)
 
                 enriched = dict(item)
-                enriched["_clamped_bbox"] = clamped_box
+                enriched["_clamped_bbox"] = out_bbox
                 enriched["_parent_bbox"] = parent_box
+                enriched["_in_viewport"] = in_viewport
+                enriched["_sort_y"] = sort_y
                 collected_raw.append((f_idx, frame_id, enriched))
 
         collected_raw.sort(
             key=lambda entry: (
                 entry[0],
-                entry[2]["_clamped_bbox"].y // 8,
+                entry[2]["_sort_y"] // 8,
                 entry[2]["_clamped_bbox"].x,
             )
         )
+
+        if eff_offscreen and len(collected_raw) > eff_max_nodes:
+            in_vp_count = sum(1 for entry in collected_raw if entry[2]["_in_viewport"])
+            offscreen_quota = max(0, eff_max_nodes - in_vp_count)
+            trimmed: list[tuple[int, str, dict[str, Any]]] = []
+            off_kept = 0
+            for entry in collected_raw:
+                if entry[2]["_in_viewport"]:
+                    trimmed.append(entry)
+                elif off_kept < offscreen_quota:
+                    trimmed.append(entry)
+                    off_kept += 1
+            collected_raw = trimmed
 
         ax_nodes: list[AXNode] = []
         vacuum_ids: list[int] = []
@@ -608,9 +769,10 @@ class AXTreeExtractor:
         for idx, (_, frame_id, item) in enumerate(collected_raw, start=1):
             role = str(item["role"])
             is_vacuum = bool(item["is_semantic_vacuum"])
-            if role == "canvas":
+            is_in_vp = bool(item.get("_in_viewport", True))
+            if role == "canvas" and is_in_vp:
                 has_canvas = True
-            if is_vacuum:
+            if is_vacuum and is_in_vp:
                 vacuum_ids.append(idx)
             if _looks_like_captcha(item):
                 captcha_ids.append(idx)
@@ -638,10 +800,20 @@ class AXTreeExtractor:
                     is_semantic_vacuum=is_vacuum,
                     css_selector=str(item.get("css_selector") or ""),
                     checked=checked_val,
+                    in_viewport=is_in_vp,
+                    group_label=str(item.get("group_label") or ""),
                 )
             )
 
-        compact_lines = [n.format_compact_line() for n in ax_nodes]
+        compact_lines: list[str] = []
+        last_group = ""
+        for n in ax_nodes:
+            if n.group_label and n.group_label != last_group:
+                compact_lines.append(f"# 组: {n.group_label}")
+                last_group = n.group_label
+            elif not n.group_label:
+                last_group = ""
+            compact_lines.append(n.format_compact_line())
         url = str(getattr(page, "url", "") or "")
         url_path = urlsplit(url).path or "/"
         hash_payload = {

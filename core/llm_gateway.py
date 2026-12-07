@@ -121,6 +121,11 @@ _ACTIVE_LLM_ABORT: ContextVar[LLMCallAbortController | None] = ContextVar(
     "weboperon_llm_call_abort",
     default=None,
 )
+# 仅在 chat() 调用 transport 期间短暂注入并 finally 复位，保持 4 参 TransportCallable 向后兼容
+_ACTIVE_MAX_TOKENS_OVERRIDE: ContextVar[int | None] = ContextVar(
+    "weboperon_llm_max_tokens_override",
+    default=None,
+)
 
 
 class InnerModelHostForbiddenError(ValueError):
@@ -474,6 +479,8 @@ class LLMGateway:
         self._config = self._load_config()
         self._transport = transport or self._default_openai_transport
         self._ledger = UsageLedger()
+        self._downgrade_cache_lock = threading.Lock()
+        self._endpoint_downgrade_cache: dict[tuple[str, str], set[str]] = {}
 
     @staticmethod
     def _merge_catalog_data(base_data: dict[str, Any], extra_data: Mapping[str, Any]) -> dict[str, Any]:
@@ -1179,8 +1186,21 @@ class LLMGateway:
 
         eff_temp = route.temperature if temperature is None else float(temperature)
         max_retries = max(0, int(getattr(self.settings, "llm_transient_max_retries", 2)))
-        send_disable_thinking = bool(getattr(self.settings, "llm_disable_thinking", False))
-        thinking_downgraded = False
+        eff_max_tokens_raw = _ACTIVE_MAX_TOKENS_OVERRIDE.get()
+        eff_max_tokens = int(eff_max_tokens_raw) if (eff_max_tokens_raw is not None and int(eff_max_tokens_raw) > 0) else 0
+        cfg_disable_thinking = bool(getattr(self.settings, "llm_disable_thinking", False))
+        cfg_thinking_budget = max(0, int(getattr(self.settings, "llm_thinking_budget", 0) or 0))
+        cache_enabled = bool(
+            getattr(self.settings, "llm_param_fallback_cache", False) or cfg_thinking_budget > 0
+        )
+        cache_key = (route.base_url, route.model_name)
+        cached_skips: set[str] = set()
+        if cache_enabled:
+            with self._downgrade_cache_lock:
+                cached_skips = set(self._endpoint_downgrade_cache.get(cache_key) or ())
+        send_disable_thinking = cfg_disable_thinking and ("enable_thinking" not in cached_skips)
+        eff_thinking_budget = 0 if ("thinking_budget" in cached_skips) else cfg_thinking_budget
+        newly_downgraded: set[str] = set()
         transient_errors = (
             APIConnectionError,
             APITimeoutError,
@@ -1214,25 +1234,45 @@ class LLMGateway:
                     "messages": messages,  # type: ignore[arg-type]
                     "temperature": eff_temp,
                 }
+                if eff_max_tokens > 0:
+                    create_kwargs["max_tokens"] = eff_max_tokens
+                extra_body: dict[str, Any] = {}
                 if send_disable_thinking:
-                    create_kwargs["extra_body"] = {"enable_thinking": False}
+                    extra_body["enable_thinking"] = False
+                if eff_thinking_budget > 0:
+                    extra_body["thinking_budget"] = eff_thinking_budget
+                if extra_body:
+                    create_kwargs["extra_body"] = extra_body
                 try:
                     completion = client.chat.completions.create(**create_kwargs)
                     break
                 except APIStatusError as exc:
                     status_code = getattr(exc, "status_code", None)
-                    if send_disable_thinking and not thinking_downgraded and status_code in (400, 422):
-                        thinking_downgraded = True
-                        send_disable_thinking = False
-                        _LOGGER.warning(
-                            "LLM disable_thinking fallback: channel=%s model=%s host=%s status=%s attempt=%d",
-                            route.channel,
-                            route.model_name,
-                            host,
-                            status_code,
-                            attempt,
-                        )
-                        continue
+                    if status_code in (400, 422):
+                        if eff_thinking_budget > 0:
+                            eff_thinking_budget = 0
+                            newly_downgraded.add("thinking_budget")
+                            _LOGGER.warning(
+                                "LLM thinking_budget fallback: channel=%s model=%s host=%s status=%s attempt=%d",
+                                route.channel,
+                                route.model_name,
+                                host,
+                                status_code,
+                                attempt,
+                            )
+                            continue
+                        if send_disable_thinking:
+                            send_disable_thinking = False
+                            newly_downgraded.add("enable_thinking")
+                            _LOGGER.warning(
+                                "LLM disable_thinking fallback: channel=%s model=%s host=%s status=%s attempt=%d",
+                                route.channel,
+                                route.model_name,
+                                host,
+                                status_code,
+                                attempt,
+                            )
+                            continue
                     if status_code in _RETRYABLE_HTTP_STATUSES:
                         if abort_ctrl is not None and abort_ctrl.is_aborted():
                             raise LLMCallAbortedError("LLM call aborted during retryable status") from exc
@@ -1336,6 +1376,9 @@ class LLMGateway:
                 abort_ctrl.detach_client(client)
 
         assert completion is not None
+        if cache_enabled and newly_downgraded:
+            with self._downgrade_cache_lock:
+                self._endpoint_downgrade_cache.setdefault(cache_key, set()).update(newly_downgraded)
         elapsed_ms = int((time.perf_counter() - t_start) * 1000)
         text = completion.choices[0].message.content or ""
         usage = completion.usage
@@ -1372,6 +1415,7 @@ class LLMGateway:
         timeout: float | None = None,
         forbidden_secrets: Sequence[str] = (),
         tenant_llm_context: TenantLLMContext | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         route = self.resolve_route(
             channel,
@@ -1392,7 +1436,9 @@ class LLMGateway:
             if (route.uses_custom_api_key and tenant_llm_context is not None)
             else None
         )
+        max_tok_override = int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else None
         token = _ACTIVE_API_KEY_OVERRIDE.set(key_override)
+        max_tok_token = _ACTIVE_MAX_TOKENS_OVERRIDE.set(max_tok_override)
         try:
             abort_ctrl = _ACTIVE_LLM_ABORT.get()
             if abort_ctrl is not None and abort_ctrl.is_aborted():
@@ -1401,6 +1447,7 @@ class LLMGateway:
             raw = self._transport(route, clean_msgs, temperature, eff_timeout)
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
         finally:
+            _ACTIVE_MAX_TOKENS_OVERRIDE.reset(max_tok_token)
             _ACTIVE_API_KEY_OVERRIDE.reset(token)
 
         p_tok = int(raw.get("prompt_tokens", 0))
@@ -1508,11 +1555,18 @@ class LLMGateway:
         is_batch: bool = False,
         force_offpeak: bool = False,
         now_local: datetime | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[TModel, list[LLMResponse]]:
         """结构化感知与报错回灌自愈循环：校验失败则把精确错误回灌模型重修。"""
         convo = [dict(m) for m in messages]
         history_resps: list[LLMResponse] = []
         last_err = ""
+        cfg_max_tok = int(getattr(self.settings, "llm_structured_max_tokens", 0) or 0)
+        eff_max_tokens = (
+            int(max_tokens)
+            if (max_tokens is not None and int(max_tokens) > 0)
+            else (cfg_max_tok if cfg_max_tok > 0 else None)
+        )
 
         for attempt in range(max_repair_rounds + 1):
             abort_ctrl = _ACTIVE_LLM_ABORT.get()
@@ -1528,6 +1582,7 @@ class LLMGateway:
                     is_batch=is_batch,
                     force_offpeak=force_offpeak,
                     now_local=now_local,
+                    max_tokens=eff_max_tokens,
                 )
             except LLMCallAbortedError:
                 raise

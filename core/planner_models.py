@@ -142,7 +142,8 @@ class NextActionDecisionSchema(BaseModel):
     tab_index: int | None = Field(default=None, ge=0)
     reason: str = ""
     target_field_key: str = ""
-    batch_actions: list[BatchSubActionSchema] = Field(default_factory=list, max_length=10)
+    batch_actions: list[BatchSubActionSchema] = Field(default_factory=list, max_length=50)
+    clarification_questions: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_act_payload(self) -> "NextActionDecisionSchema":
@@ -158,7 +159,13 @@ class NextActionDecisionSchema(BaseModel):
         for idx, sub in enumerate(self.batch_actions):
             if sub.action == "scroll" and idx != len(self.batch_actions) - 1:
                 raise ValueError("scroll 仅允许出现在 batch_actions 的最后一项")
-        if self.decision in ("ASK_HUMAN", "ABSTAIN") and not (self.reason.strip() or self.thought.strip()):
+        cleaned_questions = [str(q).strip() for q in self.clarification_questions if str(q).strip()]
+        if cleaned_questions and self.decision != "ASK_HUMAN":
+            raise ValueError("仅 decision='ASK_HUMAN' 允许携带非空 clarification_questions")
+        self.clarification_questions = cleaned_questions
+        if self.decision in ("ASK_HUMAN", "ABSTAIN") and not (
+            self.reason.strip() or self.thought.strip() or cleaned_questions
+        ):
             raise ValueError("ASK_HUMAN / ABSTAIN 必须说明理由")
         return self
 

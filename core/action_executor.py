@@ -15,7 +15,7 @@ from urllib.parse import urljoin
 
 from PIL import Image
 
-from core.axtree_extractor import AXTreeExtractor
+from core.axtree_extractor import AXTreeExtractor, extract_snapshot_compat
 from core.blind_injector import BlindCredentialInjector, BlindInjectionResult
 from core.browser_pool import BrowserSession, BrowserSessionClosedError
 from core.credential_vault import AuthorizationSpec, CredentialVault
@@ -489,7 +489,7 @@ class ActionExecutor:
     ) -> None:
         wait_load = getattr(page, "wait_for_load_state", None)
         if light_settle:
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.02)
             if callable(wait_load):
                 with suppress(Exception):
                     await wait_load("domcontentloaded", timeout=500)
@@ -763,6 +763,9 @@ class ActionExecutor:
         snapshot_before: AXSnapshot | None = None,
         authorization: AuthorizationSpec | None = None,
         now: datetime | None = None,
+        skip_cdp_count: bool = False,
+        include_offscreen: bool | None = None,
+        max_nodes: int | None = None,
     ) -> ExecutionResult:
         """执行单步受控动作；命中 CAPTCHA 转人工接管，命中 L3 或未知 click 物理挂起待独立审批。"""
         if not session.is_alive():
@@ -825,7 +828,12 @@ class ActionExecutor:
                 now=now,
             )
 
-        snap_before = snapshot_before or await self.axtree_extractor.extract(session.page)
+        snap_before = snapshot_before or await extract_snapshot_compat(
+            self.axtree_extractor,
+            session.page,
+            include_offscreen=include_offscreen,
+            max_nodes=max_nodes,
+        )
         dom_hash_before = snap_before.dom_hash
         node = snap_before.get_node(action.target_id) if action.target_id is not None else None
 
@@ -920,16 +928,53 @@ class ActionExecutor:
         )
 
         if gate_dec.requires_approval:
+            roi_snapshot = snap_before
+            roi_focus_ids = (action.target_id,) if action.target_id is not None else ()
+            if node is not None and not getattr(node, "in_viewport", True):
+                # 离屏 L3 提交目标截图前仅做只读 scroll_into_view_if_needed() 并刷新坐标快照，绝不触发点击
+                try:
+                    _, target_el = await self._resolve_element_handle(session.page, node, action.selector_hint)
+                    scroll_fn = (
+                        getattr(target_el, "scroll_into_view_if_needed", None)
+                        if target_el is not None
+                        else None
+                    )
+                    if callable(scroll_fn):
+                        await scroll_fn()
+                        refreshed_snap = await extract_snapshot_compat(
+                            self.axtree_extractor,
+                            session.page,
+                            include_offscreen=include_offscreen,
+                            max_nodes=max_nodes,
+                        )
+                        roi_snapshot = refreshed_snap
+                        matched_node = (
+                            refreshed_snap.get_node(action.target_id) if action.target_id is not None else None
+                        )
+                        if matched_node is not None and (
+                            matched_node.css_selector == node.css_selector
+                            and matched_node.role == node.role
+                            and matched_node.name == node.name
+                        ):
+                            roi_focus_ids = (matched_node.element_id,)
+                        else:
+                            for cand in refreshed_snap.nodes:
+                                if (node.css_selector and cand.css_selector == node.css_selector) or (
+                                    node.testid and cand.testid == node.testid
+                                ):
+                                    roi_focus_ids = (cand.element_id,)
+                                    break
+                except Exception:
+                    roi_snapshot = snap_before
             if reconciliation is None:
                 reconciliation = await self.reconcile_with_task_inputs(
                     session.page,
                     (),
                     task_id=effective_task_id,
-                    snapshot=snap_before,
+                    snapshot=roi_snapshot,
                     now=now,
                 )
-            focus_ids = (action.target_id,) if action.target_id is not None else ()
-            roi_frame = await self._capture_roi_frame(session, snap_before, focus_ids)
+            roi_frame = await self._capture_roi_frame(session, roi_snapshot, roi_focus_ids)
             challenge = self.approval_authority.issue_challenge(
                 task_id=effective_task_id,
                 profile_id=session.profile_id,
@@ -938,8 +983,8 @@ class ActionExecutor:
                 action=action,
                 target_element_id=action.target_id,
                 target_label=gate_dec.target_label,
-                page_url=snap_before.url,
-                dom_hash=dom_hash_before,
+                page_url=roi_snapshot.url,
+                dom_hash=roi_snapshot.dom_hash,
                 reconciliation_digest=reconciliation.readback_digest,
                 now=now,
             )
@@ -957,11 +1002,11 @@ class ActionExecutor:
                 phase_before=phase_before,
                 phase_after=state.phase,
                 url_before=url_before,
-                url_after=snap_before.url,
+                url_after=roi_snapshot.url,
                 dom_hash_before=dom_hash_before,
-                dom_hash_after=dom_hash_before,
+                dom_hash_after=roi_snapshot.dom_hash,
                 dom_changed=False,
-                snapshot_after=snap_before,
+                snapshot_after=roi_snapshot,
                 reconciliation=reconciliation,
                 l3_packet=l3_pkt,
                 error_message=gate_dec.reason,
@@ -1023,7 +1068,13 @@ class ActionExecutor:
                 )
             snap_err = snap_before
             with suppress(Exception):
-                snap_err = await self.axtree_extractor.extract(session.page)
+                snap_err = await extract_snapshot_compat(
+                    self.axtree_extractor,
+                    session.page,
+                    include_offscreen=include_offscreen,
+                    max_nodes=max_nodes,
+                    skip_cdp_count=skip_cdp_count,
+                )
             return ExecutionResult(
                 status="FAILED",
                 action=action.action,
@@ -1077,7 +1128,13 @@ class ActionExecutor:
                     error_message=str(exc),
                 )
 
-        snap_after = await self.axtree_extractor.extract(session.page)
+        snap_after = await extract_snapshot_compat(
+            self.axtree_extractor,
+            session.page,
+            include_offscreen=include_offscreen,
+            max_nodes=max_nodes,
+            skip_cdp_count=skip_cdp_count,
+        )
         page_alerts, status_notices, receipt_summary, body_excerpt = await self._collect_feedback(session.page)
 
         # L1/L2 点击后确定性补偿监控：捕获同名伪装白名单按钮 onclick 偷跑提交
@@ -1144,6 +1201,8 @@ class ActionExecutor:
         *,
         authorization: AuthorizationSpec | None = None,
         now: datetime | None = None,
+        include_offscreen: bool | None = None,
+        max_nodes: int | None = None,
     ) -> ExecutionResult:
         """核验放行签章与实时 DOM 完整性后，执行单次靶向 L3 点击。"""
         if not session.is_alive():
@@ -1164,7 +1223,12 @@ class ActionExecutor:
             now=now,
         )
 
-        snap_now = await self.axtree_extractor.extract(session.page)
+        snap_now = await extract_snapshot_compat(
+            self.axtree_extractor,
+            session.page,
+            include_offscreen=include_offscreen,
+            max_nodes=max_nodes,
+        )
         rec_now = await self.reconcile_with_task_inputs(
             session.page,
             packet.pending_action.expected_fields,
@@ -1235,7 +1299,12 @@ class ActionExecutor:
             context="navigation",
             now=now,
         )
-        snap_after = await self.axtree_extractor.extract(session.page)
+        snap_after = await extract_snapshot_compat(
+            self.axtree_extractor,
+            session.page,
+            include_offscreen=include_offscreen,
+            max_nodes=max_nodes,
+        )
         page_alerts, status_notices, receipt_summary, _ = await self._collect_feedback(session.page)
 
         return ExecutionResult(

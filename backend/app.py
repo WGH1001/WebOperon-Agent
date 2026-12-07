@@ -159,6 +159,7 @@ from core.attachment_parser import AttachmentParseError
 from core.audit_chain_store import AuditChainStore
 from core.audit_frame_store import AuditFrameStore
 from core.audit_models import AuditEventKind, FrameStatusKind
+from core.axtree_extractor import AXTreeExtractor
 from core.browser_pool import AsyncBrowserPool
 from core.credential_vault import (
     CredentialVault,
@@ -1374,6 +1375,21 @@ def create_backend_app(
 ) -> FastAPI:
     """构建 W08 多租户 FastAPI 后端应用；JWT/Vault/HMAC 任一主密钥缺失或过短将 fail-closed 拒启。"""
     cfg = settings or AppSettings.from_env()
+    root_logger = logging.getLogger()
+    has_root_stream = any(type(h) is logging.StreamHandler for h in root_logger.handlers)
+    for _pkg_name in ("core", "backend"):
+        pkg_logger = logging.getLogger(_pkg_name)
+        pkg_logger.propagate = True
+        if pkg_logger.level == logging.NOTSET or pkg_logger.level > logging.INFO:
+            pkg_logger.setLevel(logging.INFO)
+        has_pkg_stream = any(type(h) is logging.StreamHandler for h in pkg_logger.handlers)
+        if not has_pkg_stream and not has_root_stream:
+            stream_handler = logging.StreamHandler()
+            stream_handler.setLevel(logging.INFO)
+            stream_handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+            )
+            pkg_logger.addHandler(stream_handler)
     auth_store = AuthStore(
         db_path=cfg.backend_db_path,
         jwt_secret=jwt_secret,
@@ -1432,6 +1448,10 @@ def create_backend_app(
         eff_executor = ActionExecutor(
             approval_authority=authority,
             safety_gate=SafetyGate(safety_policy),
+            axtree_extractor=AXTreeExtractor(
+                include_offscreen=cfg.axtree_include_offscreen,
+                max_nodes=cfg.axtree_max_nodes,
+            ),
             vault=eff_vault,
         )
 
