@@ -34,6 +34,11 @@ export interface RerunDraft {
   requiresAttachmentReconfirm: boolean;
 }
 
+export interface PendingNotificationFocus {
+  relatedType: string;
+  relatedId: string;
+}
+
 export interface TaskSubmitDraft {
   activeLeftTab: 'create' | 'tasks';
   selectedCategoryCode: string;
@@ -222,6 +227,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   const takeoverCompleting = ref<boolean>(false);
   const manualTakeoverPendingTaskId = ref<string | null>(null);
   const rerunDraft = ref<RerunDraft | null>(null);
+  const pendingNotificationFocus = ref<PendingNotificationFocus | null>(null);
   // 下发草稿与待传文件严格只驻 Pinia 内存，绝不写入 localStorage / sessionStorage
   const taskSubmitDraft = ref<TaskSubmitDraft>(createDefaultTaskSubmitDraft());
   const taskSubmitFiles = shallowRef<File[]>([]);
@@ -286,6 +292,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   }
 
   let streamCleanupSeq = 0;
+  let workspaceLoadEpoch = 0;
   let terminalRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let suspendRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   const TERMINAL_REFRESH_RETRY_DELAYS_MS = [250, 500, 1000] as const;
@@ -479,8 +486,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
     }, delayMs);
   }
 
-  function cleanupStreams(): void {
-    // 切换页面或主动断流时递增序号，阻止在途连接与终态补查继续挂载后台通道
+  function resetStreamsForTaskSwitch(): void {
+    // 切换任务或断流时递增序号，阻止旧任务的在途连接与终态补查继续挂载后台通道
     streamCleanupSeq += 1;
     selectTaskSeq += 1;
     clearTerminalRefreshTimer();
@@ -496,6 +503,11 @@ export const useCockpitStore = defineStore('cockpit', () => {
     }
     sseState.value = 'idle';
     wsState.value = 'idle';
+  }
+
+  function cleanupStreams(): void {
+    workspaceLoadEpoch += 1;
+    resetStreamsForTaskSwitch();
   }
 
   function clearActionHighlightTimer(): void {
@@ -629,6 +641,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     taskScope.value = 'own';
     tenantPolicy.value = null;
     rerunDraft.value = null;
+    pendingNotificationFocus.value = null;
     resetTaskSubmitDraft();
     scripts.value = [];
     credentialOptions.value = [];
@@ -637,7 +650,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   }
 
   async function loadInitialWorkspace(): Promise<void> {
-    const entryCleanupSeq = streamCleanupSeq;
+    const entryLoadEpoch = ++workspaceLoadEpoch;
     syncHiddenTasksFromStorage();
     const calls: Promise<unknown>[] = [
       auth.client.listAllowlistProfiles().then((res) => {
@@ -664,7 +677,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
       credentialOptions.value = [];
     }
     await Promise.all(calls);
-    if (entryCleanupSeq !== streamCleanupSeq) {
+    if (entryLoadEpoch !== workspaceLoadEpoch) {
       return;
     }
 
@@ -695,17 +708,52 @@ export const useCockpitStore = defineStore('cockpit', () => {
     } else if (tasks.value.length > 0) {
       await selectTask(tasks.value[0].task_id);
     } else if (activeTaskId.value || activeTask.value) {
-      cleanupStreams();
+      resetStreamsForTaskSwitch();
       resetMemoryTelemetry();
       activeTaskId.value = null;
       activeTask.value = null;
     }
-    if (entryCleanupSeq !== streamCleanupSeq) {
+    if (entryLoadEpoch !== workspaceLoadEpoch) {
       return;
     }
     if (auth.canDecideApproval && !activeApprovalId.value && pendingApprovals.value.length > 0) {
       await selectApproval(pendingApprovals.value[0].approval_id);
     }
+    if (entryLoadEpoch !== workspaceLoadEpoch) {
+      return;
+    }
+    await consumePendingNotificationFocus();
+  }
+
+  async function focusFromNotification(relatedType: string, relatedId: string): Promise<void> {
+    const rel = String(relatedType || '').trim().toLowerCase();
+    const relId = String(relatedId || '').trim();
+    if (!relId) {
+      return;
+    }
+    if (rel === 'task') {
+      await selectTask(relId);
+      return;
+    }
+    if (rel === 'approval') {
+      await refreshPendingApprovals();
+      const matched = pendingApprovals.value.find((a) => a.approval_id === relId);
+      if (matched) {
+        if (matched.task_id && matched.task_id !== activeTaskId.value) {
+          await selectTask(matched.task_id);
+        }
+        await selectApproval(relId);
+      }
+    }
+  }
+
+  async function consumePendingNotificationFocus(): Promise<void> {
+    const pending = pendingNotificationFocus.value;
+    if (!pending) {
+      return;
+    }
+    pendingNotificationFocus.value = null;
+    await focusFromNotification(pending.relatedType, pending.relatedId);
   }
 
   async function refreshTasks(): Promise<void> {
@@ -847,7 +895,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
           controlAlert.value = `浏览器会话已强制释放（${msg.reason}），当前任务需重新发起执行`;
           clearLiveFeedback();
           void refreshActiveTask();
-          cleanupStreams();
+          resetStreamsForTaskSwitch();
         } else if (msg.type === 'view_mode_changed' || msg.type === 'view_mode_updated') {
           viewMode.value = msg.view_mode;
         }
@@ -868,7 +916,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   }
 
   async function selectTask(taskId: string): Promise<void> {
-    cleanupStreams();
+    resetStreamsForTaskSwitch();
     const reqSeq = ++selectTaskSeq;
     resetMemoryTelemetry();
     takeoverRequesting.value = false;
@@ -1025,7 +1073,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
           if (manualTakeoverPendingTaskId.value === taskId) {
             manualTakeoverPendingTaskId.value = null;
           }
-          cleanupStreams();
+          resetStreamsForTaskSwitch();
         }
         const isSuspendStatus = Boolean(payloadStatus) && SUSPENDED_TASK_STATUSES.has(payloadStatus);
         const statusTriggeredRefresh =
@@ -1297,6 +1345,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     takeoverCompleting,
     manualTakeoverPendingTaskId,
     rerunDraft,
+    pendingNotificationFocus,
     taskSubmitDraft,
     taskSubmitFiles,
     taskScope,
@@ -1316,6 +1365,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
     unhideTask,
     clearHiddenTasks,
     loadInitialWorkspace,
+    focusFromNotification,
+    consumePendingNotificationFocus,
     refreshTasks,
     refreshActiveTask,
     refreshPendingApprovals,

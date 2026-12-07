@@ -420,12 +420,11 @@ describe('W29.3 · 挂起实时联动、切页草稿保留、快捷取消、画�
     // 非本人任务（USER）：两侧均不可取消
     expect(cockpit.isActiveTaskCancellable).toBe(true);
     expect(cockpit.canOperateActiveTask).toBe(false);
-    expect(leftWrap.find('[data-testid="cancel-task-btn"]').exists()).toBe(false);
-    expect(leftWrap.find('[data-testid="submit-bar-cancel-btn"]').exists()).toBe(false);
+    expect(leftWrap.findAll('[data-testid="cancel-task-btn"]')).toHaveLength(0);
     expect(liveWrap.find('[data-testid="live-cancel-task-btn"]').exists()).toBe(false);
     expect(leftWrap.find('[data-testid="submit-sticky-bar"]').exists()).toBe(true);
 
-    // 切为本人 PENDING_HUMAN_APPROVAL 任务：两侧同时展示取消按钮
+    // 切为本人 PENDING_HUMAN_APPROVAL 任务：发起页吸底栏仅存在 1 个 cancel-task-btn，切换至队列页后 .task-ops 仍仅存在 1 个 cancel-task-btn
     cockpit.activeTask = makeTask({
       task_id: 'tk_cancel_share',
       initiator_id: 'user_owner',
@@ -435,8 +434,10 @@ describe('W29.3 · 挂起实时联动、切页草稿保留、快捷取消、画�
 
     expect(cockpit.canOperateActiveTask).toBe(true);
     expect(cockpit.isActiveTaskCancellable).toBe(true);
-    expect(leftWrap.find('[data-testid="cancel-task-btn"]').exists()).toBe(true);
-    expect(leftWrap.find('[data-testid="submit-bar-cancel-btn"]').exists()).toBe(true);
+    expect(leftWrap.findAll('[data-testid="cancel-task-btn"]')).toHaveLength(1);
+    await leftWrap.get('[data-testid="left-tab-tasks"]').trigger('click');
+    await flushPromises();
+    expect(leftWrap.findAll('[data-testid="cancel-task-btn"]')).toHaveLength(1);
     const liveBtn = liveWrap.get('[data-testid="live-cancel-task-btn"]');
     expect(liveBtn.text()).toBe('取消任务');
 

@@ -115,6 +115,8 @@ export function isExportableAuditTaskId(taskId: string | null | undefined): bool
     clean.startsWith('script:') ||
     clean.startsWith('batch:') ||
     clean.startsWith('admin-') ||
+    clean.startsWith('owner-violation:') ||
+    clean.startsWith('sec_allowlist_') ||
     clean === 'cross-tenant-probe'
   ) {
     return false;
@@ -301,7 +303,7 @@ export function cancelBatchJob(batchId: string): Promise<BatchJobDetail> {
 
 export function replayBatchItem(batchId: string, rowIndex: number): Promise<BatchItem> {
   return requestAuthedJson<BatchItem>(
-    `/api/v1/batches/${encodeURIComponent(batchId)}/items/${rowIndex}/replay`,
+    `/api/v1/batches/${encodeURIComponent(batchId)}/items/${rowIndex}/replay?wait_for_completion=false`,
     { method: 'POST' },
   );
 }

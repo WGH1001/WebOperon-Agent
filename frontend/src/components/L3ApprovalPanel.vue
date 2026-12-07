@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import { formatApprovalStage, formatLocalDateTime } from '../utils/formatters';
@@ -9,6 +9,13 @@ const cockpit = useCockpitStore();
 
 const comment = ref('');
 const lightboxOpen = ref(false);
+
+watch(
+  () => cockpit.activeApprovalId,
+  () => {
+    comment.value = '';
+  },
+);
 
 const detail = computed(() => cockpit.activeApprovalDetail);
 
@@ -63,7 +70,9 @@ const canClickReject = computed(() => {
 
 async function handleDecision(decision: 'APPROVE' | 'REJECT'): Promise<void> {
   if (!detail.value) return;
-  await cockpit.submitApprovalDecision(detail.value.approval_id, decision, comment.value.trim());
+  const note = comment.value.trim();
+  await cockpit.submitApprovalDecision(detail.value.approval_id, decision, note);
+  comment.value = '';
 }
 </script>
 

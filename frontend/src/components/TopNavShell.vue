@@ -33,8 +33,8 @@ function navigateTab(path: string): void {
 }
 
 function onThemeSelect(ev: Event): void {
-  const val = (ev.target as HTMLSelectElement).value as BrandTheme;
-  branding.setLocalTheme(val);
+  const raw = (ev.target as HTMLSelectElement).value;
+  branding.setLocalTheme(raw ? (raw as BrandTheme) : null);
 }
 
 onMounted(() => {
@@ -130,12 +130,15 @@ onMounted(() => {
 
     <div class="topnav-right">
       <select
-        :value="branding.effectiveTheme"
+        :value="branding.localThemePreference ?? ''"
         class="select-control theme-select"
         aria-label="界面主题配色"
         data-testid="theme-switcher"
         @change="onThemeSelect"
       >
+        <option value="">
+          跟随租户默认（{{ formatThemeLabel(branding.tenantBranding?.brand_theme || 'light') }}）
+        </option>
         <option value="light">{{ formatThemeLabel('light') }}</option>
         <option value="dark">{{ formatThemeLabel('dark') }}</option>
         <option value="slate">{{ formatThemeLabel('slate') }}</option>

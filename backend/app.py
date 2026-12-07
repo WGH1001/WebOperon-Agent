@@ -5701,11 +5701,17 @@ def create_backend_app(
         batch_id: str,
         row_index: int,
         request: Request,
+        wait_for_completion: bool = Query(default=True),
         user=Depends(authenticate_bearer_request),
     ) -> Any:
         cur_ctx = _get_ctx(request)
         try:
-            item_res = await cur_ctx.batch_manager.replay_item(batch_id, row_index, user=user)
+            item_res = await cur_ctx.batch_manager.replay_item(
+                batch_id,
+                row_index,
+                user=user,
+                wait_for_completion=wait_for_completion,
+            )
             return item_res.model_dump()
         except KeyError:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量行不存在") from None

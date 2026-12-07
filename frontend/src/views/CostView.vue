@@ -46,6 +46,13 @@ const tierPolicy = ref<TierPolicyResponse | null>(null);
 const isAdmin = computed(() => auth.role === 'ADMIN');
 const costScope = ref<'own' | 'all'>('own');
 const effectiveCostScope = computed<'own' | 'all'>(() => (isAdmin.value ? costScope.value : 'own'));
+const seriesMetric = ref<'platform' | 'tenant' | 'count'>('platform');
+const userPickedSeriesMetric = ref(false);
+
+function switchSeriesMetric(metric: 'platform' | 'tenant' | 'count'): void {
+  userPickedSeriesMetric.value = true;
+  seriesMetric.value = metric;
+}
 
 function switchCostScope(next: 'own' | 'all'): void {
   costScope.value = isAdmin.value ? next : 'own';
@@ -80,7 +87,18 @@ const seriesBars = computed(() => {
   if (pts.length === 0) {
     return [];
   }
-  const unitsList = pts.map((p) => decimalCostToTenThousandths(p.platform_cost_rmb ?? p.cost_rmb));
+  const metric = seriesMetric.value;
+  const unitsList = pts.map((p) => {
+    if (metric === 'count') {
+      return BigInt(Math.max(0, Math.trunc(p.task_count || 0)));
+    }
+    if (metric === 'tenant') {
+      return p.tenant_cost_status !== 'UNMETERED' && p.tenant_cost_status !== 'UNKNOWN'
+        ? decimalCostToTenThousandths(p.tenant_cost_rmb)
+        : 0n;
+    }
+    return decimalCostToTenThousandths(p.platform_cost_rmb ?? p.cost_rmb);
+  });
   let maxUnits = 0n;
   for (const u of unitsList) {
     if (u > maxUnits) {
@@ -91,9 +109,16 @@ const seriesBars = computed(() => {
     const units = unitsList[idx] ?? 0n;
     const heightPct =
       maxUnits > 0n ? Math.max(8, Number((units * 100n) / maxUnits)) : 8;
+    const displayValue =
+      metric === 'count'
+        ? `${pt.task_count} 次`
+        : metric === 'tenant'
+          ? formatTenantCostCell(pt.tenant_cost_rmb, pt.tenant_cost_status)
+          : formatRmb(pt.platform_cost_rmb ?? pt.cost_rmb);
     return {
       ...pt,
       platformDisplayCost: pt.platform_cost_rmb ?? pt.cost_rmb,
+      displayValue,
       shortDate: formatLocalDate(pt.bucket_start),
       heightPct,
     };
@@ -139,6 +164,19 @@ async function loadCostBoard(): Promise<void> {
     summary.value = sumRes;
     costSeries.value = seriesRes;
     tierPolicy.value = policyRes;
+    if (!userPickedSeriesMetric.value) {
+      const pts = seriesRes.points ?? [];
+      const hasPositivePlatform = pts.some(
+        (p) => decimalCostToTenThousandths(p.platform_cost_rmb ?? p.cost_rmb) > 0n,
+      );
+      const hasPositiveTenant = pts.some(
+        (p) =>
+          p.tenant_cost_status !== 'UNMETERED' &&
+          p.tenant_cost_status !== 'UNKNOWN' &&
+          decimalCostToTenThousandths(p.tenant_cost_rmb) > 0n,
+      );
+      seriesMetric.value = !hasPositivePlatform && hasPositiveTenant ? 'tenant' : 'platform';
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载成本看板失败';
   } finally {
@@ -371,7 +409,35 @@ onMounted(() => {
           <div class="panel-card">
             <div class="sub-head">
               <strong title="按 UTC 自然日聚合的高精度 Decimal 金额">按天成本趋势</strong>
-              <span class="muted-text">按天统计</span>
+              <div class="pill-wrap" data-testid="cost-series-metric-switch">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :class="{ 'btn-primary': seriesMetric === 'platform' }"
+                  data-testid="cost-metric-platform"
+                  @click="switchSeriesMetric('platform')"
+                >
+                  平台实付
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :class="{ 'btn-primary': seriesMetric === 'tenant' }"
+                  data-testid="cost-metric-tenant"
+                  @click="switchSeriesMetric('tenant')"
+                >
+                  自备估算
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :class="{ 'btn-primary': seriesMetric === 'count' }"
+                  data-testid="cost-metric-count"
+                  @click="switchSeriesMetric('count')"
+                >
+                  任务数
+                </button>
+              </div>
             </div>
             <div v-if="seriesBars.length === 0" class="state-box" data-testid="cost-series-empty">
               当前时间窗内暂无按天成本数据
@@ -379,7 +445,7 @@ onMounted(() => {
             <template v-else>
               <div class="bar-chart" data-testid="cost-series-chart">
                 <div v-for="bar in seriesBars" :key="bar.bucket_start" class="bar-col">
-                  <div class="bar-amount mono">{{ formatRmb(bar.platformDisplayCost) }}</div>
+                  <div class="bar-amount mono">{{ bar.displayValue }}</div>
                   <div class="bar-track">
                     <div class="bar-fill" :style="{ height: `${bar.heightPct}%` }" />
                   </div>

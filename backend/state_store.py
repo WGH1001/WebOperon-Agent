@@ -1995,6 +1995,7 @@ class BackendStateStore:
             stmt = select(BatchItemModel).where(
                 BatchItemModel.status == "SUSPENDED",
                 BatchItemModel.suspended_kind == "L3_PARKED",
+                BatchItemModel.error_code != "PENDING_FRESH_L3_APPROVAL",
             )
             parked = list(db.scalars(stmt).all())
             for item in parked:

@@ -62,6 +62,9 @@ function switchScriptScope(next: 'own' | 'all'): void {
   editingRename.value = false;
   confirmingArchive.value = false;
   void loadWorkspace();
+  if (showCreatePanel.value) {
+    void loadCompletedTasks();
+  }
 }
 
 const scriptQuery = ref('');
@@ -124,14 +127,17 @@ function statusBadgeClass(status: string): string {
   }
 }
 
-async function toggleCreatePanel(): Promise<void> {
-  showCreatePanel.value = !showCreatePanel.value;
-  if (!showCreatePanel.value) return;
+async function loadCompletedTasks(): Promise<void> {
   loadingCompletedTasks.value = true;
   try {
     const all = await auth.client.listTasks('COMPLETED', effectiveScriptScope.value);
     completedTasks.value = all;
-    if (!distillTaskId.value && all.length > 0) {
+    if (all.length === 0) {
+      distillTaskId.value = '';
+      return;
+    }
+    const stillPresent = all.some((t) => t.task_id === distillTaskId.value);
+    if (!distillTaskId.value || !stillPresent) {
       selectSourceTask(all[0]);
     }
   } catch {
@@ -139,6 +145,12 @@ async function toggleCreatePanel(): Promise<void> {
   } finally {
     loadingCompletedTasks.value = false;
   }
+}
+
+async function toggleCreatePanel(): Promise<void> {
+  showCreatePanel.value = !showCreatePanel.value;
+  if (!showCreatePanel.value) return;
+  await loadCompletedTasks();
 }
 
 function selectSourceTask(task: TaskSummary): void {
@@ -363,7 +375,7 @@ function formatStepIndex(step: Record<string, unknown>, idx: number): number {
 function formatStepPhase(step: Record<string, unknown>): string {
   const loc = (step.locator && typeof step.locator === 'object' ? step.locator : {}) as Record<string, unknown>;
   const phase = String(loc.expected_phase ?? step.stage ?? '').trim().toUpperCase();
-  if (phase === 'LOGIN') return '登录阶段';
+  if (phase === 'LOGIN' || phase === 'AUTH') return '登录阶段';
   if (phase === 'BUSINESS') return '业务操作';
   return phase || '执行阶段';
 }
@@ -475,7 +487,7 @@ onMounted(() => {
               @change="onPickCompletedTask"
             >
               <option v-for="t in completedTasks" :key="t.task_id" :value="t.task_id">
-                {{ t.task_id }} · {{ t.instruction.slice(0, 36) }}
+                {{ t.task_id }} · {{ t.instruction.slice(0, 36) }}{{ (t.profile_id === '_free_browse' || t.profile_id === '__free_browse__') ? '（自由访问）' : '' }}
               </option>
             </select>
           </div>

@@ -75,19 +75,41 @@ const tenantProfiles = computed(() =>
 );
 const allProfileOptions = computed(() => profiles.value);
 
+function parseRulePorts(rawPorts: unknown, patternLabel: string): number[] {
+  const text = String(rawPorts ?? '').trim();
+  if (!text) {
+    return [];
+  }
+  const parts = text
+    .split(/[,，]/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const parsed: number[] = [];
+  for (const token of parts) {
+    if (!/^\d+$/.test(token)) {
+      throw new Error(`规则「${patternLabel}」端口无效：${token}（须为 1～65535 整数或留空）`);
+    }
+    const num = Number(token);
+    if (!Number.isInteger(num) || num < 1 || num > 65535) {
+      throw new Error(`规则「${patternLabel}」端口超出范围：${token}（合法范围为 1～65535）`);
+    }
+    parsed.push(num);
+  }
+  return parsed;
+}
+
 function toRulePayload(rows: HostRuleDraft[]): AllowlistHostRule[] {
   return rows
     .filter((row) => row.pattern.trim())
-    .map((row) => ({
-      pattern: row.pattern.trim(),
-      ports: row.ports
-        .split(',')
-        .map((x) => x.trim())
-        .filter(Boolean)
-        .map((x) => Number(x)),
-      allow_any_port: Boolean(row.allow_any_port),
-      schemes: row.schemes.length > 0 ? row.schemes : ['http'],
-    }));
+    .map((row) => {
+      const pattern = row.pattern.trim();
+      return {
+        pattern,
+        ports: parseRulePorts(row.ports, pattern),
+        allow_any_port: Boolean(row.allow_any_port),
+        schemes: row.schemes.length > 0 ? row.schemes : ['http'],
+      };
+    });
 }
 
 function fromRules(rules: AllowlistHostRule[] | undefined): HostRuleDraft[] {
@@ -210,13 +232,14 @@ async function saveProfile(): Promise<void> {
     errorMsg.value = '保存前必须输入当前登录密码再验证';
     return;
   }
-  const allowedHosts = toRulePayload(hostRules.value);
-  if (allowedHosts.length === 0) {
-    errorMsg.value = '至少填写一条允许访问的域名或 IP 规则';
-    return;
-  }
   saving.value = true;
   try {
+    const allowedHosts = toRulePayload(hostRules.value);
+    if (allowedHosts.length === 0) {
+      errorMsg.value = '至少填写一条允许访问的域名或 IP 规则';
+      return;
+    }
+    const authRedirectHosts = toRulePayload(redirectRules.value);
     const payload = {
       current_password: form.current_password,
       profile_id: form.profile_id.trim(),
@@ -224,7 +247,7 @@ async function saveProfile(): Promise<void> {
       track: form.track,
       valid_days: Number(form.valid_days),
       allowed_hosts: allowedHosts,
-      auth_redirect_hosts: toRulePayload(redirectRules.value),
+      auth_redirect_hosts: authRedirectHosts,
       path_prefixes: form.path_prefixes
         .split(',')
         .map((x) => x.trim())

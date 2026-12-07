@@ -56,11 +56,20 @@ async function loadLogs(nextOffset = 0): Promise<void> {
   errorMsg.value = '';
   offset.value = Math.max(0, nextOffset);
   try {
-    const parsedStatus = statusCodeFilter.value.trim() ? Number(statusCodeFilter.value.trim()) : undefined;
+    const rawStatus = String(statusCodeFilter.value ?? '').trim();
+    let statusCodeParam: number | undefined;
+    if (rawStatus) {
+      const parsedStatus = Number(rawStatus);
+      if (!Number.isInteger(parsedStatus) || parsedStatus < 100 || parsedStatus > 599) {
+        errorMsg.value = '状态码需为 100～599 的整数';
+        return;
+      }
+      statusCodeParam = parsedStatus;
+    }
     const res = await fetchTrafficLogs({
       path_prefix: pathPrefix.value.trim() || undefined,
       method: methodFilter.value || undefined,
-      status_code: Number.isFinite(parsedStatus) ? parsedStatus : undefined,
+      status_code: statusCodeParam,
       from: toIsoParam(fromInput.value),
       to: toIsoParam(toInput.value),
       limit,

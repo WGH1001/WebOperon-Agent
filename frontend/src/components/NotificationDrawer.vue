@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
+import { useAuthStore } from '../stores/auth';
+import { useCockpitStore } from '../stores/cockpit';
 import { useNotificationStore } from '../stores/notifications';
 import type { NotificationCategory, NotificationItem } from '../types/api';
 import { formatLocalDateTime, formatNotificationCategoryLabel } from '../utils/formatters';
 
+const auth = useAuthStore();
+const cockpit = useCockpitStore();
 const store = useNotificationStore();
+const route = useRoute();
 const router = useRouter();
 
 const CATEGORY_TABS: Array<{ key: NotificationCategory | 'all'; label: string }> = [
@@ -38,17 +43,39 @@ async function handleItemClick(item: NotificationItem): Promise<void> {
     }
   }
   store.closeDrawer();
-  const rel = String(item.related_type || '').toLowerCase();
-  if (router && typeof router.push === 'function') {
-    if (rel === 'batch') {
+  const rel = String(item.related_type || '').trim().toLowerCase();
+  const relId = String(item.related_id || '').trim();
+  if (rel === 'batch') {
+    if (router && typeof router.push === 'function') {
       void router.push('/batch');
-    } else if (rel === 'script') {
+    }
+    return;
+  }
+  if (rel === 'script') {
+    if (router && typeof router.push === 'function') {
       void router.push('/distill');
-    } else if (rel === 'user' || rel === 'policy') {
-      void router.push('/admin/users');
-    } else {
+    }
+    return;
+  }
+  if (rel === 'user' || rel === 'policy') {
+    if (router && typeof router.push === 'function') {
+      void router.push(auth.isAdmin ? '/admin/users' : '/cockpit');
+    }
+    return;
+  }
+  if ((rel === 'task' || rel === 'approval') && relId) {
+    if (route?.name === 'cockpit') {
+      void cockpit.focusFromNotification(rel, relId);
+      return;
+    }
+    cockpit.pendingNotificationFocus = { relatedType: rel, relatedId: relId };
+    if (router && typeof router.push === 'function') {
       void router.push('/cockpit');
     }
+    return;
+  }
+  if (router && typeof router.push === 'function' && route?.name !== 'cockpit') {
+    void router.push('/cockpit');
   }
 }
 

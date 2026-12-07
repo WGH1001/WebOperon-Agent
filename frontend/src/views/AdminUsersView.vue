@@ -61,7 +61,19 @@ const pwRequireLower = ref(false);
 const pwRequireDigit = ref(false);
 const pwRequireSpecial = ref(false);
 
-const adminCount = computed(() => users.value.filter((u) => u.role === 'ADMIN' && u.active).length);
+const totalActiveAdminCount = ref(0);
+const adminCount = computed(() => totalActiveAdminCount.value);
+
+function computeActiveAdminCount(list: UserProfile[]): number {
+  return list.filter((u) => u.role === 'ADMIN' && u.active).length;
+}
+
+function switchAdminSubtab(tab: 'users' | 'branding' | 'dictionaries'): void {
+  activeSubtab.value = tab;
+  if (tab === 'users') {
+    void loadDictionariesBestEffort();
+  }
+}
 
 const passwordPolicyHint = computed(() => {
   const parts = [`至少 ${Math.max(8, Math.min(32, Number(pwMinLength.value) || 8))} 位`];
@@ -126,7 +138,20 @@ async function loadUsersOnly(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
-    users.value = await fetchFilteredUsers();
+    if (hasActiveUserFilters()) {
+      const [unfiltered, filtered] = await Promise.all([
+        auth.client.listTenantUsers().catch(() => null),
+        fetchFilteredUsers(),
+      ]);
+      users.value = filtered;
+      if (Array.isArray(unfiltered)) {
+        totalActiveAdminCount.value = computeActiveAdminCount(unfiltered);
+      }
+    } else {
+      const list = await fetchFilteredUsers();
+      users.value = list;
+      totalActiveAdminCount.value = computeActiveAdminCount(list);
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '筛选用户列表失败';
   } finally {
@@ -146,10 +171,20 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
-    const [list, pol] = await Promise.all([fetchFilteredUsers(), auth.client.getTenantPolicy()]);
+    const filtered = hasActiveUserFilters();
+    const [unfiltered, pol, list] = await Promise.all([
+      filtered ? auth.client.listTenantUsers().catch(() => null) : Promise.resolve(null),
+      auth.client.getTenantPolicy(),
+      fetchFilteredUsers(),
+    ]);
     users.value = list;
     policy.value = pol;
     syncPolicyRefs(pol);
+    if (!filtered) {
+      totalActiveAdminCount.value = computeActiveAdminCount(list);
+    } else if (Array.isArray(unfiltered)) {
+      totalActiveAdminCount.value = computeActiveAdminCount(unfiltered);
+    }
     void loadDictionariesBestEffort();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '加载用户与策略失败';
@@ -406,7 +441,7 @@ onMounted(() => {
           class="btn btn-sm"
           :class="{ 'btn-primary': activeSubtab === 'users' }"
           data-testid="admin-subtab-users"
-          @click="activeSubtab = 'users'"
+          @click="switchAdminSubtab('users')"
         >
           用户与安全策略
         </button>
@@ -415,7 +450,7 @@ onMounted(() => {
           class="btn btn-sm"
           :class="{ 'btn-primary': activeSubtab === 'branding' }"
           data-testid="admin-subtab-branding"
-          @click="activeSubtab = 'branding'"
+          @click="switchAdminSubtab('branding')"
         >
           品牌与主题样式
         </button>
@@ -424,7 +459,7 @@ onMounted(() => {
           class="btn btn-sm"
           :class="{ 'btn-primary': activeSubtab === 'dictionaries' }"
           data-testid="admin-subtab-dictionaries"
-          @click="activeSubtab = 'dictionaries'"
+          @click="switchAdminSubtab('dictionaries')"
         >
           数据字典管理
         </button>

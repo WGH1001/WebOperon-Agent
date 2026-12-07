@@ -62,6 +62,7 @@ const successMsg = ref('');
 const catalog = ref<TenantModelCatalogResponse | null>(null);
 const tenantConfigData = ref<TenantModelConfigResponse | null>(null);
 const userConfigData = ref<UserModelConfigResponse | null>(null);
+const adminOwnConfigData = ref<UserModelConfigResponse | null>(null);
 const probeResult = ref<TenantModelProbeResponse | null>(null);
 const probeModelSearch = ref('');
 const probeFillTarget = ref<'text' | 'vision'>('text');
@@ -288,6 +289,13 @@ const userByokBlocked = computed(() => {
   return !isAdmin.value && Boolean(userConfigData.value?.user_byok_blocked);
 });
 
+const adminHasPersonalOverride = computed(() => {
+  return (
+    isAdmin.value &&
+    Boolean(adminOwnConfigData.value && !adminOwnConfigData.value.inheriting_tenant_default)
+  );
+});
+
 const canEditMainForm = computed(() => {
   if (isAdmin.value) {
     return true;
@@ -502,12 +510,14 @@ async function loadData(): Promise<void> {
   errorMsg.value = '';
   try {
     if (isAdmin.value) {
-      const [catRes, cfgRes] = await Promise.all([
+      const [catRes, cfgRes, ownRes] = await Promise.all([
         fetchModelCatalog(),
         fetchTenantModelConfig(),
+        fetchUserModelConfig().catch(() => null),
       ]);
       catalog.value = catRes;
       tenantConfigData.value = cfgRes;
+      adminOwnConfigData.value = ownRes ?? null;
       syncDraftFromStored(form, cfgRes.stored);
     } else {
       const [catRes, userRes] = await Promise.all([
@@ -551,9 +561,12 @@ async function switchAdminTab(tab: 'global' | 'users'): Promise<void> {
   activeAdminTab.value = tab;
   errorMsg.value = '';
   successMsg.value = '';
-  if (tab === 'users' && !adminUsersList.value) {
+  if (tab === 'users') {
     await loadAdminUsersPage(0);
+    return;
   }
+  const ownRes = await fetchUserModelConfig().catch(() => null);
+  adminOwnConfigData.value = ownRes ?? null;
 }
 
 async function openAdminUserEditor(item: AdminUserModelConfigItem): Promise<void> {
@@ -963,6 +976,25 @@ onMounted(() => {
           @click="switchAdminTab('users')"
         >
           按用户管理
+        </button>
+      </div>
+
+      <div
+        v-if="isAdmin && activeAdminTab === 'global' && adminHasPersonalOverride"
+        class="notice-box notice-warn"
+        data-testid="admin-personal-override-notice"
+      >
+        <span>
+          <strong>当前管理员账号存在个人模型覆盖：</strong>
+          你本人发起任务时将优先使用个人配置而非下方全局默认；如需改回继承全局默认，请前往管理个人覆盖。
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm"
+          data-testid="jump-admin-user-configs-btn"
+          @click="switchAdminTab('users')"
+        >
+          前往「按用户管理」处理
         </button>
       </div>
 

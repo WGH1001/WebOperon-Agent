@@ -987,11 +987,11 @@ function switchScope(next: 'own' | 'all'): void {
             {{ submitting ? '正在启动任务...' : '下发执行任务' }}
           </button>
           <button
-            v-if="cockpit.activeTask && cockpit.canOperateActiveTask && cockpit.isActiveTaskCancellable"
+            v-if="activeLeftTab === 'create' && cockpit.activeTask && cockpit.canOperateActiveTask && cockpit.isActiveTaskCancellable"
             type="button"
             class="btn btn-danger submit-sticky-cancel"
             :disabled="cancelling"
-            data-testid="submit-bar-cancel-btn"
+            data-testid="cancel-task-btn"
             @click="handleCancelActiveTask"
           >
             {{ cancelling ? '取消中...' : '取消当前任务' }}
@@ -1078,7 +1078,7 @@ function switchScope(next: 'own' | 'all'): void {
     </div>
     <div v-if="cockpit.activeTask && cockpit.canOperateActiveTask" class="task-ops">
       <button
-        v-if="cockpit.isActiveTaskCancellable"
+        v-if="activeLeftTab === 'tasks' && cockpit.isActiveTaskCancellable"
         type="button"
         class="btn btn-danger"
         :disabled="cancelling"

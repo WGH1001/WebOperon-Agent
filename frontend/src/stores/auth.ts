@@ -14,6 +14,12 @@ import type {
 
 const SESSION_KEY = 'weboperon.auth.session';
 
+let _unauthorizedHandler: (() => void) | null = null;
+
+export function registerUnauthorizedHandler(handler: (() => void) | null): void {
+  _unauthorizedHandler = handler;
+}
+
 interface PersistedSession {
   token: string;
   user: UserProfile;
@@ -81,6 +87,9 @@ export const useAuthStore = defineStore('auth', () => {
     if (getActivePinia()) {
       useNotificationStore().resetNotifications();
       useBrandingStore().resetTenantBranding();
+    }
+    if (_unauthorizedHandler) {
+      _unauthorizedHandler();
     }
   }
 

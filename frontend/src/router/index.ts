@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router';
-import { useAuthStore } from '../stores/auth';
+import { registerUnauthorizedHandler, useAuthStore } from '../stores/auth';
 import ComplianceView from '../views/ComplianceView.vue';
 import BatchView from '../views/BatchView.vue';
 import CockpitView from '../views/CockpitView.vue';
@@ -61,6 +61,10 @@ const router = createRouter({
       component: AdminUsersView,
       meta: { requiresAuth: true, allowedRoles: ['ADMIN'] as RoleKind[] },
     },
+    {
+      path: '/:pathMatch(.*)*',
+      redirect: '/',
+    },
   ],
 });
 
@@ -77,6 +81,12 @@ router.beforeEach((to) => {
     return { name: 'cockpit' };
   }
   return true;
+});
+
+registerUnauthorizedHandler(() => {
+  if (router.currentRoute.value.name !== 'login') {
+    void router.push('/login');
+  }
 });
 
 export default router;

@@ -448,7 +448,7 @@ async function handleReplayItem(item: BatchItem): Promise<void> {
   errorMsg.value = '';
   try {
     await replayBatchItem(selectedBatch.value.batch_id, item.row_index);
-    successMsg.value = `第 ${item.row_index} 行已重放并重新提交核验`;
+    successMsg.value = `第 ${item.row_index} 行已触发后台重放，正在生成鲜活核验单...`;
     await refreshSelectedBatch(selectedBatch.value.batch_id);
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '重放单行失败';
@@ -504,6 +504,40 @@ async function handleDecideLiveApproval(decision: 'APPROVE' | 'REJECT'): Promise
     }
     successMsg.value = decision === 'APPROVE' ? '提交前人工确认已同意执行' : '提交前人工确认已拒绝';
   } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      if (
+        (err.errorCode === 'L3_CHALLENGE_EXPIRED' || err.errorCode === 'L3_DOM_DRIFT_REISSUED') &&
+        err.newApprovalId
+      ) {
+        liveApprovalComment.value = '';
+        if (selectedBatch.value) {
+          await refreshSelectedBatch(selectedBatch.value.batch_id);
+        }
+        try {
+          const nextDetail = await fetchApprovalDetailForBatch(err.newApprovalId);
+          liveApprovalModal.value = nextDetail;
+        } catch {
+          liveApprovalModal.value = null;
+        }
+        errorMsg.value =
+          err.errorCode === 'L3_DOM_DRIFT_REISSUED'
+            ? '页面提交前发生变化，已自动切换至最新核验单，请重新核对后提交'
+            : '当前核验单已超时重签，已自动切换至最新核验单，请重新核对后提交';
+        return;
+      }
+      if (
+        err.errorCode === 'L3_REISSUE_FAILED_REQUIRES_REPLAN' ||
+        err.errorCode === 'SESSION_EXPIRED_REQUIRES_RERUN'
+      ) {
+        liveApprovalModal.value = null;
+        liveApprovalComment.value = '';
+        if (selectedBatch.value) {
+          await refreshSelectedBatch(selectedBatch.value.batch_id);
+        }
+        errorMsg.value = err.message;
+        return;
+      }
+    }
     errorMsg.value = err instanceof Error ? err.message : '提交确认结果失败';
   } finally {
     liveApprovalSubmitting.value = false;
@@ -698,6 +732,17 @@ onBeforeUnmount(() => {
                 {{ s.name || s.script_id }} (v{{ s.published_version }})
               </option>
             </select>
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="batch-start-url">目标起始 URL（可选）</label>
+            <input
+              id="batch-start-url"
+              v-model="form.start_url"
+              type="url"
+              class="input-control mono"
+              placeholder="留空则按网站授权与指令自动定位入口"
+              data-testid="batch-start-url-input"
+            />
           </div>
           <div class="field-row">
             <label class="field-label" for="batch-max-cost" title="支持 4 位小数高精度金额">批次总费用上限（元，可选）</label>

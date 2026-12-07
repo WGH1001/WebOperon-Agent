@@ -242,6 +242,7 @@ class BatchManager:
         self._scheduler_task: asyncio.Task[None] | None = None
         self._active_workers: set[asyncio.Task[Any]] = set()
         self._pending_chain_tasks: set[asyncio.Task[Any]] = set()
+        self._replaying_item_ids: set[str] = set()
         self._worker_lock = asyncio.Lock()
 
     def effective_concurrency(self) -> int:
@@ -1428,83 +1429,161 @@ class BatchManager:
         row_index: int,
         *,
         user: AuthenticatedUser,
+        wait_for_completion: bool = True,
         now_local: datetime | None = None,
         now_utc: datetime | None = None,
     ) -> BatchItemResponse:
-        job = self.state_store.get_batch_job_for_tenant(batch_id, tenant_id=user.tenant_id)
-        self._assert_can_manage_batch(job, user)
-        if job.cancel_requested or job.status == "CANCELLED":
-            raise BatchValidationError(
-                status_code=409,
-                error_code="BATCH_CANCELLED",
-                detail="批量任务已取消，禁止重放任务行",
+        job_pre = self.state_store.get_batch_job_for_tenant(batch_id, tenant_id=user.tenant_id)
+        self._assert_can_manage_batch(job_pre, user)
+
+        start_gate = asyncio.Event()
+        replay_task: asyncio.Task[BatchItemModel] | None = None
+        async with self._worker_lock:
+            done_tasks = [t for t in self._active_workers if t.done()]
+            for dt in done_tasks:
+                self._active_workers.discard(dt)
+
+            job = self.state_store.get_batch_job_for_tenant(batch_id, tenant_id=user.tenant_id)
+            self._assert_can_manage_batch(job, user)
+            if job.cancel_requested or job.status == "CANCELLED":
+                raise BatchValidationError(
+                    status_code=409,
+                    error_code="BATCH_CANCELLED",
+                    detail="批量任务已取消，禁止重放任务行",
+                )
+            item = self.state_store.get_batch_item_by_row(batch_id, row_index, tenant_id=user.tenant_id)
+            if item.status == "RUNNING" or item.item_id in self._replaying_item_ids:
+                raise BatchValidationError(
+                    status_code=409,
+                    error_code="ITEM_ALREADY_RUNNING",
+                    detail=f"第 {row_index} 行正在重放或执行中，禁止重复发起",
+                )
+            if (
+                item.status == "SUSPENDED"
+                and item.suspended_kind == "L3_PARKED"
+                and item.error_code == "PENDING_FRESH_L3_APPROVAL"
+            ):
+                raise BatchValidationError(
+                    status_code=409,
+                    error_code="ITEM_AWAITING_LIVE_APPROVAL",
+                    detail=f"第 {row_index} 行已有鲜活 L3 审批挑战待签批，禁止重复重放",
+                )
+
+            allowed = (
+                item.status == "SUSPENDED"
+                and item.suspended_kind == "L3_PARKED"
+                and item.error_code != "PENDING_FRESH_L3_APPROVAL"
+            ) or (item.status == "FAILED" and bool(item.error_retryable))
+            if not allowed:
+                raise BatchValidationError(
+                    status_code=409,
+                    error_code="ITEM_NOT_REPLAYABLE",
+                    detail=f"第 {row_index} 行当前状态为 {item.status}/{item.suspended_kind or '-'}，仅允许重放 L3_PARKED 停靠行或可重试 FAILED 行",
+                )
+
+            budget_cap = self._effective_batch_budget(job)
+            if budget_cap > Decimal("0.0000") and _quant_cost(job.platform_cost_rmb) >= budget_cap:
+                self.state_store.recompute_batch_job_aggregates(
+                    job.batch_id,
+                    force_status="PENDING_BUDGET",
+                    now=now_utc,
+                )
+                raise BatchValidationError(
+                    status_code=409,
+                    error_code="BATCH_BUDGET_EXCEEDED",
+                    detail=f"批次累计平台成本 {job.platform_cost_rmb} 已达预算上限 {budget_cap:.4f}，请先续跑提高预算",
+                )
+
+            if len(self._active_workers) >= self.effective_concurrency():
+                raise BatchValidationError(
+                    status_code=409,
+                    error_code="BATCH_CONCURRENCY_FULL",
+                    detail="当前并发执行席位已满，请稍后再试",
+                )
+
+            prev_status = item.status
+            prev_suspended_kind = item.suspended_kind
+            prev_attempts = int(item.attempts)
+            prev_error_code = item.error_code
+            prev_error_message = item.error_message
+            prev_error_retryable = bool(item.error_retryable)
+
+            updated_item, _ = self.state_store.update_batch_item_and_recompute(
+                item.item_id,
+                status="RUNNING",
+                suspended_kind="",
+                attempts=prev_attempts + 1,
+                error_code="",
+                error_message="",
+                error_retryable=False,
+                now=now_utc,
             )
-        item = self.state_store.get_batch_item_by_row(batch_id, row_index, tenant_id=user.tenant_id)
+            self._replaying_item_ids.add(item.item_id)
 
-        if (
-            item.status == "SUSPENDED"
-            and item.suspended_kind == "L3_PARKED"
-            and item.error_code == "PENDING_FRESH_L3_APPROVAL"
-        ):
-            raise BatchValidationError(
-                status_code=409,
-                error_code="ITEM_AWAITING_LIVE_APPROVAL",
-                detail=f"第 {row_index} 行已有鲜活 L3 审批挑战待签批，禁止重复重放",
+            async def _replay_worker(
+                cur_job: BatchJobModel = job,
+                cur_item: BatchItemModel = updated_item,
+            ) -> BatchItemModel:
+                try:
+                    await start_gate.wait()
+                    return await self._run_batch_item_task(
+                        job=cur_job,
+                        item=cur_item,
+                        park_on_l3=False,
+                        now_local=now_local,
+                        now_utc=now_utc,
+                    )
+                finally:
+                    async with self._worker_lock:
+                        cur_task = asyncio.current_task()
+                        if cur_task is not None:
+                            self._active_workers.discard(cur_task)
+                        self._replaying_item_ids.discard(cur_item.item_id)
+
+            replay_task = asyncio.create_task(
+                _replay_worker(),
+                name=f"batch-replay-{updated_item.item_id}",
             )
+            self._active_workers.add(replay_task)
 
-        allowed = (
-            item.status == "SUSPENDED"
-            and item.suspended_kind == "L3_PARKED"
-            and item.error_code != "PENDING_FRESH_L3_APPROVAL"
-        ) or (item.status == "FAILED" and bool(item.error_retryable))
-        if not allowed:
-            raise BatchValidationError(
-                status_code=409,
-                error_code="ITEM_NOT_REPLAYABLE",
-                detail=f"第 {row_index} 行当前状态为 {item.status}/{item.suspended_kind or '-'}，仅允许重放 L3_PARKED 停靠行或可重试 FAILED 行",
+        try:
+            self._append_batch_audit(
+                tenant_id=user.tenant_id,
+                batch_id=batch_id,
+                actor_role=user.role,
+                actor_id=user.user_id,
+                event_kind=AuditEventKind.ACTION_PLANNED,
+                payload={
+                    "batch_event": "BATCH_ITEM_REPLAYED",
+                    "row_index": int(item.row_index),
+                    "previous_task_id": item.task_id,
+                    "previous_parked_approval_id": item.parked_approval_id,
+                },
+                now=now_utc,
             )
-
-        budget_cap = self._effective_batch_budget(job)
-        if budget_cap > Decimal("0.0000") and _quant_cost(job.platform_cost_rmb) >= budget_cap:
-            self.state_store.recompute_batch_job_aggregates(job.batch_id, force_status="PENDING_BUDGET", now=now_utc)
-            raise BatchValidationError(
-                status_code=409,
-                error_code="BATCH_BUDGET_EXCEEDED",
-                detail=f"批次累计平台成本 {job.platform_cost_rmb} 已达预算上限 {budget_cap:.4f}，请先续跑提高预算",
+        except Exception:
+            replay_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await replay_task
+            async with self._worker_lock:
+                self._active_workers.discard(replay_task)
+                self._replaying_item_ids.discard(item.item_id)
+            self.state_store.update_batch_item_and_recompute(
+                item.item_id,
+                status=prev_status,
+                suspended_kind=prev_suspended_kind,
+                attempts=prev_attempts,
+                error_code=prev_error_code,
+                error_message=prev_error_message,
+                error_retryable=prev_error_retryable,
+                now=now_utc,
             )
+            raise
 
-        self._append_batch_audit(
-            tenant_id=user.tenant_id,
-            batch_id=batch_id,
-            actor_role=user.role,
-            actor_id=user.user_id,
-            event_kind=AuditEventKind.ACTION_PLANNED,
-            payload={
-                "batch_event": "BATCH_ITEM_REPLAYED",
-                "row_index": int(item.row_index),
-                "previous_task_id": item.task_id,
-                "previous_parked_approval_id": item.parked_approval_id,
-            },
-            now=now_utc,
-        )
-
-        updated_item, _ = self.state_store.update_batch_item_and_recompute(
-            item.item_id,
-            status="RUNNING",
-            suspended_kind="",
-            attempts=int(item.attempts) + 1,
-            error_code="",
-            error_message="",
-            error_retryable=False,
-            now=now_utc,
-        )
-        result_item = await self._run_batch_item_task(
-            job=job,
-            item=updated_item,
-            park_on_l3=False,
-            now_local=now_local,
-            now_utc=now_utc,
-        )
+        start_gate.set()
+        if not wait_for_completion:
+            return to_batch_item_response(updated_item)
+        result_item = await replay_task
         return to_batch_item_response(result_item)
 
     async def on_task_terminal(
@@ -1809,3 +1888,4 @@ class BatchManager:
                 await w
         async with self._worker_lock:
             self._active_workers.clear()
+            self._replaying_item_ids.clear()
