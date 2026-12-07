@@ -148,7 +148,7 @@ describe('W29.2 · LiveCanvasPanel 与 ExecutionTimeline 自备接口估算/未�
     ];
     await flushPromises();
     expect(canvas.get('[data-testid="live-task-cost"]').text()).toBe('自备未计量');
-    expect(timeline.text()).toContain('| 步费 自备未计量');
+    expect(timeline.text()).not.toContain('| 步费 自备未计量');
     expect(timeline.text()).toContain('| 总费用 自备未计量');
 
     // 3) MIXED -> 同时显示平台费用与自备估算

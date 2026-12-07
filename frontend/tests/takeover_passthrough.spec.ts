@@ -168,4 +168,113 @@ describe('Screen 2 · Pure passthrough human takeover (zero computation / zero i
       expect(Object.keys(forwardedPoints[0])).not.toContain(k);
     }
   });
+
+  it('prefers rendered .live-img bounding rect at 75%/80%/100% browser zoom and falls back to surfaceRef', async () => {
+    const auth = useAuthStore();
+    auth.token = 'tok_zoom';
+    auth.user = {
+      user_id: 'user_1',
+      username: 'op1',
+      tenant_id: 'tenant_a',
+      role: 'USER',
+      display_name: '操作员',
+      active: true,
+    };
+
+    const cockpit = useCockpitStore();
+    cockpit.activeTaskId = 'task_zoom';
+    cockpit.activeTask = {
+      task_id: 'task_zoom',
+      tenant_id: 'tenant_a',
+      initiator_id: 'user_1',
+      initiator_role: 'USER',
+      profile_id: 'builtin_range',
+      credential_id: 'cred_1',
+      tier: 'balanced',
+      instruction: '缩放坐标校准',
+      status: 'WAITING_HUMAN_TAKEOVER',
+      circuit_break_reason: '',
+      steps_used: 1,
+      vision_calls_used: 0,
+      total_cost_rmb: '0.0010',
+      receipt_summary: {},
+      error_message: '',
+      security_reason: '',
+      pending_approval_id: null,
+      clarification_questions: [],
+      created_at_iso: '2026-12-07T00:00:00Z',
+      updated_at_iso: '2026-12-07T00:00:00Z',
+    };
+    cockpit.latestFrame = {
+      type: 'frame',
+      task_id: 'task_zoom',
+      view_mode: 'clean',
+      timestamp_iso: '2026-12-07T00:00:01Z',
+      url: 'https://example.local/zoom',
+      dom_hash: 'h_zoom',
+      width: 1280,
+      height: 800,
+      masked_regions_count: 0,
+      image_mime: 'image/png',
+      image_base64: 'iVBORw0KGgo=',
+    };
+
+    const clickSpy = vi.spyOn(cockpit, 'sendTakeoverClick').mockReturnValue(true);
+    const wrapper = mount(LiveCanvasPanel);
+    const stage = wrapper.get('[data-testid="live-canvas-stage"]');
+    const surface = wrapper.get('[data-testid="live-canvas-surface"]');
+    const img = wrapper.get('img.live-img');
+    expect(stage.exists()).toBe(true);
+
+    // Deliberately make outer surface wider/taller than the rendered <img> rect so imgRef priority is verified.
+    Object.defineProperty(surface.element, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 0, top: 0, width: 1600, height: 900 }),
+    });
+
+    const zoomCases = [
+      {
+        label: '75%',
+        rect: { left: 40, top: 20, width: 960, height: 600 },
+        clientX: 40 + 480,
+        clientY: 20 + 300,
+        expected: { x: 640, y: 400 },
+      },
+      {
+        label: '80%',
+        rect: { left: 24, top: 16, width: 1024, height: 640 },
+        clientX: 24 + 256,
+        clientY: 16 + 160,
+        expected: { x: 320, y: 200 },
+      },
+      {
+        label: '100%',
+        rect: { left: 12, top: 8, width: 1280, height: 800 },
+        clientX: 12 + 300,
+        clientY: 8 + 450,
+        expected: { x: 300, y: 450 },
+      },
+    ];
+
+    for (const tc of zoomCases) {
+      clickSpy.mockClear();
+      Object.defineProperty(img.element, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => tc.rect,
+      });
+      await surface.trigger('pointerdown', { clientX: tc.clientX, clientY: tc.clientY });
+      await surface.trigger('pointerup', { clientX: tc.clientX, clientY: tc.clientY });
+      expect(clickSpy, tc.label).toHaveBeenCalledWith(tc.expected.x, tc.expected.y);
+    }
+
+    // When img rect collapses to 0x0 (e.g. disconnected/hidden img), falls back cleanly to surfaceRef rect
+    clickSpy.mockClear();
+    Object.defineProperty(img.element, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 0, top: 0, width: 0, height: 0 }),
+    });
+    await surface.trigger('pointerdown', { clientX: 800, clientY: 450 });
+    await surface.trigger('pointerup', { clientX: 800, clientY: 450 });
+    expect(clickSpy).toHaveBeenCalledWith(640, 400);
+  });
 });

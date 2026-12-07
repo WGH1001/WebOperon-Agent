@@ -16,6 +16,8 @@ const auth = useAuthStore();
 const cockpit = useCockpitStore();
 
 const surfaceRef = ref<HTMLElement | null>(null);
+const imgRef = ref<HTMLImageElement | null>(null);
+const cancelling = ref(false);
 const dragCollector = new HumanDragCollector();
 const activePointerDownPos = ref<{ x: number; y: number } | null>(null);
 const takeoverTypeText = ref('');
@@ -207,11 +209,30 @@ onBeforeUnmount(() => {
 });
 
 function getMappedCoords(evt: PointerEvent | WheelEvent): { x: number; y: number } {
-  const el = surfaceRef.value;
-  const rect = el ? el.getBoundingClientRect() : { left: 0, top: 0, width: 1280, height: 800 };
+  const imgEl = imgRef.value;
+  const imgRect = imgEl ? imgEl.getBoundingClientRect() : null;
+  const surfaceEl = surfaceRef.value;
+  const surfaceRect = surfaceEl ? surfaceEl.getBoundingClientRect() : null;
+  const rect =
+    imgRect && imgRect.width > 0 && imgRect.height > 0
+      ? imgRect
+      : (surfaceRect ?? { left: 0, top: 0, width: 1280, height: 800 });
   const vpW = cockpit.latestFrame?.width || 1280;
   const vpH = cockpit.latestFrame?.height || 800;
   return scaleClientToViewport(evt.clientX, evt.clientY, rect, { width: vpW, height: vpH });
+}
+
+async function handleLiveCancelTask(): Promise<void> {
+  const task = cockpit.activeTask;
+  if (!task || cancelling.value) return;
+  cancelling.value = true;
+  try {
+    await cockpit.cancelActiveTask(task.task_id);
+  } catch (err) {
+    cockpit.streamNotice = err instanceof Error ? err.message : '取消任务失败';
+  } finally {
+    cancelling.value = false;
+  }
 }
 
 function handlePointerDown(evt: PointerEvent): void {
@@ -322,6 +343,17 @@ function handleSendText(): void {
         >
           放大扫码
         </button>
+        <button
+          v-if="cockpit.canOperateActiveTask && cockpit.isActiveTaskCancellable"
+          type="button"
+          class="btn btn-sm btn-danger"
+          :disabled="cancelling"
+          title="立即停止当前运行或挂起任务"
+          data-testid="live-cancel-task-btn"
+          @click="handleLiveCancelTask"
+        >
+          {{ cancelling ? '取消中...' : '取消任务' }}
+        </button>
       </div>
     </div>
 
@@ -385,61 +417,71 @@ function handleSendText(): void {
     <!-- 直播画布 -->
     <div
       v-else
-      ref="surfaceRef"
-      class="canvas-surface"
-      :class="{ 'surface-interactive': cockpit.isTakeoverUnlocked }"
-      data-testid="live-canvas-surface"
-      @pointerdown="handlePointerDown"
-      @pointermove="handlePointerMove"
-      @pointerup="handlePointerUp"
-      @pointercancel="handlePointerCancel"
-      @wheel.passive="handleWheel"
+      class="canvas-stage"
+      :class="{ 'stage-interactive': cockpit.isTakeoverUnlocked }"
+      data-testid="live-canvas-stage"
     >
-      <img
-        v-if="frameDataUrl"
-        :src="frameDataUrl"
-        alt="目标网页脱敏实时画面"
-        class="live-img"
-        draggable="false"
-      />
-      <div v-else class="canvas-placeholder">
-        <template v-if="cockpit.activeTask && isActiveTaskTerminal">
-          <div class="terminal-title">
-            任务已结束（{{ formatTaskStatus(cockpit.activeTask.status) }}），实时画面通道已自动关闭
-          </div>
-          <div v-if="cockpit.activeTask.error_message" class="terminal-sub">
-            说明：{{ cockpit.activeTask.error_message }}
-          </div>
-          <div class="terminal-sub">
-            如需查看脱敏留存截图，请前往顶部「安全与记录」页检索回放。
-          </div>
-        </template>
-        <div v-else-if="cockpit.activeTask">正在等待后端推送首帧脱敏画面...</div>
-        <div v-else>请在左侧选择或下发任务以启动实时画面查看</div>
-      </div>
-
       <div
-        v-if="showThinkingBadge"
-        class="thinking-badge"
-        data-testid="live-thinking-badge"
-        aria-live="polite"
+        ref="surfaceRef"
+        class="canvas-surface"
+        :class="{
+          'surface-interactive': cockpit.isTakeoverUnlocked,
+          'surface-has-frame': Boolean(frameDataUrl),
+        }"
+        data-testid="live-canvas-surface"
+        @pointerdown="handlePointerDown"
+        @pointermove="handlePointerMove"
+        @pointerup="handlePointerUp"
+        @pointercancel="handlePointerCancel"
+        @wheel.passive="handleWheel"
       >
-        <span class="thinking-dot" aria-hidden="true"></span>
-        <span>{{ thinkingLabel }}</span>
-      </div>
+        <img
+          v-if="frameDataUrl"
+          ref="imgRef"
+          :src="frameDataUrl"
+          alt="目标网页脱敏实时画面"
+          class="live-img"
+          draggable="false"
+        />
+        <div v-else class="canvas-placeholder">
+          <template v-if="cockpit.activeTask && isActiveTaskTerminal">
+            <div class="terminal-title">
+              任务已结束（{{ formatTaskStatus(cockpit.activeTask.status) }}），实时画面通道已自动关闭
+            </div>
+            <div v-if="cockpit.activeTask.error_message" class="terminal-sub">
+              说明：{{ cockpit.activeTask.error_message }}
+            </div>
+            <div class="terminal-sub">
+              如需查看脱敏留存截图，请前往顶部「安全与记录」页检索回放。
+            </div>
+          </template>
+          <div v-else-if="cockpit.activeTask">正在等待后端推送首帧脱敏画面...</div>
+          <div v-else>请在左侧选择或下发任务以启动实时画面查看</div>
+        </div>
 
-      <div
-        v-if="actionHighlightStyle"
-        class="action-highlight-box"
-        :style="actionHighlightStyle"
-        data-testid="live-action-highlight"
-        aria-hidden="true"
-      ></div>
+        <div
+          v-if="showThinkingBadge"
+          class="thinking-badge"
+          data-testid="live-thinking-badge"
+          aria-live="polite"
+        >
+          <span class="thinking-dot" aria-hidden="true"></span>
+          <span>{{ thinkingLabel }}</span>
+        </div>
 
-      <div v-if="cockpit.latestFrame" class="frame-watermark mono">
-        <span>已脱敏遮罩 {{ cockpit.latestFrame.masked_regions_count }} 处</span>
-        <span>{{ cockpit.latestFrame.width }}×{{ cockpit.latestFrame.height }}</span>
-        <span>{{ cockpit.latestFrame.url }}</span>
+        <div
+          v-if="actionHighlightStyle"
+          class="action-highlight-box"
+          :style="actionHighlightStyle"
+          data-testid="live-action-highlight"
+          aria-hidden="true"
+        ></div>
+
+        <div v-if="cockpit.latestFrame" class="frame-watermark mono">
+          <span>已脱敏遮罩 {{ cockpit.latestFrame.masked_regions_count }} 处</span>
+          <span>{{ cockpit.latestFrame.width }}×{{ cockpit.latestFrame.height }}</span>
+          <span>{{ cockpit.latestFrame.url }}</span>
+        </div>
       </div>
     </div>
 
@@ -580,7 +622,7 @@ function handleSendText(): void {
   color: var(--warn-text);
 }
 
-.canvas-surface {
+.canvas-stage {
   position: relative;
   min-height: 290px;
   background: var(--canvas-frame-bg);
@@ -590,19 +632,42 @@ function handleSendText(): void {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.stage-interactive {
+  border-color: var(--accent-sky);
+  box-shadow: 0 0 0 2px var(--accent-border);
+}
+
+.canvas-surface {
+  position: relative;
+  width: 100%;
+  min-height: 290px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   user-select: none;
 }
 
+.canvas-surface.surface-has-frame {
+  width: fit-content;
+  max-width: 100%;
+  min-height: 0;
+}
+
 .surface-interactive {
-  border-color: var(--accent-sky);
-  box-shadow: 0 0 0 2px var(--accent-border);
   cursor: crosshair;
 }
 
 .live-img {
-  width: 100%;
-  height: auto;
   display: block;
+  max-width: 100%;
+  max-height: clamp(320px, 54vh, 560px);
+  width: auto;
+  height: auto;
 }
 
 .canvas-placeholder {

@@ -276,8 +276,11 @@ body,
 }
 
 .cockpit-grid {
+  max-width: 1680px;
+  width: 100%;
+  margin: 0 auto;
   display: grid;
-  grid-template-columns: 315px minmax(0, 1fr) 330px;
+  grid-template-columns: minmax(300px, 330px) minmax(0, 1fr) minmax(320px, 350px);
   gap: 12px;
   padding: 12px 14px 18px;
   align-items: start;

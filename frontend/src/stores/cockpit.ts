@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue';
+import { computed, markRaw, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import { ApiError } from '../api/client';
 import { TaskSSEClient } from '../api/sse';
@@ -34,6 +34,46 @@ export interface RerunDraft {
   requiresAttachmentReconfirm: boolean;
 }
 
+export interface TaskSubmitDraft {
+  activeLeftTab: 'create' | 'tasks';
+  selectedCategoryCode: string;
+  instruction: string;
+  selectedCredentialId: string;
+  selectedProfileId: string;
+  selectedScriptId: string;
+  scriptParamsText: string;
+  startUrl: string;
+  lastAutoStartUrl: string;
+  tier: TierMode;
+  attachmentConfirmed: boolean;
+  qrAutoFilledUrl: string;
+  qrNotice: string;
+  advancedOpen: boolean;
+  userTouchedProfile: boolean;
+  userTouchedCredential: boolean;
+}
+
+function createDefaultTaskSubmitDraft(): TaskSubmitDraft {
+  return {
+    activeLeftTab: 'create',
+    selectedCategoryCode: '',
+    instruction: '',
+    selectedCredentialId: '',
+    selectedProfileId: 'builtin_range',
+    selectedScriptId: '',
+    scriptParamsText: '{}',
+    startUrl: '',
+    lastAutoStartUrl: '',
+    tier: 'balanced',
+    attachmentConfirmed: true,
+    qrAutoFilledUrl: '',
+    qrNotice: '',
+    advancedOpen: false,
+    userTouchedProfile: false,
+    userTouchedCredential: false,
+  };
+}
+
 export interface AiThinkingState {
   stage: string;
   channel: string;
@@ -60,6 +100,21 @@ const TERMINAL_TASK_STATUSES = new Set([
   'CANCELLED',
   'NEEDS_RERUN',
   'ESCALATED_TO_HUMAN',
+]);
+
+const SUSPENDED_TASK_STATUSES = new Set([
+  'PENDING_HUMAN_APPROVAL',
+  'WAITING_HUMAN_TAKEOVER',
+  'NEEDS_CLARIFICATION',
+]);
+
+const CANCELLABLE_TASK_STATUSES = new Set([
+  'QUEUED',
+  'PENDING',
+  'RUNNING',
+  'NEEDS_CLARIFICATION',
+  'WAITING_HUMAN_TAKEOVER',
+  'PENDING_HUMAN_APPROVAL',
 ]);
 
 function parseAuditPayload(raw: string): Record<string, unknown> {
@@ -167,6 +222,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
   const takeoverCompleting = ref<boolean>(false);
   const manualTakeoverPendingTaskId = ref<string | null>(null);
   const rerunDraft = ref<RerunDraft | null>(null);
+  // 下发草稿与待传文件严格只驻 Pinia 内存，绝不写入 localStorage / sessionStorage
+  const taskSubmitDraft = ref<TaskSubmitDraft>(createDefaultTaskSubmitDraft());
+  const taskSubmitFiles = shallowRef<File[]>([]);
   // W13.4：ADMIN 可切换 own/all 视图；USER 恒为 own
   const taskScope = ref<QueryScope>('own');
   const tenantPolicy = ref<TenantPolicy | null>(null);
@@ -189,6 +247,27 @@ export const useCockpitStore = defineStore('cockpit', () => {
     auth.role === 'ADMIN' ? taskScope.value : 'own',
   );
 
+  const isActiveTaskCancellable = computed(() =>
+    CANCELLABLE_TASK_STATUSES.has(String(activeTask.value?.status ?? '')),
+  );
+
+  const canOperateActiveTask = computed(() => {
+    const task = activeTask.value;
+    if (!task || !auth.canCreateTask) return false;
+    if (auth.role === 'ADMIN') return true;
+    const currentUserId = auth.user?.user_id ?? '';
+    return Boolean(task.initiator_id && currentUserId && task.initiator_id === currentUserId);
+  });
+
+  function setTaskSubmitFiles(files: File[]): void {
+    taskSubmitFiles.value = files.map((file) => markRaw(file));
+  }
+
+  function resetTaskSubmitDraft(): void {
+    taskSubmitDraft.value = createDefaultTaskSubmitDraft();
+    taskSubmitFiles.value = [];
+  }
+
   async function loadTenantPolicy(): Promise<void> {
     if (typeof auth.client.getTenantPolicy !== 'function') {
       tenantPolicy.value = null;
@@ -208,13 +287,161 @@ export const useCockpitStore = defineStore('cockpit', () => {
 
   let streamCleanupSeq = 0;
   let terminalRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let suspendRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   const TERMINAL_REFRESH_RETRY_DELAYS_MS = [250, 500, 1000] as const;
+  const SUSPEND_REFRESH_RETRY_DELAYS_MS = [250, 600] as const;
+
+  interface SuspendSyncExpectation {
+    expectedApprovalId?: string;
+    expectedSuspendedStatus?: string;
+  }
+
+  let suspendSyncInFlight: {
+    taskId: string;
+    cleanupSeq: number;
+    selectSeq: number;
+    expectation: SuspendSyncExpectation;
+    promise: Promise<void>;
+  } | null = null;
 
   function clearTerminalRefreshTimer(): void {
     if (terminalRefreshTimer !== null) {
       clearTimeout(terminalRefreshTimer);
       terminalRefreshTimer = null;
     }
+  }
+
+  function clearSuspendRefreshTimer(): void {
+    if (suspendRefreshTimer !== null) {
+      clearTimeout(suspendRefreshTimer);
+      suspendRefreshTimer = null;
+    }
+  }
+
+  function shouldRetrySuspendSync(taskId: string, exp: SuspendSyncExpectation): boolean {
+    const cur = activeTask.value;
+    if (!cur || cur.task_id !== taskId) {
+      return false;
+    }
+    if (TERMINAL_TASK_STATUSES.has(cur.status) || isTerminalTaskStatus(cur.status)) {
+      return false;
+    }
+    const wantApproval =
+      exp.expectedSuspendedStatus === 'PENDING_HUMAN_APPROVAL' ||
+      Boolean(exp.expectedApprovalId) ||
+      cur.status === 'PENDING_HUMAN_APPROVAL';
+    if (wantApproval) {
+      const targetAid = exp.expectedApprovalId || cur.pending_approval_id || '';
+      if (cur.status !== 'PENDING_HUMAN_APPROVAL') {
+        return true;
+      }
+      if (targetAid) {
+        const hasPending = pendingApprovals.value.some((a) => a.approval_id === targetAid);
+        const hasDetail = activeApprovalDetail.value?.approval.approval_id === targetAid;
+        return !hasPending || !hasDetail;
+      }
+      return pendingApprovals.value.length === 0;
+    }
+    if (
+      exp.expectedSuspendedStatus &&
+      SUSPENDED_TASK_STATUSES.has(exp.expectedSuspendedStatus) &&
+      cur.status !== exp.expectedSuspendedStatus
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function scheduleSuspendRefreshFallback(
+    taskId: string,
+    expectation: SuspendSyncExpectation,
+    retryIdx = 0,
+  ): void {
+    if (retryIdx >= SUSPEND_REFRESH_RETRY_DELAYS_MS.length) {
+      return;
+    }
+    clearSuspendRefreshTimer();
+    const expectedCleanupSeq = streamCleanupSeq;
+    const expectedSelectSeq = selectTaskSeq;
+    const delayMs = SUSPEND_REFRESH_RETRY_DELAYS_MS[retryIdx];
+    suspendRefreshTimer = setTimeout(() => {
+      suspendRefreshTimer = null;
+      if (
+        expectedCleanupSeq !== streamCleanupSeq ||
+        expectedSelectSeq !== selectTaskSeq ||
+        activeTaskId.value !== taskId
+      ) {
+        return;
+      }
+      if (!shouldRetrySuspendSync(taskId, expectation)) {
+        return;
+      }
+      void syncTaskAndApprovalsGuarded(taskId, expectation, retryIdx + 1);
+    }, delayMs);
+  }
+
+  function syncTaskAndApprovalsGuarded(
+    taskId: string,
+    opts: SuspendSyncExpectation = {},
+    nextRetryIdx = 0,
+  ): Promise<void> {
+    if (activeTaskId.value !== taskId) {
+      return Promise.resolve();
+    }
+    const expectedCleanupSeq = streamCleanupSeq;
+    const expectedSelectSeq = selectTaskSeq;
+    if (
+      suspendSyncInFlight &&
+      suspendSyncInFlight.taskId === taskId &&
+      suspendSyncInFlight.cleanupSeq === expectedCleanupSeq &&
+      suspendSyncInFlight.selectSeq === expectedSelectSeq
+    ) {
+      if (opts.expectedApprovalId && !suspendSyncInFlight.expectation.expectedApprovalId) {
+        suspendSyncInFlight.expectation.expectedApprovalId = opts.expectedApprovalId;
+      }
+      if (opts.expectedSuspendedStatus && !suspendSyncInFlight.expectation.expectedSuspendedStatus) {
+        suspendSyncInFlight.expectation.expectedSuspendedStatus = opts.expectedSuspendedStatus;
+      }
+      return suspendSyncInFlight.promise;
+    }
+
+    const expectation: SuspendSyncExpectation = {
+      expectedApprovalId: opts.expectedApprovalId,
+      expectedSuspendedStatus: opts.expectedSuspendedStatus,
+    };
+    const promise = (async () => {
+      try {
+        await Promise.allSettled([
+          refreshActiveTask(),
+          refreshPendingApprovals(taskId, expectation.expectedApprovalId),
+        ]);
+        if (
+          expectedCleanupSeq !== streamCleanupSeq ||
+          expectedSelectSeq !== selectTaskSeq ||
+          activeTaskId.value !== taskId
+        ) {
+          return;
+        }
+        if (shouldRetrySuspendSync(taskId, expectation)) {
+          scheduleSuspendRefreshFallback(taskId, expectation, nextRetryIdx);
+        } else {
+          clearSuspendRefreshTimer();
+        }
+      } finally {
+        if (suspendSyncInFlight?.promise === promise) {
+          suspendSyncInFlight = null;
+        }
+      }
+    })();
+
+    suspendSyncInFlight = {
+      taskId,
+      cleanupSeq: expectedCleanupSeq,
+      selectSeq: expectedSelectSeq,
+      expectation,
+      promise,
+    };
+    return promise;
   }
 
   function scheduleTerminalRefreshFallback(taskId: string, retryIdx = 0): void {
@@ -257,6 +484,8 @@ export const useCockpitStore = defineStore('cockpit', () => {
     streamCleanupSeq += 1;
     selectTaskSeq += 1;
     clearTerminalRefreshTimer();
+    clearSuspendRefreshTimer();
+    suspendSyncInFlight = null;
     if (sseClient) {
       sseClient.disconnect();
       sseClient = null;
@@ -400,6 +629,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     taskScope.value = 'own';
     tenantPolicy.value = null;
     rerunDraft.value = null;
+    resetTaskSubmitDraft();
     scripts.value = [];
     credentialOptions.value = [];
     allowlistProfiles.value = [];
@@ -512,9 +742,30 @@ export const useCockpitStore = defineStore('cockpit', () => {
     }
   }
 
-  async function refreshPendingApprovals(): Promise<void> {
+  async function refreshPendingApprovals(
+    preferredTaskId?: string,
+    preferredApprovalId?: string,
+  ): Promise<void> {
+    const reqCleanupSeq = streamCleanupSeq;
+    const reqSelectSeq = selectTaskSeq;
     const list = await auth.client.listPendingApprovals();
+    if (reqCleanupSeq !== streamCleanupSeq || reqSelectSeq !== selectTaskSeq) {
+      return;
+    }
     pendingApprovals.value = list;
+    const preferred =
+      (preferredApprovalId ? list.find((a) => a.approval_id === preferredApprovalId) : undefined) ??
+      (preferredTaskId ? list.find((a) => a.task_id === preferredTaskId) : undefined);
+    if (preferred) {
+      if (
+        activeApprovalId.value !== preferred.approval_id ||
+        !activeApprovalDetail.value ||
+        activeApprovalDetail.value.approval.approval_id !== preferred.approval_id
+      ) {
+        await selectApproval(preferred.approval_id);
+      }
+      return;
+    }
     if (activeApprovalId.value) {
       const stillPresent = list.some((a) => a.approval_id === activeApprovalId.value);
       if (!stillPresent && list.length > 0) {
@@ -529,10 +780,16 @@ export const useCockpitStore = defineStore('cockpit', () => {
   }
 
   async function selectApproval(approvalId: string): Promise<void> {
+    const reqCleanupSeq = streamCleanupSeq;
+    const reqSelectSeq = selectTaskSeq;
     activeApprovalId.value = approvalId;
     approvalError.value = '';
     approvalLockedStale.value = false;
-    activeApprovalDetail.value = await auth.client.getApprovalDetail(approvalId);
+    const detail = await auth.client.getApprovalDetail(approvalId);
+    if (reqCleanupSeq !== streamCleanupSeq || reqSelectSeq !== selectTaskSeq) {
+      return;
+    }
+    activeApprovalDetail.value = detail;
   }
 
   async function ensureLiveWS(targetTaskId?: string, expectedSelectSeq?: number): Promise<void> {
@@ -770,10 +1027,12 @@ export const useCockpitStore = defineStore('cockpit', () => {
           }
           cleanupStreams();
         }
+        const isSuspendStatus = Boolean(payloadStatus) && SUSPENDED_TASK_STATUSES.has(payloadStatus);
         const statusTriggeredRefresh =
           item.event === 'task_status' &&
           Boolean(payloadStatus) &&
           (payloadStatus === 'RUNNING' ||
+            isSuspendStatus ||
             TERMINAL_TASK_STATUSES.has(payloadStatus) ||
             isTerminalTaskStatus(payloadStatus));
         if (isTerminalEvent) {
@@ -802,8 +1061,24 @@ export const useCockpitStore = defineStore('cockpit', () => {
           item.event === 'task_failed' ||
           item.event === 'circuit_broken'
         ) {
-          void refreshActiveTask();
-          void refreshPendingApprovals();
+          const eventApprovalId =
+            typeof item.payload.approval_id === 'string' && item.payload.approval_id.trim()
+              ? item.payload.approval_id.trim()
+              : undefined;
+          const expectedSuspendedStatus =
+            item.event === 'l3_approval_required'
+              ? 'PENDING_HUMAN_APPROVAL'
+              : item.event === 'takeover_required'
+                ? 'WAITING_HUMAN_TAKEOVER'
+                : item.event === 'clarification_required'
+                  ? 'NEEDS_CLARIFICATION'
+                  : isSuspendStatus
+                    ? payloadStatus
+                    : undefined;
+          void syncTaskAndApprovalsGuarded(taskId, {
+            expectedApprovalId: eventApprovalId,
+            expectedSuspendedStatus,
+          });
         }
       },
     });
@@ -1022,11 +1297,17 @@ export const useCockpitStore = defineStore('cockpit', () => {
     takeoverCompleting,
     manualTakeoverPendingTaskId,
     rerunDraft,
+    taskSubmitDraft,
+    taskSubmitFiles,
     taskScope,
     effectiveTaskScope,
     tenantPolicy,
     hiddenTaskIds,
     isTakeoverUnlocked,
+    isActiveTaskCancellable,
+    canOperateActiveTask,
+    setTaskSubmitFiles,
+    resetTaskSubmitDraft,
     loadTenantPolicy,
     setTaskScope,
     syncHiddenTasksFromStorage,

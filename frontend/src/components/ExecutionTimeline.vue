@@ -31,12 +31,18 @@ function formatStepCostSuffix(p: Record<string, any>): string {
   const ms = typeof p.model_source === 'string' ? p.model_source : '';
   const tCost = typeof p.tenant_cost_rmb === 'string' && p.tenant_cost_rmb.trim() ? p.tenant_cost_rmb.trim() : '';
   if (ms === 'BYOK') {
-    return tCost ? ` | 步费 自备估算 ¥${tCost}` : ' | 步费 自备未计量';
+    return tCost ? ` | 步费 自备估算 ¥${tCost}` : '';
   }
   if (ms === 'MIXED') {
-    const byokPart = tCost ? `自备估算 ¥${tCost}` : '自备未计量';
-    const platPart = typeof p.cost_rmb === 'string' && p.cost_rmb ? `平台 ¥${p.cost_rmb} + ` : '';
-    return ` | 步费 ${platPart}${byokPart}`;
+    const platPart = typeof p.cost_rmb === 'string' && p.cost_rmb ? `平台 ¥${p.cost_rmb}` : '';
+    const byokPart = tCost ? `自备估算 ¥${tCost}` : '';
+    if (platPart && byokPart) {
+      return ` | 步费 ${platPart} + ${byokPart}`;
+    }
+    if (platPart) {
+      return ` | 步费 ${platPart}`;
+    }
+    return byokPart ? ` | 步费 ${byokPart}` : '';
   }
   return typeof p.cost_rmb === 'string' ? ` | 步费 ¥${p.cost_rmb}` : '';
 }
@@ -64,7 +70,12 @@ function formatCompletedCostSuffix(p: Record<string, any>): string {
 function formatEventSummary(item: SSEEventItem): string {
   const p = (item.payload || {}) as Record<string, any>;
   if (item.event === 'step_trace') {
-    const rawAction = typeof p.action === 'string' && p.action ? p.action : (typeof p.decision === 'string' ? p.decision : 'step');
+    const rawDecision = typeof p.decision === 'string' && p.decision ? p.decision : '';
+    const rawExecStatus = typeof p.execution_status === 'string' && p.execution_status ? p.execution_status : '';
+    const rawAction =
+      typeof p.action === 'string' && p.action
+        ? p.action
+        : (rawDecision || (rawExecStatus === 'COMPLETED' ? 'COMPLETE' : 'step'));
     const action = formatActionName(rawAction);
     const target = p.target_id !== undefined && p.target_id !== null ? ` #${String(p.target_id)}` : '';
     const rawStatus = typeof p.execution_status === 'string' && p.execution_status ? p.execution_status : '';

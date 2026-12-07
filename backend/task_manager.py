@@ -108,6 +108,20 @@ _DEFERRED_TERMINAL_SSE_EVENTS: frozenset[str] = frozenset(
         "task_failed",
     }
 )
+_SUSPEND_TASK_STATUSES: frozenset[str] = frozenset(
+    {
+        "PENDING_HUMAN_APPROVAL",
+        "WAITING_HUMAN_TAKEOVER",
+        "NEEDS_CLARIFICATION",
+    }
+)
+_DEFERRED_SUSPEND_SSE_EVENTS: frozenset[str] = frozenset(
+    {
+        "l3_approval_required",
+        "takeover_required",
+        "clarification_required",
+    }
+)
 
 
 class TaskConflictError(RuntimeError):
@@ -674,6 +688,7 @@ class BackendTaskManager:
         self._batch_now_local_by_task: dict[str, datetime | None] = {}
         self._mem_status_by_task: dict[str, tuple[str, str]] = {}
         self._deferred_terminal_sse_by_task: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        self._deferred_suspend_sse_by_task: dict[str, list[tuple[str, dict[str, Any]]]] = {}
 
     def _to_task_summary(
         self,
@@ -1259,6 +1274,7 @@ class BackendTaskManager:
                 self._batch_is_batch_tasks.discard(task_id)
                 self._batch_now_local_by_task.pop(task_id, None)
                 self._deferred_terminal_sse_by_task.pop(task_id, None)
+                self._deferred_suspend_sse_by_task.pop(task_id, None)
                 self.orchestrator.clear_task_offpeak_routed(task_id)
                 self.orchestrator.clear_manual_takeover(task_id)
                 self.orchestrator.clear_task_inputs(task_id)
@@ -1528,6 +1544,13 @@ class BackendTaskManager:
             return str(data.get("status") or "").strip() in _TERMINAL_TASK_STATUSES
         return False
 
+    def _is_suspend_sse_event(self, event_type: str, data: Mapping[str, Any]) -> bool:
+        if event_type in _DEFERRED_SUSPEND_SSE_EVENTS:
+            return True
+        if event_type == "task_status":
+            return str(data.get("status") or "").strip() in _SUSPEND_TASK_STATUSES
+        return False
+
     def _discard_deferred_terminal_sse(self, task_id: str) -> None:
         with self._lock:
             self._deferred_terminal_sse_by_task.pop(task_id, None)
@@ -1535,6 +1558,28 @@ class BackendTaskManager:
     def _pop_deferred_terminal_sse(self, task_id: str) -> list[tuple[str, dict[str, Any]]]:
         with self._lock:
             return list(self._deferred_terminal_sse_by_task.pop(task_id, []))
+
+    def _discard_deferred_suspend_sse(self, task_id: str) -> None:
+        with self._lock:
+            self._deferred_suspend_sse_by_task.pop(task_id, None)
+
+    def _pop_deferred_suspend_sse(self, task_id: str) -> list[tuple[str, dict[str, Any]]]:
+        with self._lock:
+            return list(self._deferred_suspend_sse_by_task.pop(task_id, []))
+
+    @staticmethod
+    def _sanitize_audit_note(raw: Any, forbidden_secrets: Sequence[str], *, limit: int = 500) -> str:
+        text = str(raw or "")
+        for sec in forbidden_secrets:
+            if sec:
+                text = text.replace(sec, "***")
+        if not text:
+            return ""
+        try:
+            sanitized, _ = sanitize_text(text, forbidden_secrets=forbidden_secrets)
+        except SecretLeakBlockedError:
+            sanitized, _ = sanitize_text(text, forbidden_secrets=())
+        return sanitized[:limit]
 
     def _build_event_callback(
         self,
@@ -1553,6 +1598,7 @@ class BackendTaskManager:
                     eff_uid = t_row.initiator_id
         forbidden = self._forbidden_secrets_for(credential_id, tenant_id=tenant_id, user_id=eff_uid)
         self._discard_deferred_terminal_sse(task_id)
+        self._discard_deferred_suspend_sse(task_id)
 
         async def _cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "task_status")
@@ -1561,6 +1607,11 @@ class BackendTaskManager:
                 with self._lock:
                     bucket = self._deferred_terminal_sse_by_task.setdefault(task_id, [])
                     bucket.append((etype, data))
+                return
+            if self._is_suspend_sse_event(etype, data):
+                with self._lock:
+                    s_bucket = self._deferred_suspend_sse_by_task.setdefault(task_id, [])
+                    s_bucket.append((etype, data))
                 return
             self.sse_bus.publish(
                 task_id,
@@ -1596,18 +1647,40 @@ class BackendTaskManager:
         async def _audit_cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "")
             if etype == "step_trace":
+                step_model_source = str(evt.get("model_source") or "CATALOG")
+                raw_tenant_cost = evt.get("tenant_cost_rmb")
+                step_tenant_cost = (
+                    str(raw_tenant_cost).strip()
+                    if raw_tenant_cost not in (None, "")
+                    else None
+                )
+                raw_tenant_status = str(evt.get("tenant_cost_status") or "").strip().upper()
+                if raw_tenant_status in ("MEASURED", "UNMETERED", "UNKNOWN"):
+                    step_tenant_status = raw_tenant_status
+                elif step_model_source == "BYOK":
+                    step_tenant_status = "MEASURED" if step_tenant_cost is not None else "UNMETERED"
+                else:
+                    step_tenant_status = "MEASURED" if step_tenant_cost is not None else "UNKNOWN"
+                raw_decision = evt.get("decision")
+                raw_target_id = evt.get("target_id")
                 step_payload: dict[str, Any] = {
+                    "decision": str(raw_decision) if raw_decision is not None else None,
                     "action": evt.get("action"),
+                    "target_id": str(raw_target_id) if raw_target_id is not None else None,
                     "action_level": evt.get("action_level"),
                     "execution_status": evt.get("execution_status"),
                     "used_vision": bool(evt.get("used_vision", False)),
                     "vision_route_source": str(evt.get("vision_route_source") or "NONE"),
+                    "model_source": step_model_source,
                     "prompt_tokens": int(evt.get("prompt_tokens") or 0),
                     "vision_tokens": int(evt.get("vision_tokens") or 0),
                     "completion_tokens": int(evt.get("completion_tokens") or 0),
                     "total_tokens": int(evt.get("total_tokens") or 0),
                     "cost_rmb": str(evt.get("cost_rmb") or "0.0000"),
+                    "tenant_cost_rmb": step_tenant_cost,
+                    "tenant_cost_status": step_tenant_status,
                     "execution_mode": str(evt.get("execution_mode") or "LLM"),
+                    "note": self._sanitize_audit_note(evt.get("note"), forbidden),
                 }
                 if evt.get("script_id"):
                     step_payload["script_id"] = str(evt["script_id"])
@@ -1858,6 +1931,7 @@ class BackendTaskManager:
                 now=now_dt,
             )
             if park_on_l3:
+                self._discard_deferred_suspend_sse(state.task_id)
                 await self._release_task_session(state.task_id, cleanup_state=True)
                 with suppress(ValueError):
                     self.state_store.mark_approval_resolved(
@@ -1907,6 +1981,14 @@ class BackendTaskManager:
                 error_message=state.error_message,
                 now=now_dt,
             )
+            for s_type, s_data in self._pop_deferred_suspend_sse(state.task_id):
+                self.sse_bus.publish(
+                    state.task_id,
+                    tenant_id=tenant_id,
+                    event_type=s_type,
+                    data=s_data,
+                    forbidden_secrets=forbidden,
+                )
             self.sse_bus.publish(
                 state.task_id,
                 tenant_id=tenant_id,
@@ -1977,6 +2059,14 @@ class BackendTaskManager:
                 error_message=state.error_message,
                 now=now_dt,
             )
+            for s_type, s_data in self._pop_deferred_suspend_sse(state.task_id):
+                self.sse_bus.publish(
+                    state.task_id,
+                    tenant_id=tenant_id,
+                    event_type=s_type,
+                    data=s_data,
+                    forbidden_secrets=forbidden,
+                )
             self.sse_bus.publish(
                 state.task_id,
                 tenant_id=tenant_id,
@@ -2015,6 +2105,14 @@ class BackendTaskManager:
                 error_message=state.error_message,
                 now=now_dt,
             )
+            for s_type, s_data in self._pop_deferred_suspend_sse(state.task_id):
+                self.sse_bus.publish(
+                    state.task_id,
+                    tenant_id=tenant_id,
+                    event_type=s_type,
+                    data=s_data,
+                    forbidden_secrets=forbidden,
+                )
             self.sse_bus.publish(
                 state.task_id,
                 tenant_id=tenant_id,
@@ -2143,6 +2241,7 @@ class BackendTaskManager:
             )
 
         self._persist_source_trace_best_effort(tenant_id=tenant_id, state=state, now=now_dt)
+        self._discard_deferred_suspend_sse(state.task_id)
         deferred_terminal = self._pop_deferred_terminal_sse(state.task_id)
         await self._release_task_session(state.task_id, cleanup_state=True)
         updated = self._update_task_and_sync_takeover(

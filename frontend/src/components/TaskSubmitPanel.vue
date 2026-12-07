@@ -31,12 +31,22 @@ const MAX_UPLOAD_FILE_BYTES = MAX_UPLOAD_FILE_MB * 1024 * 1024;
 const auth = useAuthStore();
 const cockpit = useCockpitStore();
 
-const activeLeftTab = ref<'create' | 'tasks'>('create');
+const activeLeftTab = computed<'create' | 'tasks'>({
+  get: () => cockpit.taskSubmitDraft.activeLeftTab,
+  set: (val) => {
+    cockpit.taskSubmitDraft.activeLeftTab = val;
+  },
+});
 const taskStatusFilter = ref<'all' | 'active' | 'waiting' | 'terminal'>('all');
 const showHiddenTasks = ref(false);
 
 const taskCategories = ref<TenantDictionaryItem[]>([]);
-const selectedCategoryCode = ref('');
+const selectedCategoryCode = computed<string>({
+  get: () => cockpit.taskSubmitDraft.selectedCategoryCode,
+  set: (val) => {
+    cockpit.taskSubmitDraft.selectedCategoryCode = val;
+  },
+});
 const taskQuery = ref('');
 const taskCategoryFilter = ref('');
 const taskSortBy = ref<'created_at' | 'updated_at' | 'steps_used' | 'total_cost_rmb' | 'total_tokens'>('created_at');
@@ -97,23 +107,93 @@ watch(
   },
 );
 
-const instruction = ref('');
-const selectedCredentialId = ref('');
-const selectedProfileId = ref('builtin_range');
-const selectedScriptId = ref('');
-const scriptParamsText = ref('{}');
-const startUrl = ref('');
-const lastAutoStartUrl = ref('');
-const tier = ref<TierMode>('balanced');
-const selectedFiles = ref<File[]>([]);
+const instruction = computed<string>({
+  get: () => cockpit.taskSubmitDraft.instruction,
+  set: (val) => {
+    cockpit.taskSubmitDraft.instruction = val;
+  },
+});
+const selectedCredentialId = computed<string>({
+  get: () => cockpit.taskSubmitDraft.selectedCredentialId,
+  set: (val) => {
+    cockpit.taskSubmitDraft.selectedCredentialId = val;
+    cockpit.taskSubmitDraft.userTouchedCredential = true;
+  },
+});
+const selectedProfileId = computed<string>({
+  get: () => cockpit.taskSubmitDraft.selectedProfileId,
+  set: (val) => {
+    cockpit.taskSubmitDraft.selectedProfileId = val;
+    cockpit.taskSubmitDraft.userTouchedProfile = true;
+  },
+});
+const selectedScriptId = computed<string>({
+  get: () => cockpit.taskSubmitDraft.selectedScriptId,
+  set: (val) => {
+    cockpit.taskSubmitDraft.selectedScriptId = val;
+  },
+});
+const scriptParamsText = computed<string>({
+  get: () => cockpit.taskSubmitDraft.scriptParamsText,
+  set: (val) => {
+    cockpit.taskSubmitDraft.scriptParamsText = val;
+  },
+});
+const startUrl = computed<string>({
+  get: () => cockpit.taskSubmitDraft.startUrl,
+  set: (val) => {
+    cockpit.taskSubmitDraft.startUrl = val;
+  },
+});
+const lastAutoStartUrl = computed<string>({
+  get: () => cockpit.taskSubmitDraft.lastAutoStartUrl,
+  set: (val) => {
+    cockpit.taskSubmitDraft.lastAutoStartUrl = val;
+  },
+});
+const tier = computed<TierMode>({
+  get: () => cockpit.taskSubmitDraft.tier,
+  set: (val) => {
+    cockpit.taskSubmitDraft.tier = val;
+  },
+});
+const selectedFiles = computed<File[]>({
+  get: () => cockpit.taskSubmitFiles,
+  set: (val) => {
+    cockpit.setTaskSubmitFiles(val);
+  },
+});
 const attachmentInputRef = ref<HTMLInputElement | null>(null);
-const attachmentConfirmed = ref(true);
+const attachmentConfirmed = computed<boolean>({
+  get: () => cockpit.taskSubmitDraft.attachmentConfirmed,
+  set: (val) => {
+    cockpit.taskSubmitDraft.attachmentConfirmed = val;
+  },
+});
 const formError = ref('');
 const clarifyError = ref('');
-const qrAutoFilledUrl = ref('');
-const qrNotice = ref('');
+const qrAutoFilledUrl = computed<string>({
+  get: () => cockpit.taskSubmitDraft.qrAutoFilledUrl,
+  set: (val) => {
+    cockpit.taskSubmitDraft.qrAutoFilledUrl = val;
+  },
+});
+const qrNotice = computed<string>({
+  get: () => cockpit.taskSubmitDraft.qrNotice,
+  set: (val) => {
+    cockpit.taskSubmitDraft.qrNotice = val;
+  },
+});
 const submitting = ref(false);
+const cancelling = ref(false);
 const clarifying = ref(false);
+
+function onAdvancedToggle(evt: Event): void {
+  const details = evt.target as HTMLDetailsElement | null;
+  if (details) {
+    cockpit.taskSubmitDraft.advancedOpen = Boolean(details.open);
+  }
+}
 
 const clarificationAnswers = reactive<Record<string, string>>({});
 const freeClarifyText = ref('');
@@ -179,9 +259,15 @@ function mergeAcceptedFiles(current: File[], fileList: FileList | null): { files
 watch(
   () => cockpit.credentialOptions,
   (opts) => {
-    if (!selectedCredentialId.value && opts.length > 0 && selectedProfileId.value !== FREE_BROWSE_PROFILE_ID) {
-      selectedCredentialId.value = opts[0].credential_id;
-      selectedProfileId.value = opts[0].allowlist_profile_id;
+    if (
+      !cockpit.taskSubmitDraft.userTouchedProfile &&
+      !cockpit.taskSubmitDraft.userTouchedCredential &&
+      !selectedCredentialId.value &&
+      opts.length > 0 &&
+      selectedProfileId.value !== FREE_BROWSE_PROFILE_ID
+    ) {
+      cockpit.taskSubmitDraft.selectedCredentialId = opts[0].credential_id;
+      cockpit.taskSubmitDraft.selectedProfileId = opts[0].allowlist_profile_id;
     }
   },
   { immediate: true },
@@ -191,7 +277,7 @@ watch(
   () => cockpit.allowlistProfiles,
   (profiles) => {
     if (!selectedProfileId.value && profiles.length > 0) {
-      selectedProfileId.value = profiles[0].profile_id;
+      cockpit.taskSubmitDraft.selectedProfileId = profiles[0].profile_id;
     }
   },
   { immediate: true },
@@ -200,7 +286,7 @@ watch(
 watch(selectedCredentialId, (credId) => {
   const matched = cockpit.credentialOptions.find((c) => c.credential_id === credId);
   if (matched) {
-    selectedProfileId.value = matched.allowlist_profile_id;
+    cockpit.taskSubmitDraft.selectedProfileId = matched.allowlist_profile_id;
   }
 });
 
@@ -208,10 +294,12 @@ watch(
   () => cockpit.rerunDraft,
   (draft) => {
     if (!draft) return;
+    cockpit.taskSubmitDraft.userTouchedProfile = true;
+    cockpit.taskSubmitDraft.userTouchedCredential = true;
     activeLeftTab.value = 'create';
     instruction.value = draft.instruction;
-    selectedProfileId.value = draft.profile_id;
-    selectedCredentialId.value = draft.credential_id;
+    cockpit.taskSubmitDraft.selectedProfileId = draft.profile_id;
+    cockpit.taskSubmitDraft.selectedCredentialId = draft.credential_id;
     tier.value = draft.tier;
     selectedFiles.value = [];
     qrAutoFilledUrl.value = '';
@@ -252,8 +340,15 @@ const isFreeBrowseSelected = computed(() => selectedProfileId.value === FREE_BRO
 watch(
   selectableProfiles,
   (profiles) => {
+    if (
+      cockpit.taskSubmitDraft.userTouchedProfile &&
+      selectedProfileId.value === FREE_BROWSE_PROFILE_ID &&
+      cockpit.tenantPolicy === null
+    ) {
+      return;
+    }
     if (profiles.length > 0 && !profiles.some((p) => p.profile_id === selectedProfileId.value)) {
-      selectedProfileId.value = profiles[0].profile_id;
+      cockpit.taskSubmitDraft.selectedProfileId = profiles[0].profile_id;
     }
   },
   { immediate: true },
@@ -261,18 +356,25 @@ watch(
 
 watch(selectedProfileId, (profileId) => {
   if (
+    cockpit.taskSubmitDraft.userTouchedProfile &&
+    profileId === FREE_BROWSE_PROFILE_ID &&
+    cockpit.tenantPolicy === null
+  ) {
+    return;
+  }
+  if (
     profileId &&
     selectableProfiles.value.length > 0 &&
     !selectableProfiles.value.some((p) => p.profile_id === profileId)
   ) {
-    selectedProfileId.value = selectableProfiles.value[0].profile_id;
+    cockpit.taskSubmitDraft.selectedProfileId = selectableProfiles.value[0].profile_id;
   }
 });
 
 watch(isFreeBrowseSelected, (isFree) => {
   if (isFree) {
-    selectedCredentialId.value = '';
-    selectedScriptId.value = '';
+    cockpit.taskSubmitDraft.selectedCredentialId = '';
+    cockpit.taskSubmitDraft.selectedScriptId = '';
   }
 });
 
@@ -314,7 +416,8 @@ const selectedScriptMeta = computed(() =>
 watch(selectedScriptId, (sid) => {
   const matched = publishedScripts.value.find((s) => s.script_id === sid);
   if (matched) {
-    selectedProfileId.value = matched.profile_id;
+    cockpit.taskSubmitDraft.selectedProfileId = matched.profile_id;
+    cockpit.taskSubmitDraft.userTouchedProfile = true;
   }
 });
 
@@ -322,7 +425,7 @@ watch(selectedProfileId, (profId) => {
   if (selectedScriptId.value) {
     const current = (cockpit.scripts || []).find((s) => s.script_id === selectedScriptId.value);
     if (!current || (profId && current.profile_id !== profId)) {
-      selectedScriptId.value = '';
+      cockpit.taskSubmitDraft.selectedScriptId = '';
     }
   }
   if (selectedCredentialId.value && cockpit.credentialOptions.length > 0) {
@@ -330,7 +433,7 @@ watch(selectedProfileId, (profId) => {
       (c) => c.credential_id === selectedCredentialId.value,
     );
     if (!matchedCred || (profId && matchedCred.allowlist_profile_id !== profId)) {
-      selectedCredentialId.value = '';
+      cockpit.taskSubmitDraft.selectedCredentialId = '';
     }
   }
 });
@@ -525,25 +628,34 @@ async function handleClarify(): Promise<void> {
   }
 }
 
-const isCancellable = computed(() => {
-  const st = cockpit.activeTask?.status;
-  return (
-    st === 'QUEUED' ||
-    st === 'PENDING' ||
-    st === 'RUNNING' ||
-    st === 'NEEDS_CLARIFICATION' ||
-    st === 'WAITING_HUMAN_TAKEOVER' ||
-    st === 'PENDING_HUMAN_APPROVAL'
-  );
-});
-
-const canOperateActiveTask = computed(() => {
+async function handleCancelActiveTask(): Promise<void> {
   const task = cockpit.activeTask;
-  if (!task || !auth.canCreateTask) return false;
-  if (auth.role === 'ADMIN') return true;
-  const currentUserId = auth.user?.user_id ?? '';
-  return Boolean(task.initiator_id && currentUserId && task.initiator_id === currentUserId);
-});
+  if (!task || cancelling.value) return;
+  cancelling.value = true;
+  try {
+    await cockpit.cancelActiveTask(task.task_id);
+  } catch (err) {
+    cockpit.streamNotice = err instanceof Error ? err.message : '取消任务失败';
+  } finally {
+    cancelling.value = false;
+  }
+}
+
+function formatTaskCardCost(item: TaskSummary): string {
+  const ms = item.model_source;
+  const rawTenantCost =
+    typeof item.tenant_cost_rmb === 'string' && item.tenant_cost_rmb.trim()
+      ? item.tenant_cost_rmb.trim()
+      : '';
+  if (ms === 'BYOK') {
+    return rawTenantCost ? `自备估算 ¥${rawTenantCost}` : '自备未计量';
+  }
+  if (ms === 'MIXED') {
+    const byokPart = rawTenantCost ? `自备估算 ¥${rawTenantCost}` : '自备未计量';
+    return `平台 ¥${item.total_cost_rmb} + ${byokPart}`;
+  }
+  return `¥${item.total_cost_rmb}`;
+}
 
 const queueTitle = computed(() =>
   cockpit.effectiveTaskScope === 'all' ? '全租户任务' : '我的任务',
@@ -750,7 +862,12 @@ function switchScope(next: 'own' | 'all'): void {
           </div>
         </div>
 
-        <details class="sub-panel advanced-options" data-testid="advanced-options-details">
+        <details
+          class="sub-panel advanced-options"
+          data-testid="advanced-options-details"
+          :open="cockpit.taskSubmitDraft.advancedOpen"
+          @toggle="onAdvancedToggle"
+        >
           <summary class="advanced-summary" data-testid="advanced-options-summary">
             <span>高级选项（{{ selectedCredentialSummary }} · 操作模板 · 执行档位：{{ formatTierMode(tier) }}）</span>
           </summary>
@@ -860,20 +977,32 @@ function switchScope(next: 'own' | 'all'): void {
 
         <div v-if="formError" class="error-box" data-testid="submit-form-error">{{ formError }}</div>
 
-        <button
-          type="submit"
-          class="btn btn-primary submit-btn"
-          :disabled="!canSubmitForm"
-          data-testid="submit-task-btn"
-        >
-          {{ submitting ? '正在启动任务...' : '下发执行任务' }}
-        </button>
+        <div class="submit-sticky-bar" data-testid="submit-sticky-bar">
+          <button
+            type="submit"
+            class="btn btn-primary submit-btn"
+            :disabled="!canSubmitForm"
+            data-testid="submit-task-btn"
+          >
+            {{ submitting ? '正在启动任务...' : '下发执行任务' }}
+          </button>
+          <button
+            v-if="cockpit.activeTask && cockpit.canOperateActiveTask && cockpit.isActiveTaskCancellable"
+            type="button"
+            class="btn btn-danger submit-sticky-cancel"
+            :disabled="cancelling"
+            data-testid="submit-bar-cancel-btn"
+            @click="handleCancelActiveTask"
+          >
+            {{ cancelling ? '取消中...' : '取消当前任务' }}
+          </button>
+        </div>
       </form>
     </div>
 
     <!-- 缺参挂起原地澄清与补传附件（无论停留在哪个页签均可操作） -->
     <section
-      v-if="cockpit.activeTask?.status === 'NEEDS_CLARIFICATION' && canOperateActiveTask"
+      v-if="cockpit.activeTask?.status === 'NEEDS_CLARIFICATION' && cockpit.canOperateActiveTask"
       class="sub-panel clarify-box"
       data-testid="clarification-panel"
     >
@@ -944,18 +1073,19 @@ function switchScope(next: 'own' | 'all'): void {
     </section>
 
     <!-- 当前任务快捷操作 -->
-    <div v-if="cockpit.activeTask && auth.canCreateTask && !canOperateActiveTask" class="sub-panel readonly-notice" data-testid="task-owner-guard">
+    <div v-if="cockpit.activeTask && auth.canCreateTask && !cockpit.canOperateActiveTask" class="sub-panel readonly-notice" data-testid="task-owner-guard">
       当前任务由其他用户发起，仅可查看。
     </div>
-    <div v-if="cockpit.activeTask && canOperateActiveTask" class="task-ops">
+    <div v-if="cockpit.activeTask && cockpit.canOperateActiveTask" class="task-ops">
       <button
-        v-if="isCancellable"
+        v-if="cockpit.isActiveTaskCancellable"
         type="button"
         class="btn btn-danger"
+        :disabled="cancelling"
         data-testid="cancel-task-btn"
-        @click="cockpit.cancelActiveTask(cockpit.activeTask.task_id)"
+        @click="handleCancelActiveTask"
       >
-        取消当前任务
+        {{ cancelling ? '正在取消...' : '取消当前任务' }}
       </button>
       <button
         v-if="cockpit.activeTask.status === 'NEEDS_RERUN'"
@@ -1112,7 +1242,7 @@ function switchScope(next: 'own' | 'all'): void {
             <span>
               {{ formatTierMode(item.tier) }} · {{ item.steps_used }} 步 ·
               <span data-testid="task-item-tokens">用量 {{ formatTokenCount(item.total_tokens) }} Token</span> ·
-              ¥{{ item.total_cost_rmb }}
+              <span data-testid="task-item-cost">{{ formatTaskCardCost(item) }}</span>
             </span>
             <span :title="item.updated_at_iso">{{ formatLocalDateTime(item.updated_at_iso) }}</span>
           </div>
@@ -1359,8 +1489,26 @@ function switchScope(next: 'own' | 'all'): void {
   font-size: 12px;
 }
 
+.submit-sticky-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  padding-bottom: 4px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-subtle);
+}
+
 .submit-btn {
-  width: 100%;
+  flex: 1 1 140px;
+  padding: 9px 12px;
+}
+
+.submit-sticky-cancel {
+  flex: 0 0 auto;
   padding: 9px 12px;
 }
 
