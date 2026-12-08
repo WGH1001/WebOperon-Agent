@@ -70,6 +70,77 @@ const isActiveTaskTerminal = computed(() =>
   isTerminalTaskStatus(cockpit.activeTask?.status),
 );
 
+function toNonNegInt(v: unknown): number {
+  if (typeof v === 'boolean' || v === null || v === undefined || v === '') {
+    return 0;
+  }
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
+}
+
+const liveMetrics = computed(() => {
+  const task = cockpit.activeTask;
+  if (!task) {
+    return { stepsUsed: 0, visionCallsUsed: 0, totalTokens: 0 };
+  }
+  const baseSteps = toNonNegInt(task.steps_used);
+  const baseVision = toNonNegInt(task.vision_calls_used);
+  const baseTokens = toNonNegInt(task.total_tokens);
+  if (isActiveTaskTerminal.value) {
+    return {
+      stepsUsed: baseSteps,
+      visionCallsUsed: baseVision,
+      totalTokens: baseTokens,
+    };
+  }
+
+  const seenEventIds = new Set<number>();
+  let dedupedCount = 0;
+  let maxStepIndex = 0;
+  let visionStepCount = 0;
+  let sumTotalTokens = 0;
+
+  for (const evt of cockpit.sseEvents) {
+    if (evt.event !== 'step_trace') continue;
+    const evtTaskId = String(
+      evt.task_id || (typeof evt.payload?.task_id === 'string' ? evt.payload.task_id : '') || '',
+    ).trim();
+    if (evtTaskId && evtTaskId !== task.task_id) continue;
+    if (typeof evt.event_id === 'number' && Number.isFinite(evt.event_id) && evt.event_id > 0) {
+      if (seenEventIds.has(evt.event_id)) continue;
+      seenEventIds.add(evt.event_id);
+    }
+    dedupedCount += 1;
+    const payload = evt.payload ?? {};
+    const stepIdx = toNonNegInt(payload.step_index);
+    if (stepIdx > maxStepIndex) {
+      maxStepIndex = stepIdx;
+    }
+    if (payload.used_vision === true) {
+      visionStepCount += 1;
+    }
+    const rowTotal = toNonNegInt(payload.total_tokens);
+    if (rowTotal > 0) {
+      sumTotalTokens += rowTotal;
+    } else {
+      sumTotalTokens +=
+        toNonNegInt(payload.prompt_tokens) +
+        toNonNegInt(payload.vision_tokens) +
+        toNonNegInt(payload.completion_tokens);
+    }
+  }
+
+  return {
+    stepsUsed: Math.max(baseSteps, maxStepIndex, dedupedCount),
+    visionCallsUsed: Math.max(baseVision, visionStepCount),
+    totalTokens: Math.max(baseTokens, sumTotalTokens),
+  };
+});
+
+const liveStepsUsed = computed(() => liveMetrics.value.stepsUsed);
+const liveVisionCallsUsed = computed(() => liveMetrics.value.visionCallsUsed);
+const liveTotalTokens = computed(() => liveMetrics.value.totalTokens);
+
 const liveTaskCostText = computed(() => {
   const task = cockpit.activeTask;
   if (!task) return '';
@@ -324,8 +395,9 @@ function handleSendText(): void {
             {{ formatTaskStatus(cockpit.activeTask.status) }}
           </span>
           <span class="mono meta-text">
-            已执行 {{ cockpit.activeTask.steps_used }} 步 | 看图 {{ cockpit.activeTask.vision_calls_used }} 次 |
-            <span data-testid="live-task-tokens">Token {{ formatTokenCount(cockpit.activeTask.total_tokens) }}</span> |
+            <span data-testid="live-task-steps">已执行 {{ liveStepsUsed }} 步</span> |
+            <span data-testid="live-task-vision">看图 {{ liveVisionCallsUsed }} 次</span> |
+            <span data-testid="live-task-tokens">Token {{ formatTokenCount(liveTotalTokens) }}</span> |
             <span data-testid="live-task-cost">{{ liveTaskCostText }}</span>
           </span>
         </div>

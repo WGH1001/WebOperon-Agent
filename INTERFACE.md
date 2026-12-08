@@ -193,8 +193,9 @@
 - `ExecutionStatus = Literal["SUCCESS", "PENDING_HUMAN_APPROVAL", "WAITING_HUMAN_TAKEOVER", "BLOCKED_ALLOWLIST", "REJECTED", "HIGH_RISK_VIOLATION", "FAILED"]`
 - `@dataclass(frozen=True)`: `FieldExpectation`, `FieldComparison`, `ReconciliationReport`, `BrowserAction`, `GateDecision`, `ApprovalChallenge`, `ApprovalSignature`, `L3ApprovalPacket`, `HumanTakeoverPacket`, `HighRiskViolationAlert`, `ExecutionResult`
 
-## 15. `core/decimal_reconciler.py`（W05）
+## 15. `core/decimal_reconciler.py`（W05 / W29.8 扩展）
 
+- `def normalize_field_label(raw: str) -> str`（W29.8 新增：折叠空白并移除 `*`、`*`、`:`、`：` 及括号单位如 `（元）`/`(元)`/`（万元）`/`(万元)`/`（人民币）`，仅在规范化后非空时用于兜底匹配）
 - `def parse_decimal_yuan(raw: Any) -> Decimal`（严禁 `float`，统一 `ROUND_HALF_UP` 量化至 `0.01` 元）
 - `class DecimalReconciler`:
   - `async def read_field_value(self, page: Any, expectation: FieldExpectation, *, snapshot: AXSnapshot | None = None) -> tuple[bool, str, str]`
@@ -893,3 +894,17 @@
   - `AnalyticsSummaryResponse` 与 `CostSeriesPointResponse` 保持 W12.5 三态逻辑不变，尾部新增只读可选字段 `tenant_cost_measured_rmb: str | None = None` 与 `tenant_cost_measured_count: int = 0`（仅统计 `has_byok_usage and MEASURED`，同步更新 3 份 exact-shape 测试）；
   - `frontend/src/api/analytics.ts` 新增 `formatTenantCostDisplay`（保留 `formatTenantCostCell` 不变），`CostView.vue` 按总览 KPI 主值（`¥x.xxxx` + 「已计量 N」徽标）/明细表（`¥x.xxxx（部分）`）/趋势柱状图（`¥x.xxxx` 且自动切「自备估算」）三口径统一收口；`TaskSubmitPanel.vue` `.task-queue` 改为动态视口高度，`BatchView.vue` 文案改为「目标起始网址（可选）」。
 - **验收状态（W29.7 已入库 `10a5bf3` + 复核补丁 `9ddd276`）**：SQLite `284 passed, 0 failed, 0 skipped`（39 文件，含 `tests/test_w29_7_l3_async_spa_settle_and_measured_cost.py` 15 项与 W14 R1–R10 全绿）/ PG16 `39 passed, 0 failed, 0 skipped`（13 文件，实建四 Schema 保持 `24` 表）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `34 files / 140 passed, 0 failed, 0 skipped`、`vite build` 通过 / 禁用词扫描 `W18_FILES_TOTAL=39 W18_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0`、`git diff --check` = `0`。
+
+## 63. W29.8 跨系统金额反读增强、成功提示纠偏、实时指标与登录页收敛（W29.8）
+
+> 本卡为 V1.0.0 封板后真实多页面业务系统实机闭环修复与交互体验收敛；**不改变**六项冻结安全语义，**不新增表**（PG 严格保持 `24` 表），**不新增第三方依赖**。
+
+- **跨系统字段反读增强与运行时回绑（`core/decimal_reconciler.py`, `core/task_planner.py`）**：
+  - `core/decimal_reconciler.py` 新增 `normalize_field_label(raw)`；`_READ_FIELD_JS` 保留 `extractElementValue` 函数名与既有 1)~4) 定位顺序，在 `normTarget` 非空时依次补充 `<label>` 规范化、可见控件 `aria-label`/`placeholder` 唯一匹配（`=== 1`）与非 `<label>` 短标题（`span, div, p, th, dt, label`，`<= 40` 字、无嵌套表单控件且跳过外层纯同文包装）精确优先 + 长度 `>= 2` 唯一子串匹配（优先语义表单容器，否则向父级最多攀爬 3 层并在 `form/fieldset/table/body` 或多于 1 个未隐藏控件时立即停止），允许读取单个 `readonly`/`disabled` 算术回填控件（密码框仍严格返回 `blocked_secret`）；
+  - `DecimalReconciler.read_field_value` 在全 frame 未找到且传有 `snapshot`、`expectation.element_id is None` 时，按规范化 `name`/`placeholder` 唯一匹配 `snapshot.nodes`（`textbox/spinbutton/combobox/searchbox`）后再次经 `_resolve_frames_with_offsets` 调用 `frame.evaluate(_READ_FIELD_JS, ...)` 反读实时 DOM（绝不直接信任旧快照值；仅当页面不支持 `evaluate` 的纯离线桩才回退 `node.value`）；
+  - `core/task_planner.py` 在 `_run_execution_loop` 中 `fill`/`select_option`（单步与 `batch_actions` 子动作）成功后，若目标节点非密码控件且通过 `target_field_key` / `testid` / 规范化标题唯一匹配 `state.expected_fields` 中未被占用的条目（不改 `expected_value`/`kind`、防同 `element_id` 冲突占绑），立即回绑 `element_id` 与 `selector` 更新 `state`；同步在 `create_plan` 与 `_build_step_messages` 规则 7 补充通用多附件隔离与禁事后跨控件补传约束。
+- **成功提示纠偏与硬告警物理锁定（`core/action_executor.py`）**：
+  - `_EXTRACT_PAGE_FEEDBACK_JS` 保持既有 4 键格式并附带可选 `hard_alerts`（`#portal-error`/`#login-error`/`.error-message` 永不降级），`[role="alert"]` 仅当 `String(el.getAttribute('class') || '')` 与 `data-type`/`data-status` 明确命中 `success|emerald|green`、不含负面样式且正文零负面词时归入 `notices`（移除宽泛 `info` 放行）；`_collect_feedback` 调用保守 `_split_positive_alerts(alerts, notices, *, hard_alerts=())` 二次归类（仅非 `hard_alerts` 且命中显式正向模式且零负面词时移入 `notices`）。
+- **实时指标聚合与登录页空间收敛（`frontend/src/components/LiveCanvasPanel.vue`, `frontend/src/views/LoginView.vue`）**：
+  - `LiveCanvasPanel.vue` 新增 `liveStepsUsed`、`liveVisionCallsUsed`、`liveTotalTokens`（非终态对 `cockpit.sseEvents` 的 `step_trace` 做 `task_id` 过滤、正 `event_id` 去重与 `Number.isFinite` 防 `NaN` 聚合并与 `activeTask` 取 `Math.max`，终态直接展示 `activeTask` 权威值），保留 `live-task-tokens`/`live-task-cost` 并补充 `live-task-steps`/`live-task-vision`；
+  - `LoginView.vue` 使用 `v-if="showTenantField"` 默认折叠租户输入框（默认 `tenant_a`），`toggle-tenant-field-btn` 置于登录按钮下方、快捷登录区上方，展开渲染 `login-tenant-input`（标签「企业空间标识」、`title="tenant_id"`、`@blur="handleTenantChange"`），收起/失焦/提交空值自动复位 `'tenant_a'`，纯变量样式零亮色硬编码且全站禁用词零命中。

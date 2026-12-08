@@ -12,6 +12,7 @@ const cockpit = useCockpitStore();
 const router = useRouter();
 
 const tenantId = ref('tenant_a');
+const showTenantField = ref(false);
 const username = ref('op1');
 const password = ref('');
 const errorMsg = ref('');
@@ -66,11 +67,26 @@ onMounted(async () => {
   }
 });
 
-async function handleTenantChange(): Promise<void> {
+function ensureTenantIdOrDefault(): string {
   const clean = tenantId.value.trim();
   if (!clean) {
-    return;
+    tenantId.value = 'tenant_a';
+    return 'tenant_a';
   }
+  return clean;
+}
+
+function toggleTenantField(): void {
+  if (showTenantField.value) {
+    ensureTenantIdOrDefault();
+    showTenantField.value = false;
+  } else {
+    showTenantField.value = true;
+  }
+}
+
+async function handleTenantChange(): Promise<void> {
+  const clean = ensureTenantIdOrDefault();
   await auth.loadLoginOptions(clean);
   if (auth.captchaRequired && !captchaImageBase64.value) {
     await refreshCaptcha();
@@ -79,6 +95,7 @@ async function handleTenantChange(): Promise<void> {
 
 async function handleLogin(): Promise<void> {
   errorMsg.value = '';
+  const resolvedTenantId = ensureTenantIdOrDefault();
   if (auth.agreementRequired && !agreementAccepted.value) {
     errorMsg.value = '请先阅读并同意《用户服务协议》与《隐私保护条例》';
     return;
@@ -96,7 +113,7 @@ async function handleLogin(): Promise<void> {
             agreement_accepted: auth.agreementRequired ? agreementAccepted.value : undefined,
           }
         : undefined;
-    await auth.login(tenantId.value, username.value, password.value, options);
+    await auth.login(resolvedTenantId, username.value, password.value, options);
     cockpit.resetWorkspace();
     await router.push('/');
   } catch (err) {
@@ -139,15 +156,14 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
       </div>
 
       <form class="login-form" @submit.prevent="handleLogin">
-        <div>
-          <label class="field-label" for="tenant-input" title="tenant_id">租户标识</label>
+        <div v-if="showTenantField" class="tenant-field-block">
+          <label class="field-label" for="tenant-input" title="tenant_id">企业空间标识</label>
           <input
             id="tenant-input"
             v-model="tenantId"
             type="text"
             class="input-control mono"
             data-testid="login-tenant-input"
-            required
             @blur="handleTenantChange"
           />
         </div>
@@ -245,6 +261,22 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
           {{ auth.loading ? '正在验证登录...' : '登录任务工作台' }}
         </button>
       </form>
+
+      <div class="tenant-toggle-row">
+        <button
+          type="button"
+          class="tenant-toggle-btn"
+          data-testid="toggle-tenant-field-btn"
+          :aria-expanded="showTenantField"
+          @click="toggleTenantField"
+        >
+          {{
+            showTenantField
+              ? '收起企业空间设置'
+              : `切换企业空间（当前：${tenantId.trim() || 'tenant_a'}）`
+          }}
+        </button>
+      </div>
 
       <section
         v-if="auth.loginOptions?.demo_login_enabled && auth.loginOptions.accounts.length > 0"
@@ -380,6 +412,31 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
   padding: 9px 12px;
 }
 
+.tenant-field-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tenant-toggle-row {
+  display: flex;
+  justify-content: center;
+}
+
+.tenant-toggle-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.tenant-toggle-btn:hover {
+  color: var(--accent-sky);
+}
+
 .demo-login-box {
   border-top: 1px solid var(--border-subtle, #e2e8f0);
   padding-top: 12px;
@@ -408,7 +465,7 @@ async function handleDemoLogin(targetUsername: string): Promise<void> {
   padding: 8px 10px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle, #cbd5e1);
-  background: var(--bg-soft, #f8fafc);
+  background: var(--bg-panel);
   color: inherit;
   cursor: pointer;
   text-align: left;

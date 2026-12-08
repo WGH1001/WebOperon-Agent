@@ -154,16 +154,39 @@ _EXTRACT_PAGE_FEEDBACK_JS = r"""
   function cleanText(raw) {
     return String(raw || '').replace(/\s+/g, ' ').trim();
   }
-  const alerts = [];
-  document.querySelectorAll('[role="alert"], #portal-error, #login-error, .error-message').forEach((el) => {
-    const t = cleanText(el.innerText || el.textContent);
-    if (t && !alerts.includes(t)) alerts.push(t);
-  });
+  const NEGATIVE_TEXT_RE = /(?:失败|错误|异常|无效|不能|不可|不合法|不一致|超限|拒绝|禁止|未找到|缺失|不足|超时|过期|报错|告警|警告|拦截|驳回|为空|必填|error|fail|failed|invalid|forbidden|denied|rejected|timeout)/i;
+  const SUCCESS_STYLE_RE = /(?:success|emerald|green)/;
+  const NEGATIVE_STYLE_RE = /(?:error|danger|fail|warn|warning|invalid|rose|red|amber|orange|yellow)/;
 
+  const alerts = [];
+  const hard_alerts = [];
   const notices = [];
   document.querySelectorAll('#portal-status, #upload-preview, [data-testid="slider-status"], .status-banner').forEach((el) => {
     const t = cleanText(el.innerText || el.textContent);
     if (t && !notices.includes(t)) notices.push(t);
+  });
+
+  document.querySelectorAll('[role="alert"], #portal-error, #login-error, .error-message').forEach((el) => {
+    const t = cleanText(el.innerText || el.textContent);
+    if (!t) return;
+    const isHard = Boolean(el.matches && el.matches('#portal-error, #login-error, .error-message'));
+    if (isHard) {
+      if (!hard_alerts.includes(t)) hard_alerts.push(t);
+      if (!alerts.includes(t)) alerts.push(t);
+      return;
+    }
+    const cls = String((el.getAttribute && el.getAttribute('class')) || '').toLowerCase();
+    const dtype = String((el.getAttribute && (el.getAttribute('data-type') || el.getAttribute('data-status'))) || '').toLowerCase();
+    const styleHint = `${cls} ${dtype}`;
+    if (
+      SUCCESS_STYLE_RE.test(styleHint)
+      && !NEGATIVE_STYLE_RE.test(styleHint)
+      && !NEGATIVE_TEXT_RE.test(t)
+    ) {
+      if (!notices.includes(t)) notices.push(t);
+      return;
+    }
+    if (!alerts.includes(t)) alerts.push(t);
   });
 
   const receipt = {};
@@ -178,7 +201,7 @@ _EXTRACT_PAGE_FEEDBACK_JS = r"""
   const hashMatch = bodyText.match(/回执校验指纹[：:]\s*([0-9a-fA-F]{64})/);
   if (hashMatch) receipt.receipt_hash = hashMatch[1];
 
-  return { alerts, notices, receipt, body_excerpt: bodyText };
+  return { alerts, hard_alerts, notices, receipt, body_excerpt: bodyText };
 }
 """
 
@@ -206,6 +229,48 @@ class _SessionExecutionState:
     auth_submit_used: bool = False
     trusted_login_patterns: list[str] = field(default_factory=list)
     locked_violation: HighRiskViolationAlert | None = None
+
+
+_POSITIVE_NOTICE_RE = re.compile(
+    r"(?:欢迎进入|欢迎回来|成功提取|提取成功|保存成功|提交成功|操作成功|上传成功|登录成功|校验通过|已完成)"
+)
+_NEGATIVE_ALERT_RE = re.compile(
+    r"(?:失败|错误|异常|无效|不能|不可|不合法|不一致|超限|拒绝|禁止|未找到|缺失|不足|超时|过期|报错|告警|警告|拦截|驳回|为空|必填|error|fail|failed|invalid|forbidden|denied|rejected|timeout)",
+    re.IGNORECASE,
+)
+
+
+def _split_positive_alerts(
+    alerts: Sequence[str],
+    notices: Sequence[str],
+    *,
+    hard_alerts: Sequence[str] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """保守二次分类：仅非 hard_alerts 且命中明确正向成功模式且零负面词时移入 notices。"""
+    hard_set = {str(x) for x in hard_alerts if str(x)}
+    kept_alerts: list[str] = []
+    out_notices: list[str] = []
+    seen_notices: set[str] = set()
+    for raw_n in notices:
+        n_txt = str(raw_n)
+        if n_txt and n_txt not in seen_notices:
+            seen_notices.add(n_txt)
+            out_notices.append(n_txt)
+    for raw_a in alerts:
+        a_txt = str(raw_a)
+        if not a_txt:
+            continue
+        if (
+            a_txt not in hard_set
+            and _POSITIVE_NOTICE_RE.search(a_txt)
+            and not _NEGATIVE_ALERT_RE.search(a_txt)
+        ):
+            if a_txt not in seen_notices:
+                seen_notices.add(a_txt)
+                out_notices.append(a_txt)
+        else:
+            kept_alerts.append(a_txt)
+    return tuple(kept_alerts), tuple(out_notices)
 
 
 def _fallback_blank_png(width: int = 1280, height: int = 800) -> bytes:
@@ -588,8 +653,10 @@ class ActionExecutor:
             return (), (), {}, ""
         if not isinstance(data, dict):
             return (), (), {}, ""
-        alerts = tuple(str(x) for x in (data.get("alerts") or ()) if str(x))
-        notices = tuple(str(x) for x in (data.get("notices") or ()) if str(x))
+        raw_alerts = tuple(str(x) for x in (data.get("alerts") or ()) if str(x))
+        raw_notices = tuple(str(x) for x in (data.get("notices") or ()) if str(x))
+        hard_alerts = tuple(str(x) for x in (data.get("hard_alerts") or ()) if str(x))
+        alerts, notices = _split_positive_alerts(raw_alerts, raw_notices, hard_alerts=hard_alerts)
         receipt_raw = data.get("receipt") or {}
         receipt = {str(k): str(v) for k, v in receipt_raw.items() if v}
         excerpt = str(data.get("body_excerpt") or "")
