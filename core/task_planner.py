@@ -6,7 +6,7 @@ import asyncio
 import base64
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 import inspect
@@ -76,6 +76,15 @@ _ACTIVE_TASK_ID_VAR: ContextVar[str | None] = ContextVar(
     "weboperon_orchestrator_active_task_id",
     default=None,
 )
+
+
+@dataclass(frozen=True)
+class L3DecisionPhaseOutcome:
+    """L3 审批 Phase A（验签+单次动作/驳回）输出；供同步兼容路径与异步后台续跑共用。"""
+
+    state: AgentRunState
+    needs_continuation: bool = False
+    initial_heal: HealFeedback | None = None
 
 
 async def _emit_event(
@@ -541,6 +550,7 @@ class AgentOrchestrator:
         consecutive_waits: int | None = None,
         wait_timeout_explicit: bool | None = None,
         should_interrupt: Callable[[], bool] | None = None,
+        verify_fresh_before_l3: bool | None = None,
     ) -> ExecutionResult:
         inc_off, max_nodes = self._extract_prefs()
         fn = self.action_executor.execute_action
@@ -556,6 +566,7 @@ class AgentOrchestrator:
                 "consecutive_waits": consecutive_waits,
                 "wait_timeout_explicit": wait_timeout_explicit,
                 "should_interrupt": should_interrupt,
+                "verify_fresh_before_l3": verify_fresh_before_l3,
             },
         )
         return await fn(
@@ -2203,6 +2214,7 @@ class AgentOrchestrator:
             last_exec_res: ExecutionResult | None = None
             batch_progressed = False
             need_heal_continue = False
+            stale_snapshot_detected = False
 
             for sub_idx, sub_dec in enumerate(planned_batch):
                 if sub_idx >= 1:
@@ -2330,6 +2342,7 @@ class AgentOrchestrator:
                     authorization=authorization,
                     now=now,
                     skip_cdp_count=is_mid_batch_light,
+                    verify_fresh_before_l3=True,
                     **wait_compat_kwargs,
                 )
                 trace_meta = self._resolve_trace_metadata(
@@ -2461,47 +2474,141 @@ class AgentOrchestrator:
                             actor_role=actor_role,
                             actor_id=actor_id,
                             task_id=state.task_id,
-                            snapshot_before=cur_snap,
+                            snapshot_before=l3_res.snapshot_after or cur_snap,
                             authorization=authorization,
                             now=now,
+                            verify_fresh_before_l3=True,
                         )
 
-                    l3_pkt = l3_res.l3_packet
-                    if l3_pkt is not None and not l3_pkt.reconciliation.all_matched:
-                        comps = l3_pkt.reconciliation.comparisons
-                        expected_map = {f.field_key: f for f in filtered_expected_fields}
-                        has_decimal_or_amount = bool(state.amount_columns) or any(
-                            (expected_map.get(c.field_key) is not None and expected_map[c.field_key].kind == "decimal")
-                            for c in comps
-                        )
-                        has_any_dom_match = any(bool((c.actual_value or "").strip()) for c in comps)
-                        should_heal_decimal = not is_login_or_auth_phase and (has_decimal_or_amount or has_any_dom_match)
-                    else:
-                        should_heal_decimal = False
-                    if l3_pkt is not None and not l3_pkt.reconciliation.all_matched and should_heal_decimal:
-                        mismatch_details = "; ".join(
-                            f"{c.label}({c.field_key}): 期望={scrub_step_text(c.expected_value)}, 页面={scrub_step_text(c.actual_value)} ({scrub_step_text(c.error)})"
-                            for c in l3_pkt.reconciliation.comparisons
-                            if not c.matched
-                        )
-                        hf = HealFeedback(
-                            round_no=breaker.consecutive_heals + 1,
-                            error_source="DECIMAL_MISMATCH",
-                            message=f"L3 提交前确定性 DOM Decimal 反读对账不一致，请修正表单后再提交: {mismatch_details}",
-                            page_url=cur_snap.url,
-                            dom_hash=cur_snap.dom_hash,
-                            mismatched_fields=l3_pkt.reconciliation.mismatched_fields,
-                            used_vision=sub_used_vision,
-                        )
-                        breaker.record_heal_or_progress(progressed=False, heal_triggered=True)
-                        pending_heal = hf
-                        mis_rec = StepTraceRecord(
+                    if l3_res.status in ("BLOCKED_ALLOWLIST", "HIGH_RISK_VIOLATION"):
+                        sec_err_msg = scrub_step_text(l3_res.error_message)
+                        sec_rec = StepTraceRecord(
                             step_index=breaker.steps_used,
                             phase=l3_res.phase_after,
                             decision=sub_dec.decision,
                             action=browser_action.action,
                             target_id=browser_action.target_id,
-                            execution_status="DECIMAL_MISMATCH",
+                            execution_status=l3_res.status,
+                            action_level=l3_res.action_level,
+                            url_before=l3_res.url_before,
+                            url_after=l3_res.url_after,
+                            dom_hash_before=l3_res.dom_hash_before,
+                            dom_hash_after=l3_res.dom_hash_after,
+                            used_vision=sub_used_vision,
+                            prompt_tokens=sub_p_tok,
+                            vision_tokens=sub_v_tok,
+                            completion_tokens=sub_c_tok,
+                            cost_rmb=sub_cost,
+                            note=sec_err_msg,
+                            **sub_cost_fields,
+                            **trace_meta,
+                        )
+                        state = replace(state, trace=(*state.trace, sec_rec))
+                        await _emit_step_trace(sec_rec, snapshot=cur_snap)
+                        out_state = self._sync_breaker_to_state(
+                            state,
+                            breaker,
+                            status="TERMINATED_SECURITY",
+                            security_reason=sec_err_msg,
+                            error_message=sec_err_msg,
+                        )
+                        await _emit_event(
+                            on_event,
+                            "security_alert",
+                            task_id=state.task_id,
+                            reason="TERMINATED_SECURITY",
+                            execution_status=l3_res.status,
+                            error_message=sec_err_msg,
+                        )
+                        return out_state
+
+                    if l3_res.status != "PENDING_HUMAN_APPROVAL":
+                        exec_res = l3_res
+                    else:
+                        l3_pkt = l3_res.l3_packet
+                        if l3_pkt is not None and not l3_pkt.reconciliation.all_matched:
+                            comps = l3_pkt.reconciliation.comparisons
+                            expected_map = {f.field_key: f for f in filtered_expected_fields}
+                            has_decimal_or_amount = bool(state.amount_columns) or any(
+                                (expected_map.get(c.field_key) is not None and expected_map[c.field_key].kind == "decimal")
+                                for c in comps
+                            )
+                            has_any_dom_match = any(bool((c.actual_value or "").strip()) for c in comps)
+                            should_heal_decimal = not is_login_or_auth_phase and (has_decimal_or_amount or has_any_dom_match)
+                        else:
+                            should_heal_decimal = False
+                        if l3_pkt is not None and not l3_pkt.reconciliation.all_matched and should_heal_decimal:
+                            mismatch_details = "; ".join(
+                                f"{c.label}({c.field_key}): 期望={scrub_step_text(c.expected_value)}, 页面={scrub_step_text(c.actual_value)} ({scrub_step_text(c.error)})"
+                                for c in l3_pkt.reconciliation.comparisons
+                                if not c.matched
+                            )
+                            hf = HealFeedback(
+                                round_no=breaker.consecutive_heals + 1,
+                                error_source="DECIMAL_MISMATCH",
+                                message=f"L3 提交前确定性 DOM Decimal 反读对账不一致，请修正表单后再提交: {mismatch_details}",
+                                page_url=cur_snap.url,
+                                dom_hash=cur_snap.dom_hash,
+                                mismatched_fields=l3_pkt.reconciliation.mismatched_fields,
+                                used_vision=sub_used_vision,
+                            )
+                            breaker.record_heal_or_progress(progressed=False, heal_triggered=True)
+                            pending_heal = hf
+                            mis_rec = StepTraceRecord(
+                                step_index=breaker.steps_used,
+                                phase=l3_res.phase_after,
+                                decision=sub_dec.decision,
+                                action=browser_action.action,
+                                target_id=browser_action.target_id,
+                                execution_status="DECIMAL_MISMATCH",
+                                action_level="L3",
+                                url_before=l3_res.url_before,
+                                url_after=l3_res.url_after,
+                                dom_hash_before=l3_res.dom_hash_before,
+                                dom_hash_after=l3_res.dom_hash_after,
+                                used_vision=sub_used_vision,
+                                prompt_tokens=sub_p_tok,
+                                vision_tokens=sub_v_tok,
+                                completion_tokens=sub_c_tok,
+                                cost_rmb=sub_cost,
+                                heal_feedback=hf,
+                                note=mismatch_details,
+                                **sub_cost_fields,
+                                **trace_meta,
+                            )
+                            state = replace(
+                                state,
+                                heal_history=(*state.heal_history, hf),
+                                trace=(*state.trace, mis_rec),
+                            )
+                            if last_exec_res is not None:
+                                last_alerts = tuple(scrub_step_text(a) for a in last_exec_res.page_alerts)
+                                last_notices = tuple(scrub_step_text(n) for n in last_exec_res.status_notices)
+                                state = replace(
+                                    state,
+                                    recent_dom_hashes=(*state.recent_dom_hashes, last_exec_res.dom_hash_after)[-6:],
+                                    recent_urls=(*state.recent_urls, last_exec_res.url_after)[-6:],
+                                )
+                            await _emit_step_trace(mis_rec, snapshot=cur_snap)
+                            await _emit_event(
+                                on_event,
+                                "heal_feedback",
+                                task_id=state.task_id,
+                                round_no=hf.round_no,
+                                error_source=hf.error_source,
+                                message=hf.message,
+                            )
+                            need_heal_continue = True
+                            break
+
+                        l3_err_msg = scrub_step_text(l3_res.error_message)
+                        l3_rec = StepTraceRecord(
+                            step_index=breaker.steps_used,
+                            phase=l3_res.phase_after,
+                            decision=sub_dec.decision,
+                            action=browser_action.action,
+                            target_id=browser_action.target_id,
+                            execution_status="PENDING_HUMAN_APPROVAL",
                             action_level="L3",
                             url_before=l3_res.url_before,
                             url_after=l3_res.url_after,
@@ -2512,76 +2619,28 @@ class AgentOrchestrator:
                             vision_tokens=sub_v_tok,
                             completion_tokens=sub_c_tok,
                             cost_rmb=sub_cost,
-                            heal_feedback=hf,
-                            note=mismatch_details,
+                            note=l3_err_msg,
                             **sub_cost_fields,
                             **trace_meta,
                         )
-                        state = replace(
+                        state = replace(state, trace=(*state.trace, l3_rec))
+                        await _emit_step_trace(l3_rec, snapshot=cur_snap)
+                        out_state = self._sync_breaker_to_state(
                             state,
-                            heal_history=(*state.heal_history, hf),
-                            trace=(*state.trace, mis_rec),
+                            breaker,
+                            status="PENDING_HUMAN_APPROVAL",
+                            pending_l3_packet=l3_pkt,
+                            error_message=l3_err_msg,
                         )
-                        if last_exec_res is not None:
-                            last_alerts = tuple(scrub_step_text(a) for a in last_exec_res.page_alerts)
-                            last_notices = tuple(scrub_step_text(n) for n in last_exec_res.status_notices)
-                            state = replace(
-                                state,
-                                recent_dom_hashes=(*state.recent_dom_hashes, last_exec_res.dom_hash_after)[-6:],
-                                recent_urls=(*state.recent_urls, last_exec_res.url_after)[-6:],
-                            )
-                        await _emit_step_trace(mis_rec, snapshot=cur_snap)
                         await _emit_event(
                             on_event,
-                            "heal_feedback",
+                            "l3_approval_required",
                             task_id=state.task_id,
-                            round_no=hf.round_no,
-                            error_source=hf.error_source,
-                            message=hf.message,
+                            approval_id=l3_pkt.challenge.approval_id if l3_pkt else "",
+                            page_url=l3_res.url_after,
+                            target_label=l3_pkt.gate_decision.target_label if l3_pkt else "",
                         )
-                        need_heal_continue = True
-                        break
-
-                    l3_err_msg = scrub_step_text(l3_res.error_message)
-                    l3_rec = StepTraceRecord(
-                        step_index=breaker.steps_used,
-                        phase=l3_res.phase_after,
-                        decision=sub_dec.decision,
-                        action=browser_action.action,
-                        target_id=browser_action.target_id,
-                        execution_status="PENDING_HUMAN_APPROVAL",
-                        action_level="L3",
-                        url_before=l3_res.url_before,
-                        url_after=l3_res.url_after,
-                        dom_hash_before=l3_res.dom_hash_before,
-                        dom_hash_after=l3_res.dom_hash_after,
-                        used_vision=sub_used_vision,
-                        prompt_tokens=sub_p_tok,
-                        vision_tokens=sub_v_tok,
-                        completion_tokens=sub_c_tok,
-                        cost_rmb=sub_cost,
-                        note=l3_err_msg,
-                        **sub_cost_fields,
-                        **trace_meta,
-                    )
-                    state = replace(state, trace=(*state.trace, l3_rec))
-                    await _emit_step_trace(l3_rec, snapshot=cur_snap)
-                    out_state = self._sync_breaker_to_state(
-                        state,
-                        breaker,
-                        status="PENDING_HUMAN_APPROVAL",
-                        pending_l3_packet=l3_pkt,
-                        error_message=l3_err_msg,
-                    )
-                    await _emit_event(
-                        on_event,
-                        "l3_approval_required",
-                        task_id=state.task_id,
-                        approval_id=l3_pkt.challenge.approval_id if l3_pkt else "",
-                        page_url=l3_res.url_after,
-                        target_label=l3_pkt.gate_decision.target_label if l3_pkt else "",
-                    )
-                    return out_state
+                        return out_state
 
                 # 4) 执行失败或页面弹出校验红字：构造 HealFeedback 回灌大模型自愈
                 last_exec_res = exec_res
@@ -2589,6 +2648,14 @@ class AgentOrchestrator:
                 cur_notices = tuple(scrub_step_text(n) for n in exec_res.status_notices)
 
                 if exec_res.status == "FAILED":
+                    if "L3_SNAPSHOT_STALE" in (exec_res.error_message or ""):
+                        last_action_was_wait = False
+                        consecutive_waits = 0
+                        cur_snap = exec_res.snapshot_after or cur_snap
+                        pending_heal = None
+                        last_exec_res = None
+                        stale_snapshot_detected = True
+                        break
                     last_action_was_wait = False
                     consecutive_waits = 0
                     last_alerts = cur_alerts
@@ -2786,7 +2853,10 @@ class AgentOrchestrator:
                     break
                 cur_snap = exec_res.snapshot_after or cur_snap
 
-            if not need_heal_continue:
+            if stale_snapshot_detected:
+                breaker.record_heal_or_progress(progressed=batch_progressed, heal_triggered=False)
+                pending_heal = None
+            elif not need_heal_continue:
                 breaker.record_heal_or_progress(progressed=batch_progressed, heal_triggered=False)
                 pending_heal = None
                 if last_exec_res is not None:
@@ -3534,25 +3604,19 @@ class AgentOrchestrator:
             now_local=now_local,
         )
 
-    async def resume_after_l3_decision(
+    async def execute_l3_decision_phase(
         self,
         session: BrowserSession,
         state: AgentRunState,
         signature: ApprovalSignature,
         *,
-        actor_role: str = "USER",
-        actor_id: str = "op-default",
         authorization: AuthorizationSpec | None = None,
         now: datetime | None = None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
-        tenant_llm_context: TenantLLMContext | None = None,
-        extra_forbidden_secrets: Sequence[str] = (),
         budget_overrides: Mapping[str, Any] | None = None,
-        is_batch: bool = False,
-        now_local: datetime | None = None,
-    ) -> AgentRunState:
-        """接收审批官一次性放行/驳回签名：APPROVE 执行终局点击拿回执，REJECT 回灌大模型修改重填。"""
+    ) -> L3DecisionPhaseOutcome:
+        """L3 审批 Phase A：核验签章并执行单次点击/驳回，返回状态及是否需 Phase B 续跑。"""
         if state.status != "PENDING_HUMAN_APPROVAL" or state.pending_l3_packet is None:
             raise ValueError(f"State is not pending L3 approval (status={state.status!r})")
 
@@ -3649,21 +3713,10 @@ class AgentOrchestrator:
                 error_source=hf.error_source,
                 message=hf.message,
             )
-            return await self._run_execution_loop(
-                session,
-                rejected_state,
-                actor_role=actor_role,
-                actor_id=actor_id,
-                authorization=authorization,
-                now=now,
+            return L3DecisionPhaseOutcome(
+                state=rejected_state,
+                needs_continuation=True,
                 initial_heal=hf,
-                on_event=on_event,
-                on_audit=on_audit,
-                tenant_llm_context=tenant_llm_context,
-                extra_forbidden_secrets=extra_forbidden_secrets,
-                budget_overrides=budget_overrides,
-                is_batch=is_batch,
-                now_local=now_local,
             )
 
         prev_l3 = (
@@ -3755,7 +3808,11 @@ class AgentOrchestrator:
                 reason=res.status,
                 error_message=failed_state.error_message,
             )
-            return failed_state
+            return L3DecisionPhaseOutcome(
+                state=failed_state,
+                needs_continuation=False,
+                initial_heal=None,
+            )
 
         await _emit_audit(on_audit, "step_trace", **approved_payload)
         await _emit_event(on_event, "step_trace", **approved_payload)
@@ -3792,23 +3849,105 @@ class AgentOrchestrator:
                 ),
                 tenant_cost_status=out_state.tenant_cost_status,
             )
-            return out_state
+            return L3DecisionPhaseOutcome(
+                state=out_state,
+                needs_continuation=False,
+                initial_heal=None,
+            )
 
-        # Bug 6B 修复：非终局回执（仅一次 L3 点击后仍有后续页面步骤，如免密登录后进入工作台继续操作）须续跑执行循环
+        # W29.7：清零提交前停滞历史，避免点击后首帧误拼出假 STAGNATION_HEAL
         breaker.record_heal_or_progress(progressed=True, heal_triggered=False)
-        resumed_state = self._sync_breaker_to_state(
-            next_state,
-            breaker,
-            status="RUNNING",
-            receipt_summary=res.receipt_summary or state.receipt_summary,
+        resumed_state = replace(
+            self._sync_breaker_to_state(
+                next_state,
+                breaker,
+                status="RUNNING",
+                receipt_summary=res.receipt_summary or state.receipt_summary,
+            ),
+            recent_dom_hashes=(),
+            recent_urls=(),
         )
+        return L3DecisionPhaseOutcome(
+            state=resumed_state,
+            needs_continuation=True,
+            initial_heal=None,
+        )
+
+    async def continue_after_l3_phase(
+        self,
+        session: BrowserSession,
+        state: AgentRunState,
+        *,
+        actor_role: str = "USER",
+        actor_id: str = "op-default",
+        authorization: AuthorizationSpec | None = None,
+        now: datetime | None = None,
+        initial_heal: HealFeedback | None = None,
+        on_event: TaskEventCallback | None = None,
+        on_audit: TaskAuditCallback | None = None,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
+    ) -> AgentRunState:
+        """L3 审批 Phase B：在 Phase A 放行（需续跑）或驳回后进入执行/重规划循环。"""
         return await self._run_execution_loop(
             session,
-            resumed_state,
+            state,
             actor_role=actor_role,
             actor_id=actor_id,
             authorization=authorization,
             now=now,
+            initial_heal=initial_heal,
+            on_event=on_event,
+            on_audit=on_audit,
+            tenant_llm_context=tenant_llm_context,
+            extra_forbidden_secrets=extra_forbidden_secrets,
+            budget_overrides=budget_overrides,
+            is_batch=is_batch,
+            now_local=now_local,
+        )
+
+    async def resume_after_l3_decision(
+        self,
+        session: BrowserSession,
+        state: AgentRunState,
+        signature: ApprovalSignature,
+        *,
+        actor_role: str = "USER",
+        actor_id: str = "op-default",
+        authorization: AuthorizationSpec | None = None,
+        now: datetime | None = None,
+        on_event: TaskEventCallback | None = None,
+        on_audit: TaskAuditCallback | None = None,
+        tenant_llm_context: TenantLLMContext | None = None,
+        extra_forbidden_secrets: Sequence[str] = (),
+        budget_overrides: Mapping[str, Any] | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
+    ) -> AgentRunState:
+        """接收审批官一次性放行/驳回签名：APPROVE 执行终局点击拿回执，REJECT 回灌大模型修改重填。"""
+        phase_a = await self.execute_l3_decision_phase(
+            session,
+            state,
+            signature,
+            authorization=authorization,
+            now=now,
+            on_event=on_event,
+            on_audit=on_audit,
+            budget_overrides=budget_overrides,
+        )
+        if not phase_a.needs_continuation:
+            return phase_a.state
+        return await self.continue_after_l3_phase(
+            session,
+            phase_a.state,
+            actor_role=actor_role,
+            actor_id=actor_id,
+            authorization=authorization,
+            now=now,
+            initial_heal=phase_a.initial_heal,
             on_event=on_event,
             on_audit=on_audit,
             tenant_llm_context=tenant_llm_context,

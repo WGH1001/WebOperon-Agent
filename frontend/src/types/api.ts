@@ -531,6 +531,8 @@ export interface AnalyticsSummary {
   tenant_cost_unmetered_count?: number;
   tenant_cost_unknown_count?: number;
   tenant_cost_source?: TenantCostSource | null;
+  tenant_cost_measured_rmb?: string | null;
+  tenant_cost_measured_count?: number;
   steps_total: number;
   ax_tree_steps: number;
   vision_calls: number;
@@ -550,6 +552,8 @@ export interface CostSeriesPoint {
   tenant_cost_unmetered_count?: number;
   tenant_cost_unknown_count?: number;
   tenant_cost_source?: TenantCostSource | null;
+  tenant_cost_measured_rmb?: string | null;
+  tenant_cost_measured_count?: number;
 }
 
 export interface CostSeriesResponse {

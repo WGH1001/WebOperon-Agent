@@ -10,12 +10,14 @@ import {
   formatIntegerPercent,
   formatRmb,
   formatTenantCostCell,
+  formatTenantCostDisplay,
 } from '../api/analytics';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import type {
   AnalyticsSummary,
   CostSeriesResponse,
+  TenantCostStatus,
   TierPolicyResponse,
 } from '../types/api';
 import {
@@ -95,6 +97,23 @@ const vlmShareWidth = computed(() => {
   return `${100 - axPct}%`;
 });
 
+function effTenantCost(pt: {
+  tenant_cost_status?: TenantCostStatus;
+  tenant_cost_rmb?: string | null;
+  tenant_cost_measured_count?: number;
+  tenant_cost_measured_rmb?: string | null;
+}): string | null {
+  const full = pt.tenant_cost_status === 'MEASURED' ? pt.tenant_cost_rmb : null;
+  if (full && String(full).trim()) {
+    return full;
+  }
+  const measured = (pt.tenant_cost_measured_count ?? 0) > 0 ? pt.tenant_cost_measured_rmb : null;
+  if (measured && String(measured).trim()) {
+    return measured;
+  }
+  return null;
+}
+
 const seriesBars = computed(() => {
   const pts = costSeries.value?.points ?? [];
   if (pts.length === 0) {
@@ -106,9 +125,8 @@ const seriesBars = computed(() => {
       return BigInt(Math.max(0, Math.trunc(p.task_count || 0)));
     }
     if (metric === 'tenant') {
-      return p.tenant_cost_status !== 'UNMETERED' && p.tenant_cost_status !== 'UNKNOWN'
-        ? decimalCostToTenThousandths(p.tenant_cost_rmb)
-        : 0n;
+      const effCost = effTenantCost(p);
+      return effCost ? decimalCostToTenThousandths(effCost) : 0n;
     }
     return decimalCostToTenThousandths(p.platform_cost_rmb ?? p.cost_rmb);
   });
@@ -122,11 +140,14 @@ const seriesBars = computed(() => {
     const units = unitsList[idx] ?? 0n;
     const heightPct =
       maxUnits > 0n ? Math.max(8, Number((units * 100n) / maxUnits)) : 8;
+    const effCost = effTenantCost(pt);
     const displayValue =
       metric === 'count'
         ? `${pt.task_count} 次`
         : metric === 'tenant'
-          ? formatTenantCostCell(pt.tenant_cost_rmb, pt.tenant_cost_status)
+          ? effCost
+            ? formatRmb(effCost)
+            : formatTenantCostCell(pt.tenant_cost_rmb, pt.tenant_cost_status)
           : formatRmb(pt.platform_cost_rmb ?? pt.cost_rmb);
     return {
       ...pt,
@@ -148,6 +169,14 @@ const summaryPlatformCost = computed(() => {
 const summaryTenantCostDisplay = computed(() => {
   if (!summary.value) {
     return '—';
+  }
+  const measuredClean = String(summary.value.tenant_cost_measured_rmb ?? '').trim();
+  if (
+    summary.value.tenant_cost_status !== 'MEASURED' &&
+    (summary.value.tenant_cost_measured_count ?? 0) > 0 &&
+    measuredClean
+  ) {
+    return formatRmb(measuredClean);
   }
   return formatTenantCostCell(summary.value.tenant_cost_rmb, summary.value.tenant_cost_status);
 });
@@ -184,9 +213,8 @@ async function loadCostBoard(): Promise<void> {
       );
       const hasPositiveTenant = pts.some(
         (p) =>
-          p.tenant_cost_status !== 'UNMETERED' &&
-          p.tenant_cost_status !== 'UNKNOWN' &&
-          decimalCostToTenThousandths(p.tenant_cost_rmb) > 0n,
+          decimalCostToTenThousandths(effTenantCost(p)) > 0n ||
+          decimalCostToTenThousandths(p.tenant_cost_measured_rmb) > 0n,
       );
       seriesMetric.value = !hasPositivePlatform && hasPositiveTenant ? 'tenant' : 'platform';
     }
@@ -305,6 +333,9 @@ onMounted(() => {
               {{ summaryTenantCostDisplay }}
             </div>
             <div class="kpi-sub badge-inline-row">
+              <span class="badge badge-ok" data-testid="cost-tenant-measured-badge">
+                已计量 {{ summary.tenant_cost_measured_count ?? 0 }}
+              </span>
               <span class="badge badge-warn" data-testid="cost-tenant-unmetered-badge">
                 未计量 {{ summary.tenant_cost_unmetered_count ?? 0 }}
               </span>
@@ -485,7 +516,14 @@ onMounted(() => {
                         {{ formatRmb(pt.platform_cost_rmb ?? pt.cost_rmb) }}
                       </td>
                       <td class="mono" data-testid="cost-series-tenant-cell">
-                        {{ formatTenantCostCell(pt.tenant_cost_rmb, pt.tenant_cost_status) }}
+                        {{
+                          formatTenantCostDisplay(
+                            pt.tenant_cost_rmb,
+                            pt.tenant_cost_status,
+                            pt.tenant_cost_measured_rmb,
+                            pt.tenant_cost_measured_count,
+                          )
+                        }}
                       </td>
                     </tr>
                   </tbody>

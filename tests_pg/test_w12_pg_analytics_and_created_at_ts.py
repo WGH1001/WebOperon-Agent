@@ -180,6 +180,8 @@ def assert_cost_point_shape(
     tenant_cost_unmetered_count: int = 0,
     tenant_cost_unknown_count: int | None = None,
     tenant_cost_source: str | None = None,
+    tenant_cost_measured_rmb: str | None = None,
+    tenant_cost_measured_count: int = 0,
 ) -> None:
     eff_platform = cost_rmb if platform_cost_rmb is None else platform_cost_rmb
     assert cost_rmb == eff_platform, "cost_rmb 必须与 platform_cost_rmb 恒等"
@@ -198,6 +200,8 @@ def assert_cost_point_shape(
         "tenant_cost_unmetered_count": tenant_cost_unmetered_count,
         "tenant_cost_unknown_count": eff_unknown,
         "tenant_cost_source": tenant_cost_source,
+        "tenant_cost_measured_rmb": tenant_cost_measured_rmb,
+        "tenant_cost_measured_count": tenant_cost_measured_count,
     }
     assert point == expected
 
@@ -367,6 +371,8 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
             tenant_cost_unmetered_count=0,
             tenant_cost_unknown_count=0,
             tenant_cost_source="SELF_REPORTED",
+            tenant_cost_measured_rmb="0.1234",
+            tenant_cost_measured_count=1,
         )
         assert_cost_point_shape(
             pts_all[3],
@@ -378,6 +384,8 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
             tenant_cost_unmetered_count=1,
             tenant_cost_unknown_count=0,
             tenant_cost_source=None,
+            tenant_cost_measured_rmb=None,
+            tenant_cost_measured_count=0,
         )
 
 
@@ -594,6 +602,8 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
             tenant_cost_unmetered_count=0,
             tenant_cost_unknown_count=0,
             tenant_cost_source="SELF_REPORTED",
+            tenant_cost_measured_rmb="0.0550",
+            tenant_cost_measured_count=1,
         )
         assert_cost_point_shape(
             pts_all[3],
@@ -605,6 +615,8 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
             tenant_cost_unmetered_count=1,
             tenant_cost_unknown_count=0,
             tenant_cost_source=None,
+            tenant_cost_measured_rmb=None,
+            tenant_cost_measured_count=0,
         )
 
 

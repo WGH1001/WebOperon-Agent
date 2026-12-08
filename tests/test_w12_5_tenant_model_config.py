@@ -301,6 +301,8 @@ def _assert_cost_point_shape(
     tenant_cost_unmetered_count: int = 0,
     tenant_cost_unknown_count: int | None = None,
     tenant_cost_source: str | None = None,
+    tenant_cost_measured_rmb: str | None = None,
+    tenant_cost_measured_count: int = 0,
 ) -> None:
     eff_platform = cost_rmb if platform_cost_rmb is None else platform_cost_rmb
     assert cost_rmb == eff_platform
@@ -319,6 +321,8 @@ def _assert_cost_point_shape(
         "tenant_cost_unmetered_count": tenant_cost_unmetered_count,
         "tenant_cost_unknown_count": eff_unknown,
         "tenant_cost_source": tenant_cost_source,
+        "tenant_cost_measured_rmb": tenant_cost_measured_rmb,
+        "tenant_cost_measured_count": tenant_cost_measured_count,
     }
     assert point == expected
 
@@ -1171,6 +1175,8 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
         assert sum_a["tenant_cost_unmetered_count"] == 1
         assert sum_a["tenant_cost_unknown_count"] == 1
         assert sum_a["tenant_cost_source"] is None
+        assert sum_a["tenant_cost_measured_rmb"] == "0.0080"
+        assert sum_a["tenant_cost_measured_count"] == 1
 
         ser_a = client.get(
             "/api/v1/analytics/cost-series",
@@ -1191,6 +1197,8 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
             tenant_cost_unmetered_count=0,
             tenant_cost_unknown_count=1,
             tenant_cost_source=None,
+            tenant_cost_measured_rmb=None,
+            tenant_cost_measured_count=0,
         )
         _assert_cost_point_shape(
             p_mea,
@@ -1202,6 +1210,8 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
             tenant_cost_unmetered_count=0,
             tenant_cost_unknown_count=0,
             tenant_cost_source="SELF_REPORTED",
+            tenant_cost_measured_rmb="0.0080",
+            tenant_cost_measured_count=1,
         )
         _assert_cost_point_shape(
             p_unm,
@@ -1213,6 +1223,8 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
             tenant_cost_unmetered_count=1,
             tenant_cost_unknown_count=0,
             tenant_cost_source=None,
+            tenant_cost_measured_rmb=None,
+            tenant_cost_measured_count=0,
         )
 
         # 仅查询 MEASURED 窗口 -> 汇总为 MEASURED + SELF_REPORTED
@@ -1229,6 +1241,8 @@ def test_06_cost_two_columns_three_states_global_lock_and_concurrent_isolation(
         assert sum_a_mea["tenant_cost_rmb"] == "0.0080"
         assert sum_a_mea["tenant_cost_status"] == "MEASURED"
         assert sum_a_mea["tenant_cost_source"] == "SELF_REPORTED"
+        assert sum_a_mea["tenant_cost_measured_rmb"] == "0.0080"
+        assert sum_a_mea["tenant_cost_measured_count"] == 1
 
         # 租户 B summary 仅看到自己的平台成本，完全与租户 A 隔离
         sum_b = client.get(

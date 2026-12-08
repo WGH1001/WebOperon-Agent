@@ -1522,7 +1522,8 @@ function switchScope(next: 'own' | 'all'): void {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 480px;
+  max-height: calc(100vh - 250px);
+  min-height: min(480px, calc(100vh - 250px));
   overflow-y: auto;
 }
 

@@ -1286,22 +1286,40 @@ export const useCockpitStore = defineStore('cockpit', () => {
     try {
       const res = await auth.client.decideApproval(approvalId, decision, comment);
       activeTask.value = res.task;
-      if (
+      const tIdx = tasks.value.findIndex((t) => t.task_id === res.task.task_id);
+      if (tIdx >= 0) {
+        tasks.value.splice(tIdx, 1, res.task);
+      }
+      const awaitingSecond =
         res.approval.status === 'AWAITING_SECOND_APPROVER' ||
-        res.approval.approval_stage === 'AWAITING_SECOND_APPROVER'
-      ) {
+        res.approval.approval_stage === 'AWAITING_SECOND_APPROVER';
+      if (awaitingSecond) {
         approvalNotice.value = '首次确认已记录，等待第二位不同审批官完成二次复核会签。';
       } else {
         approvalNotice.value =
           decision === 'APPROVE' ? '提交前人工确认已同意并触发后续执行。' : '已拒绝本次动作并交由系统重新规划。';
+        if (res.task.status === 'RUNNING') {
+          void ensureLiveWS(res.task.task_id).catch(() => undefined);
+        }
       }
-      await refreshPendingApprovals();
+      await refreshPendingApprovals(
+        res.task.task_id,
+        awaitingSecond ? approvalId : undefined,
+        awaitingSecond ? undefined : { clearIfNoMatch: true },
+      );
       if (activeApprovalId.value) {
         activeApprovalDetail.value = await auth.client.getApprovalDetail(activeApprovalId.value);
       }
       await refreshTasks();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
+        if (err.errorCode === 'TASK_CANCELLED') {
+          approvalError.value = err.message || '任务已取消，终止提交前人工确认';
+          await refreshPendingApprovals(undefined, undefined, { clearIfNoMatch: true });
+          await refreshActiveTask();
+          await refreshTasks();
+          return;
+        }
         if (
           (err.errorCode === 'L3_CHALLENGE_EXPIRED' || err.errorCode === 'L3_DOM_DRIFT_REISSUED') &&
           err.newApprovalId

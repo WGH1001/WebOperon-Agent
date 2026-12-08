@@ -522,6 +522,61 @@ class ActionExecutor:
             with suppress(Exception):
                 await wait_load("domcontentloaded", timeout=500)
 
+    async def _settle_after_l3_click(
+        self,
+        session: BrowserSession,
+        *,
+        url_before: str,
+        dom_hash_before: str,
+        text_digest_before: str,
+        include_offscreen: bool | None = None,
+        max_nodes: int | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """L3 放行点击后兼容 SPA 的稳定等待：每次抽快照前先守住域名白名单。"""
+        session.allowlist_guard.assert_allowed(
+            session.current_url,
+            profile_id=session.profile_id,
+            context="navigation",
+            now=now,
+        )
+        wait_load = getattr(session.page, "wait_for_load_state", None)
+        if not callable(wait_load):
+            return
+
+        with suppress(Exception):
+            await wait_load("networkidle", timeout=2000)
+
+        base_sig = (url_before, dom_hash_before, text_digest_before)
+        deadline = time.monotonic() + 1.5
+        while True:
+            cur_url = session.current_url
+            session.allowlist_guard.assert_allowed(
+                cur_url,
+                profile_id=session.profile_id,
+                context="navigation",
+                now=now,
+            )
+            poll_snap: AXSnapshot | None = None
+            with suppress(Exception):
+                poll_snap = await extract_snapshot_compat(
+                    self.axtree_extractor,
+                    session.page,
+                    include_offscreen=include_offscreen,
+                    max_nodes=max_nodes,
+                )
+            if poll_snap is not None:
+                cur_sig = (cur_url, poll_snap.dom_hash, _compute_page_text_digest(poll_snap))
+                if cur_sig != base_sig:
+                    return
+            elif cur_url != url_before:
+                return
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.3, remaining))
+
     async def _collect_feedback(self, page: Any) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, str], str]:
         main_fr = getattr(page, "main_frame", page)
         eval_fn = getattr(main_fr, "evaluate", None)
@@ -866,6 +921,7 @@ class ActionExecutor:
         consecutive_waits: int = 0,
         wait_timeout_explicit: bool | None = None,
         should_interrupt: Callable[[], bool] | None = None,
+        verify_fresh_before_l3: bool = False,
     ) -> ExecutionResult:
         """执行单步受控动作；命中 CAPTCHA 转人工接管，命中 L3 或未知 click 物理挂起待独立审批。"""
         if not session.is_alive():
@@ -1028,12 +1084,140 @@ class ActionExecutor:
         )
 
         if gate_dec.requires_approval:
+            effective_action = action
+            effective_node = node
             roi_snapshot = snap_before
             roi_focus_ids = (action.target_id,) if action.target_id is not None else ()
-            if node is not None and not getattr(node, "in_viewport", True):
+
+            has_real_browser = callable(getattr(session.page, "evaluate", None)) or callable(
+                getattr(session.page, "wait_for_load_state", None)
+            )
+            if verify_fresh_before_l3 and snapshot_before is not None and has_real_browser:
+                cur_url = session.current_url
+                if cur_url and not cur_url.startswith("about:"):
+                    try:
+                        session.allowlist_guard.assert_allowed(
+                            cur_url,
+                            profile_id=session.profile_id,
+                            context="navigation",
+                            now=now,
+                        )
+                    except DomainNotAllowedError as exc:
+                        return ExecutionResult(
+                            status="BLOCKED_ALLOWLIST",
+                            action=action.action,
+                            action_level="L3",
+                            phase_before=phase_before,
+                            phase_after=state.phase,
+                            url_before=url_before,
+                            url_after=cur_url,
+                            dom_hash_before=dom_hash_before,
+                            dom_hash_after=dom_hash_before,
+                            dom_changed=False,
+                            snapshot_after=snap_before,
+                            error_message=str(exc),
+                        )
+                try:
+                    fresh_snap = await extract_snapshot_compat(
+                        self.axtree_extractor,
+                        session.page,
+                        include_offscreen=include_offscreen,
+                        max_nodes=max_nodes,
+                    )
+                except Exception as exc:
+                    return ExecutionResult(
+                        status="FAILED",
+                        action=action.action,
+                        action_level="L3",
+                        phase_before=phase_before,
+                        phase_after=state.phase,
+                        url_before=url_before,
+                        url_after=session.current_url,
+                        dom_hash_before=dom_hash_before,
+                        dom_hash_after=dom_hash_before,
+                        dom_changed=False,
+                        snapshot_after=snap_before,
+                        error_message=f"L3 签发前刷新页面快照失败，需重新感知: {exc}",
+                    )
+
+                def _semantic_node_matches(orig: AXNode, cand: AXNode) -> bool:
+                    if getattr(cand, "disabled", False):
+                        return False
+                    if cand.role != orig.role or cand.name != orig.name:
+                        return False
+                    if orig.testid and cand.testid != orig.testid:
+                        return False
+                    if orig.css_selector and cand.css_selector != orig.css_selector:
+                        return False
+                    return True
+
+                matched_node: AXNode | None = None
+                if (
+                    fresh_snap.url == snap_before.url
+                    and action.target_id is not None
+                    and node is not None
+                ):
+                    direct = fresh_snap.get_node(action.target_id)
+                    if direct is not None and _semantic_node_matches(node, direct):
+                        matched_node = direct
+                    else:
+                        cands = [cand for cand in fresh_snap.nodes if _semantic_node_matches(node, cand)]
+                        if node.testid or node.css_selector:
+                            matched_node = cands[0] if cands else None
+                        elif len(cands) == 1:
+                            matched_node = cands[0]
+
+                if matched_node is None:
+                    return ExecutionResult(
+                        status="FAILED",
+                        action=action.action,
+                        action_level="L3",
+                        phase_before=phase_before,
+                        phase_after=state.phase,
+                        url_before=url_before,
+                        url_after=fresh_snap.url,
+                        dom_hash_before=dom_hash_before,
+                        dom_hash_after=fresh_snap.dom_hash,
+                        dom_changed=(
+                            fresh_snap.dom_hash != dom_hash_before or fresh_snap.url != url_before
+                        ),
+                        snapshot_after=fresh_snap,
+                        error_message="L3_SNAPSHOT_STALE: 页面在决策期间已更新，需基于最新页面重新感知",
+                    )
+
+                if matched_node.element_id != action.target_id:
+                    effective_action = replace(action, target_id=matched_node.element_id)
+                effective_node = matched_node
+                roi_snapshot = fresh_snap
+                roi_focus_ids = (matched_node.element_id,)
+                if effective_action.expected_fields:
+                    reconciliation = await self.reconcile_with_task_inputs(
+                        session.page,
+                        effective_action.expected_fields,
+                        task_id=effective_task_id,
+                        snapshot=fresh_snap,
+                        now=now,
+                    )
+                    if authorization is not None and authorization.max_single_amount_yuan is not None:
+                        for comp in reconciliation.comparisons:
+                            if comp.kind == "decimal" and comp.actual_value:
+                                with suppress(ValueError):
+                                    act_amt = parse_decimal_yuan(comp.actual_value)
+                                    self.safety_gate.validate_authorization(
+                                        authorization,
+                                        profile_id=session.profile_id,
+                                        actor_role=actor_role,
+                                        action_domain="declare",
+                                        amount_yuan=act_amt,
+                                        now=now,
+                                    )
+
+            if effective_node is not None and not getattr(effective_node, "in_viewport", True):
                 # 离屏 L3 提交目标截图前仅做只读 scroll_into_view_if_needed() 并刷新坐标快照，绝不触发点击
                 try:
-                    _, target_el = await self._resolve_element_handle(session.page, node, action.selector_hint)
+                    _, target_el = await self._resolve_element_handle(
+                        session.page, effective_node, effective_action.selector_hint
+                    )
                     scroll_fn = (
                         getattr(target_el, "scroll_into_view_if_needed", None)
                         if target_el is not None
@@ -1048,24 +1232,26 @@ class ActionExecutor:
                             max_nodes=max_nodes,
                         )
                         roi_snapshot = refreshed_snap
-                        matched_node = (
-                            refreshed_snap.get_node(action.target_id) if action.target_id is not None else None
+                        matched_offscreen = (
+                            refreshed_snap.get_node(effective_action.target_id)
+                            if effective_action.target_id is not None
+                            else None
                         )
-                        if matched_node is not None and (
-                            matched_node.css_selector == node.css_selector
-                            and matched_node.role == node.role
-                            and matched_node.name == node.name
+                        if matched_offscreen is not None and (
+                            matched_offscreen.css_selector == effective_node.css_selector
+                            and matched_offscreen.role == effective_node.role
+                            and matched_offscreen.name == effective_node.name
                         ):
-                            roi_focus_ids = (matched_node.element_id,)
+                            roi_focus_ids = (matched_offscreen.element_id,)
                         else:
                             for cand in refreshed_snap.nodes:
-                                if (node.css_selector and cand.css_selector == node.css_selector) or (
-                                    node.testid and cand.testid == node.testid
+                                if (effective_node.css_selector and cand.css_selector == effective_node.css_selector) or (
+                                    effective_node.testid and cand.testid == effective_node.testid
                                 ):
                                     roi_focus_ids = (cand.element_id,)
                                     break
                 except Exception:
-                    roi_snapshot = snap_before
+                    roi_snapshot = roi_snapshot
             if reconciliation is None:
                 reconciliation = await self.reconcile_with_task_inputs(
                     session.page,
@@ -1080,8 +1266,8 @@ class ActionExecutor:
                 profile_id=session.profile_id,
                 initiator_id=actor_id,
                 initiator_role=actor_role,
-                action=action,
-                target_element_id=action.target_id,
+                action=effective_action,
+                target_element_id=effective_action.target_id,
                 target_label=gate_dec.target_label,
                 page_url=roi_snapshot.url,
                 dom_hash=roi_snapshot.dom_hash,
@@ -1093,11 +1279,11 @@ class ActionExecutor:
                 gate_decision=gate_dec,
                 reconciliation=reconciliation,
                 roi_frame=roi_frame,
-                pending_action=action,
+                pending_action=effective_action,
             )
             return ExecutionResult(
                 status="PENDING_HUMAN_APPROVAL",
-                action=action.action,
+                action=effective_action.action,
                 action_level="L3",
                 phase_before=phase_before,
                 phase_after=state.phase,
@@ -1421,6 +1607,16 @@ class ActionExecutor:
         )
         state.phase = "BUSINESS"
         state.business_writes_count += 1
+
+        await self._settle_after_l3_click(
+            session,
+            url_before=url_before,
+            dom_hash_before=snap_now.dom_hash,
+            text_digest_before=_compute_page_text_digest(snap_now),
+            include_offscreen=include_offscreen,
+            max_nodes=max_nodes,
+            now=now,
+        )
 
         url_after = session.current_url
         session.allowlist_guard.assert_allowed(

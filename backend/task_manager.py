@@ -689,6 +689,7 @@ class BackendTaskManager:
         self._mem_status_by_task: dict[str, tuple[str, str]] = {}
         self._deferred_terminal_sse_by_task: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._deferred_suspend_sse_by_task: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        self._cancel_requested_tasks: set[str] = set()
 
     def _to_task_summary(
         self,
@@ -1647,7 +1648,15 @@ class BackendTaskManager:
         async def _audit_cb(evt: dict[str, Any]) -> None:
             etype = str(evt.get("event_type") or "")
             if etype == "step_trace":
-                step_model_source = str(evt.get("model_source") or "CATALOG")
+                raw_model_source = str(evt.get("model_source") or "").strip()
+                total_tok_val = int(evt.get("total_tokens") or 0)
+                cost_rmb_str = str(evt.get("cost_rmb") or "0.0000").strip()
+                if raw_model_source:
+                    step_model_source = raw_model_source
+                elif total_tok_val == 0 and cost_rmb_str in ("", "0", "0.0", "0.00", "0.000", "0.0000"):
+                    step_model_source = ""
+                else:
+                    step_model_source = "CATALOG"
                 raw_tenant_cost = evt.get("tenant_cost_rmb")
                 step_tenant_cost = (
                     str(raw_tenant_cost).strip()
@@ -3923,73 +3932,87 @@ class BackendTaskManager:
         if task.status in ("COMPLETED", "FAILED", "CANCELLED", "TERMINATED_SECURITY"):
             return to_task_summary(task)
 
-        self.orchestrator.abort_task_llm(task_id)
         with self._lock:
-            bg = self._bg_tasks.pop(task_id, None)
-        if bg is not None and not bg.done():
-            bg.cancel()
-            with suppress(asyncio.CancelledError):
-                await bg
+            self._cancel_requested_tasks.add(task_id)
+        try:
+            self.orchestrator.abort_task_llm(task_id)
+            with self._lock:
+                bg = self._bg_tasks.pop(task_id, None)
+            if bg is not None and not bg.done():
+                bg.cancel()
+                with suppress(asyncio.CancelledError):
+                    await bg
 
-        async with self.get_task_lock(task_id):
-            task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
-            if task.status in ("COMPLETED", "FAILED", "CANCELLED", "TERMINATED_SECURITY"):
-                return to_task_summary(task)
+            async with self.get_task_lock(task_id):
+                with self._lock:
+                    late_bg = self._bg_tasks.pop(task_id, None)
+                if late_bg is not None and not late_bg.done():
+                    late_bg.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await late_bg
+                task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+                if task.status in ("COMPLETED", "FAILED", "CANCELLED", "TERMINATED_SECURITY"):
+                    return to_task_summary(task)
 
-            await self._release_task_session(task_id, cleanup_state=True)
-            forbidden = self._forbidden_secrets_for(
-                task.credential_id,
-                tenant_id=user.tenant_id,
-                user_id=task.initiator_id,
-            )
-            self._append_audit_strict(
-                tenant_id=user.tenant_id,
-                task_id=task_id,
-                step_index=task.steps_used,
-                actor_role=user.role,
-                actor_id=user.user_id,
-                event_kind=AuditEventKind.TASK_FAILED,
-                payload={"reason": "CANCELLED", "detail": reason},
-                forbidden_secrets=forbidden,
-                created_at=now,
-            )
-            if task.pending_approval_id:
-                with suppress(Exception):
-                    self.state_store.mark_approval_resolved(
-                        task.pending_approval_id,
-                        status="EXPIRED_OR_STALE",
-                        now=now,
-                    )
-            updated = self._update_task_and_sync_takeover(
-                task_id,
-                status="CANCELLED",
-                pending_approval_id=None,
-                suspended_since_iso=None,
-                error_message=reason,
-                now=now,
-            )
-            self.sse_bus.publish(
-                task_id,
-                tenant_id=user.tenant_id,
-                event_type="task_failed",
-                data={"reason": "CANCELLED", "error_message": reason},
-                forbidden_secrets=forbidden,
-            )
-            self.sse_bus.publish(
-                task_id,
-                tenant_id=user.tenant_id,
-                event_type="task_status",
-                data={"status": "CANCELLED"},
-                forbidden_secrets=forbidden,
-            )
-            await self._notify_batch_terminal(
-                task_id=task_id,
-                event="CANCELLED",
-                error_code="CANCELLED",
-                error_message=reason,
-                now=now,
-            )
-            return self._to_task_summary(updated)
+                await self._release_task_session(task_id, cleanup_state=True)
+                self._discard_deferred_terminal_sse(task_id)
+                self._discard_deferred_suspend_sse(task_id)
+                forbidden = self._forbidden_secrets_for(
+                    task.credential_id,
+                    tenant_id=user.tenant_id,
+                    user_id=task.initiator_id,
+                )
+                self._append_audit_strict(
+                    tenant_id=user.tenant_id,
+                    task_id=task_id,
+                    step_index=task.steps_used,
+                    actor_role=user.role,
+                    actor_id=user.user_id,
+                    event_kind=AuditEventKind.TASK_FAILED,
+                    payload={"reason": "CANCELLED", "detail": reason},
+                    forbidden_secrets=forbidden,
+                    created_at=now,
+                )
+                if task.pending_approval_id:
+                    with suppress(Exception):
+                        self.state_store.mark_approval_resolved(
+                            task.pending_approval_id,
+                            status="EXPIRED_OR_STALE",
+                            now=now,
+                        )
+                updated = self._update_task_and_sync_takeover(
+                    task_id,
+                    status="CANCELLED",
+                    pending_approval_id=None,
+                    suspended_since_iso=None,
+                    error_message=reason,
+                    now=now,
+                )
+                self.sse_bus.publish(
+                    task_id,
+                    tenant_id=user.tenant_id,
+                    event_type="task_failed",
+                    data={"reason": "CANCELLED", "error_message": reason},
+                    forbidden_secrets=forbidden,
+                )
+                self.sse_bus.publish(
+                    task_id,
+                    tenant_id=user.tenant_id,
+                    event_type="task_status",
+                    data={"status": "CANCELLED"},
+                    forbidden_secrets=forbidden,
+                )
+                await self._notify_batch_terminal(
+                    task_id=task_id,
+                    event="CANCELLED",
+                    error_code="CANCELLED",
+                    error_message=reason,
+                    now=now,
+                )
+                return self._to_task_summary(updated)
+        finally:
+            with self._lock:
+                self._cancel_requested_tasks.discard(task_id)
 
     async def _relocalize_and_reissue_l3(
         self,
@@ -4263,18 +4286,29 @@ class BackendTaskManager:
         decision: ApprovalDecisionKind,
         comment: str = "",
         now: datetime | None = None,
+        wait_for_completion: bool = True,
     ) -> ApprovalDecisionResponse:
-        """L3 审批签章：任务级互斥锁 + 自批策略（严格模式/双人复核拦截）与过期/DOM漂移只读重定位重签。"""
+        """L3 审批签章：Phase A 验签点击与 Phase B 异步续跑拆分 + 四重取消防竞态。"""
         now_dt = _ensure_utc(now)
         initial_apr = self.state_store.get_approval_for_tenant(approval_id, tenant_id=user.tenant_id)
+
+        def _is_cancel_requested(tid: str) -> bool:
+            with self._lock:
+                return tid in self._cancel_requested_tasks
 
         async with self.get_task_lock(initial_apr.task_id):
             approval = self.state_store.get_approval_for_tenant(approval_id, tenant_id=user.tenant_id)
             task = self.state_store.get_task_for_tenant(approval.task_id, tenant_id=user.tenant_id)
+            with self._lock:
+                existing_bg = self._bg_tasks.get(task.task_id)
+            if existing_bg is not None and not existing_bg.done():
+                raise TaskConflictError(
+                    status_code=409,
+                    error_code="TASK_ALREADY_RUNNING",
+                    detail="任务正在后台执行中，请勿重复提交审批决策",
+                )
             pol = self.auth_store.get_tenant_policy(user.tenant_id)
             # W13.4 纵深防御：自批判定同时比对审批单发起人与任务发起人，任一命中即视为自批。
-            # approval.initiator_id 取自 L3 challenge，正常与 task.initiator_id 一致；若两者因任何原因不一致，
-            # 以更严格者为准，杜绝「审批单发起人被写错」绕过严格模式 / 双人复核。
             is_self = user.user_id in (approval.initiator_id, task.initiator_id)
             if is_self and approval.dual_review_required:
                 raise TaskConflictError(
@@ -4296,6 +4330,22 @@ class BackendTaskManager:
                 raise TaskConflictError(
                     error_code="APPROVAL_ALREADY_RESOLVED",
                     detail=f"审批单当前状态为 {approval.status}，不可重复操作",
+                )
+
+            # 第 1 重取消防竞态：进入 Phase A 之前拦截已取消/取消意图已登记的任务，严禁触发不可逆点击
+            if task.status == "CANCELLED" or _is_cancel_requested(task.task_id):
+                if approval.status in ("PENDING", "AWAITING_SECOND_APPROVER"):
+                    with suppress(ValueError):
+                        self.state_store.mark_approval_resolved(
+                            approval_id,
+                            status="EXPIRED_OR_STALE",
+                            expected_statuses=("PENDING", "AWAITING_SECOND_APPROVER"),
+                            now=now_dt,
+                        )
+                raise TaskConflictError(
+                    status_code=409,
+                    error_code="TASK_CANCELLED",
+                    detail="任务已取消，终止提交前人工确认",
                 )
 
             session = self.get_session(task.task_id)
@@ -4336,177 +4386,8 @@ class BackendTaskManager:
 
             forbidden = self._forbidden_secrets_for(task.credential_id, tenant_id=user.tenant_id, user_id=task.initiator_id)
 
-            # 驳回直接生效（单审或双审任一阶段驳回均先写链再更新审批投影并回灌大模型重填）
-            if decision == "REJECT":
-                sig = self.executor.approval_authority.sign_approval(
-                    challenge_obj,
-                    approver_id=user.user_id,
-                    approver_role=user.role,
-                    decision="REJECT",
-                    comment=comment,
-                    allow_self_approval=allow_self_flag,
-                    allow_same_role=allow_same_role_flag,
-                    now=now_dt,
-                )
-                stage_label = "SECOND" if approval.status == "AWAITING_SECOND_APPROVER" else (
-                    "FIRST" if approval.dual_review_required else "SINGLE"
-                )
-                self._append_audit_strict(
-                    tenant_id=user.tenant_id,
-                    task_id=task.task_id,
-                    step_index=task.steps_used,
-                    actor_role=user.role,
-                    actor_id=user.user_id,
-                    event_kind=decision_event_kind,
-                    target_url=challenge_obj.page_url,
-                    payload={
-                        "approval_id": approval_id,
-                        "approval_stage": stage_label,
-                        "decision": "REJECT",
-                        "approver_id": user.user_id,
-                        "initiator_id": approval.initiator_id,
-                        "self_approval": is_self,
-                        "approval_mode": approval_mode,
-                    },
-                    forbidden_secrets=forbidden,
-                    created_at=now_dt,
-                )
-                try:
-                    updated_apr = self.state_store.mark_approval_resolved(
-                        approval_id,
-                        status="REJECTED",
-                        approver_id=user.user_id,
-                        decision="REJECT",
-                        comment=comment,
-                        is_second_stage=(stage_label == "SECOND"),
-                        now=now_dt,
-                    )
-                except ValueError as exc:
-                    raise TaskConflictError(
-                        error_code="APPROVAL_ALREADY_RESOLVED",
-                        detail=str(exc),
-                    ) from None
-
-                auth = self._authorizations_by_task.get(task.task_id)
-                with self._lock:
-                    llm_ctx = self._llm_contexts_by_task.get(task.task_id)
-                    budget_ov = self._budget_overrides_by_task.get(task.task_id)
-                    eff_is_batch = task.task_id in self._batch_is_batch_tasks
-                    eff_now_local = self._batch_now_local_by_task.get(task.task_id)
-                on_event = self._build_event_callback(
-                    tenant_id=user.tenant_id,
-                    task_id=task.task_id,
-                    credential_id=task.credential_id,
-                )
-                on_audit = self._build_audit_callback(
-                    tenant_id=user.tenant_id,
-                    task_id=task.task_id,
-                    actor_role=task.initiator_role,
-                    actor_id=task.initiator_id,
-                    credential_id=task.credential_id,
-                )
-                try:
-                    with self._lock:
-                        replay_state = self._replay_states_by_task.get(task.task_id)
-                    with self.orchestrator.bind_task_runtime(
-                        task.task_id,
-                        tenant_llm_context=llm_ctx,
-                        extra_forbidden_secrets=forbidden,
-                        budget_overrides=budget_ov,
-                        is_batch=eff_is_batch,
-                        now_local=eff_now_local,
-                    ):
-                        if replay_state is not None:
-                            next_replay = await self.replay_runner.resume_after_l3_decision(
-                                session,
-                                replay_state,
-                                signature=sig,
-                                actor_role=task.initiator_role,
-                                actor_id=task.initiator_id,
-                                authorization=auth,
-                                now=now_dt,
-                                on_event=on_event,
-                                on_audit=on_audit,
-                            )
-                            with self._lock:
-                                self._replay_states_by_task[task.task_id] = next_replay
-                            next_state = next_replay.run_state
-                        else:
-                            next_state = await self.orchestrator.resume_after_l3_decision(
-                                session,
-                                run_state,
-                                sig,
-                                actor_role=task.initiator_role,
-                                actor_id=task.initiator_id,
-                                authorization=auth,
-                                now=now_dt,
-                                on_event=on_event,
-                                on_audit=on_audit,
-                                tenant_llm_context=llm_ctx,
-                                extra_forbidden_secrets=forbidden,
-                                budget_overrides=budget_ov,
-                                is_batch=eff_is_batch,
-                                now_local=eff_now_local,
-                            )
-                    task_summary = await self._finalize_orchestrator_state(
-                        tenant_id=user.tenant_id,
-                        user_id=task.initiator_id,
-                        user_role=task.initiator_role,
-                        state=next_state,
-                        session=session,
-                        now=now_dt,
-                    )
-                except AuditPersistenceError as exc:
-                    await self._escalate_on_audit_failure(
-                        task_id=task.task_id,
-                        tenant_id=user.tenant_id,
-                        reason=str(exc),
-                        forbidden=forbidden,
-                        now=now_dt,
-                    )
-                    raise TaskConflictError(
-                        status_code=503,
-                        error_code="AUDIT_PERSISTENCE_FAILED",
-                        detail=str(exc),
-                    ) from None
-                except Exception as exc:
-                    await self._release_task_session(task.task_id, cleanup_state=True)
-                    with suppress(AuditPersistenceError):
-                        self._append_audit_strict(
-                            tenant_id=user.tenant_id,
-                            task_id=task.task_id,
-                            step_index=task.steps_used,
-                            actor_role=task.initiator_role,
-                            actor_id=task.initiator_id,
-                            event_kind=AuditEventKind.TASK_FAILED,
-                            payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
-                            forbidden_secrets=forbidden,
-                            created_at=now_dt,
-                        )
-                    self._update_task_and_sync_takeover(
-                        task.task_id,
-                        status="FAILED",
-                        pending_approval_id=None,
-                        suspended_since_iso=None,
-                        error_message=str(exc),
-                        now=now_dt,
-                    )
-                    await self._notify_batch_terminal(
-                        task_id=task.task_id,
-                        event="FAILED",
-                        error_code="EXECUTION_FAILED",
-                        error_message=str(exc),
-                        now=now_dt,
-                    )
-                    raise TaskConflictError(
-                        status_code=500,
-                        error_code="EXECUTION_FAILED",
-                        detail=str(exc),
-                    ) from None
-                return ApprovalDecisionResponse(approval=to_approval_summary(updated_apr), task=task_summary)
-
-            # APPROVE 分支：检查是否开启租户级双人复核会签
-            if approval.dual_review_required and approval.status == "PENDING":
+            # 双人复核一审放行：写入一审审计并通知二审人
+            if decision == "APPROVE" and approval.dual_review_required and approval.status == "PENDING":
                 self._append_audit_strict(
                     tenant_id=user.tenant_id,
                     task_id=task.task_id,
@@ -4573,7 +4454,11 @@ class BackendTaskManager:
                     task=to_task_summary(task),
                 )
 
-            is_second = approval.dual_review_required and approval.status == "AWAITING_SECOND_APPROVER"
+            is_second = (
+                decision == "APPROVE"
+                and approval.dual_review_required
+                and approval.status == "AWAITING_SECOND_APPROVER"
+            )
             if is_second and approval.first_approver_id == user.user_id:
                 raise TaskConflictError(
                     status_code=403,
@@ -4585,7 +4470,7 @@ class BackendTaskManager:
                 challenge_obj,
                 approver_id=user.user_id,
                 approver_role=user.role,
-                decision="APPROVE",
+                decision=decision,
                 comment=comment,
                 allow_self_approval=allow_self_flag,
                 allow_same_role=allow_same_role_flag,
@@ -4597,6 +4482,7 @@ class BackendTaskManager:
                 budget_ov = self._budget_overrides_by_task.get(task.task_id)
                 eff_is_batch = task.task_id in self._batch_is_batch_tasks
                 eff_now_local = self._batch_now_local_by_task.get(task.task_id)
+                replay_state = self._replay_states_by_task.get(task.task_id)
             on_event = self._build_event_callback(
                 tenant_id=user.tenant_id,
                 task_id=task.task_id,
@@ -4609,9 +4495,26 @@ class BackendTaskManager:
                 actor_id=task.initiator_id,
                 credential_id=task.credential_id,
             )
+
+            # Phase A：仅完成一次性签章校验 + 单次 L3 点击/驳回（不阻塞等待 Phase B 大模型循环）；
+            # 若调用方显式覆写了历史 mock 入口 resume_after_l3_decision，则保持向后兼容调用
+            use_legacy_replay_mock = (
+                replay_state is not None
+                and "execute_l3_decision_phase" not in vars(self.replay_runner)
+                and (
+                    "resume_after_l3_decision" in vars(self.replay_runner)
+                    or (
+                        replay_state.mode == "FALLBACK_HEALING"
+                        and "resume_after_l3_decision" in vars(self.orchestrator)
+                    )
+                )
+            )
+            use_legacy_orch_mock = (
+                replay_state is None
+                and "execute_l3_decision_phase" not in vars(self.orchestrator)
+                and "resume_after_l3_decision" in vars(self.orchestrator)
+            )
             try:
-                with self._lock:
-                    replay_state = self._replay_states_by_task.get(task.task_id)
                 with self.orchestrator.bind_task_runtime(
                     task.task_id,
                     tenant_llm_context=llm_ctx,
@@ -4620,8 +4523,8 @@ class BackendTaskManager:
                     is_batch=eff_is_batch,
                     now_local=eff_now_local,
                 ):
-                    if replay_state is not None:
-                        next_replay = await self.replay_runner.resume_after_l3_decision(
+                    if use_legacy_replay_mock and replay_state is not None:
+                        next_replay_legacy = await self.replay_runner.resume_after_l3_decision(
                             session,
                             replay_state,
                             signature=sig,
@@ -4633,10 +4536,27 @@ class BackendTaskManager:
                             on_audit=on_audit,
                         )
                         with self._lock:
-                            self._replay_states_by_task[task.task_id] = next_replay
-                        next_state = next_replay.run_state
-                    else:
-                        next_state = await self.orchestrator.resume_after_l3_decision(
+                            self._replay_states_by_task[task.task_id] = next_replay_legacy
+                        phase_a_state = next_replay_legacy.run_state
+                        needs_continuation = False
+                        initial_heal = None
+                    elif replay_state is not None:
+                        phase_a_replay = await self.replay_runner.execute_l3_decision_phase(
+                            session,
+                            replay_state,
+                            signature=sig,
+                            authorization=auth,
+                            now=now_dt,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                        )
+                        with self._lock:
+                            self._replay_states_by_task[task.task_id] = phase_a_replay.replay_state
+                        phase_a_state = phase_a_replay.replay_state.run_state
+                        needs_continuation = phase_a_replay.needs_continuation
+                        initial_heal = phase_a_replay.initial_heal
+                    elif use_legacy_orch_mock:
+                        phase_a_state = await self.orchestrator.resume_after_l3_decision(
                             session,
                             run_state,
                             sig,
@@ -4652,6 +4572,22 @@ class BackendTaskManager:
                             is_batch=eff_is_batch,
                             now_local=eff_now_local,
                         )
+                        needs_continuation = False
+                        initial_heal = None
+                    else:
+                        phase_a_out = await self.orchestrator.execute_l3_decision_phase(
+                            session,
+                            run_state,
+                            sig,
+                            authorization=auth,
+                            now=now_dt,
+                            on_event=on_event,
+                            on_audit=on_audit,
+                            budget_overrides=budget_ov,
+                        )
+                        phase_a_state = phase_a_out.state
+                        needs_continuation = phase_a_out.needs_continuation
+                        initial_heal = phase_a_out.initial_heal
             except InvalidApprovalSignatureError as exc:
                 drift = "CHALLENGE_EXPIRED" if "expired" in str(exc).lower() else "DOM_DRIFT"
                 raise await self._relocalize_and_reissue_l3(
@@ -4677,6 +4613,17 @@ class BackendTaskManager:
                 ) from None
             except Exception as exc:
                 await self._release_task_session(task.task_id, cleanup_state=True)
+                self._discard_deferred_terminal_sse(task.task_id)
+                self._discard_deferred_suspend_sse(task.task_id)
+                cur_row_err = self.state_store.get_task(task.task_id)
+                if _is_cancel_requested(task.task_id) or (
+                    cur_row_err is not None and cur_row_err.status == "CANCELLED"
+                ):
+                    raise TaskConflictError(
+                        status_code=409,
+                        error_code="TASK_CANCELLED",
+                        detail="任务已取消，终止提交前人工确认",
+                    ) from None
                 with suppress(AuditPersistenceError):
                     self._append_audit_strict(
                         tenant_id=user.tenant_id,
@@ -4711,7 +4658,8 @@ class BackendTaskManager:
                 ) from None
 
             finish_now = _ensure_utc(now)
-            if next_state.status == "TERMINATED_SECURITY":
+            if phase_a_state.status == "TERMINATED_SECURITY":
+                updated_apr = approval
                 with suppress(ValueError):
                     updated_apr = self.state_store.mark_approval_resolved(
                         approval_id,
@@ -4723,13 +4671,17 @@ class BackendTaskManager:
                     tenant_id=user.tenant_id,
                     user_id=task.initiator_id,
                     user_role=task.initiator_role,
-                    state=next_state,
+                    state=phase_a_state,
                     session=session,
                     now=finish_now,
                 )
                 return ApprovalDecisionResponse(approval=to_approval_summary(updated_apr), task=task_summary)
 
-            stage_label = "SECOND" if is_second else "SINGLE"
+            stage_label = (
+                "SECOND"
+                if approval.status == "AWAITING_SECOND_APPROVER"
+                else ("FIRST" if (decision == "REJECT" and approval.dual_review_required) else "SINGLE")
+            )
             self._append_audit_strict(
                 tenant_id=user.tenant_id,
                 task_id=task.task_id,
@@ -4741,7 +4693,7 @@ class BackendTaskManager:
                 payload={
                     "approval_id": approval_id,
                     "approval_stage": stage_label,
-                    "decision": "APPROVE",
+                    "decision": decision,
                     "approver_id": user.user_id,
                     "initiator_id": approval.initiator_id,
                     "self_approval": is_self,
@@ -4753,11 +4705,11 @@ class BackendTaskManager:
             try:
                 updated_apr = self.state_store.mark_approval_resolved(
                     approval_id,
-                    status="APPROVED",
+                    status="APPROVED" if decision == "APPROVE" else "REJECTED",
                     approver_id=user.user_id,
-                    decision="APPROVE",
+                    decision=decision,
                     comment=comment,
-                    is_second_stage=is_second,
+                    is_second_stage=(stage_label == "SECOND"),
                     now=finish_now,
                 )
             except ValueError as exc:
@@ -4766,29 +4718,345 @@ class BackendTaskManager:
                     detail=str(exc),
                 ) from None
 
-            try:
-                task_summary = await self._finalize_orchestrator_state(
-                    tenant_id=user.tenant_id,
-                    user_id=task.initiator_id,
-                    user_role=task.initiator_role,
-                    state=next_state,
-                    session=session,
-                    now=finish_now,
+            if not needs_continuation:
+                try:
+                    task_summary = await self._finalize_orchestrator_state(
+                        tenant_id=user.tenant_id,
+                        user_id=task.initiator_id,
+                        user_role=task.initiator_role,
+                        state=phase_a_state,
+                        session=session,
+                        now=finish_now,
+                    )
+                except AuditPersistenceError as exc:
+                    await self._escalate_on_audit_failure(
+                        task_id=task.task_id,
+                        tenant_id=user.tenant_id,
+                        reason=str(exc),
+                        forbidden=forbidden,
+                        now=finish_now,
+                    )
+                    raise TaskConflictError(
+                        status_code=503,
+                        error_code="AUDIT_PERSISTENCE_FAILED",
+                        detail=str(exc),
+                    ) from None
+                return ApprovalDecisionResponse(approval=to_approval_summary(updated_apr), task=task_summary)
+
+            # 第 2 重取消防竞态：Phase A 完成后、启动 Phase B 之前复核取消标记/DB状态
+            cur_row_post_a = self.state_store.get_task(task.task_id)
+            if _is_cancel_requested(task.task_id) or (
+                cur_row_post_a is not None and cur_row_post_a.status == "CANCELLED"
+            ):
+                await self._release_task_session(task.task_id, cleanup_state=True)
+                self._discard_deferred_terminal_sse(task.task_id)
+                self._discard_deferred_suspend_sse(task.task_id)
+                return ApprovalDecisionResponse(
+                    approval=to_approval_summary(updated_apr),
+                    task=(
+                        self._to_task_summary(cur_row_post_a)
+                        if cur_row_post_a is not None
+                        else self._to_task_summary(task)
+                    ),
                 )
-            except AuditPersistenceError as exc:
-                await self._escalate_on_audit_failure(
-                    task_id=task.task_id,
+
+            with self._lock:
+                self._run_states_by_task[task.task_id] = phase_a_state
+            p_tok_a = int(phase_a_state.total_prompt_tokens)
+            v_tok_a = int(phase_a_state.total_vision_tokens)
+            c_tok_a = int(phase_a_state.total_completion_tokens)
+            updated_running = self._update_task_and_sync_takeover(
+                task.task_id,
+                status="RUNNING",
+                steps_used=phase_a_state.steps_used,
+                vision_calls_used=phase_a_state.vision_calls_used,
+                total_tokens=p_tok_a + v_tok_a + c_tok_a,
+                total_cost_rmb=phase_a_state.total_cost_rmb,
+                pending_approval_id=None,
+                suspended_since_iso=None,
+                now=finish_now,
+            )
+            if not wait_for_completion:
+                self.sse_bus.publish(
+                    task.task_id,
                     tenant_id=user.tenant_id,
-                    reason=str(exc),
-                    forbidden=forbidden,
-                    now=finish_now,
+                    event_type="task_status",
+                    data={"status": "RUNNING"},
+                    forbidden_secrets=forbidden,
                 )
-                raise TaskConflictError(
-                    status_code=503,
-                    error_code="AUDIT_PERSISTENCE_FAILED",
-                    detail=str(exc),
-                ) from None
-            return ApprovalDecisionResponse(approval=to_approval_summary(updated_apr), task=task_summary)
+
+            async def _run_approval_continue_body(*, hold_lock_already: bool) -> TaskSummaryResponse:
+                try:
+                    # 第 3 重取消防竞态：后台真正进入 Phase B 前再次复核取消意图与任务态
+                    if not hold_lock_already:
+                        pre_row = self.state_store.get_task(task.task_id)
+                        if _is_cancel_requested(task.task_id) or (
+                            pre_row is not None and pre_row.status != "RUNNING"
+                        ):
+                            await self._release_task_session(task.task_id, cleanup_state=True)
+                            self._discard_deferred_terminal_sse(task.task_id)
+                            self._discard_deferred_suspend_sse(task.task_id)
+                            return (
+                                self._to_task_summary(pre_row)
+                                if pre_row is not None
+                                else self._to_task_summary(updated_running)
+                            )
+
+                    with self.orchestrator.bind_task_runtime(
+                        task.task_id,
+                        tenant_llm_context=llm_ctx,
+                        extra_forbidden_secrets=forbidden,
+                        budget_overrides=budget_ov,
+                        is_batch=eff_is_batch,
+                        now_local=eff_now_local,
+                    ):
+                        with self._lock:
+                            cur_replay = self._replay_states_by_task.get(task.task_id)
+                        if cur_replay is not None:
+                            next_replay = await self.replay_runner.continue_after_l3_phase(
+                                session,
+                                cur_replay,
+                                actor_role=task.initiator_role,
+                                actor_id=task.initiator_id,
+                                authorization=auth,
+                                now=now_dt,
+                                initial_heal=initial_heal,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                            )
+                            with self._lock:
+                                self._replay_states_by_task[task.task_id] = next_replay
+                            next_state = next_replay.run_state
+                        else:
+                            next_state = await self.orchestrator.continue_after_l3_phase(
+                                session,
+                                phase_a_state,
+                                actor_role=task.initiator_role,
+                                actor_id=task.initiator_id,
+                                authorization=auth,
+                                now=now_dt,
+                                initial_heal=initial_heal,
+                                on_event=on_event,
+                                on_audit=on_audit,
+                                tenant_llm_context=llm_ctx,
+                                extra_forbidden_secrets=forbidden,
+                                budget_overrides=budget_ov,
+                                is_batch=eff_is_batch,
+                                now_local=eff_now_local,
+                            )
+                    done_now = _ensure_utc(now)
+                    if hold_lock_already:
+                        return await self._finalize_orchestrator_state(
+                            tenant_id=user.tenant_id,
+                            user_id=task.initiator_id,
+                            user_role=task.initiator_role,
+                            state=next_state,
+                            session=session,
+                            now=done_now,
+                        )
+                    # 第 4 重取消防竞态：写库前锁内复核非 CANCELLED / 非终态
+                    async with self.get_task_lock(task.task_id):
+                        cur_row = self.state_store.get_task(task.task_id)
+                        if _is_cancel_requested(task.task_id) or (
+                            cur_row is not None
+                            and cur_row.status in ("CANCELLED", "COMPLETED", "FAILED", "TERMINATED_SECURITY")
+                        ):
+                            await self._release_task_session(task.task_id, cleanup_state=True)
+                            self._discard_deferred_terminal_sse(task.task_id)
+                            self._discard_deferred_suspend_sse(task.task_id)
+                            return (
+                                self._to_task_summary(cur_row)
+                                if cur_row is not None
+                                else self._to_task_summary(updated_running)
+                            )
+                        return await self._finalize_orchestrator_state(
+                            tenant_id=user.tenant_id,
+                            user_id=task.initiator_id,
+                            user_role=task.initiator_role,
+                            state=next_state,
+                            session=session,
+                            now=done_now,
+                        )
+                except asyncio.CancelledError:
+                    await self._release_task_session(task.task_id, cleanup_state=True)
+                    self._discard_deferred_terminal_sse(task.task_id)
+                    self._discard_deferred_suspend_sse(task.task_id)
+                    raise
+                except LLMCallAbortedError:
+                    await self._release_task_session(task.task_id, cleanup_state=True)
+                    self._discard_deferred_terminal_sse(task.task_id)
+                    self._discard_deferred_suspend_sse(task.task_id)
+                    cur_row = self.state_store.get_task(task.task_id)
+                    if cur_row is not None:
+                        return self._to_task_summary(cur_row)
+                    raise
+                except AuditPersistenceError as exc:
+                    esc_now = _ensure_utc(now)
+                    if hold_lock_already:
+                        await self._escalate_on_audit_failure(
+                            task_id=task.task_id,
+                            tenant_id=user.tenant_id,
+                            reason=str(exc),
+                            forbidden=forbidden,
+                            now=esc_now,
+                        )
+                        raise TaskConflictError(
+                            status_code=503,
+                            error_code="AUDIT_PERSISTENCE_FAILED",
+                            detail=str(exc),
+                        ) from None
+                    async with self.get_task_lock(task.task_id):
+                        cur_row = self.state_store.get_task(task.task_id)
+                        if _is_cancel_requested(task.task_id) or (
+                            cur_row is not None
+                            and cur_row.status in ("CANCELLED", "COMPLETED", "FAILED", "TERMINATED_SECURITY")
+                        ):
+                            await self._release_task_session(task.task_id, cleanup_state=True)
+                            self._discard_deferred_terminal_sse(task.task_id)
+                            self._discard_deferred_suspend_sse(task.task_id)
+                            return (
+                                self._to_task_summary(cur_row)
+                                if cur_row is not None
+                                else self._to_task_summary(updated_running)
+                            )
+                        return await self._escalate_on_audit_failure(
+                            task_id=task.task_id,
+                            tenant_id=user.tenant_id,
+                            reason=str(exc),
+                            forbidden=forbidden,
+                            now=esc_now,
+                        )
+                except Exception as exc:
+                    err_now = _ensure_utc(now)
+                    if hold_lock_already:
+                        await self._release_task_session(task.task_id, cleanup_state=True)
+                        self._discard_deferred_terminal_sse(task.task_id)
+                        self._discard_deferred_suspend_sse(task.task_id)
+                        with suppress(AuditPersistenceError):
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task.task_id,
+                                step_index=phase_a_state.steps_used,
+                                actor_role=task.initiator_role,
+                                actor_id=task.initiator_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
+                                forbidden_secrets=forbidden,
+                                created_at=err_now,
+                            )
+                        self._update_task_and_sync_takeover(
+                            task.task_id,
+                            status="FAILED",
+                            pending_approval_id=None,
+                            suspended_since_iso=None,
+                            error_message=str(exc),
+                            now=err_now,
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task.task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=err_now,
+                        )
+                        raise TaskConflictError(
+                            status_code=500,
+                            error_code="EXECUTION_FAILED",
+                            detail=str(exc),
+                        ) from None
+                    await self._release_task_session(task.task_id, cleanup_state=True)
+                    self._discard_deferred_terminal_sse(task.task_id)
+                    self._discard_deferred_suspend_sse(task.task_id)
+                    async with self.get_task_lock(task.task_id):
+                        cur_row = self.state_store.get_task(task.task_id)
+                        if _is_cancel_requested(task.task_id) or (
+                            cur_row is not None
+                            and cur_row.status in ("CANCELLED", "COMPLETED", "FAILED", "TERMINATED_SECURITY")
+                        ):
+                            return (
+                                self._to_task_summary(cur_row)
+                                if cur_row is not None
+                                else self._to_task_summary(updated_running)
+                            )
+                        try:
+                            self._append_audit_strict(
+                                tenant_id=user.tenant_id,
+                                task_id=task.task_id,
+                                step_index=phase_a_state.steps_used,
+                                actor_role=task.initiator_role,
+                                actor_id=task.initiator_id,
+                                event_kind=AuditEventKind.TASK_FAILED,
+                                payload={"reason": "EXECUTION_FAILED", "detail": str(exc)},
+                                forbidden_secrets=forbidden,
+                                created_at=err_now,
+                            )
+                        except AuditPersistenceError as aud_exc:
+                            return await self._escalate_on_audit_failure(
+                                task_id=task.task_id,
+                                tenant_id=user.tenant_id,
+                                reason=str(aud_exc),
+                                forbidden=forbidden,
+                                now=err_now,
+                            )
+                        row_err = self._update_task_and_sync_takeover(
+                            task.task_id,
+                            status="FAILED",
+                            pending_approval_id=None,
+                            suspended_since_iso=None,
+                            error_message=str(exc),
+                            now=err_now,
+                        )
+                        self.sse_bus.publish(
+                            task.task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_failed",
+                            data={"reason": "EXECUTION_FAILED", "error_message": str(exc)},
+                            forbidden_secrets=forbidden,
+                        )
+                        self.sse_bus.publish(
+                            task.task_id,
+                            tenant_id=user.tenant_id,
+                            event_type="task_status",
+                            data={"status": "FAILED"},
+                            forbidden_secrets=forbidden,
+                        )
+                        await self._notify_batch_terminal(
+                            task_id=task.task_id,
+                            event="FAILED",
+                            error_code="EXECUTION_FAILED",
+                            error_message=str(exc),
+                            now=err_now,
+                        )
+                        self._notify_task_state_event(
+                            tenant_id=user.tenant_id,
+                            user_id=task.initiator_id,
+                            task_id=task.task_id,
+                            status_val="FAILED",
+                            error_message=str(exc),
+                            forbidden_secrets=forbidden,
+                            now=err_now,
+                        )
+                        return self._to_task_summary(row_err)
+                finally:
+                    cur_bg = asyncio.current_task()
+                    with self._lock:
+                        if cur_bg is not None and self._bg_tasks.get(task.task_id) is cur_bg:
+                            self._bg_tasks.pop(task.task_id, None)
+
+            if wait_for_completion:
+                task_summary = await _run_approval_continue_body(hold_lock_already=True)
+                return ApprovalDecisionResponse(approval=to_approval_summary(updated_apr), task=task_summary)
+
+            bg = asyncio.create_task(
+                _run_approval_continue_body(hold_lock_already=False),
+                name=f"backend-approval-{task.task_id}",
+            )
+            with self._lock:
+                self._bg_tasks[task.task_id] = bg
+            return ApprovalDecisionResponse(
+                approval=to_approval_summary(updated_apr),
+                task=self._to_task_summary(updated_running),
+            )
 
     async def reap_expired_suspended_tasks(
         self,

@@ -128,8 +128,8 @@ def _format_cost(dec: Decimal) -> str:
 def _aggregate_cost_metrics(
     rows: Sequence[Any],
     ledgers_by_task_id: Mapping[str, Any],
-) -> tuple[str, str | None, TenantCostStatusKind, int, int, TenantCostSourceKind | None]:
-    """按三态口径聚合平台成本与租户估算成本（UNKNOWN > UNMETERED > MEASURED）。"""
+) -> tuple[str, str | None, TenantCostStatusKind, int, int, TenantCostSourceKind | None, str | None, int]:
+    """按三态口径聚合平台成本与租户估算成本（UNKNOWN > UNMETERED > MEASURED），并输出已计量 BYOK 小计。"""
     platform_total = Decimal("0.0000")
     tenant_total = Decimal("0.0000")
     measured_byok_count = 0
@@ -153,13 +153,14 @@ def _aggregate_cost_metrics(
                 unknown_count += 1
 
     platform_str = _format_cost(platform_total)
+    measured_rmb_str = _format_cost(tenant_total) if measured_byok_count > 0 else None
     if unknown_count > 0:
-        return platform_str, None, "UNKNOWN", unmetered_count, unknown_count, None
+        return platform_str, None, "UNKNOWN", unmetered_count, unknown_count, None, measured_rmb_str, measured_byok_count
     if unmetered_count > 0:
-        return platform_str, None, "UNMETERED", unmetered_count, unknown_count, None
+        return platform_str, None, "UNMETERED", unmetered_count, unknown_count, None, measured_rmb_str, measured_byok_count
     if measured_byok_count > 0:
-        return platform_str, _format_cost(tenant_total), "MEASURED", 0, 0, "SELF_REPORTED"
-    return platform_str, None, "UNKNOWN", 0, 0, None
+        return platform_str, _format_cost(tenant_total), "MEASURED", 0, 0, "SELF_REPORTED", measured_rmb_str, measured_byok_count
+    return platform_str, None, "UNKNOWN", 0, 0, None, None, 0
 
 
 def _filter_tenant_tasks_in_window(
@@ -252,6 +253,8 @@ def register_analytics_routes(app: FastAPI) -> None:
             tenant_cost_unmetered_count,
             tenant_cost_unknown_count,
             tenant_cost_source,
+            tenant_cost_measured_rmb,
+            tenant_cost_measured_count,
         ) = _aggregate_cost_metrics(matched_rows, ledgers_by_task_id)
 
         allowed_replay_ids: set[str] | None = None
@@ -286,6 +289,8 @@ def register_analytics_routes(app: FastAPI) -> None:
             tenant_cost_unmetered_count=tenant_cost_unmetered_count,
             tenant_cost_unknown_count=tenant_cost_unknown_count,
             tenant_cost_source=tenant_cost_source,
+            tenant_cost_measured_rmb=tenant_cost_measured_rmb,
+            tenant_cost_measured_count=tenant_cost_measured_count,
             steps_total=steps_total,
             ax_tree_steps=ax_tree_steps,
             vision_calls=vision_calls,
@@ -340,6 +345,8 @@ def register_analytics_routes(app: FastAPI) -> None:
                 tenant_cost_unmetered_count,
                 tenant_cost_unknown_count,
                 tenant_cost_source,
+                tenant_cost_measured_rmb,
+                tenant_cost_measured_count,
             ) = _aggregate_cost_metrics(bucket_rows, ledgers_by_task_id)
             points.append(
                 CostSeriesPointResponse(
@@ -352,6 +359,8 @@ def register_analytics_routes(app: FastAPI) -> None:
                     tenant_cost_unmetered_count=tenant_cost_unmetered_count,
                     tenant_cost_unknown_count=tenant_cost_unknown_count,
                     tenant_cost_source=tenant_cost_source,
+                    tenant_cost_measured_rmb=tenant_cost_measured_rmb,
+                    tenant_cost_measured_count=tenant_cost_measured_count,
                 )
             )
         return CostSeriesResponse(

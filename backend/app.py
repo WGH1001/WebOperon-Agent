@@ -3781,6 +3781,7 @@ def create_backend_app(
         approval_id: str,
         req: ApprovalDecisionRequest,
         request: Request,
+        wait_for_completion: bool = Query(default=True),
         user=Depends(authenticate_bearer_request),
     ) -> Any:
         assert_permission(user, PERM_APPROVAL_DECIDE)
@@ -3791,6 +3792,7 @@ def create_backend_app(
                 approval_id=approval_id,
                 decision=req.decision,
                 comment=req.comment,
+                wait_for_completion=wait_for_completion,
             )
             return res.model_dump()
         except KeyError:

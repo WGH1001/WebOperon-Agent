@@ -2,7 +2,7 @@
 """W10 · 0-Token 混合回放自愈引擎：全量走 ActionExecutor/SafetyGate、出口占位扫描、失配原地自愈与提案生成。"""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -51,6 +51,15 @@ _VAULT_FIELD_RE = re.compile(r"^\{\{vault_field\.([A-Za-z0-9_\-]+)\}\}$")
 _PARAM_SLOT_RE = re.compile(r"^\{\{param\.([A-Za-z0-9_\-]+)\}\}$")
 _ATT_SLOT_RE = re.compile(r"^\{\{attachment\.(\d+)\}\}$")
 _BRACE_RE = re.compile(r"\{\{|\}\}")
+
+
+@dataclass(frozen=True)
+class ReplayL3DecisionPhaseOutcome:
+    """混合回放模式 L3 审批 Phase A 输出；供同步兼容路径与异步后台续跑共用。"""
+
+    replay_state: HybridReplayState
+    needs_continuation: bool = False
+    initial_heal: HealFeedback | None = None
 
 
 def _url_path(raw: str) -> str:
@@ -746,35 +755,36 @@ class HybridReplayRunner:
             on_audit=on_audit,
         )
 
-    async def resume_after_l3_decision(
+    async def execute_l3_decision_phase(
         self,
         session: BrowserSession,
         replay_state: HybridReplayState,
         *,
         signature: ApprovalSignature,
-        actor_role: str,
-        actor_id: str,
         authorization: AuthorizationSpec | None,
         now: datetime | None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
-    ) -> HybridReplayState:
+    ) -> ReplayL3DecisionPhaseOutcome:
+        """混合回放 L3 审批 Phase A：验证剧本完整性与签章并执行点击/驳回，返回是否需 Phase B 续跑。"""
         self._require_authorization(replay_state.run_state.credential_id, authorization)
         if replay_state.mode == "FALLBACK_HEALING":
-            next_run = await self.orchestrator.resume_after_l3_decision(
+            phase_a = await self.orchestrator.execute_l3_decision_phase(
                 session,
                 replay_state.run_state,
                 signature,
-                actor_role=actor_role,
-                actor_id=actor_id,
                 authorization=authorization,
                 now=now,
                 on_event=on_event,
                 on_audit=on_audit,
             )
-            return await self._maybe_record_vnext_proposal(
-                replace(replay_state, run_state=next_run),
-                on_audit=on_audit,
+            updated_rs = replace(replay_state, run_state=phase_a.state)
+            if not phase_a.needs_continuation:
+                updated_rs = await self._maybe_record_vnext_proposal(updated_rs, on_audit=on_audit)
+            return ReplayL3DecisionPhaseOutcome(
+                replay_state=updated_rs,
+                needs_continuation=phase_a.needs_continuation,
+                initial_heal=phase_a.initial_heal,
             )
 
         run_state = replay_state.run_state
@@ -788,32 +798,41 @@ class HybridReplayRunner:
                 replay_state.script_version,
             )
         except (ScriptIntegrityTamperedError, KeyError) as exc:
-            return await self._emit_and_build_security_block(
+            blocked = await self._emit_and_build_security_block(
                 replay_state=replay_state,
                 block_reason="SCRIPT_INTEGRITY_TAMPERED",
                 detail=str(exc),
                 on_event=on_event,
                 on_audit=on_audit,
             )
+            return ReplayL3DecisionPhaseOutcome(replay_state=blocked, needs_continuation=False)
 
         if verified.status != "PUBLISHED":
-            return await self._emit_and_build_security_block(
+            blocked = await self._emit_and_build_security_block(
                 replay_state=replay_state,
                 block_reason="SCRIPT_NOT_PUBLISHED",
                 detail=f"L3 放行前核验剧本 {verified.script_id!r} v{verified.version} 状态已变为 {verified.status!r}，拒绝执行 L3 动作",
                 on_event=on_event,
                 on_audit=on_audit,
             )
+            return ReplayL3DecisionPhaseOutcome(replay_state=blocked, needs_continuation=False)
 
         packet = run_state.pending_l3_packet
         tier_spec = self.orchestrator.tier_policy_store.get_spec(run_state.tier)
         breaker = TierCircuitBreaker(tier_spec, initial_state=run_state)
-        res = await self.action_executor.resume_l3_approved(
+        inc_off, max_nodes = self.orchestrator._extract_prefs()
+        resume_fn = self.action_executor.resume_l3_approved
+        resume_extra = self.orchestrator._filter_supported_kwargs(
+            resume_fn,
+            {"include_offscreen": inc_off, "max_nodes": max_nodes},
+        )
+        res = await resume_fn(
             session,
             packet,
             signature,
             authorization=authorization,
             now=now,
+            **resume_extra,
         )
         await _emit_event(
             on_event,
@@ -860,19 +879,46 @@ class HybridReplayRunner:
                 heal_history=(*run_state.heal_history, hf),
                 trace=(*run_state.trace, rej_rec),
             )
-            next_run = await self.orchestrator.continue_from_state(
-                session,
-                rej_run,
-                actor_role=actor_role,
-                actor_id=actor_id,
-                authorization=authorization,
-                now=now,
-                initial_heal=hf,
-                on_event=on_event,
-                on_audit=on_audit,
+            await _emit_audit(
+                on_audit,
+                "step_trace",
+                task_id=run_state.task_id,
+                script_id=replay_state.script_id,
+                script_version=replay_state.script_version,
+                step_index=rej_rec.step_index,
+                phase=rej_rec.phase,
+                decision=rej_rec.decision,
+                action=rej_rec.action,
+                target_id=rej_rec.target_id,
+                execution_status=rej_rec.execution_status,
+                action_level=rej_rec.action_level,
+                url_before=rej_rec.url_before,
+                url_after=rej_rec.url_after,
+                dom_hash_before=rej_rec.dom_hash_before,
+                dom_hash_after=rej_rec.dom_hash_after,
+                used_vision=False,
+                vision_route_source="NONE",
+                prompt_tokens=0,
+                vision_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                cost_rmb=str(rej_rec.cost_rmb),
+                execution_mode="REPLAY_0TOKEN",
+                note=rej_rec.note,
             )
-            updated_rs = replace(replay_state, run_state=next_run, mode="FALLBACK_HEALING")
-            return await self._maybe_record_vnext_proposal(updated_rs, on_audit=on_audit)
+            await _emit_event(
+                on_event,
+                "heal_feedback",
+                task_id=run_state.task_id,
+                round_no=hf.round_no,
+                error_source=hf.error_source,
+                message=hf.message,
+            )
+            return ReplayL3DecisionPhaseOutcome(
+                replay_state=replace(replay_state, run_state=rej_run, mode="FALLBACK_HEALING"),
+                needs_continuation=True,
+                initial_heal=hf,
+            )
 
         prev_l3 = (
             run_state.trace[-1]
@@ -909,12 +955,6 @@ class HybridReplayRunner:
             recent_urls=(*run_state.recent_urls, res.url_after)[-6:],
             trace=(*run_state.trace, approved_trace),
         )
-        out_run = self.orchestrator._sync_breaker_to_state(
-            next_run,
-            breaker,
-            status="COMPLETED",
-            receipt_summary=res.receipt_summary,
-        )
         step_payload = {
             "task_id": run_state.task_id,
             "script_id": replay_state.script_id,
@@ -931,10 +971,58 @@ class HybridReplayRunner:
             "dom_hash_before": approved_trace.dom_hash_before,
             "dom_hash_after": approved_trace.dom_hash_after,
             "used_vision": False,
+            "vision_route_source": "NONE",
+            "prompt_tokens": 0,
+            "vision_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
             "cost_rmb": str(approved_trace.cost_rmb),
             "execution_mode": "REPLAY_0TOKEN",
             "note": approved_trace.note,
         }
+        if res.status in ("BLOCKED_ALLOWLIST", "HIGH_RISK_VIOLATION", "FAILED"):
+            failed_run = self.orchestrator._sync_breaker_to_state(
+                next_run,
+                breaker,
+                status="FAILED",
+                error_message=res.error_message or f"L3 放行后执行失败 ({res.status})",
+            )
+            await _emit_audit(on_audit, "step_trace", **step_payload)
+            await _emit_event(on_event, "step_trace", **step_payload)
+            if res.status in ("BLOCKED_ALLOWLIST", "HIGH_RISK_VIOLATION"):
+                await _emit_audit(
+                    on_audit,
+                    "security_alert",
+                    task_id=run_state.task_id,
+                    reason=res.status,
+                    detail=failed_run.error_message,
+                )
+                await _emit_event(
+                    on_event,
+                    "security_alert",
+                    task_id=run_state.task_id,
+                    reason=res.status,
+                    detail=failed_run.error_message,
+                )
+            await _emit_event(
+                on_event,
+                "task_failed",
+                task_id=run_state.task_id,
+                reason=res.status,
+                error_message=failed_run.error_message,
+            )
+            return ReplayL3DecisionPhaseOutcome(
+                replay_state=replace(replay_state, run_state=failed_run),
+                needs_continuation=False,
+                initial_heal=None,
+            )
+
+        out_run = self.orchestrator._sync_breaker_to_state(
+            next_run,
+            breaker,
+            status="COMPLETED",
+            receipt_summary=res.receipt_summary,
+        )
         await _emit_audit(on_audit, "step_trace", **step_payload)
         await _emit_event(on_event, "step_trace", **step_payload)
         await _emit_event(
@@ -951,7 +1039,78 @@ class HybridReplayRunner:
             ),
             tenant_cost_status=out_run.tenant_cost_status,
         )
-        return replace(replay_state, run_state=out_run)
+        return ReplayL3DecisionPhaseOutcome(
+            replay_state=replace(replay_state, run_state=out_run),
+            needs_continuation=False,
+            initial_heal=None,
+        )
+
+    async def continue_after_l3_phase(
+        self,
+        session: BrowserSession,
+        replay_state: HybridReplayState,
+        *,
+        actor_role: str,
+        actor_id: str,
+        authorization: AuthorizationSpec | None,
+        now: datetime | None,
+        initial_heal: HealFeedback | None = None,
+        on_event: TaskEventCallback | None = None,
+        on_audit: TaskAuditCallback | None = None,
+    ) -> HybridReplayState:
+        """混合回放 L3 审批 Phase B：执行大模型重规划/续跑并在完成后落盘 vNext 修复提案。"""
+        self._require_authorization(replay_state.run_state.credential_id, authorization)
+        next_run = await self.orchestrator.continue_after_l3_phase(
+            session,
+            replay_state.run_state,
+            actor_role=actor_role,
+            actor_id=actor_id,
+            authorization=authorization,
+            now=now,
+            initial_heal=initial_heal,
+            on_event=on_event,
+            on_audit=on_audit,
+        )
+        return await self._maybe_record_vnext_proposal(
+            replace(replay_state, run_state=next_run),
+            on_audit=on_audit,
+        )
+
+    async def resume_after_l3_decision(
+        self,
+        session: BrowserSession,
+        replay_state: HybridReplayState,
+        *,
+        signature: ApprovalSignature,
+        actor_role: str,
+        actor_id: str,
+        authorization: AuthorizationSpec | None,
+        now: datetime | None,
+        on_event: TaskEventCallback | None = None,
+        on_audit: TaskAuditCallback | None = None,
+    ) -> HybridReplayState:
+        phase_a = await self.execute_l3_decision_phase(
+            session,
+            replay_state,
+            signature=signature,
+            authorization=authorization,
+            now=now,
+            on_event=on_event,
+            on_audit=on_audit,
+        )
+        if not phase_a.needs_continuation:
+            return phase_a.replay_state
+        return await self.continue_after_l3_phase(
+            session,
+            phase_a.replay_state,
+            actor_role=actor_role,
+            actor_id=actor_id,
+            authorization=authorization,
+            now=now,
+            initial_heal=phase_a.initial_heal,
+            on_event=on_event,
+            on_audit=on_audit,
+        )
 
     async def resume_after_clarification(
         self,

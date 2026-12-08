@@ -400,9 +400,10 @@ export class ApiClient {
     approvalId: string,
     decision: 'APPROVE' | 'REJECT',
     comment: string,
+    waitForCompletion = false,
   ): Promise<ApprovalDecisionResponse> {
     return this.requestJson<ApprovalDecisionResponse>(
-      `/api/v1/approvals/${encodeURIComponent(approvalId)}/decision`,
+      `/api/v1/approvals/${encodeURIComponent(approvalId)}/decision?wait_for_completion=${waitForCompletion ? 'true' : 'false'}`,
       {
         method: 'POST',
         body: JSON.stringify({ decision, comment }),

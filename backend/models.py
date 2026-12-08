@@ -755,6 +755,8 @@ class AnalyticsSummaryResponse(BaseModel):
     tenant_cost_unmetered_count: int = 0
     tenant_cost_unknown_count: int = 0
     tenant_cost_source: TenantCostSourceKind | None = None
+    tenant_cost_measured_rmb: str | None = None
+    tenant_cost_measured_count: int = 0
     steps_total: int
     ax_tree_steps: int
     vision_calls: int
@@ -782,6 +784,8 @@ class CostSeriesPointResponse(BaseModel):
     tenant_cost_unmetered_count: int = 0
     tenant_cost_unknown_count: int = 0
     tenant_cost_source: TenantCostSourceKind | None = None
+    tenant_cost_measured_rmb: str | None = None
+    tenant_cost_measured_count: int = 0
 
     @model_validator(mode="after")
     def _sync_platform_cost_alias(self) -> "CostSeriesPointResponse":

@@ -65,6 +65,26 @@ export function formatTenantCostCell(
 }
 
 /**
+ * 租户明细表与部分已计量小计格式化：全量 MEASURED 给 ¥金额；部分已计量给 ¥金额（部分）；否则沿用三态兜底。
+ */
+export function formatTenantCostDisplay(
+  cost: string | null | undefined,
+  status: TenantCostStatus | undefined,
+  measuredCost?: string | null,
+  measuredCount?: number,
+): string {
+  const clean = String(cost ?? '').trim();
+  if (status === 'MEASURED' && clean) {
+    return formatRmb(clean);
+  }
+  const measuredClean = String(measuredCost ?? '').trim();
+  if ((measuredCount ?? 0) > 0 && measuredClean) {
+    return `${formatRmb(measuredClean)}（部分）`;
+  }
+  return formatTenantCostCell(cost, status);
+}
+
+/**
  * 纯整数字符串解析 4 位小数人民币为万分之一元 BigInt 单位，仅供柱状图高度比例计算。
  */
 export function decimalCostToTenThousandths(raw: string | null | undefined): bigint {

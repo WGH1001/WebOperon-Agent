@@ -743,7 +743,7 @@ onBeforeUnmount(() => {
             </select>
           </div>
           <div class="field-row">
-            <label class="field-label" for="batch-start-url">目标起始 URL（可选）</label>
+            <label class="field-label" for="batch-start-url">目标起始网址（可选）</label>
             <input
               id="batch-start-url"
               v-model="form.start_url"
