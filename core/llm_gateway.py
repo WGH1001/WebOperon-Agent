@@ -67,18 +67,47 @@ class LLMCallAbortedError(RuntimeError):
 
 
 class LLMCallAbortController:
-    """线程安全的在途 LLM 调用中断控制器（唤醒退避等待并在锁外安全关闭在途客户端）。"""
+    """线程安全的在途 LLM 调用中断控制器（唤醒退避等待与异步等待器，并在锁外安全强关底层客户端）。"""
 
     def __init__(self) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._clients: dict[int, Any] = {}
+        self._async_waiters: dict[int, tuple[Any, Any]] = {}
 
     def is_aborted(self) -> bool:
         return self._event.is_set()
 
     def wait(self, timeout: float) -> bool:
         return self._event.wait(timeout)
+
+    def register_async_waiter(self, loop: Any, event: Any) -> None:
+        """注册异步事件循环等待器；若已触发中断则立即调度唤醒。"""
+        aborted_now = False
+        with self._lock:
+            if self._event.is_set():
+                aborted_now = True
+            else:
+                self._async_waiters[id(event)] = (loop, event)
+        if aborted_now:
+            self._wake_async_waiter(loop, event)
+
+    def unregister_async_waiter(self, event: Any) -> None:
+        with self._lock:
+            self._async_waiters.pop(id(event), None)
+
+    @staticmethod
+    def _wake_async_waiter(loop: Any, event: Any) -> None:
+        with suppress(Exception):
+            if (
+                loop is not None
+                and hasattr(loop, "call_soon_threadsafe")
+                and not getattr(loop, "is_closed", lambda: False)()
+            ):
+                loop.call_soon_threadsafe(event.set)
+                return
+        with suppress(Exception):
+            event.set()
 
     def attach_client(self, client: Any) -> None:
         aborted_now = False
@@ -99,12 +128,61 @@ class LLMCallAbortController:
         with self._lock:
             self._event.set()
             clients = list(self._clients.values())
+            waiters = list(self._async_waiters.values())
             self._clients.clear()
+            self._async_waiters.clear()
+        for loop, event in waiters:
+            self._wake_async_waiter(loop, event)
         for client in clients:
             self._safe_close_client(client)
 
     @staticmethod
-    def _safe_close_client(client: Any) -> None:
+    def _close_underlying_pool_sockets(client: Any) -> None:
+        candidates: list[Any] = []
+        with suppress(Exception):
+            candidates.append(client)
+            inner = getattr(client, "_client", None)
+            if inner is not None:
+                candidates.append(inner)
+        seen_pools: set[int] = set()
+        pools: list[Any] = []
+        for owner in candidates:
+            with suppress(Exception):
+                transport = getattr(owner, "_transport", None)
+                pool = getattr(transport, "_pool", None)
+                if pool is not None and id(pool) not in seen_pools:
+                    seen_pools.add(id(pool))
+                    pools.append(pool)
+            with suppress(Exception):
+                mounts = getattr(owner, "_mounts", None)
+                if isinstance(mounts, Mapping):
+                    for m_tr in mounts.values():
+                        m_pool = getattr(m_tr, "_pool", None)
+                        if m_pool is not None and id(m_pool) not in seen_pools:
+                            seen_pools.add(id(m_pool))
+                            pools.append(m_pool)
+        for pool in pools:
+            conns: list[Any] = []
+            with suppress(Exception):
+                raw_conns = getattr(pool, "_connections", None)
+                if raw_conns is not None:
+                    conns = list(raw_conns)
+            for conn in conns:
+                with suppress(Exception):
+                    stream = getattr(conn, "_network_stream", None)
+                    sock = getattr(stream, "_sock", None)
+                    if sock is not None:
+                        with suppress(Exception):
+                            sock.shutdown(socket.SHUT_RDWR)
+                        with suppress(Exception):
+                            sock.close()
+                    elif stream is not None and callable(getattr(stream, "close", None)):
+                        with suppress(Exception):
+                            stream.close()
+
+    @classmethod
+    def _safe_close_client(cls, client: Any) -> None:
+        cls._close_underlying_pool_sockets(client)
         with suppress(Exception):
             close = getattr(client, "close", None)
             if callable(close):
@@ -124,6 +202,11 @@ _ACTIVE_LLM_ABORT: ContextVar[LLMCallAbortController | None] = ContextVar(
 # 仅在 chat() 调用 transport 期间短暂注入并 finally 复位，保持 4 参 TransportCallable 向后兼容
 _ACTIVE_MAX_TOKENS_OVERRIDE: ContextVar[int | None] = ContextVar(
     "weboperon_llm_max_tokens_override",
+    default=None,
+)
+# 仅在分层思考预算覆盖期间短暂注入并 finally 复位
+_ACTIVE_THINKING_BUDGET_OVERRIDE: ContextVar[int | None] = ContextVar(
+    "weboperon_llm_thinking_budget_override",
     default=None,
 )
 
@@ -1180,7 +1263,18 @@ class LLMGateway:
                 raise ValueError("Missing BYOK API key for custom endpoint")
         else:
             api_key = os.environ.get(route.api_key_env, "").strip() or "EMPTY"
-        client = OpenAI(base_url=route.base_url, api_key=api_key, timeout=timeout, max_retries=0)
+        client_timeout: Any = timeout
+        if getattr(OpenAI, "__module__", "").startswith("openai"):
+            import httpx
+
+            eff_t = float(timeout)
+            client_timeout = httpx.Timeout(
+                eff_t,
+                connect=min(15.0, eff_t),
+                read=eff_t,
+                write=min(30.0, eff_t),
+            )
+        client = OpenAI(base_url=route.base_url, api_key=api_key, timeout=client_timeout, max_retries=0)
         if abort_ctrl is not None:
             abort_ctrl.attach_client(client)
 
@@ -1190,6 +1284,9 @@ class LLMGateway:
         eff_max_tokens = int(eff_max_tokens_raw) if (eff_max_tokens_raw is not None and int(eff_max_tokens_raw) > 0) else 0
         cfg_disable_thinking = bool(getattr(self.settings, "llm_disable_thinking", False))
         cfg_thinking_budget = max(0, int(getattr(self.settings, "llm_thinking_budget", 0) or 0))
+        tb_override = _ACTIVE_THINKING_BUDGET_OVERRIDE.get()
+        if tb_override is not None:
+            cfg_thinking_budget = max(0, int(tb_override))
         cache_enabled = bool(
             getattr(self.settings, "llm_param_fallback_cache", False) or cfg_thinking_budget > 0
         )

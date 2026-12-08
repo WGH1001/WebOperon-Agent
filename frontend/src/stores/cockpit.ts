@@ -1,5 +1,6 @@
 import { computed, markRaw, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
+import { fetchAuditFrameBlobUrl } from '../api/analytics';
 import { ApiError } from '../api/client';
 import { TaskSSEClient } from '../api/sse';
 import { TaskLiveWSClient } from '../api/ws';
@@ -95,6 +96,31 @@ export interface ActionHighlightState {
   viewportHeight: number;
   action: string;
   ts: number;
+}
+
+export interface VirtualCursorState {
+  x: number;
+  y: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  action: string;
+  label: string;
+  ts: number;
+}
+
+const CURSOR_ACTION_LABELS: Record<string, string> = {
+  click: '点击元素',
+  fill: '填写字段',
+  select_option: '选择下拉项',
+  upload_file: '上传文件',
+  press_key: '按键确认',
+  scroll: '滚动页面',
+  wait_network_idle: '等待加载',
+};
+
+export function formatCursorActionLabel(action: string): string {
+  const key = String(action || '').trim().toLowerCase();
+  return CURSOR_ACTION_LABELS[key] || '定位操作';
 }
 
 const TERMINAL_TASK_STATUSES = new Set([
@@ -215,12 +241,15 @@ export const useCockpitStore = defineStore('cockpit', () => {
   // 实时直播帧与 axtree_compact 严格只驻内存，绝不写入 localStorage / sessionStorage
   const viewMode = ref<LiveViewMode>('clean');
   const latestFrame = ref<LiveFramePayload | null>(null);
+  const tailFrameUrl = ref<string>('');
+  const tailFrameNotice = ref<string>('');
   const latestAxTreeCompact = ref<string>('');
   const sseState = ref<'idle' | 'connecting' | 'open' | 'reissuing' | 'closed'>('idle');
   const wsState = ref<'idle' | 'connecting' | 'open' | 'closed'>('idle');
   const sseEvents = ref<SSEEventItem[]>([]);
   const aiThinking = ref<AiThinkingState | null>(null);
   const lastActionHighlight = ref<ActionHighlightState | null>(null);
+  const virtualCursor = ref<VirtualCursorState | null>(null);
   const streamNotice = ref<string>('');
   const controlAlert = ref<string>('');
   const takeoverRequesting = ref<boolean>(false);
@@ -231,6 +260,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
   // 下发草稿与待传文件严格只驻 Pinia 内存，绝不写入 localStorage / sessionStorage
   const taskSubmitDraft = ref<TaskSubmitDraft>(createDefaultTaskSubmitDraft());
   const taskSubmitFiles = shallowRef<File[]>([]);
+  const taskSubmitQrFile = shallowRef<File | null>(null);
   // W13.4：ADMIN 可切换 own/all 视图；USER 恒为 own
   const taskScope = ref<QueryScope>('own');
   const tenantPolicy = ref<TenantPolicy | null>(null);
@@ -269,9 +299,14 @@ export const useCockpitStore = defineStore('cockpit', () => {
     taskSubmitFiles.value = files.map((file) => markRaw(file));
   }
 
+  function setTaskSubmitQrFile(file: File | null): void {
+    taskSubmitQrFile.value = file ? markRaw(file) : null;
+  }
+
   function resetTaskSubmitDraft(): void {
     taskSubmitDraft.value = createDefaultTaskSubmitDraft();
     taskSubmitFiles.value = [];
+    taskSubmitQrFile.value = null;
   }
 
   async function loadTenantPolicy(): Promise<void> {
@@ -517,10 +552,33 @@ export const useCockpitStore = defineStore('cockpit', () => {
     }
   }
 
+  let tailFrameFetchedTaskId = '';
+
+  function safeRevokeObjectUrl(url: string): void {
+    if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // 兼容无对象 URL 回收实现的测试沙盒
+      }
+    }
+  }
+
+  function revokeTailFrameUrl(): void {
+    const prev = tailFrameUrl.value;
+    tailFrameUrl.value = '';
+    tailFrameNotice.value = '';
+    tailFrameFetchedTaskId = '';
+    if (prev) {
+      safeRevokeObjectUrl(prev);
+    }
+  }
+
   function clearLiveFeedback(): void {
     clearActionHighlightTimer();
     aiThinking.value = null;
     lastActionHighlight.value = null;
+    virtualCursor.value = null;
   }
 
   function triggerActionHighlight(payload: Record<string, unknown>): void {
@@ -551,6 +609,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     }
     clearActionHighlightTimer();
     const ts = Date.now();
+    const actName = typeof payload.action === 'string' ? payload.action : '';
     lastActionHighlight.value = {
       x,
       y,
@@ -558,7 +617,18 @@ export const useCockpitStore = defineStore('cockpit', () => {
       height,
       viewportWidth: vpW,
       viewportHeight: vpH,
-      action: typeof payload.action === 'string' ? payload.action : '',
+      action: actName,
+      ts,
+    };
+    const centerX = Math.min(vpW, Math.max(0, x + width / 2));
+    const centerY = Math.min(vpH, Math.max(0, y + height / 2));
+    virtualCursor.value = {
+      x: centerX,
+      y: centerY,
+      viewportWidth: vpW,
+      viewportHeight: vpH,
+      action: actName,
+      label: formatCursorActionLabel(actName),
       ts,
     };
     actionHighlightTimer = setTimeout(() => {
@@ -571,6 +641,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
 
   function resetMemoryTelemetry(): void {
     clearLiveFeedback();
+    revokeTailFrameUrl();
     latestFrame.value = null;
     latestAxTreeCompact.value = '';
     sseEvents.value = [];
@@ -702,7 +773,11 @@ export const useCockpitStore = defineStore('cockpit', () => {
         !activeTask.value ||
         activeTask.value.task_id !== activeInList.task_id ||
         activeTask.value.status !== activeInList.status ||
-        (targetIsTerminal && sseEvents.value.length === 0)
+        (targetIsTerminal &&
+          (sseEvents.value.length === 0 ||
+            (!latestFrame.value &&
+              !tailFrameUrl.value &&
+              tailFrameFetchedTaskId !== activeInList.task_id)))
       ) {
         await selectTask(activeInList.task_id);
       }
@@ -896,6 +971,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
           return;
         }
         if (msg.type === 'live_frame') {
+          revokeTailFrameUrl();
           latestFrame.value = msg;
           streamNotice.value = '';
           if (typeof msg.axtree_compact === 'string') {
@@ -950,7 +1026,39 @@ export const useCockpitStore = defineStore('cockpit', () => {
           if (reqSeq !== selectTaskSeq) {
             return;
           }
-          sseEvents.value = mapAuditEntriesToSSEEvents(bundle.entries ?? [], detail.task_id);
+          const entries = bundle.entries ?? [];
+          sseEvents.value = mapAuditEntriesToSSEEvents(entries, detail.task_id);
+          let lastFrameId = '';
+          for (let i = entries.length - 1; i >= 0; i -= 1) {
+            const rawFid = entries[i]?.frame_id;
+            const fid = typeof rawFid === 'string' ? rawFid.trim() : '';
+            if (fid) {
+              lastFrameId = fid;
+              break;
+            }
+          }
+          tailFrameFetchedTaskId = detail.task_id;
+          if (lastFrameId && !latestFrame.value) {
+            try {
+              const blobUrl = await fetchAuditFrameBlobUrl(detail.task_id, lastFrameId);
+              if (
+                reqSeq !== selectTaskSeq ||
+                activeTaskId.value !== detail.task_id ||
+                latestFrame.value !== null
+              ) {
+                safeRevokeObjectUrl(blobUrl);
+                return;
+              }
+              if (blobUrl) {
+                revokeTailFrameUrl();
+                tailFrameFetchedTaskId = detail.task_id;
+                tailFrameUrl.value = blobUrl;
+                tailFrameNotice.value = '已展示末帧脱敏留存画面';
+              }
+            } catch {
+              // 无留存帧或 404 时平滑回落原文字结束占位
+            }
+          }
         } catch {
           // 兼容未 mock 审计束的旧测试或非权限场景，不阻断页面切换
         }
@@ -1363,12 +1471,15 @@ export const useCockpitStore = defineStore('cockpit', () => {
     approvalSubmitting,
     viewMode,
     latestFrame,
+    tailFrameUrl,
+    tailFrameNotice,
     latestAxTreeCompact,
     sseState,
     wsState,
     sseEvents,
     aiThinking,
     lastActionHighlight,
+    virtualCursor,
     streamNotice,
     controlAlert,
     takeoverRequesting,
@@ -1378,6 +1489,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     pendingNotificationFocus,
     taskSubmitDraft,
     taskSubmitFiles,
+    taskSubmitQrFile,
     taskScope,
     effectiveTaskScope,
     tenantPolicy,
@@ -1386,7 +1498,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
     isActiveTaskCancellable,
     canOperateActiveTask,
     setTaskSubmitFiles,
+    setTaskSubmitQrFile,
     resetTaskSubmitDraft,
+    revokeTailFrameUrl,
     loadTenantPolicy,
     setTaskScope,
     syncHiddenTasksFromStorage,

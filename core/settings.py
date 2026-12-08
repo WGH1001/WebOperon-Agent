@@ -44,6 +44,8 @@ class AppSettings(BaseModel):
     llm_transient_max_retries: int = Field(default=2, ge=0, le=5)
     llm_disable_thinking: bool = Field(default=False)
     llm_thinking_budget: int = Field(default=0, ge=0, le=32768)
+    llm_plan_thinking_budget: int = Field(default=0, ge=0, le=32768)
+    llm_heal_thinking_budget: int = Field(default=0, ge=0, le=32768)
     llm_param_fallback_cache: bool = Field(default=False)
     llm_structured_max_tokens: int = Field(default=0, ge=0, le=16384)
     llm_skip_plan_direct: bool = Field(default=False)
@@ -191,6 +193,8 @@ class AppSettings(BaseModel):
             llm_transient_max_retries=int((src.get("LLM_TRANSIENT_MAX_RETRIES") or "2").strip()),
             llm_disable_thinking=_parse_bool(src.get("LLM_DISABLE_THINKING"), False),
             llm_thinking_budget=int((src.get("LLM_THINKING_BUDGET") or "0").strip()),
+            llm_plan_thinking_budget=int(((src.get("LLM_PLAN_THINKING_BUDGET") or "").strip() or "0")),
+            llm_heal_thinking_budget=int(((src.get("LLM_HEAL_THINKING_BUDGET") or "").strip() or "0")),
             llm_param_fallback_cache=_parse_bool(src.get("LLM_PARAM_FALLBACK_CACHE"), False),
             llm_structured_max_tokens=int((src.get("LLM_STRUCTURED_MAX_TOKENS") or "0").strip()),
             llm_skip_plan_direct=_parse_bool(src.get("LLM_SKIP_PLAN_DIRECT"), False),

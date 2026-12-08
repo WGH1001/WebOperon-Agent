@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useAuthStore } from '../stores/auth';
-import { useCockpitStore } from '../stores/cockpit';
+import { formatCursorActionLabel, useCockpitStore } from '../stores/cockpit';
 import type { LiveViewMode } from '../types/api';
 import {
   formatConnState,
@@ -34,6 +34,8 @@ const viewModes: Array<{ value: LiveViewMode; label: string; tip: string }> = [
 const RECEIPT_KEY_LABELS: Record<string, string> = {
   summary: '执行结果',
   receipt_no: '回执编号',
+  verified_url: '核验网址',
+  verified_title: '页面标题',
   status: '状态',
   message: '说明',
 };
@@ -59,12 +61,22 @@ const statusBadgeClass = computed(() => {
   return 'badge-sky';
 });
 
-const frameDataUrl = computed(() => {
+const liveFrameDataUrl = computed(() => {
   const f = cockpit.latestFrame;
   if (!f || !f.image_base64) return '';
   const mime = f.image_mime || 'image/jpeg';
   return `data:${mime};base64,${f.image_base64}`;
 });
+
+const frameDataUrl = computed(() => liveFrameDataUrl.value || cockpit.tailFrameUrl || '');
+const isShowingTailFrame = computed(() => !liveFrameDataUrl.value && Boolean(cockpit.tailFrameUrl));
+const tailFrameVerifiedUrl = computed(() => {
+  const raw = cockpit.activeTask?.receipt_summary?.verified_url;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+});
+const isStageRunning = computed(
+  () => cockpit.activeTask?.status === 'RUNNING' && !cockpit.isTakeoverUnlocked,
+);
 
 const isActiveTaskTerminal = computed(() =>
   isTerminalTaskStatus(cockpit.activeTask?.status),
@@ -250,6 +262,46 @@ const actionHighlightStyle = computed(() => {
   };
 });
 
+const activeCursor = computed(() => {
+  if (cockpit.viewMode === 'axtree' || isShowingTailFrame.value) {
+    return null;
+  }
+  if (cockpit.virtualCursor) {
+    return cockpit.virtualCursor;
+  }
+  const hl = cockpit.lastActionHighlight;
+  if (!hl) {
+    return null;
+  }
+  const vpW = hl.viewportWidth > 0 ? hl.viewportWidth : (cockpit.latestFrame?.width || 1280);
+  const vpH = hl.viewportHeight > 0 ? hl.viewportHeight : (cockpit.latestFrame?.height || 800);
+  if (vpW <= 0 || vpH <= 0) {
+    return null;
+  }
+  return {
+    x: hl.x + hl.width / 2,
+    y: hl.y + hl.height / 2,
+    viewportWidth: vpW,
+    viewportHeight: vpH,
+    action: hl.action,
+    label: formatCursorActionLabel(hl.action),
+    ts: hl.ts,
+  };
+});
+
+const virtualCursorStyle = computed<Record<string, string> | null>(() => {
+  const cur = activeCursor.value;
+  if (!cur || cur.viewportWidth <= 0 || cur.viewportHeight <= 0) {
+    return null;
+  }
+  const leftPct = Math.max(1, Math.min(99, (cur.x / cur.viewportWidth) * 100));
+  const topPct = Math.max(1, Math.min(99, (cur.y / cur.viewportHeight) * 100));
+  return {
+    left: `${leftPct.toFixed(2)}%`,
+    top: `${topPct.toFixed(2)}%`,
+  };
+});
+
 function stopThinkingTimer(): void {
   if (thinkingTickTimer !== null) {
     clearInterval(thinkingTickTimer);
@@ -285,6 +337,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopThinkingTimer();
+  cockpit.revokeTailFrameUrl();
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', handleWindowKeyDown);
   }
@@ -501,7 +554,7 @@ function handleSendText(): void {
     <div
       v-else
       class="canvas-stage"
-      :class="{ 'stage-interactive': cockpit.isTakeoverUnlocked }"
+      :class="{ 'stage-interactive': cockpit.isTakeoverUnlocked, 'stage-running': isStageRunning }"
       data-testid="live-canvas-stage"
     >
       <div
@@ -560,10 +613,26 @@ function handleSendText(): void {
           aria-hidden="true"
         ></div>
 
+        <div
+          v-if="virtualCursorStyle"
+          class="virtual-cursor"
+          data-testid="live-virtual-cursor"
+          :style="virtualCursorStyle"
+          aria-hidden="true"
+        >
+          <span :key="activeCursor?.ts" class="cursor-ripple"></span>
+          <span class="cursor-dot"></span>
+          <span class="cursor-bubble" data-testid="live-cursor-bubble">{{ activeCursor?.label }}</span>
+        </div>
+
         <div v-if="cockpit.latestFrame" class="frame-watermark mono">
           <span>已脱敏遮罩 {{ cockpit.latestFrame.masked_regions_count }} 处</span>
           <span>{{ cockpit.latestFrame.width }}×{{ cockpit.latestFrame.height }}</span>
           <span>{{ cockpit.latestFrame.url }}</span>
+        </div>
+        <div v-else-if="isShowingTailFrame" class="frame-watermark mono" data-testid="tail-frame-notice">
+          <span>{{ cockpit.tailFrameNotice || '已展示末帧脱敏留存画面' }}</span>
+          <span v-if="tailFrameVerifiedUrl">{{ tailFrameVerifiedUrl }}</span>
         </div>
       </div>
     </div>
@@ -720,6 +789,21 @@ function handleSendText(): void {
 .stage-interactive {
   border-color: var(--accent-sky);
   box-shadow: 0 0 0 2px var(--accent-border);
+}
+
+.stage-running {
+  border-color: var(--accent-sky);
+  animation: stageRunningBreath 2.2s ease-in-out infinite;
+}
+
+@keyframes stageRunningBreath {
+  0%,
+  100% {
+    box-shadow: 0 0 0 1px var(--accent-border);
+  }
+  50% {
+    box-shadow: 0 0 0 3px var(--accent-border);
+  }
 }
 
 .canvas-surface {
@@ -935,5 +1019,64 @@ function handleSendText(): void {
   max-height: 82vh;
   object-fit: contain;
   display: block;
+}
+
+.virtual-cursor {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  transition:
+    left 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    top 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cursor-dot {
+  position: relative;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent-sky);
+  border: 2px solid var(--bg-card);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.45);
+}
+
+.cursor-ripple {
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid var(--accent-sky);
+  transform: translate(-50%, -50%) scale(0.5);
+  opacity: 0;
+  animation: cursorClickRipple 0.65s ease-out forwards;
+}
+
+@keyframes cursorClickRipple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.45);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1.65);
+    opacity: 0;
+  }
+}
+
+.cursor-bubble {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--canvas-watermark-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--canvas-watermark-text);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.35);
 }
 </style>

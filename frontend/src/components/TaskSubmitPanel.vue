@@ -184,6 +184,15 @@ const qrNotice = computed<string>({
     cockpit.taskSubmitDraft.qrNotice = val;
   },
 });
+const qrSourceFile = computed<File | null>({
+  get: () => cockpit.taskSubmitQrFile,
+  set: (val) => {
+    cockpit.setTaskSubmitQrFile(val);
+  },
+});
+const qrAttachedAsBusinessFile = computed(() =>
+  Boolean(qrSourceFile.value && selectedFiles.value.some((f) => fileKey(f) === fileKey(qrSourceFile.value!))),
+);
 const submitting = ref(false);
 const cancelling = ref(false);
 const clarifying = ref(false);
@@ -302,6 +311,7 @@ watch(
     cockpit.taskSubmitDraft.selectedCredentialId = draft.credential_id;
     tier.value = draft.tier;
     selectedFiles.value = [];
+    qrSourceFile.value = null;
     qrAutoFilledUrl.value = '';
     qrNotice.value = '';
     resetFileInputDom(attachmentInputRef.value);
@@ -486,23 +496,40 @@ async function onFileChange(evt: Event): Promise<void> {
     formError.value = merged.error;
     return;
   }
-  selectedFiles.value = merged.files;
-  if (merged.files.length > 0) {
-    attachmentConfirmed.value = true;
-  }
+  let nextFiles = merged.files;
   const newlyAdded = merged.files.filter((f) => !prevKeys.has(fileKey(f)) && isImageFilename(f.name));
   for (const imgFile of newlyAdded) {
     const decodedUrl = await decodeQrUrlFromImageFile(imgFile);
     if (decodedUrl) {
       startUrl.value = decodedUrl;
       qrAutoFilledUrl.value = decodedUrl;
-      qrNotice.value = `已从图片 ${imgFile.name} 自动识别二维码链接并填入起始网址`;
+      qrSourceFile.value = imgFile;
+      const imgKey = fileKey(imgFile);
+      nextFiles = nextFiles.filter((f) => fileKey(f) !== imgKey);
+      qrNotice.value = `已从图片 ${imgFile.name} 自动识别二维码链接并填入起始网址（默认仅识别网址，不作为业务附件上传）`;
       if (isFreeBrowseUnlocked.value && !matchesEnabledProfileHost(decodedUrl)) {
         selectedProfileId.value = FREE_BROWSE_PROFILE_ID;
       }
       break;
     }
   }
+  selectedFiles.value = nextFiles;
+  if (nextFiles.length > 0) {
+    attachmentConfirmed.value = true;
+  }
+}
+
+function toggleQrAttachment(): void {
+  const file = qrSourceFile.value;
+  if (!file) return;
+  const key = fileKey(file);
+  if (selectedFiles.value.some((f) => fileKey(f) === key)) {
+    selectedFiles.value = selectedFiles.value.filter((f) => fileKey(f) !== key);
+  } else {
+    selectedFiles.value = [...selectedFiles.value, file];
+    attachmentConfirmed.value = true;
+  }
+  resetFileInputDom(attachmentInputRef.value);
 }
 
 function removeSelectedFile(idx: number): void {
@@ -512,6 +539,7 @@ function removeSelectedFile(idx: number): void {
 
 function clearSelectedFiles(): void {
   selectedFiles.value = [];
+  qrSourceFile.value = null;
   qrAutoFilledUrl.value = '';
   qrNotice.value = '';
   resetFileInputDom(attachmentInputRef.value);
@@ -576,6 +604,9 @@ async function handleCreateTask(): Promise<void> {
     };
     await cockpit.createTaskAndFocus(payload as Parameters<typeof cockpit.createTaskAndFocus>[0]);
     selectedFiles.value = [];
+    qrSourceFile.value = null;
+    qrAutoFilledUrl.value = '';
+    qrNotice.value = '';
     resetFileInputDom(attachmentInputRef.value);
     attachmentConfirmed.value = true;
   } catch (err) {
@@ -799,8 +830,17 @@ function switchScope(next: 'own' | 'all'): void {
             placeholder="留空则使用默认入口，或输入目标网址"
             data-testid="start-url-input"
           />
-          <div v-if="qrNotice" class="field-hint" data-testid="qr-autofill-banner">
-            {{ qrNotice }}
+          <div v-if="qrNotice" class="field-hint qr-banner" data-testid="qr-autofill-banner">
+            <span>{{ qrNotice }}</span>
+            <button
+              v-if="qrSourceFile"
+              type="button"
+              class="btn btn-xs qr-toggle-btn"
+              data-testid="qr-toggle-attachment-btn"
+              @click="toggleQrAttachment"
+            >
+              {{ qrAttachedAsBusinessFile ? '移出业务附件' : '同时作为业务附件上传' }}
+            </button>
           </div>
         </div>
 
@@ -1596,5 +1636,17 @@ function switchScope(next: 'own' | 'all'): void {
 
 .task-search-ord {
   flex: 0 0 70px;
+}
+
+.qr-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qr-toggle-btn {
+  flex-shrink: 0;
 }
 </style>
