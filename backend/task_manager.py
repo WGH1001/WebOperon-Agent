@@ -4929,9 +4929,18 @@ class BackendTaskManager:
                 except Exception as exc:
                     err_now = _ensure_utc(now)
                     if hold_lock_already:
+                        cur_row = self.state_store.get_task(task.task_id)
                         await self._release_task_session(task.task_id, cleanup_state=True)
                         self._discard_deferred_terminal_sse(task.task_id)
                         self._discard_deferred_suspend_sse(task.task_id)
+                        if _is_cancel_requested(task.task_id) or (
+                            cur_row is not None and cur_row.status == "CANCELLED"
+                        ):
+                            raise TaskConflictError(
+                                status_code=409,
+                                error_code="TASK_CANCELLED",
+                                detail="任务已取消，终止提交前人工确认",
+                            ) from None
                         with suppress(AuditPersistenceError):
                             self._append_audit_strict(
                                 tenant_id=user.tenant_id,

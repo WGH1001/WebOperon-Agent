@@ -575,6 +575,7 @@ def test_w29_7_05_pre_l3_stale_aborts_before_issue_challenge_and_extract_error_d
             }
         )
         exec_a = ActionExecutor(approval_authority=auth, axtree_extractor=ext_a)  # type: ignore[arg-type]
+        before_a = issue_count
         res_a = await exec_a.execute_action(
             session,  # type: ignore[arg-type]
             BrowserAction(action="click", target_id=9, selector_hint="#submit-btn"),
@@ -584,20 +585,82 @@ def test_w29_7_05_pre_l3_stale_aborts_before_issue_challenge_and_extract_error_d
         assert res_a.status == "FAILED"
         assert "L3_SNAPSHOT_STALE" in res_a.error_message
         assert res_a.snapshot_after is not None and res_a.snapshot_after.url == "https://portal.example.com/done"
-        assert issue_count == 0
+        assert issue_count - before_a == 0
 
-        # (b) target_id is None（通过 selector_hint="#submit-btn" 仍命中 L3）
-        ext_b = _ExtractorStub({"switched": snap_before})
-        exec_b = ActionExecutor(approval_authority=auth, axtree_extractor=ext_b)  # type: ignore[arg-type]
-        res_b = await exec_b.execute_action(
+        # (b1) target_id=None + URL/dom_hash 稳定 + selector_hint="#submit-btn" 唯一命中 -> 正常签发且补全 target_id=9
+        ext_b1 = _ExtractorStub({"switched": snap_before})
+        exec_b1 = ActionExecutor(approval_authority=auth, axtree_extractor=ext_b1)  # type: ignore[arg-type]
+        before_b1 = issue_count
+        res_b1 = await exec_b1.execute_action(
             session,  # type: ignore[arg-type]
             BrowserAction(action="click", target_id=None, selector_hint="#submit-btn"),
             snapshot_before=snap_before,
             verify_fresh_before_l3=True,
         )
-        assert res_b.status == "FAILED"
-        assert "L3_SNAPSHOT_STALE" in res_b.error_message
-        assert issue_count == 0
+        assert res_b1.status == "PENDING_HUMAN_APPROVAL"
+        assert issue_count - before_b1 == 1
+        assert res_b1.l3_packet is not None
+        assert res_b1.l3_packet.pending_action.target_id == 9
+        assert res_b1.l3_packet.challenge.target_element_id == 9
+
+        # (b2) target_id=None + URL/dom_hash 稳定 + selector_hint="#non-existent" 无法解析 -> L3_SNAPSHOT_STALE
+        ext_b2 = _ExtractorStub({"switched": snap_before})
+        exec_b2 = ActionExecutor(approval_authority=auth, axtree_extractor=ext_b2)  # type: ignore[arg-type]
+        before_b2 = issue_count
+        res_b2 = await exec_b2.execute_action(
+            session,  # type: ignore[arg-type]
+            BrowserAction(action="click", target_id=None, selector_hint="#non-existent"),
+            snapshot_before=snap_before,
+            verify_fresh_before_l3=True,
+        )
+        assert res_b2.status == "FAILED"
+        assert "L3_SNAPSHOT_STALE" in res_b2.error_message
+        assert issue_count - before_b2 == 0
+
+        # (b3) target_id=None + 页面 dom_hash/URL 已变化 -> L3_SNAPSHOT_STALE
+        ext_b3 = _ExtractorStub(
+            {"switched": _snap(url="https://portal.example.com/order", dom_hash="h_drifted", nodes=(btn,))}
+        )
+        exec_b3 = ActionExecutor(approval_authority=auth, axtree_extractor=ext_b3)  # type: ignore[arg-type]
+        before_b3 = issue_count
+        res_b3 = await exec_b3.execute_action(
+            session,  # type: ignore[arg-type]
+            BrowserAction(action="click", target_id=None, selector_hint="#submit-btn"),
+            snapshot_before=snap_before,
+            verify_fresh_before_l3=True,
+        )
+        assert res_b3.status == "FAILED"
+        assert "L3_SNAPSHOT_STALE" in res_b3.error_message
+        assert issue_count - before_b3 == 0
+
+        ext_b3_url = _ExtractorStub(
+            {"switched": _snap(url="https://portal.example.com/other", dom_hash="h_old", nodes=(btn,))}
+        )
+        exec_b3_url = ActionExecutor(approval_authority=auth, axtree_extractor=ext_b3_url)  # type: ignore[arg-type]
+        before_b3_url = issue_count
+        res_b3_url = await exec_b3_url.execute_action(
+            session,  # type: ignore[arg-type]
+            BrowserAction(action="click", target_id=None, selector_hint="#submit-btn"),
+            snapshot_before=snap_before,
+            verify_fresh_before_l3=True,
+        )
+        assert res_b3_url.status == "FAILED"
+        assert "L3_SNAPSHOT_STALE" in res_b3_url.error_message
+        assert issue_count - before_b3_url == 0
+
+        # (b4) target_id 非空但 node is None（严禁回落 selector_hint 放行）-> L3_SNAPSHOT_STALE
+        ext_b4 = _ExtractorStub({"switched": snap_before})
+        exec_b4 = ActionExecutor(approval_authority=auth, axtree_extractor=ext_b4)  # type: ignore[arg-type]
+        before_b4 = issue_count
+        res_b4 = await exec_b4.execute_action(
+            session,  # type: ignore[arg-type]
+            BrowserAction(action="click", target_id=999, selector_hint="#submit-btn"),
+            snapshot_before=snap_before,
+            verify_fresh_before_l3=True,
+        )
+        assert res_b4.status == "FAILED"
+        assert "L3_SNAPSHOT_STALE" in res_b4.error_message
+        assert issue_count - before_b4 == 0
 
         # (c) 目标按钮语义变更（提交 -> 取消）
         ext_c = _ExtractorStub(
@@ -610,6 +673,7 @@ def test_w29_7_05_pre_l3_stale_aborts_before_issue_challenge_and_extract_error_d
             }
         )
         exec_c = ActionExecutor(approval_authority=auth, axtree_extractor=ext_c)  # type: ignore[arg-type]
+        before_c = issue_count
         res_c = await exec_c.execute_action(
             session,  # type: ignore[arg-type]
             BrowserAction(action="click", target_id=9, selector_hint="#submit-btn"),
@@ -618,12 +682,13 @@ def test_w29_7_05_pre_l3_stale_aborts_before_issue_challenge_and_extract_error_d
         )
         assert res_c.status == "FAILED"
         assert "L3_SNAPSHOT_STALE" in res_c.error_message
-        assert issue_count == 0
+        assert issue_count - before_c == 0
 
-        # (d) 抽快照抛异常安全降级不崩溃、不签发、不点击
+        # (d) 抽快照抛异常返回 L3_SNAPSHOT_STALE 前缀且上层重感知不计 consecutive_heals
         ext_err = _ExtractorStub({"switched": snap_before})
         ext_err.raise_on_call_no = 1
         exec_err = ActionExecutor(approval_authority=auth, axtree_extractor=ext_err)  # type: ignore[arg-type]
+        before_d = issue_count
         res_err = await exec_err.execute_action(
             session,  # type: ignore[arg-type]
             BrowserAction(action="click", target_id=9, selector_hint="#submit-btn"),
@@ -631,10 +696,65 @@ def test_w29_7_05_pre_l3_stale_aborts_before_issue_challenge_and_extract_error_d
             verify_fresh_before_l3=True,
         )
         assert res_err.status == "FAILED"
-        assert issue_count == 0
+        assert "L3_SNAPSHOT_STALE" in res_err.error_message
+        assert issue_count - before_d == 0
         assert page.clicked is False
 
-        # (e) 上层循环遇到 L3_SNAPSHOT_STALE：不记自愈次数、不发 l3_approval_required / heal_feedback，立即重感知完成
+        class _ErrThenDoneExt:
+            def __init__(self) -> None:
+                self.n = 0
+
+            async def extract(self, _p: Any, **_kw: Any) -> AXSnapshot:
+                self.n += 1
+                if self.n == 1:
+                    return snap_before
+                if self.n == 2:
+                    raise RuntimeError("transient cdp snap glitch")
+                page.url = "https://portal.example.com/done"
+                session.current_url = "https://portal.example.com/done"
+                return _snap(url="https://portal.example.com/done", dom_hash="h_done", page_text_excerpt="已完成")
+
+        exec_err_loop = ActionExecutor(approval_authority=auth, axtree_extractor=_ErrThenDoneExt())  # type: ignore[arg-type]
+        err_settings = AppSettings.from_env({"MODEL_ENV": "demo", "AUDIT_DB_PATH": str(tmp_path / "audit_err.db")})
+        orch_err = AgentOrchestrator(llm_gateway=LLMGateway(settings=err_settings), action_executor=exec_err_loop)
+        err_turns: list[int] = []
+
+        def _err_loop_decide(*_args: Any, **_kwargs: Any) -> tuple[NextActionDecisionSchema, list[LLMResponse]]:
+            err_turns.append(1)
+            if len(err_turns) == 1:
+                return NextActionDecisionSchema(decision="ACT", thought="click submit", action="click", target_id=9), [_llm_resp()]
+            return NextActionDecisionSchema(decision="COMPLETE", thought="done", reason="done"), [_llm_resp()]
+
+        orch_err.llm_gateway.chat_structured_with_repair = _err_loop_decide  # type: ignore[method-assign]
+        st_err_res = await orch_err.continue_from_state(
+            session,  # type: ignore[arg-type]
+            AgentRunState(
+                task_id="t_err_stale_loop",
+                status="RUNNING",
+                tier="balanced",
+                instruction="提交",
+                credential_id=None,
+                attachment_paths=(),
+                attachments=(),
+                plan=TaskPlanSchema(
+                    status="READY",
+                    objective_summary="提交",
+                    planned_steps=[TaskPlanStepSchema(step_no=1, goal="提交")],
+                ),
+                expected_fields=(),
+            ),
+            actor_role="USER",
+            actor_id="op_1",
+            authorization=None,
+            now=datetime.now(UTC),
+        )
+        assert st_err_res.status == "COMPLETED"
+        assert st_err_res.consecutive_heals == 0
+        assert st_err_res.heal_history == ()
+        page.url = "https://portal.example.com/order"
+        session.current_url = "https://portal.example.com/order"
+
+        # (e) 上层循环遇到 L3_SNAPSHOT_STALE：不记自愈次数、同步 stale 停滞历史并立即重感知完成
         page.stage = "before"
         turn_urls: list[str] = []
         done_snap = _snap(url="https://portal.example.com/done", dom_hash="h_done", page_text_excerpt="已完成")
@@ -686,6 +806,8 @@ def test_w29_7_05_pre_l3_stale_aborts_before_issue_challenge_and_extract_error_d
                 planned_steps=[TaskPlanStepSchema(step_no=1, goal="提交")],
             ),
             expected_fields=(),
+            recent_dom_hashes=("h_prev_1", "h_prev_2"),
+            recent_urls=("https://portal.example.com/step1", "https://portal.example.com/step2"),
         )
         res_st = await orch.continue_from_state(
             session,  # type: ignore[arg-type]
@@ -699,6 +821,8 @@ def test_w29_7_05_pre_l3_stale_aborts_before_issue_challenge_and_extract_error_d
         assert res_st.status == "COMPLETED"
         assert res_st.consecutive_heals == 0
         assert res_st.heal_history == ()
+        assert res_st.recent_dom_hashes[-1] == "h_done"
+        assert res_st.recent_urls[-1] == "https://portal.example.com/done"
         assert not any(e["event_type"] in ("l3_approval_required", "heal_feedback") for e in events)
         assert len(turn_urls) == 2
         assert "/done" in turn_urls[1]
@@ -1603,3 +1727,467 @@ def test_w29_7_12_cost_analytics_measured_byok_subtotal_both_anti_examples(tmp_p
         assert ser_mix[0]["tenant_cost_status"] == "UNKNOWN"
         assert ser_mix[0]["tenant_cost_measured_rmb"] == "0.0191"
         assert ser_mix[0]["tenant_cost_measured_count"] == 1
+
+
+def test_w29_7_13_offscreen_scroll_updates_target_id_on_packet_and_challenge() -> None:
+    async def _run() -> None:
+        offscreen_btn = AXNode(
+            element_id=9,
+            role="button",
+            name="确认提交",
+            testid="submit-btn",
+            css_selector="#submit-btn",
+            tag_name="button",
+            bbox=BoundingBox(x=100, y=1200, width=120, height=36),
+            in_viewport=False,
+        )
+        snap_before = _snap(
+            url="https://portal.example.com/order",
+            dom_hash="dom_offscreen_1",
+            nodes=(offscreen_btn,),
+        )
+        shifted_btn = AXNode(
+            element_id=15,
+            role="button",
+            name="确认提交",
+            testid="submit-btn",
+            css_selector="#submit-btn",
+            tag_name="button",
+            bbox=BoundingBox(x=100, y=320, width=120, height=36),
+            in_viewport=True,
+        )
+        snap_after_scroll = _snap(
+            url="https://portal.example.com/order",
+            dom_hash="dom_scrolled_2",
+            nodes=(
+                AXNode(element_id=1, role="generic", name="头部导航", tag_name="div"),
+                shifted_btn,
+            ),
+        )
+
+        class _ScrollPage(_SpaAsyncPageStub):
+            def __init__(self, *, session: _SessionStub) -> None:
+                super().__init__(session=session)
+                self.scrolled = False
+
+            async def evaluate_handle(self, _js: str, _arg: Any = None) -> Any:
+                page_ref = self
+
+                class _ScrollElem:
+                    async def scroll_into_view_if_needed(self, **_kw: Any) -> None:
+                        page_ref.scrolled = True
+                        page_ref.stage = "scrolled"
+
+                    async def click(self, **_kw: Any) -> None:
+                        page_ref.clicked = True
+
+                class _Handle:
+                    def as_element(self) -> Any:
+                        return _ScrollElem()
+
+                return _Handle()
+
+        session = _SessionStub(url="https://portal.example.com/order")
+        page = _ScrollPage(session=session)
+        session.page = page
+        extractor = _ExtractorStub({"before": snap_before, "scrolled": snap_after_scroll})
+        auth = ApprovalAuthority(ApprovalAuthority.generate_hmac_secret())
+        executor = ActionExecutor(approval_authority=auth, axtree_extractor=extractor)  # type: ignore[arg-type]
+
+        res = await executor.execute_action(
+            session,  # type: ignore[arg-type]
+            BrowserAction(action="click", target_id=9, selector_hint="#submit-btn"),
+            task_id="t_offscreen_shift",
+            snapshot_before=snap_before,
+            now=datetime.now(UTC),
+        )
+        assert page.scrolled is True
+        assert res.status == "PENDING_HUMAN_APPROVAL"
+        assert res.l3_packet is not None
+        assert res.l3_packet.pending_action.target_id == 15
+        assert res.l3_packet.challenge.target_element_id == 15
+        assert 15 in res.l3_packet.roi_frame.visible_element_ids
+
+    asyncio.run(_run())
+
+
+def test_w29_7_14_l3_recheck_uses_shifted_target_id_and_handles_waiting_takeover(tmp_path: Path) -> None:
+    async def _run() -> None:
+        settings = AppSettings.from_env({"MODEL_ENV": "demo", "AUDIT_DB_PATH": str(tmp_path / "audit14.db")})
+        session = _SessionStub(url="https://portal.example.com/order")
+        page = _SpaAsyncPageStub(session=session)
+        page.fields["amount"] = "199.00"
+        session.page = page
+
+        # (A) 动态 DOM 平移后，二次补全 expected_fields 重跑使用平移后的 target_id=15
+        snap_initial = _snap(
+            url="https://portal.example.com/order",
+            dom_hash="dom_v1",
+            nodes=(_amount_node(5, "199.00"), _submit_node(9)),
+        )
+        snap_shifted = _snap(
+            url="https://portal.example.com/order",
+            dom_hash="dom_v2",
+            nodes=(
+                AXNode(element_id=1, role="generic", name="动态时钟", tag_name="span"),
+                _amount_node(10, "199.00"),
+                _submit_node(15),
+            ),
+        )
+        ext_a = _ExtractorStub({"before": snap_initial})
+        auth_a = ApprovalAuthority(ApprovalAuthority.generate_hmac_secret())
+        exec_a = ActionExecutor(approval_authority=auth_a, axtree_extractor=ext_a)  # type: ignore[arg-type]
+        orch_a = AgentOrchestrator(llm_gateway=LLMGateway(settings=settings), action_executor=exec_a)
+        orch_a.llm_gateway.chat_structured_with_repair = lambda *_a, **_kw: (  # type: ignore[method-assign]
+            NextActionDecisionSchema(decision="ACT", thought="submit", action="click", target_id=9),
+            [_llm_resp()],
+        )
+
+        seen_calls: list[BrowserAction] = []
+
+        async def _mock_compat_a(_s: Any, act: BrowserAction, **_kw: Any) -> ExecutionResult:
+            seen_calls.append(act)
+            if len(seen_calls) == 1:
+                # 首次执行因动态 DOM 将 target_id 从 9 平移为 15，且尚未带 expected_fields
+                shifted_pkt = _build_l3_packet(
+                    "t_recheck_shift",
+                    auth_a,
+                    initiator_id="op_1",
+                    initiator_role="USER",
+                    dom_hash="dom_v2",
+                    page_url="https://portal.example.com/order",
+                )
+                shifted_pkt = L3ApprovalPacket(
+                    challenge=auth_a.issue_challenge(
+                        task_id="t_recheck_shift",
+                        profile_id="builtin_range",
+                        initiator_id="op_1",
+                        initiator_role="USER",
+                        action=BrowserAction(action="click", target_id=15, selector_hint="#submit-btn"),
+                        target_element_id=15,
+                        target_label="确认提交",
+                        page_url="https://portal.example.com/order",
+                        dom_hash="dom_v2",
+                        reconciliation_digest="empty",
+                    ),
+                    gate_decision=shifted_pkt.gate_decision,
+                    reconciliation=ReconciliationReport(
+                        checked_at_iso=datetime.now(UTC).isoformat(),
+                        all_matched=True,
+                        comparisons=(),
+                        mismatched_fields=(),
+                        total_diff_yuan=Decimal("0.00"),
+                        readback_digest="empty",
+                    ),
+                    roi_frame=shifted_pkt.roi_frame,
+                    pending_action=BrowserAction(action="click", target_id=15, selector_hint="#submit-btn"),
+                )
+                return ExecutionResult(
+                    status="PENDING_HUMAN_APPROVAL",
+                    action="click",
+                    action_level="L3",
+                    phase_before="BUSINESS",
+                    phase_after="BUSINESS",
+                    url_before="https://portal.example.com/order",
+                    url_after="https://portal.example.com/order",
+                    dom_hash_before="dom_v1",
+                    dom_hash_after="dom_v2",
+                    dom_changed=True,
+                    snapshot_after=snap_shifted,
+                    l3_packet=shifted_pkt,
+                )
+            rec = ReconciliationReport(
+                checked_at_iso=datetime.now(UTC).isoformat(),
+                all_matched=True,
+                comparisons=(
+                    FieldComparison(
+                        field_key="amount",
+                        label="申报金额",
+                        kind="decimal",
+                        expected_value="199.00",
+                        actual_value="199.00",
+                        matched=True,
+                        diff_yuan=Decimal("0.00"),
+                    ),
+                ),
+                mismatched_fields=(),
+                total_diff_yuan=Decimal("0.00"),
+                readback_digest="rb_shifted",
+            )
+            pkt2 = _build_l3_packet(
+                "t_recheck_shift",
+                auth_a,
+                initiator_id="op_1",
+                initiator_role="USER",
+                dom_hash="dom_v2",
+                page_url="https://portal.example.com/order",
+            )
+            pkt2 = L3ApprovalPacket(
+                challenge=auth_a.issue_challenge(
+                    task_id="t_recheck_shift",
+                    profile_id="builtin_range",
+                    initiator_id="op_1",
+                    initiator_role="USER",
+                    action=act,
+                    target_element_id=act.target_id,
+                    target_label="确认提交",
+                    page_url="https://portal.example.com/order",
+                    dom_hash="dom_v2",
+                    reconciliation_digest="rb_shifted",
+                ),
+                gate_decision=pkt2.gate_decision,
+                reconciliation=rec,
+                roi_frame=pkt2.roi_frame,
+                pending_action=act,
+            )
+            return ExecutionResult(
+                status="PENDING_HUMAN_APPROVAL",
+                action="click",
+                action_level="L3",
+                phase_before="BUSINESS",
+                phase_after="BUSINESS",
+                url_before="https://portal.example.com/order",
+                url_after="https://portal.example.com/order",
+                dom_hash_before="dom_v2",
+                dom_hash_after="dom_v2",
+                dom_changed=False,
+                snapshot_after=snap_shifted,
+                l3_packet=pkt2,
+            )
+
+        orch_a._execute_action_compat = _mock_compat_a  # type: ignore[method-assign]
+        st_a = AgentRunState(
+            task_id="t_recheck_shift",
+            status="RUNNING",
+            tier="balanced",
+            instruction="提交报销单",
+            credential_id=None,
+            attachment_paths=(),
+            attachments=(),
+            plan=TaskPlanSchema(
+                status="READY",
+                objective_summary="提交报销单",
+                planned_steps=[TaskPlanStepSchema(step_no=1, goal="提交")],
+            ),
+            expected_fields=(
+                FieldExpectation(field_key="amount", label="申报金额", expected_value="199.00", kind="decimal"),
+            ),
+        )
+        res_a = await orch_a.continue_from_state(
+            session,  # type: ignore[arg-type]
+            st_a,
+            actor_role="USER",
+            actor_id="op_1",
+            authorization=None,
+            now=datetime.now(UTC),
+        )
+        assert len(seen_calls) == 2
+        assert seen_calls[1].target_id == 15
+        assert res_a.status == "PENDING_HUMAN_APPROVAL"
+        assert res_a.pending_l3_packet is not None
+        assert res_a.pending_l3_packet.pending_action.target_id == 15
+        assert res_a.trace[-1].target_id == 15
+
+        # (B) 二次重跑命中 WAITING_HUMAN_TAKEOVER 时直接挂起接管并推 takeover_required，绝不降级成功/失败
+        from core.executor_models import HumanTakeoverPacket
+
+        auth_b = ApprovalAuthority(ApprovalAuthority.generate_hmac_secret())
+        exec_b = ActionExecutor(approval_authority=auth_b, axtree_extractor=ext_a)  # type: ignore[arg-type]
+        orch_b = AgentOrchestrator(llm_gateway=LLMGateway(settings=settings), action_executor=exec_b)
+        orch_b.llm_gateway.chat_structured_with_repair = lambda *_a, **_kw: (  # type: ignore[method-assign]
+            NextActionDecisionSchema(decision="ACT", thought="submit", action="click", target_id=9),
+            [_llm_resp()],
+        )
+        b_calls = 0
+
+        async def _mock_compat_b(_s: Any, act: BrowserAction, **_kw: Any) -> ExecutionResult:
+            nonlocal b_calls
+            b_calls += 1
+            if b_calls == 1:
+                base_pkt = _build_l3_packet(
+                    "t_recheck_tk",
+                    auth_b,
+                    initiator_id="op_1",
+                    initiator_role="USER",
+                    dom_hash="dom_v1",
+                    page_url="https://portal.example.com/order",
+                )
+                empty_pkt = L3ApprovalPacket(
+                    challenge=base_pkt.challenge,
+                    gate_decision=base_pkt.gate_decision,
+                    reconciliation=ReconciliationReport(
+                        checked_at_iso=datetime.now(UTC).isoformat(),
+                        all_matched=True,
+                        comparisons=(),
+                        mismatched_fields=(),
+                        total_diff_yuan=Decimal("0.00"),
+                        readback_digest="empty",
+                    ),
+                    roi_frame=base_pkt.roi_frame,
+                    pending_action=act,
+                )
+                return ExecutionResult(
+                    status="PENDING_HUMAN_APPROVAL",
+                    action="click",
+                    action_level="L3",
+                    phase_before="BUSINESS",
+                    phase_after="BUSINESS",
+                    url_before="https://portal.example.com/order",
+                    url_after="https://portal.example.com/order",
+                    dom_hash_before="dom_v1",
+                    dom_hash_after="dom_v1",
+                    dom_changed=False,
+                    snapshot_after=snap_initial,
+                    l3_packet=empty_pkt,
+                )
+            tk_pkt = HumanTakeoverPacket(
+                takeover_id="tk_recheck_1",
+                task_id="t_recheck_tk",
+                profile_id="builtin_range",
+                page_url="https://portal.example.com/order",
+                dom_hash="dom_captcha",
+                captcha_element_ids=(21,),
+                roi_frame=VisionFrame(
+                    mode="roi",
+                    clean_png_bytes=b"\x89PNG\r\n\x1a\n",
+                    som_png_bytes=b"\x89PNG\r\n\x1a\n",
+                    source_size=(640, 480),
+                    output_size=(320, 240),
+                    crop_box=BoundingBox(x=0, y=0, width=320, height=240),
+                    visible_element_ids=(21,),
+                    pixel_reduction_ratio=Decimal("0.2500"),
+                ),
+                reason="检测到验证码挑战",
+            )
+            return ExecutionResult(
+                status="WAITING_HUMAN_TAKEOVER",
+                action="click",
+                action_level="L2",
+                phase_before="BUSINESS",
+                phase_after="BUSINESS",
+                url_before="https://portal.example.com/order",
+                url_after="https://portal.example.com/order",
+                dom_hash_before="dom_v1",
+                dom_hash_after="dom_captcha",
+                dom_changed=True,
+                snapshot_after=snap_initial,
+                takeover_packet=tk_pkt,
+                error_message="检测到验证码挑战",
+            )
+
+        orch_b._execute_action_compat = _mock_compat_b  # type: ignore[method-assign]
+        evts_b: list[dict[str, Any]] = []
+
+        async def _cap_b(evt: dict[str, Any]) -> None:
+            evts_b.append(dict(evt))
+
+        st_b = AgentRunState(
+            task_id="t_recheck_tk",
+            status="RUNNING",
+            tier="balanced",
+            instruction="提交报销单",
+            credential_id=None,
+            attachment_paths=(),
+            attachments=(),
+            plan=TaskPlanSchema(
+                status="READY",
+                objective_summary="提交报销单",
+                planned_steps=[TaskPlanStepSchema(step_no=1, goal="提交")],
+            ),
+            expected_fields=(
+                FieldExpectation(field_key="amount", label="申报金额", expected_value="199.00", kind="decimal"),
+            ),
+        )
+        res_b = await orch_b.continue_from_state(
+            session,  # type: ignore[arg-type]
+            st_b,
+            actor_role="USER",
+            actor_id="op_1",
+            authorization=None,
+            now=datetime.now(UTC),
+            on_event=_cap_b,
+        )
+        assert res_b.status == "WAITING_HUMAN_TAKEOVER"
+        assert res_b.pending_takeover_packet is not None
+        assert res_b.pending_takeover_packet.takeover_id == "tk_recheck_1"
+        assert any(e["event_type"] == "takeover_required" for e in evts_b)
+        assert not any(e["event_type"] == "l3_approval_required" for e in evts_b)
+
+    asyncio.run(_run())
+
+
+def test_w29_7_15_sync_phase_b_exception_with_concurrent_cancel_raises_409_without_failed_overwrite(tmp_path: Path) -> None:
+    from backend.task_manager import TaskConflictError
+
+    app, pool = _build_app(tmp_path, BROWSER_POOL_MAX_SESSIONS="2")
+    ctx = app.state.backend_ctx
+    users = _seed_tenant_users(app, "tenant_a")
+
+    with TestClient(app) as client:
+        tok_op = _login(client, "tenant_a", *users["OPERATOR"])
+        op_user = ctx.auth_store.authenticate_user("tenant_a", *users["OPERATOR"])
+        adm_user = ctx.auth_store.authenticate_user("tenant_a", *users["APPROVER"])
+        assert op_user is not None and adm_user is not None
+
+        task_id, apr_id = _seed_pending_l3_task(app, client, tok_op=tok_op, op_user=op_user)
+
+        async def _verify() -> None:
+            entered_b = asyncio.Event()
+            release_boom = asyncio.Event()
+
+            async def _ok_a(_s: Any, state: AgentRunState, _sig: ApprovalSignature, **_kw: Any) -> Any:
+                from dataclasses import replace as dc_replace
+                from core.task_planner import L3DecisionPhaseOutcome
+
+                return L3DecisionPhaseOutcome(
+                    state=dc_replace(state, status="RUNNING", pending_l3_packet=None),
+                    needs_continuation=True,
+                )
+
+            async def _boom_b(_s: Any, _st: AgentRunState, **_kw: Any) -> AgentRunState:
+                entered_b.set()
+                await release_boom.wait()
+                raise RuntimeError("sync phase b failure during cancel")
+
+            ctx.orchestrator.execute_l3_decision_phase = _ok_a  # type: ignore[method-assign]
+            ctx.orchestrator.continue_after_l3_phase = _boom_b  # type: ignore[method-assign]
+
+            decide_task = asyncio.create_task(
+                ctx.task_manager.decide_approval(
+                    user=adm_user,
+                    approval_id=apr_id,
+                    decision="APPROVE",
+                    wait_for_completion=True,
+                )
+            )
+            await entered_b.wait()
+            cancel_task_fut = asyncio.create_task(ctx.task_manager.cancel_task(user=op_user, task_id=task_id))
+            # 等 cancel_task 登记 _cancel_requested_tasks 并阻塞在 task_lock 上
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+                if task_id in ctx.task_manager._cancel_requested_tasks:
+                    break
+            assert task_id in ctx.task_manager._cancel_requested_tasks
+            release_boom.set()
+
+            with pytest.raises(TaskConflictError) as exc_info:
+                await decide_task
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.error_code == "TASK_CANCELLED"
+
+            cancel_res = await cancel_task_fut
+            assert cancel_res.status == "CANCELLED"
+            row = ctx.state_store.get_task_for_tenant(task_id, tenant_id="tenant_a")
+            assert row is not None and row.status == "CANCELLED"
+            entries = ctx.chain_store.list_entries(task_id=task_id)
+            assert any(
+                e.event_kind == AuditEventKind.TASK_FAILED and json.loads(e.payload_json).get("reason") == "CANCELLED"
+                for e in entries
+            )
+            assert not any(
+                e.event_kind == AuditEventKind.TASK_FAILED and json.loads(e.payload_json).get("reason") == "EXECUTION_FAILED"
+                for e in entries
+            )
+            assert pool.pool_status()["active_sessions"] == 0
+
+        _portal_run(client, _verify)

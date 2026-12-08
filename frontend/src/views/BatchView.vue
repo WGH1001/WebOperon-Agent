@@ -538,7 +538,8 @@ async function handleDecideLiveApproval(decision: 'APPROVE' | 'REJECT'): Promise
       }
       if (
         err.errorCode === 'L3_REISSUE_FAILED_REQUIRES_REPLAN' ||
-        err.errorCode === 'SESSION_EXPIRED_REQUIRES_RERUN'
+        err.errorCode === 'SESSION_EXPIRED_REQUIRES_RERUN' ||
+        err.errorCode === 'TASK_CANCELLED'
       ) {
         liveApprovalModal.value = null;
         liveApprovalComment.value = '';

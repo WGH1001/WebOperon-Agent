@@ -242,13 +242,72 @@ describe('W29.7 L3 async approval & measured cost subtotal', () => {
     expect(formatTenantCostCell(null, 'UNKNOWN')).toBe('—');
   });
 
-  it('BatchView renders unified Chinese label for optional start URL', async () => {
+  it('BatchView renders unified Chinese label for optional start URL and handles 409 TASK_CANCELLED on live approval', async () => {
     const auth = seedAuth('USER');
-    vi.spyOn(batchModelsApi, 'fetchBatches').mockResolvedValue({ total: 0, items: [] });
+    const detail = makeApprovalDetail('apr_live_1', 'task_live_1');
+    const batchSummary = {
+      batch_id: 'bat_1',
+      tenant_id: 'tenant_a',
+      created_by: 'usr_op1',
+      profile_id: 'builtin_range',
+      credential_id: null,
+      script_id: null,
+      expected_script_version: null,
+      tier: 'balanced' as const,
+      instruction_template: '提交 {name}',
+      source_filename: 'rows.csv',
+      source_encoding: 'utf-8',
+      total_rows: 1,
+      status: 'RUNNING' as const,
+      cancel_requested: false,
+      completed_rows: 0,
+      failed_rows: 0,
+      suspended_rows: 1,
+      waiting_offpeak_rows: 0,
+      max_cost_rmb: '10.0000',
+      total_cost_rmb: '0.0000',
+      offpeak_only: false,
+      offpeak_fallback_policy: 'WAIT' as const,
+      max_retries: 0,
+      created_at_iso: '2026-12-08T00:00:00Z',
+      updated_at_iso: '2026-12-08T00:00:00Z',
+    };
+    const batchDetail = {
+      ...batchSummary,
+      column_mapping: {},
+      items: [
+        {
+          item_id: 'bi_1',
+          batch_id: 'bat_1',
+          row_index: 1,
+          row_data: { name: '张三' },
+          rendered_instruction: '提交 张三',
+          status: 'SUSPENDED' as const,
+          attempts: 1,
+          task_id: 'task_live_1',
+          suspended_kind: 'L3_PARKED',
+          error_code: 'PENDING_FRESH_L3_APPROVAL',
+          error_message: '',
+          error_retryable: false,
+          cost_rmb: '0.0000',
+          updated_at_iso: '2026-12-08T00:00:00Z',
+        },
+      ],
+    };
+
+    const fetchBatchesSpy = vi.spyOn(batchModelsApi, 'fetchBatches').mockResolvedValue({
+      total: 1,
+      items: [batchSummary],
+    } as never);
+    const fetchDetailSpy = vi.spyOn(batchModelsApi, 'fetchBatchDetail').mockResolvedValue(batchDetail as never);
     vi.spyOn(batchModelsApi, 'fetchBatchProfiles').mockResolvedValue([]);
     vi.spyOn(batchModelsApi, 'fetchBatchCredentials').mockResolvedValue([]);
     vi.spyOn(batchModelsApi, 'fetchBatchScripts').mockResolvedValue([]);
-    vi.spyOn(batchModelsApi, 'fetchPendingApprovalsForBatch').mockResolvedValue([]);
+    vi.spyOn(batchModelsApi, 'fetchPendingApprovalsForBatch').mockResolvedValue([detail]);
+    vi.spyOn(batchModelsApi, 'fetchApprovalDetailForBatch').mockResolvedValue(detail);
+    vi.spyOn(batchModelsApi, 'decideApprovalForBatch').mockRejectedValueOnce(
+      new ApiError(409, '任务已取消，终止提交前人工确认', 'TASK_CANCELLED'),
+    );
     vi.spyOn(auth.client, 'getTenantPolicy').mockResolvedValue({
       tenant_id: 'tenant_a',
       strict_admin_approval: false,
@@ -262,5 +321,21 @@ describe('W29.7 L3 async approval & measured cost subtotal', () => {
 
     expect(batchWrap.text()).toContain('目标起始网址（可选）');
     expect(batchWrap.text()).not.toContain('目标起始 URL');
+
+    // 打开实时确认弹窗 -> 输入意见 -> 提交收到 409 TASK_CANCELLED -> 自动关闭弹窗并刷新批次
+    await batchWrap.get('[data-testid="approve-live-item-btn-1"]').trigger('click');
+    await flushPromises();
+    expect(batchWrap.find('[data-testid="live-approval-modal"]').exists()).toBe(true);
+
+    await batchWrap.get('[data-testid="live-approval-comment"]').setValue('准备放行');
+    const detailCallsBefore = fetchDetailSpy.mock.calls.length;
+    const listCallsBefore = fetchBatchesSpy.mock.calls.length;
+    await batchWrap.get('[data-testid="live-approval-approve-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(batchWrap.find('[data-testid="live-approval-modal"]').exists()).toBe(false);
+    expect(fetchDetailSpy.mock.calls.length).toBeGreaterThan(detailCallsBefore);
+    expect(fetchBatchesSpy.mock.calls.length).toBeGreaterThan(listCallsBefore);
+    expect(batchWrap.text()).toContain('任务已取消');
   });
 });

@@ -1137,7 +1137,7 @@ class ActionExecutor:
                         dom_hash_after=dom_hash_before,
                         dom_changed=False,
                         snapshot_after=snap_before,
-                        error_message=f"L3 签发前刷新页面快照失败，需重新感知: {exc}",
+                        error_message=f"L3_SNAPSHOT_STALE: L3 签发前刷新页面快照失败，需重新感知: {exc}",
                     )
 
                 def _semantic_node_matches(orig: AXNode, cand: AXNode) -> bool:
@@ -1151,21 +1151,48 @@ class ActionExecutor:
                         return False
                     return True
 
+                def _match_selector_hint_node(cand: AXNode, clean_hint: str) -> bool:
+                    if getattr(cand, "disabled", False):
+                        return False
+                    if (cand.css_selector or "").strip() == clean_hint:
+                        return True
+                    cand_testid = (cand.testid or "").strip()
+                    if not cand_testid:
+                        return False
+                    if re.fullmatch(r"#[A-Za-z0-9_-]+", clean_hint):
+                        return cand_testid == clean_hint[1:]
+                    m_tid = re.fullmatch(
+                        r"""\[data-testid=(?:"([^"]+)"|'([^']+)'|([^\]]+))\]""",
+                        clean_hint,
+                    )
+                    if m_tid:
+                        target_tid = (m_tid.group(1) or m_tid.group(2) or m_tid.group(3) or "").strip()
+                        return bool(target_tid) and cand_testid == target_tid
+                    return False
+
                 matched_node: AXNode | None = None
-                if (
+                if action.target_id is not None:
+                    if fresh_snap.url == snap_before.url and node is not None:
+                        direct = fresh_snap.get_node(action.target_id)
+                        if direct is not None and _semantic_node_matches(node, direct):
+                            matched_node = direct
+                        else:
+                            cands = [cand for cand in fresh_snap.nodes if _semantic_node_matches(node, cand)]
+                            if node.testid or node.css_selector:
+                                matched_node = cands[0] if cands else None
+                            elif len(cands) == 1:
+                                matched_node = cands[0]
+                elif (
                     fresh_snap.url == snap_before.url
-                    and action.target_id is not None
-                    and node is not None
+                    and fresh_snap.dom_hash == snap_before.dom_hash
                 ):
-                    direct = fresh_snap.get_node(action.target_id)
-                    if direct is not None and _semantic_node_matches(node, direct):
-                        matched_node = direct
-                    else:
-                        cands = [cand for cand in fresh_snap.nodes if _semantic_node_matches(node, cand)]
-                        if node.testid or node.css_selector:
-                            matched_node = cands[0] if cands else None
-                        elif len(cands) == 1:
-                            matched_node = cands[0]
+                    clean_hint = (action.selector_hint or "").strip()
+                    if clean_hint:
+                        hint_cands = [
+                            cand for cand in fresh_snap.nodes if _match_selector_hint_node(cand, clean_hint)
+                        ]
+                        if len(hint_cands) == 1:
+                            matched_node = hint_cands[0]
 
                 if matched_node is None:
                     return ExecutionResult(
@@ -1243,12 +1270,18 @@ class ActionExecutor:
                             and matched_offscreen.name == effective_node.name
                         ):
                             roi_focus_ids = (matched_offscreen.element_id,)
+                            if matched_offscreen.element_id != effective_action.target_id:
+                                effective_action = replace(effective_action, target_id=matched_offscreen.element_id)
+                            effective_node = matched_offscreen
                         else:
                             for cand in refreshed_snap.nodes:
                                 if (effective_node.css_selector and cand.css_selector == effective_node.css_selector) or (
                                     effective_node.testid and cand.testid == effective_node.testid
                                 ):
                                     roi_focus_ids = (cand.element_id,)
+                                    if cand.element_id != effective_action.target_id:
+                                        effective_action = replace(effective_action, target_id=cand.element_id)
+                                    effective_node = cand
                                     break
                 except Exception:
                     roi_snapshot = roi_snapshot

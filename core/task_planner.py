@@ -2443,19 +2443,25 @@ class AgentOrchestrator:
                 # 3) L3 高危拦截挂起：先附带确定性 expected_fields 做全表单 Decimal 反读核对
                 if exec_res.status == "PENDING_HUMAN_APPROVAL":
                     l3_res = exec_res
+                    fresh_l3_snap = l3_res.snapshot_after or cur_snap
                     is_login_or_auth_phase = (
                         phase == "AUTH"
                         or exec_res.phase_after == "AUTH"
-                        or match_trusted_login_url(cur_snap.url, _DEFAULT_LOGIN_URL_PATTERNS)
+                        or match_trusted_login_url(fresh_l3_snap.url, _DEFAULT_LOGIN_URL_PATTERNS)
                     )
                     filtered_expected_fields = (
                         self._filter_business_expected_fields(
                             state.expected_fields,
                             plan=state.plan,
-                            snapshot=cur_snap,
+                            snapshot=fresh_l3_snap,
                         )
                         if not is_login_or_auth_phase
                         else ()
+                    )
+                    base_l3_action = (
+                        l3_res.l3_packet.pending_action
+                        if l3_res.l3_packet is not None
+                        else browser_action
                     )
                     if (
                         filtered_expected_fields
@@ -2464,7 +2470,7 @@ class AgentOrchestrator:
                     ):
                         amt_hint = self._infer_amount_hint(filtered_expected_fields, state.attachments)
                         enriched_action = replace(
-                            browser_action,
+                            base_l3_action,
                             expected_fields=filtered_expected_fields,
                             amount_yuan_hint=amt_hint,
                         )
@@ -2474,20 +2480,25 @@ class AgentOrchestrator:
                             actor_role=actor_role,
                             actor_id=actor_id,
                             task_id=state.task_id,
-                            snapshot_before=l3_res.snapshot_after or cur_snap,
+                            snapshot_before=fresh_l3_snap,
                             authorization=authorization,
                             now=now,
                             verify_fresh_before_l3=True,
                         )
 
                     if l3_res.status in ("BLOCKED_ALLOWLIST", "HIGH_RISK_VIOLATION"):
+                        eff_sec_target_id = (
+                            l3_res.l3_packet.pending_action.target_id
+                            if l3_res.l3_packet is not None
+                            else base_l3_action.target_id
+                        )
                         sec_err_msg = scrub_step_text(l3_res.error_message)
                         sec_rec = StepTraceRecord(
                             step_index=breaker.steps_used,
                             phase=l3_res.phase_after,
                             decision=sub_dec.decision,
                             action=browser_action.action,
-                            target_id=browser_action.target_id,
+                            target_id=eff_sec_target_id,
                             execution_status=l3_res.status,
                             action_level=l3_res.action_level,
                             url_before=l3_res.url_before,
@@ -2504,7 +2515,7 @@ class AgentOrchestrator:
                             **trace_meta,
                         )
                         state = replace(state, trace=(*state.trace, sec_rec))
-                        await _emit_step_trace(sec_rec, snapshot=cur_snap)
+                        await _emit_step_trace(sec_rec, snapshot=l3_res.snapshot_after or fresh_l3_snap)
                         out_state = self._sync_breaker_to_state(
                             state,
                             breaker,
@@ -2522,10 +2533,63 @@ class AgentOrchestrator:
                         )
                         return out_state
 
+                    if l3_res.status == "WAITING_HUMAN_TAKEOVER":
+                        eff_tk_target_id = (
+                            l3_res.l3_packet.pending_action.target_id
+                            if l3_res.l3_packet is not None
+                            else base_l3_action.target_id
+                        )
+                        tk_err_msg = scrub_step_text(l3_res.error_message)
+                        tk_rec = StepTraceRecord(
+                            step_index=breaker.steps_used,
+                            phase=l3_res.phase_after,
+                            decision=sub_dec.decision,
+                            action=browser_action.action,
+                            target_id=eff_tk_target_id,
+                            execution_status=l3_res.status,
+                            action_level=l3_res.action_level,
+                            url_before=l3_res.url_before,
+                            url_after=l3_res.url_after,
+                            dom_hash_before=l3_res.dom_hash_before,
+                            dom_hash_after=l3_res.dom_hash_after,
+                            used_vision=sub_used_vision,
+                            prompt_tokens=sub_p_tok,
+                            vision_tokens=sub_v_tok,
+                            completion_tokens=sub_c_tok,
+                            cost_rmb=sub_cost,
+                            note=tk_err_msg,
+                            **sub_cost_fields,
+                            **trace_meta,
+                        )
+                        state = replace(state, trace=(*state.trace, tk_rec))
+                        await _emit_step_trace(tk_rec, snapshot=l3_res.snapshot_after or fresh_l3_snap)
+                        out_state = self._sync_breaker_to_state(
+                            state,
+                            breaker,
+                            status="WAITING_HUMAN_TAKEOVER",
+                            pending_takeover_packet=l3_res.takeover_packet,
+                            error_message=l3_res.error_message,
+                        )
+                        await _emit_event(
+                            on_event,
+                            "takeover_required",
+                            task_id=state.task_id,
+                            takeover_id=l3_res.takeover_packet.takeover_id if l3_res.takeover_packet else "",
+                            page_url=l3_res.url_after,
+                            reason=l3_res.error_message,
+                        )
+                        return out_state
+
                     if l3_res.status != "PENDING_HUMAN_APPROVAL":
                         exec_res = l3_res
                     else:
                         l3_pkt = l3_res.l3_packet
+                        eff_l3_target_id = (
+                            l3_pkt.pending_action.target_id
+                            if l3_pkt is not None
+                            else base_l3_action.target_id
+                        )
+                        eff_l3_snap = l3_res.snapshot_after or fresh_l3_snap
                         if l3_pkt is not None and not l3_pkt.reconciliation.all_matched:
                             comps = l3_pkt.reconciliation.comparisons
                             expected_map = {f.field_key: f for f in filtered_expected_fields}
@@ -2559,7 +2623,7 @@ class AgentOrchestrator:
                                 phase=l3_res.phase_after,
                                 decision=sub_dec.decision,
                                 action=browser_action.action,
-                                target_id=browser_action.target_id,
+                                target_id=eff_l3_target_id,
                                 execution_status="DECIMAL_MISMATCH",
                                 action_level="L3",
                                 url_before=l3_res.url_before,
@@ -2589,7 +2653,7 @@ class AgentOrchestrator:
                                     recent_dom_hashes=(*state.recent_dom_hashes, last_exec_res.dom_hash_after)[-6:],
                                     recent_urls=(*state.recent_urls, last_exec_res.url_after)[-6:],
                                 )
-                            await _emit_step_trace(mis_rec, snapshot=cur_snap)
+                            await _emit_step_trace(mis_rec, snapshot=eff_l3_snap)
                             await _emit_event(
                                 on_event,
                                 "heal_feedback",
@@ -2607,7 +2671,7 @@ class AgentOrchestrator:
                             phase=l3_res.phase_after,
                             decision=sub_dec.decision,
                             action=browser_action.action,
-                            target_id=browser_action.target_id,
+                            target_id=eff_l3_target_id,
                             execution_status="PENDING_HUMAN_APPROVAL",
                             action_level="L3",
                             url_before=l3_res.url_before,
@@ -2624,7 +2688,7 @@ class AgentOrchestrator:
                             **trace_meta,
                         )
                         state = replace(state, trace=(*state.trace, l3_rec))
-                        await _emit_step_trace(l3_rec, snapshot=cur_snap)
+                        await _emit_step_trace(l3_rec, snapshot=eff_l3_snap)
                         out_state = self._sync_breaker_to_state(
                             state,
                             breaker,
@@ -2856,6 +2920,12 @@ class AgentOrchestrator:
             if stale_snapshot_detected:
                 breaker.record_heal_or_progress(progressed=batch_progressed, heal_triggered=False)
                 pending_heal = None
+                if cur_snap is not None:
+                    state = replace(
+                        state,
+                        recent_dom_hashes=(*state.recent_dom_hashes, cur_snap.dom_hash)[-6:],
+                        recent_urls=(*state.recent_urls, cur_snap.url)[-6:],
+                    )
             elif not need_heal_continue:
                 breaker.record_heal_or_progress(progressed=batch_progressed, heal_triggered=False)
                 pending_heal = None
