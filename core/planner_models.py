@@ -102,6 +102,54 @@ class TaskPlanSchema(BaseModel):
         return self
 
 
+class SubtaskSpecSchema(BaseModel):
+    """W30 · 多标签页并行子代理 DAG 拆解中的单个子任务规格契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    subtask_key: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=24)
+    instruction: str = Field(min_length=1, max_length=2000)
+    start_url: str | None = Field(default=None, max_length=1024)
+    attachment_indices: list[int] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_subtask_spec(self) -> "SubtaskSpecSchema":
+        clean_key = self.subtask_key.strip()
+        if not clean_key or any(ch.isspace() for ch in clean_key):
+            raise ValueError("subtask_key 不能为空或包含空白字符")
+        self.subtask_key = clean_key
+        clean_title = self.title.strip()
+        if not clean_title:
+            raise ValueError("title 不能为空白")
+        self.title = clean_title
+        clean_inst = self.instruction.strip()
+        if not clean_inst:
+            raise ValueError("instruction 不能为空白")
+        self.instruction = clean_inst
+        if self.start_url is not None:
+            clean_url = self.start_url.strip()
+            self.start_url = clean_url or None
+        cleaned_deps: list[str] = []
+        for raw_dep in self.depends_on:
+            dep = str(raw_dep or "").strip()
+            if dep and dep not in cleaned_deps:
+                cleaned_deps.append(dep)
+        self.depends_on = cleaned_deps
+        return self
+
+
+class ParallelTaskGraphSchema(BaseModel):
+    """W30 · LLM-First 多子任务并行 DAG 拆解结构化输出契约。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    should_parallelize: bool
+    reason: str = Field(default="", max_length=400)
+    subtasks: list[SubtaskSpecSchema] = Field(default_factory=list)
+
+
 BatchSubActionKind = Literal["click", "fill", "select_option", "scroll"]
 
 

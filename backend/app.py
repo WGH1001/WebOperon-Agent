@@ -63,6 +63,7 @@ from backend.models import (
     NotificationItemResponse,
     NotificationListResponse,
     NotificationReadAllRequest,
+    ParentOrchestrationDetailResponse,
     ResetUserPasswordRequest,
     RotateCredentialRequest,
     ScriptDecisionRequest,
@@ -3383,11 +3384,18 @@ def create_backend_app(
         extra_expected_fields: str = Form(default=""),
         script_id: str = Form(default=""),
         script_params: str = Form(default=""),
+        execution_strategy: str = Form(default="single"),
         wait_for_initial_pause: bool = Form(default=True),
         files: list[UploadFile] = File(default=[]),
         user=Depends(authenticate_bearer_request),
     ) -> Any:
         assert_permission(user, PERM_TASK_CREATE)
+        eff_strategy = str(execution_strategy or "single").strip().lower()
+        if eff_strategy not in ("single", "parallel_auto"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"不支持的 execution_strategy: {execution_strategy!r}，仅允许 'single' 或 'parallel_auto'",
+            )
         cur_ctx = _get_ctx(request)
         stage_id = f"upl_{secrets.token_hex(6)}"
         upload_root = Path(cur_ctx.settings.upload_dir) / user.tenant_id / stage_id
@@ -3415,6 +3423,13 @@ def create_backend_app(
         eff_tier: TierMode | None = tier.strip().lower() if tier.strip() else None  # type: ignore[assignment]
         eff_cred = credential_id.strip() or None
         eff_script_id = script_id.strip() or None
+        if eff_script_id:
+            eff_strategy = "single"
+
+        def _cleanup_upload_if_unspawned() -> None:
+            if not cur_ctx.task_manager.is_upload_root_protected(upload_root):
+                shutil.rmtree(upload_root, ignore_errors=True)
+
         try:
             task_summary = await cur_ctx.task_manager.start_task(
                 user=user,
@@ -3430,13 +3445,15 @@ def create_backend_app(
                 extra_expected_fields=parsed_expected,
                 script_id=eff_script_id,
                 script_params=parsed_script_params,
+                execution_strategy=eff_strategy,
                 wait_for_initial_pause=wait_for_initial_pause,
+                upload_root=upload_root,
             )
         except TenantIsolationViolationError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc)
         except ScriptTenantViolationError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             raise _handle_tenant_violation(
                 cur_ctx,
                 user.tenant_id,
@@ -3446,7 +3463,7 @@ def create_backend_app(
                 task_id=f"script:{eff_script_id or ''}",
             )
         except ScriptIntegrityTamperedError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             with suppress(Exception):
                 cur_ctx.audit_gateway.append_tenant_event(
                     tenant_id=user.tenant_id,
@@ -3461,31 +3478,31 @@ def create_backend_app(
                 content={"error_code": "SCRIPT_INTEGRITY_TAMPERED", "detail": str(exc)},
             )
         except ScriptVersionConflictError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             return JSONResponse(
                 status_code=status.HTTP_409_CONFLICT,
                 content={"error_code": "SCRIPT_VERSION_CONFLICT", "detail": str(exc)},
             )
         except TaskConflictError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             return JSONResponse(
                 status_code=exc.status_code,
                 content={"error_code": exc.error_code, "detail": exc.detail, **exc.extra},
             )
         except DomainNotAllowedError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
         except PermissionError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
         except HTTPException:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             raise
         except KeyError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
         except AuditPersistenceError as exc:
-            shutil.rmtree(upload_root, ignore_errors=True)
+            _cleanup_upload_if_unspawned()
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"error_code": "AUDIT_PERSISTENCE_FAILED", "detail": str(exc)},
@@ -3503,6 +3520,7 @@ def create_backend_app(
         sort_by: str = Query(default="created_at"),
         sort_order: str = Query(default="desc"),
         scope: str = Query(default="own"),
+        include_children: bool = Query(default=False),
         user=Depends(authenticate_bearer_request),
     ) -> list[dict[str, Any]]:
         assert_permission(user, PERM_TASK_READ)
@@ -3522,6 +3540,7 @@ def create_backend_app(
             category_code=category_code,
             sort_by=sort_by,
             sort_order=sort_order,
+            include_children=include_children,
         )
         ledger_map = cur_ctx.state_store.list_task_cost_ledgers_map(
             user.tenant_id,
@@ -3542,6 +3561,55 @@ def create_backend_app(
         assert_owner_or_admin(user, row.initiator_id, resource_label="任务", resource_id=row.task_id)
         ledger = cur_ctx.state_store.get_task_cost_ledger(row.task_id)
         return to_task_summary(row, cost_ledger=ledger).model_dump()
+
+    @app.get("/api/v1/tasks/{task_id}/subtasks", response_model=ParentOrchestrationDetailResponse)
+    def get_task_subtasks(
+        task_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            parent_row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        assert_owner_or_admin(user, parent_row.initiator_id, resource_label="任务", resource_id=parent_row.task_id)
+        sub_rows = cur_ctx.state_store.list_subtasks_for_parent(parent_row.task_id, tenant_id=user.tenant_id)
+        ledger_map = cur_ctx.state_store.list_task_cost_ledgers_map(
+            user.tenant_id,
+            task_ids=[parent_row.task_id, *(r.task_id for r in sub_rows)],
+        )
+        parent_summary = to_task_summary(parent_row, cost_ledger=ledger_map.get(parent_row.task_id))
+        sub_summaries = [to_task_summary(r, cost_ledger=ledger_map.get(r.task_id)) for r in sub_rows]
+        running_cnt = sum(1 for r in sub_rows if r.status in ("QUEUED", "RUNNING"))
+        wait_apr_cnt = sum(1 for r in sub_rows if r.status == "PENDING_HUMAN_APPROVAL")
+        wait_tk_cnt = sum(1 for r in sub_rows if r.status in ("WAITING_HUMAN_TAKEOVER", "NEEDS_CLARIFICATION"))
+        done_cnt = sum(1 for r in sub_rows if r.status == "COMPLETED")
+        fail_cnt = sum(
+            1
+            for r in sub_rows
+            if r.status
+            in (
+                "FAILED",
+                "CANCELLED",
+                "CIRCUIT_BROKEN",
+                "TERMINATED_SECURITY",
+                "ESCALATED_TO_HUMAN",
+                "NEEDS_RERUN",
+            )
+        )
+        return ParentOrchestrationDetailResponse(
+            parent=parent_summary,
+            subtasks=sub_summaries,
+            running_count=running_cnt,
+            waiting_approval_count=wait_apr_cnt,
+            waiting_takeover_count=wait_tk_cnt,
+            completed_count=done_cnt,
+            failed_count=fail_cnt,
+        ).model_dump()
 
     @app.post("/api/v1/tasks/{task_id}/clarify")
     async def clarify_task(

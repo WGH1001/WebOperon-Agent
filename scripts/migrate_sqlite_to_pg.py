@@ -177,6 +177,31 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
         )
         conn.execute(
             text(
+                "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS orchestration_mode VARCHAR(24) NOT NULL DEFAULT 'SINGLE'"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS parent_task_id VARCHAR(64)"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS subtask_key VARCHAR(64)"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS depends_on_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_backend_backend_tasks_parent_task_id ON backend.backend_tasks (parent_task_id)"
+            )
+        )
+        conn.execute(
+            text(
                 "ALTER TABLE backend.tenant_model_configs ADD COLUMN IF NOT EXISTS default_max_total_tokens INTEGER"
             )
         )
@@ -397,7 +422,8 @@ def migrate_sqlite_to_pg(
                     "total_tokens", "total_cost_rmb", "amount_columns_json", "quantity_columns_json", "attachment_paths_json",
                     "expected_fields_json", "clarification_questions_json", "receipt_summary_json",
                     "pending_approval_id", "active_session_id", "suspended_since_iso", "error_message",
-                    "security_reason", "created_at_iso", "updated_at_iso",
+                    "security_reason", "orchestration_mode", "parent_task_id", "subtask_key", "depends_on_json",
+                    "created_at_iso", "updated_at_iso",
                 ),
                 ("task_id",),
                 lambda r: {
@@ -408,6 +434,10 @@ def migrate_sqlite_to_pg(
                     "vision_calls_used": int(r["vision_calls_used"]),
                     "total_tokens": int(r.get("total_tokens") or 0),
                     "total_cost_rmb": _parse_decimal(r["total_cost_rmb"]),
+                    "orchestration_mode": str(r.get("orchestration_mode") or "SINGLE"),
+                    "parent_task_id": r.get("parent_task_id"),
+                    "subtask_key": r.get("subtask_key"),
+                    "depends_on_json": str(r.get("depends_on_json") or "[]"),
                     "suspended_since_iso": _parse_dt_utc(r["suspended_since_iso"]),
                     "created_at_iso": _parse_dt_utc(r["created_at_iso"]),
                     "updated_at_iso": _parse_dt_utc(r["updated_at_iso"]),

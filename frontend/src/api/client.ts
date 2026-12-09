@@ -10,10 +10,12 @@ import type {
   CredentialOption,
   DictionaryType,
   DistilledScriptSummary,
+  ExecutionStrategy,
   LoginOptionsResponse,
   NotificationCategory,
   NotificationItem,
   NotificationListResponse,
+  ParentOrchestrationDetail,
   QueryScope,
   StreamTicketResponse,
   TaskListQuery,
@@ -77,6 +79,7 @@ export interface CreateTaskFormPayload {
   files: File[];
   script_id?: string;
   script_params?: Record<string, string>;
+  execution_strategy?: ExecutionStrategy;
   wait_for_initial_pause?: boolean;
 }
 
@@ -283,6 +286,12 @@ export class ApiClient {
     return this.requestJson<TaskSummary>(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
   }
 
+  getTaskSubtasks(parentId: string): Promise<ParentOrchestrationDetail> {
+    return this.requestJson<ParentOrchestrationDetail>(
+      `/api/v1/tasks/${encodeURIComponent(parentId)}/subtasks`,
+    );
+  }
+
   getTaskAuditBundle(taskId: string): Promise<TaskAuditBundleResponse> {
     return this.requestJson<TaskAuditBundleResponse>(
       `/api/v1/audit/tasks/${encodeURIComponent(taskId)}`,
@@ -305,6 +314,9 @@ export class ApiClient {
     }
     if (payload.script_params && Object.keys(payload.script_params).length > 0) {
       fd.append('script_params', JSON.stringify(payload.script_params));
+    }
+    if (payload.execution_strategy) {
+      fd.append('execution_strategy', payload.execution_strategy);
     }
     for (const file of payload.files) {
       fd.append('files', file, file.name);

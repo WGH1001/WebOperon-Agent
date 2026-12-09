@@ -59,6 +59,7 @@ class AppSettings(BaseModel):
 
     # 服务器并发与 Chromium 实例池（4C8G 起步建议 1~2 并发，按服务器配置动态扩缩）
     browser_pool_max_sessions: int = Field(default=2, ge=1)
+    max_parallel_subtasks: int = Field(default=3, ge=1, le=6)
     browser_headless: bool = Field(default=True)
     browser_ws_endpoint: str = Field(default="")
     browser_executable_path: str = Field(default="")
@@ -206,6 +207,7 @@ class AppSettings(BaseModel):
                 (src.get("WAIT_MAX_CONSECUTIVE_WITHOUT_STAGNATION") or "6").strip()
             ),
             browser_pool_max_sessions=int((src.get("BROWSER_POOL_MAX_SESSIONS") or "2").strip()),
+            max_parallel_subtasks=int((src.get("MAX_PARALLEL_SUBTASKS") or "3").strip()),
             browser_headless=_parse_bool(src.get("BROWSER_HEADLESS"), True),
             browser_ws_endpoint=(src.get("BROWSER_WS_ENDPOINT") or "").strip(),
             browser_executable_path=(src.get("BROWSER_EXECUTABLE_PATH") or "").strip(),

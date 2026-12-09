@@ -138,6 +138,7 @@ const SSE_EVENT_LABELS: Record<string, string> = {
   task_completed: '任务完成',
   task_failed: '任务失败',
   task_cancelled: '任务已取消',
+  subtask_updated: '子任务进度更新',
   frame_captured: '画面已留存',
   heartbeat: '连接保活',
 };

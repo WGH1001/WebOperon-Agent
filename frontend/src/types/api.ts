@@ -271,6 +271,10 @@ export interface AllowlistProfile {
   auth_redirect_hosts?: AllowlistHostRule[];
 }
 
+export type OrchestrationMode = 'SINGLE' | 'PARENT_DAG' | 'CHILD_SUBTASK';
+
+export type ExecutionStrategy = 'single' | 'parallel_auto';
+
 export interface TaskSummary {
   task_id: string;
   tenant_id: string;
@@ -287,7 +291,7 @@ export interface TaskSummary {
   vision_calls_used: number;
   total_tokens?: number;
   total_cost_rmb: string;
-  receipt_summary: Record<string, string>;
+  receipt_summary: Record<string, unknown>;
   error_message: string;
   security_reason: string;
   pending_approval_id: string | null;
@@ -297,6 +301,20 @@ export interface TaskSummary {
   model_source?: 'CATALOG' | 'BYOK' | 'MIXED' | null;
   tenant_cost_rmb?: string | null;
   tenant_cost_status?: 'MEASURED' | 'UNMETERED' | 'UNKNOWN' | null;
+  orchestration_mode?: OrchestrationMode;
+  parent_task_id?: string | null;
+  subtask_key?: string | null;
+  depends_on?: string[];
+}
+
+export interface ParentOrchestrationDetail {
+  parent: TaskSummary;
+  subtasks: TaskSummary[];
+  running_count: number;
+  waiting_approval_count: number;
+  waiting_takeover_count: number;
+  completed_count: number;
+  failed_count: number;
 }
 
 export interface ApprovalSummary {
@@ -379,6 +397,7 @@ export type SSEEventName =
   | 'circuit_broken'
   | 'task_completed'
   | 'task_failed'
+  | 'subtask_updated'
   | 'frame_captured'
   | 'heartbeat';
 

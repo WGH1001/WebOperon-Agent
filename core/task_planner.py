@@ -55,8 +55,10 @@ from core.planner_models import (
     CircuitBreakReason,
     HealFeedback,
     NextActionDecisionSchema,
+    ParallelTaskGraphSchema,
     RunStatus,
     StepTraceRecord,
+    SubtaskSpecSchema,
     TaskModelSourceKind,
     TaskPlanSchema,
     TaskPlanStepSchema,
@@ -449,6 +451,91 @@ class ImagePlanPreparationError(ValueError):
     """图片附件预处理或视觉规划路由准备失败（不掩盖 SecretLeakBlockedError）。"""
 
 
+class SubtaskDagValidationError(ValueError):
+    """W30 · 并行子任务 DAG 拓扑与边界确定性校验失败异常。"""
+
+
+def validate_subtask_dag(
+    graph: ParallelTaskGraphSchema,
+    *,
+    max_subtasks: int = 6,
+    attachment_count: int = 0,
+) -> list[str]:
+    """确定性校验并行子任务 DAG：重复 key、自环、未知依赖、Kahn 拓扑排环、附件越界与上限。
+
+    若 should_parallelize 为 False 返回空列表；通过校验返回 Kahn 拓扑序 subtask_key 列表。
+    """
+    if not graph.should_parallelize:
+        return []
+    eff_max = max(1, int(max_subtasks))
+    subtasks = list(graph.subtasks or ())
+    if len(subtasks) < 2:
+        raise SubtaskDagValidationError(
+            f"开启并行拆解至少需要 2 个子任务，当前仅 {len(subtasks)} 个"
+        )
+    if len(subtasks) > eff_max:
+        raise SubtaskDagValidationError(
+            f"拆解子任务数 {len(subtasks)} 超过允许上限 {eff_max}"
+        )
+
+    seen_keys: set[str] = set()
+    ordered_keys: list[str] = []
+    att_limit = max(0, int(attachment_count))
+    for sub in subtasks:
+        key = sub.subtask_key.strip()
+        if not key:
+            raise SubtaskDagValidationError("存在空的 subtask_key")
+        if key in seen_keys:
+            raise SubtaskDagValidationError(f"存在重复的 subtask_key: {key!r}")
+        seen_keys.add(key)
+        ordered_keys.append(key)
+        for idx in sub.attachment_indices:
+            if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= att_limit:
+                raise SubtaskDagValidationError(
+                    f"子任务 {key!r} 的 attachment_indices 含越界索引 {idx!r}（当前附件总数 {att_limit}）"
+                )
+
+    dependents: dict[str, list[str]] = {k: [] for k in ordered_keys}
+    in_degree: dict[str, int] = {k: 0 for k in ordered_keys}
+    for sub in subtasks:
+        key = sub.subtask_key.strip()
+        seen_deps: set[str] = set()
+        for raw_dep in sub.depends_on:
+            dep = str(raw_dep or "").strip()
+            if not dep:
+                continue
+            if dep == key:
+                raise SubtaskDagValidationError(f"子任务 {key!r} 存在自环依赖")
+            if dep not in seen_keys:
+                raise SubtaskDagValidationError(
+                    f"子任务 {key!r} 引用了未知前置依赖 {dep!r}"
+                )
+            if dep in seen_deps:
+                continue
+            seen_deps.add(dep)
+            dependents[dep].append(key)
+            in_degree[key] += 1
+
+    queue: list[str] = [k for k in ordered_keys if in_degree[k] == 0]
+    topo_order: list[str] = []
+    head = 0
+    while head < len(queue):
+        cur = queue[head]
+        head += 1
+        topo_order.append(cur)
+        for nxt in dependents[cur]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if len(topo_order) != len(ordered_keys):
+        cyclic = sorted(k for k, deg in in_degree.items() if deg > 0)
+        raise SubtaskDagValidationError(
+            f"子任务依赖图存在循环依赖，无法拓扑调度: {cyclic}"
+        )
+    return topo_order
+
+
 class TaskPlanner:
     """基于 LLMGateway 结构化修复循环的 LLM-First 任务规划器。"""
 
@@ -615,6 +702,82 @@ class TaskPlanner:
                 TaskPlanSchema,
                 channel=plan_channel,
                 max_repair_rounds=max_repair_rounds,
+                forbidden_secrets=forbidden_secrets,
+                tenant_llm_context=tenant_llm_context,
+                is_batch=is_batch,
+                now_local=now_local,
+            )
+
+    def decompose_parallel_dag(
+        self,
+        instruction: str,
+        *,
+        attachment_names: Sequence[str] = (),
+        start_url: str = "",
+        max_subtasks: int = 6,
+        credential_summary: VaultCredentialSummary | None = None,
+        forbidden_secrets: Sequence[str] = (),
+        max_repair_rounds: int = 2,
+        tenant_llm_context: TenantLLMContext | None = None,
+        is_batch: bool = False,
+        now_local: datetime | None = None,
+        text_scrubber: Callable[[str], str] | None = None,
+    ) -> tuple[ParallelTaskGraphSchema, list[LLMResponse]]:
+        """W30 · LLM-First 多标签页并行子任务 DAG 拆解（配 Kahn 拓扑排环与边界确定性修复）。"""
+        eff_max = max(2, min(6, int(max_subtasks or 6)))
+        _scrub = text_scrubber if text_scrubber is not None else (lambda s: s)
+        clean_att_names = [_scrub(str(name or "").strip()) for name in attachment_names]
+        att_indexed = [{"index": idx, "filename": name} for idx, name in enumerate(clean_att_names)]
+        cred_info: dict[str, Any] | None = None
+        if credential_summary is not None:
+            cred_info = {
+                "credential_id": credential_summary.credential_id,
+                "login_url_pattern": credential_summary.login_url_pattern,
+                "placeholders": dict(credential_summary.placeholders),
+            }
+
+        sys_prompt = (
+            "你是行者·WebOperon 的多标签页并行子任务 DAG 拆解器。"
+            "请分析用户办事指令与附件列表，判断是否包含 2 个及以上可独立或按前后依赖在多个隔离浏览器标签页中并行执行的子目标。"
+            "仅输出严格 JSON 对象，禁止额外字段：\n"
+            '{"should_parallelize": true|false, "reason": "简洁说明原因", '
+            '"subtasks": [{"subtask_key": "sub_1", "title": "≤24字简短标题", '
+            '"instruction": "该子任务完整可执行指令", "start_url": null|"https://...", '
+            '"attachment_indices": [0], "depends_on": []}]}\n'
+            "铁律：\n"
+            f"1. 仅当存在明确可拆分的 2~{eff_max} 个独立或分阶段子目标（例如同时申报多份单据、并行查询不同模块后再汇总填报）时，输出 should_parallelize=true；"
+            "若属于单条连续操作流程，必须输出 should_parallelize=false 且 subtasks=[]。\n"
+            "2. 每个子任务必须有唯一 subtask_key、不超过 24 字的 title 与清晰自包含的 instruction；"
+            "depends_on 仅能引用其他子任务的 subtask_key 且必须构成无环有向图（DAG），严禁自环或循环依赖。\n"
+            "3. attachment_indices 只能填写给定 attachments 中的合法 0 起始索引，严禁越界；未用到附件时填 []。\n"
+            "4. 若指令中出现 {{task_input.*}} 或 {{vault.*}} 占位符，必须原样保留在对应子任务 instruction 中，严禁猜测明文口令。"
+        )
+        user_payload = {
+            "instruction": _scrub(str(instruction or "")),
+            "start_url": _scrub(str(start_url or "")),
+            "max_subtasks": eff_max,
+            "attachments": att_indexed,
+            "credential": cred_info,
+        }
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ]
+
+        def _validate(graph: ParallelTaskGraphSchema) -> None:
+            validate_subtask_dag(
+                graph,
+                max_subtasks=eff_max,
+                attachment_count=len(clean_att_names),
+            )
+
+        with _scoped_thinking_budget(self.llm_gateway, "llm_plan_thinking_budget"):
+            return self.llm_gateway.chat_structured_with_repair(
+                messages,
+                ParallelTaskGraphSchema,
+                channel="text",
+                max_repair_rounds=max_repair_rounds,
+                validator_fn=_validate,
                 forbidden_secrets=forbidden_secrets,
                 tenant_llm_context=tenant_llm_context,
                 is_batch=is_batch,
@@ -954,6 +1117,20 @@ class AgentOrchestrator:
                 alt = val[:-1] + ("x" if val[-1] == "X" else "X")
                 out = out.replace(alt, ph)
         return out
+
+    def copy_task_inputs(self, src_task_id: str, dst_task_id: str) -> int:
+        """W30 · 将父任务的内存 {{task_input.*}} 占位映射浅复制给子任务，不落盘明文。"""
+        clean_src = str(src_task_id or "").strip()
+        clean_dst = str(dst_task_id or "").strip()
+        if not clean_src or not clean_dst or clean_src == clean_dst:
+            return 0
+        with self._runtime_lock:
+            src_bucket = self._task_inputs.get(clean_src)
+            if not src_bucket:
+                return 0
+            dst_bucket = self._task_inputs.setdefault(clean_dst, {})
+            dst_bucket.update(src_bucket)
+            return len(src_bucket)
 
     def clear_task_inputs(self, task_id: str) -> None:
         """任务结束、取消或释放时销毁任务级敏感输入内存字典。"""
@@ -1328,6 +1505,32 @@ class AgentOrchestrator:
             vision_route_sources=new_vis_sources,
         )
         return updated_state, step_vis_src, step_model_source, step_platform_cost, step_tenant_cost
+
+    @classmethod
+    def merge_extra_llm_responses(
+        cls,
+        state: AgentRunState,
+        responses: Sequence[LLMResponse],
+    ) -> AgentRunState:
+        """将外置单轮文本 LLM 调用（如 parallel_auto 降级 SINGLE 时的拆解调用）token 与成本并入运行态。"""
+        if not responses:
+            return state
+        merged, _, _, step_plat_cost, _ = cls._merge_llm_responses_into_state(
+            state,
+            responses,
+            used_vision=False,
+            planning_call=False,
+        )
+        add_prompt = sum(max(0, int(getattr(r, "prompt_tokens", 0) or 0)) for r in responses)
+        add_vision = sum(max(0, int(getattr(r, "vision_tokens", 0) or 0)) for r in responses)
+        add_comp = sum(max(0, int(getattr(r, "completion_tokens", 0) or 0)) for r in responses)
+        return replace(
+            merged,
+            total_prompt_tokens=int(state.total_prompt_tokens) + add_prompt,
+            total_vision_tokens=int(state.total_vision_tokens) + add_vision,
+            total_completion_tokens=int(state.total_completion_tokens) + add_comp,
+            total_cost_rmb=_quant_cost(state.total_cost_rmb + step_plat_cost),
+        )
 
     def _get_credential_summary(self, credential_id: str | None) -> VaultCredentialSummary | None:
         vault: CredentialVault | None = self.action_executor.vault
@@ -2939,11 +3142,7 @@ class AgentOrchestrator:
                                 )
                             )
                             if len(effective_l3_fields) < len(base_l3_fields):
-                                eff_amt_hint = (
-                                    self._infer_amount_hint(effective_l3_fields, state.attachments)
-                                    if effective_l3_fields
-                                    else None
-                                )
+                                eff_amt_hint = self._infer_amount_hint(effective_l3_fields, state.attachments)
                                 cleaned_l3_action = replace(
                                     l3_pkt.pending_action,
                                     expected_fields=effective_l3_fields,

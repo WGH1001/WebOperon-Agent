@@ -11,8 +11,10 @@ import type {
   CredentialOption,
   DistilledScriptSummary,
   DragSamplePoint,
+  ExecutionStrategy,
   LiveFramePayload,
   LiveViewMode,
+  ParentOrchestrationDetail,
   QueryScope,
   SSEEventItem,
   SSEEventName,
@@ -55,6 +57,7 @@ export interface TaskSubmitDraft {
   qrAutoFilledUrl: string;
   qrNotice: string;
   advancedOpen: boolean;
+  parallelAuto: boolean;
   userTouchedProfile: boolean;
   userTouchedCredential: boolean;
 }
@@ -75,6 +78,7 @@ function createDefaultTaskSubmitDraft(): TaskSubmitDraft {
     qrAutoFilledUrl: '',
     qrNotice: '',
     advancedOpen: false,
+    parallelAuto: false,
     userTouchedProfile: false,
     userTouchedCredential: false,
   };
@@ -229,6 +233,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
   const tasks = ref<TaskSummary[]>([]);
   const activeTaskId = ref<string | null>(null);
   const activeTask = ref<TaskSummary | null>(null);
+  const activeDagParentId = ref<string | null>(null);
+  const dagSubtasks = ref<TaskSummary[]>([]);
+  const dagDetail = ref<ParentOrchestrationDetail | null>(null);
 
   const pendingApprovals = ref<ApprovalSummary[]>([]);
   const activeApprovalId = ref<string | null>(null);
@@ -700,6 +707,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
     tasks.value = [];
     activeTaskId.value = null;
     activeTask.value = null;
+    activeDagParentId.value = null;
+    dagSubtasks.value = [];
+    dagDetail.value = null;
     pendingApprovals.value = [];
     activeApprovalId.value = null;
     activeApprovalDetail.value = null;
@@ -753,21 +763,30 @@ export const useCockpitStore = defineStore('cockpit', () => {
       return;
     }
 
-    // 切回工作台时，若当前仍保留 activeTaskId，自动按实时状态续连长连接或补载结束记录
+    // 切回工作台时，若当前仍保留 activeTaskId（含处于子页签视图），保留并按实时状态续连长连接
     const activeInList = activeTaskId.value
       ? tasks.value.find((t) => t.task_id === activeTaskId.value)
       : undefined;
+    const isActiveChildOfKnownParent = Boolean(
+      !activeInList &&
+        activeTaskId.value &&
+        activeTask.value?.orchestration_mode === 'CHILD_SUBTASK' &&
+        (activeTask.value.parent_task_id || activeDagParentId.value) &&
+        tasks.value.some(
+          (t) => t.task_id === (activeTask.value?.parent_task_id || activeDagParentId.value),
+        ),
+    );
     if (activeInList) {
       const targetIsTerminal =
         TERMINAL_TASK_STATUSES.has(activeInList.status) || isTerminalTaskStatus(activeInList.status);
+      const isParentDag = activeInList.orchestration_mode === 'PARENT_DAG';
       const streamsNeedReconnect =
         !targetIsTerminal &&
         (!sseClient ||
           sseState.value === 'idle' ||
           sseState.value === 'closed' ||
-          !wsClient ||
-          wsState.value === 'idle' ||
-          wsState.value === 'closed');
+          (!isParentDag &&
+            (!wsClient || wsState.value === 'idle' || wsState.value === 'closed')));
       if (
         streamsNeedReconnect ||
         !activeTask.value ||
@@ -775,11 +794,38 @@ export const useCockpitStore = defineStore('cockpit', () => {
         activeTask.value.status !== activeInList.status ||
         (targetIsTerminal &&
           (sseEvents.value.length === 0 ||
-            (!latestFrame.value &&
+            (!isParentDag &&
+              !latestFrame.value &&
               !tailFrameUrl.value &&
               tailFrameFetchedTaskId !== activeInList.task_id)))
       ) {
         await selectTask(activeInList.task_id);
+      } else if (isParentDag) {
+        activeDagParentId.value = activeInList.task_id;
+        await refreshDagSubtasks(activeInList.task_id);
+      }
+    } else if (isActiveChildOfKnownParent && activeTaskId.value) {
+      const parentId = activeTask.value?.parent_task_id || activeDagParentId.value;
+      if (parentId) {
+        activeDagParentId.value = parentId;
+        await refreshDagSubtasks(parentId);
+      }
+      const childSummary =
+        dagSubtasks.value.find((s) => s.task_id === activeTaskId.value) ?? activeTask.value;
+      const childIsTerminal = Boolean(
+        childSummary &&
+          (TERMINAL_TASK_STATUSES.has(childSummary.status) || isTerminalTaskStatus(childSummary.status)),
+      );
+      const childNeedsReconnect =
+        !childIsTerminal &&
+        (!sseClient ||
+          sseState.value === 'idle' ||
+          sseState.value === 'closed' ||
+          !wsClient ||
+          wsState.value === 'idle' ||
+          wsState.value === 'closed');
+      if (childNeedsReconnect || (childSummary && activeTask.value?.status !== childSummary.status)) {
+        await selectTask(activeTaskId.value);
       }
     } else if (tasks.value.length > 0) {
       await selectTask(tasks.value[0].task_id);
@@ -788,6 +834,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
       resetMemoryTelemetry();
       activeTaskId.value = null;
       activeTask.value = null;
+      activeDagParentId.value = null;
+      dagSubtasks.value = [];
+      dagDetail.value = null;
     }
     if (entryLoadEpoch !== workspaceLoadEpoch) {
       return;
@@ -850,6 +899,35 @@ export const useCockpitStore = defineStore('cockpit', () => {
     }
   }
 
+  async function refreshDagSubtasks(parentId?: string): Promise<void> {
+    const pid = parentId ?? activeDagParentId.value;
+    if (!pid || typeof auth.client.getTaskSubtasks !== 'function') {
+      return;
+    }
+    try {
+      const detail = await auth.client.getTaskSubtasks(pid);
+      if (activeDagParentId.value !== pid) {
+        return;
+      }
+      dagDetail.value = detail;
+      dagSubtasks.value = detail.subtasks ?? [];
+      const pIdx = tasks.value.findIndex((t) => t.task_id === detail.parent.task_id);
+      if (pIdx >= 0) {
+        tasks.value.splice(pIdx, 1, detail.parent);
+      }
+      if (activeTaskId.value === detail.parent.task_id) {
+        activeTask.value = detail.parent;
+      } else if (activeTaskId.value) {
+        const subHit = dagSubtasks.value.find((s) => s.task_id === activeTaskId.value);
+        if (subHit) {
+          activeTask.value = subHit;
+        }
+      }
+    } catch {
+      // 兼容未提供子任务接口桩的旧单测，不阻断主流程
+    }
+  }
+
   async function refreshActiveTask(): Promise<void> {
     const targetId = activeTaskId.value;
     if (!targetId) return;
@@ -859,11 +937,30 @@ export const useCockpitStore = defineStore('cockpit', () => {
     }
     activeTask.value = summary;
     syncManualTakeoverPending(summary);
+    if (summary.orchestration_mode === 'CHILD_SUBTASK') {
+      const subIdx = dagSubtasks.value.findIndex((s) => s.task_id === summary.task_id);
+      if (subIdx >= 0) {
+        dagSubtasks.value.splice(subIdx, 1, summary);
+      }
+      if (summary.parent_task_id && activeDagParentId.value !== summary.parent_task_id) {
+        activeDagParentId.value = summary.parent_task_id;
+      }
+      return;
+    }
     const idx = tasks.value.findIndex((t) => t.task_id === summary.task_id);
     if (idx >= 0) {
       tasks.value.splice(idx, 1, summary);
     } else {
       tasks.value.unshift(summary);
+    }
+    if (summary.orchestration_mode === 'PARENT_DAG') {
+      activeDagParentId.value = summary.task_id;
+      if (wsClient) {
+        wsClient.disconnect();
+        wsClient = null;
+        wsState.value = 'idle';
+      }
+      void refreshDagSubtasks(summary.task_id);
     }
   }
 
@@ -929,7 +1026,12 @@ export const useCockpitStore = defineStore('cockpit', () => {
 
   async function ensureLiveWS(targetTaskId?: string, expectedSelectSeq?: number): Promise<void> {
     const taskId = targetTaskId ?? activeTaskId.value;
-    if (!taskId || !activeTask.value || TERMINAL_TASK_STATUSES.has(activeTask.value.status)) {
+    if (
+      !taskId ||
+      !activeTask.value ||
+      activeTask.value.orchestration_mode === 'PARENT_DAG' ||
+      TERMINAL_TASK_STATUSES.has(activeTask.value.status)
+    ) {
       return;
     }
     const startSelectSeq = expectedSelectSeq ?? selectTaskSeq;
@@ -1019,6 +1121,28 @@ export const useCockpitStore = defineStore('cockpit', () => {
     activeTask.value = detail;
     syncManualTakeoverPending(detail);
 
+    if (detail.orchestration_mode === 'PARENT_DAG') {
+      activeDagParentId.value = detail.task_id;
+      await refreshDagSubtasks(detail.task_id);
+      if (reqSeq !== selectTaskSeq) {
+        return;
+      }
+    } else if (detail.orchestration_mode === 'CHILD_SUBTASK' && detail.parent_task_id) {
+      activeDagParentId.value = detail.parent_task_id;
+      await refreshDagSubtasks(detail.parent_task_id);
+      if (reqSeq !== selectTaskSeq) {
+        return;
+      }
+    } else {
+      activeDagParentId.value = null;
+      dagSubtasks.value = [];
+      dagDetail.value = null;
+    }
+
+    if (detail.status === 'PENDING_HUMAN_APPROVAL' && detail.pending_approval_id) {
+      void refreshPendingApprovals(detail.task_id, detail.pending_approval_id).catch(() => undefined);
+    }
+
     if (TERMINAL_TASK_STATUSES.has(detail.status) || isTerminalTaskStatus(detail.status)) {
       if (typeof auth.client.getTaskAuditBundle === 'function') {
         try {
@@ -1083,6 +1207,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
         if (sseClient !== sse || reqSeq !== selectTaskSeq) return;
         await refreshActiveTask();
         await refreshPendingApprovals();
+        if (activeDagParentId.value) {
+          await refreshDagSubtasks();
+        }
       },
       onEvent: (item) => {
         if (sseClient !== sse || reqSeq !== selectTaskSeq || activeTaskId.value !== taskId) {
@@ -1119,8 +1246,29 @@ export const useCockpitStore = defineStore('cockpit', () => {
           triggerActionHighlight(item.payload);
         }
 
+        if (item.event === 'subtask_updated') {
+          const parentIdFromEvt =
+            typeof item.payload.parent_task_id === 'string' && item.payload.parent_task_id.trim()
+              ? item.payload.parent_task_id.trim()
+              : activeDagParentId.value || taskId;
+          activeDagParentId.value = parentIdFromEvt;
+          void refreshDagSubtasks(parentIdFromEvt);
+          if (
+            item.payload.status === 'PENDING_HUMAN_APPROVAL' ||
+            (typeof item.payload.waiting_approval_count === 'number' &&
+              item.payload.waiting_approval_count > 0)
+          ) {
+            void refreshPendingApprovals().catch(() => undefined);
+          }
+          return;
+        }
+
         const payloadStatus =
           typeof item.payload.status === 'string' ? item.payload.status : '';
+        const payloadOrchMode =
+          typeof item.payload.orchestration_mode === 'string'
+            ? item.payload.orchestration_mode
+            : '';
         const isTerminalEvent =
           item.event === 'task_completed' ||
           item.event === 'task_failed' ||
@@ -1145,12 +1293,28 @@ export const useCockpitStore = defineStore('cockpit', () => {
         }
 
         if (item.event === 'task_status' && payloadStatus && activeTask.value) {
+          const nextMode =
+            payloadOrchMode === 'PARENT_DAG' ||
+            payloadOrchMode === 'CHILD_SUBTASK' ||
+            payloadOrchMode === 'SINGLE'
+              ? payloadOrchMode
+              : activeTask.value.orchestration_mode;
           activeTask.value = {
             ...activeTask.value,
             status: payloadStatus as TaskSummary['status'],
+            orchestration_mode: nextMode,
           };
           syncManualTakeoverPending(activeTask.value);
-          if (!TERMINAL_TASK_STATUSES.has(payloadStatus) && !isTerminalTaskStatus(payloadStatus)) {
+          if (nextMode === 'PARENT_DAG') {
+            aiThinking.value = null;
+            activeDagParentId.value = taskId;
+            if (wsClient) {
+              wsClient.disconnect();
+              wsClient = null;
+              wsState.value = 'idle';
+            }
+            void refreshDagSubtasks(taskId);
+          } else if (!TERMINAL_TASK_STATUSES.has(payloadStatus) && !isTerminalTaskStatus(payloadStatus)) {
             void ensureLiveWS(taskId).catch((err) => {
               streamNotice.value = err instanceof Error ? err.message : '直播连接重连失败';
             });
@@ -1260,7 +1424,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
       return;
     }
 
-    await ensureLiveWS(taskId, reqSeq);
+    if (activeTask.value?.orchestration_mode !== 'PARENT_DAG') {
+      await ensureLiveWS(taskId, reqSeq);
+    }
   }
 
   function changeViewMode(mode: LiveViewMode): void {
@@ -1302,6 +1468,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     files: File[];
     script_id?: string;
     script_params?: Record<string, string>;
+    execution_strategy?: ExecutionStrategy;
     wait_for_initial_pause?: boolean;
   }): Promise<TaskSummary> {
     const task = await auth.client.createTask(payload);
@@ -1370,6 +1537,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
     activeTask.value = updated;
     syncManualTakeoverPending(updated);
     await refreshTasks();
+    if (activeDagParentId.value) {
+      await refreshDagSubtasks();
+    }
   }
 
   function prepareRerunFromTask(task: TaskSummary): void {
@@ -1397,6 +1567,10 @@ export const useCockpitStore = defineStore('cockpit', () => {
       const tIdx = tasks.value.findIndex((t) => t.task_id === res.task.task_id);
       if (tIdx >= 0) {
         tasks.value.splice(tIdx, 1, res.task);
+      }
+      const sIdx = dagSubtasks.value.findIndex((s) => s.task_id === res.task.task_id);
+      if (sIdx >= 0) {
+        dagSubtasks.value.splice(sIdx, 1, res.task);
       }
       const awaitingSecond =
         res.approval.status === 'AWAITING_SECOND_APPROVER' ||
@@ -1462,6 +1636,9 @@ export const useCockpitStore = defineStore('cockpit', () => {
     tasks,
     activeTaskId,
     activeTask,
+    activeDagParentId,
+    dagSubtasks,
+    dagDetail,
     pendingApprovals,
     activeApprovalId,
     activeApprovalDetail,
@@ -1513,6 +1690,7 @@ export const useCockpitStore = defineStore('cockpit', () => {
     consumePendingNotificationFocus,
     refreshTasks,
     refreshActiveTask,
+    refreshDagSubtasks,
     refreshPendingApprovals,
     selectTask,
     ensureLiveWS,

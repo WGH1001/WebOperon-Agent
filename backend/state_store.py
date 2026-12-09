@@ -87,6 +87,10 @@ class BackendTaskModel(_StateBase):
     suspended_since_iso: Mapped[str | None] = mapped_column(PgTimestamptzIsoStr(), nullable=True)
     error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     security_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    orchestration_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="SINGLE")
+    parent_task_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True, default=None)
+    subtask_key: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    depends_on_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     created_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(PgTimestamptzIsoStr(), nullable=False)
 
@@ -426,6 +430,26 @@ class BackendStateStore:
                     conn.execute(
                         text("ALTER TABLE backend_tasks ADD COLUMN category_code VARCHAR(64)")
                     )
+                if task_cols and "orchestration_mode" not in task_cols:
+                    conn.execute(
+                        text("ALTER TABLE backend_tasks ADD COLUMN orchestration_mode VARCHAR(24) NOT NULL DEFAULT 'SINGLE'")
+                    )
+                if task_cols and "parent_task_id" not in task_cols:
+                    conn.execute(
+                        text("ALTER TABLE backend_tasks ADD COLUMN parent_task_id VARCHAR(64)")
+                    )
+                if task_cols and "subtask_key" not in task_cols:
+                    conn.execute(
+                        text("ALTER TABLE backend_tasks ADD COLUMN subtask_key VARCHAR(64)")
+                    )
+                if task_cols and "depends_on_json" not in task_cols:
+                    conn.execute(
+                        text("ALTER TABLE backend_tasks ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'")
+                    )
+                if task_cols:
+                    conn.execute(
+                        text("CREATE INDEX IF NOT EXISTS ix_backend_tasks_parent_task_id ON backend_tasks (parent_task_id)")
+                    )
             else:
                 conn.execute(
                     text(
@@ -440,6 +464,31 @@ class BackendStateStore:
                 conn.execute(
                     text(
                         "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS category_code VARCHAR(64)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS orchestration_mode VARCHAR(24) NOT NULL DEFAULT 'SINGLE'"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS parent_task_id VARCHAR(64)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS subtask_key VARCHAR(64)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "ALTER TABLE backend.backend_tasks ADD COLUMN IF NOT EXISTS depends_on_json TEXT NOT NULL DEFAULT '[]'"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_backend_backend_tasks_parent_task_id ON backend.backend_tasks (parent_task_id)"
                     )
                 )
 
@@ -985,9 +1034,16 @@ class BackendStateStore:
         quantity_columns: Sequence[str] = (),
         attachment_paths: Sequence[str] = (),
         expected_fields: Sequence[dict[str, Any]] = (),
+        orchestration_mode: str = "SINGLE",
+        parent_task_id: str | None = None,
+        subtask_key: str | None = None,
+        depends_on: Sequence[str] = (),
         now: datetime | None = None,
     ) -> BackendTaskModel:
         now_iso = _ensure_utc(now).isoformat()
+        clean_mode = str(orchestration_mode or "SINGLE").strip().upper()
+        if clean_mode not in ("SINGLE", "PARENT_DAG", "CHILD_SUBTASK"):
+            raise ValueError(f"不支持的 orchestration_mode: {orchestration_mode!r}")
         row = BackendTaskModel(
             task_id=task_id,
             tenant_id=tenant_id.strip(),
@@ -1015,6 +1071,10 @@ class BackendStateStore:
             suspended_since_iso=None,
             error_message="",
             security_reason="",
+            orchestration_mode=clean_mode,
+            parent_task_id=(str(parent_task_id).strip()[:64] or None) if parent_task_id is not None else None,
+            subtask_key=(str(subtask_key).strip()[:64] or None) if subtask_key is not None else None,
+            depends_on_json=json.dumps([str(k) for k in depends_on if str(k).strip()], ensure_ascii=False),
             created_at_iso=now_iso,
             updated_at_iso=now_iso,
         )
@@ -1048,6 +1108,7 @@ class BackendStateStore:
         category_code: str | None = None,
         sort_by: str = "created_at",
         sort_order: str = "desc",
+        include_children: bool = True,
     ) -> list[BackendTaskModel]:
         clean_status = str(status_filter or "").strip() or None
         clean_cat = str(category_code or "").strip() or None
@@ -1058,6 +1119,8 @@ class BackendStateStore:
 
         with self._lock, self._session_factory() as db:
             stmt = select(BackendTaskModel).where(BackendTaskModel.tenant_id == tenant_id.strip())
+            if not include_children:
+                stmt = stmt.where(BackendTaskModel.orchestration_mode != "CHILD_SUBTASK")
             if clean_status:
                 stmt = stmt.where(BackendTaskModel.status == clean_status)
             if initiator_id is not None:
@@ -1115,6 +1178,34 @@ class BackendStateStore:
             )
         return rows
 
+    def list_subtasks_for_parent(
+        self,
+        parent_task_id: str,
+        *,
+        tenant_id: str,
+    ) -> list[BackendTaskModel]:
+        """按租户与父任务 ID 列出全部子任务（跨租户父任务按 fail-closed 拒绝）。"""
+        clean_pid = str(parent_task_id or "").strip()
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_pid or not clean_tid:
+            return []
+        with self._lock, self._session_factory() as db:
+            parent_row = db.get(BackendTaskModel, clean_pid)
+            if parent_row is not None and parent_row.tenant_id != clean_tid:
+                raise TenantIsolationViolationError(
+                    f"跨租户越权访问父任务子任务列表 {clean_pid!r}"
+                )
+            stmt = (
+                select(BackendTaskModel)
+                .where(
+                    BackendTaskModel.tenant_id == clean_tid,
+                    BackendTaskModel.parent_task_id == clean_pid,
+                    BackendTaskModel.orchestration_mode == "CHILD_SUBTASK",
+                )
+                .order_by(BackendTaskModel.created_at_iso.asc(), BackendTaskModel.task_id.asc())
+            )
+            return list(db.scalars(stmt).all())
+
     def list_suspended_tasks(self) -> list[BackendTaskModel]:
         with self._lock, self._session_factory() as db:
             stmt = select(BackendTaskModel).where(
@@ -1139,12 +1230,16 @@ class BackendStateStore:
         total_cost_rmb: Decimal | str | None = None,
         attachment_paths: Sequence[str] | None = None,
         clarification_questions: Sequence[str] | None = None,
-        receipt_summary: Mapping[str, str] | None = None,
+        receipt_summary: Mapping[str, Any] | None = None,
         pending_approval_id: str | None = "__KEEP__",
         active_session_id: str | None = "__KEEP__",
         suspended_since_iso: str | None = "__KEEP__",
         error_message: str | None = None,
         security_reason: str | None = None,
+        orchestration_mode: str | None = None,
+        parent_task_id: str | None = "__KEEP__",
+        subtask_key: str | None = "__KEEP__",
+        depends_on: Sequence[str] | None = None,
         now: datetime | None = None,
     ) -> BackendTaskModel:
         now_iso = _ensure_utc(now).isoformat()
@@ -1181,6 +1276,17 @@ class BackendStateStore:
                 row.error_message = error_message
             if security_reason is not None:
                 row.security_reason = security_reason
+            if orchestration_mode is not None:
+                clean_mode = str(orchestration_mode).strip().upper()
+                if clean_mode not in ("SINGLE", "PARENT_DAG", "CHILD_SUBTASK"):
+                    raise ValueError(f"不支持的 orchestration_mode: {orchestration_mode!r}")
+                row.orchestration_mode = clean_mode
+            if parent_task_id != "__KEEP__":
+                row.parent_task_id = (str(parent_task_id).strip()[:64] or None) if parent_task_id is not None else None
+            if subtask_key != "__KEEP__":
+                row.subtask_key = (str(subtask_key).strip()[:64] or None) if subtask_key is not None else None
+            if depends_on is not None:
+                row.depends_on_json = json.dumps([str(k) for k in depends_on if str(k).strip()], ensure_ascii=False)
             row.updated_at_iso = now_iso
             db.commit()
             db.refresh(row)
@@ -2787,6 +2893,16 @@ class TenantAuditGateway:
         tok_kwargs: dict[str, Any] = {}
         if best_tokens is not None and best_tokens > cur_tokens:
             tok_kwargs["total_tokens"] = best_tokens
+
+        if (
+            str(getattr(task, "orchestration_mode", "SINGLE") or "SINGLE") == "PARENT_DAG"
+            and task.status
+            in ("COMPLETED", "FAILED", "CANCELLED", "CIRCUIT_BROKEN", "TERMINATED_SECURITY", "NEEDS_RERUN")
+        ):
+            if tok_kwargs:
+                updated = self.state_store.update_task(task_id, **tok_kwargs)
+                return updated.status  # type: ignore[return-value]
+            return task.status  # type: ignore[return-value]
 
         if inferred is not None and inferred != task.status:
             if inferred in ("COMPLETED", "FAILED", "CANCELLED", "CIRCUIT_BROKEN", "TERMINATED_SECURITY", "NEEDS_RERUN"):

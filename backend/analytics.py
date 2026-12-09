@@ -174,6 +174,8 @@ def _filter_tenant_tasks_in_window(
     rows = ctx.state_store.list_tasks(tenant_id, initiator_id=initiator_id)
     matched: list[tuple[Any, datetime]] = []
     for row in rows:
+        if str(getattr(row, "orchestration_mode", "SINGLE") or "SINGLE") == "PARENT_DAG":
+            continue
         created_utc = _parse_row_utc(getattr(row, "created_at_iso", ""))
         if created_utc is None:
             continue

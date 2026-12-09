@@ -157,6 +157,12 @@ const tier = computed<TierMode>({
     cockpit.taskSubmitDraft.tier = val;
   },
 });
+const parallelAuto = computed<boolean>({
+  get: () => cockpit.taskSubmitDraft.parallelAuto,
+  set: (val) => {
+    cockpit.taskSubmitDraft.parallelAuto = val;
+  },
+});
 const selectedFiles = computed<File[]>({
   get: () => cockpit.taskSubmitFiles,
   set: (val) => {
@@ -601,6 +607,7 @@ async function handleCreateTask(): Promise<void> {
             script_params: parsedScriptParams,
           }
         : {}),
+      ...(parallelAuto.value ? { execution_strategy: 'parallel_auto' as const } : {}),
     };
     await cockpit.createTaskAndFocus(payload as Parameters<typeof cockpit.createTaskAndFocus>[0]);
     selectedFiles.value = [];
@@ -985,6 +992,20 @@ function switchScope(next: 'own' | 'all'): void {
                 data-testid="script-required-params-hint"
               >
                 声明参数：{{ selectedScriptMeta.required_params.map((p) => p.field_key).join(', ') }}
+              </div>
+            </div>
+
+            <div>
+              <label class="confirm-check" data-testid="parallel-auto-option">
+                <input
+                  v-model="parallelAuto"
+                  type="checkbox"
+                  data-testid="parallel-auto-checkbox"
+                />
+                <span>自动拆解并行执行</span>
+              </label>
+              <div class="profile-meta">
+                开启后，多子目标任务将自动拆分为多个独立标签页并发执行（选用已发布操作模板时仍按单流程回放）。
               </div>
             </div>
 

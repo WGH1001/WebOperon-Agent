@@ -17,6 +17,7 @@ import threading
 from typing import Any, Callable, Mapping, Sequence
 
 from backend.auth_store import AuthStore
+from backend.dag_scheduler import ParallelDagScheduler
 from backend.live_stream import LiveStreamHub
 from backend.models import (
     ApprovalDecisionResponse,
@@ -67,6 +68,7 @@ from core.hybrid_replay import HybridReplayRunner
 from core.llm_gateway import (
     FieldSourceKind,
     LLMCallAbortedError,
+    StructuredRepairError,
     TenantLLMContext,
     VisionByokRequiredError,
 )
@@ -85,7 +87,7 @@ from core.script_store import (
     ScriptVersionConflictError,
 )
 from core.settings import AppSettings, TierMode
-from core.task_planner import AgentOrchestrator
+from core.task_planner import AgentOrchestrator, SubtaskDagValidationError, validate_subtask_dag
 from core.trajectory_distiller import DistillationError, TrajectoryDistiller
 
 _LOGGER = logging.getLogger(__name__)
@@ -592,6 +594,10 @@ def to_task_summary(
         model_source=(cost_ledger.model_source if cost_ledger is not None else None),  # type: ignore[arg-type]
         tenant_cost_rmb=(cost_ledger.tenant_cost_rmb if cost_ledger is not None else None),
         tenant_cost_status=(cost_ledger.tenant_cost_status if cost_ledger is not None else None),  # type: ignore[arg-type]
+        orchestration_mode=str(getattr(row, "orchestration_mode", "SINGLE") or "SINGLE"),  # type: ignore[arg-type]
+        parent_task_id=getattr(row, "parent_task_id", None),
+        subtask_key=getattr(row, "subtask_key", None),
+        depends_on=json.loads(getattr(row, "depends_on_json", "[]") or "[]"),
     )
 
 
@@ -690,6 +696,24 @@ class BackendTaskManager:
         self._deferred_terminal_sse_by_task: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._deferred_suspend_sse_by_task: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._cancel_requested_tasks: set[str] = set()
+        self._protected_upload_roots: set[str] = set()
+        self.dag_scheduler = ParallelDagScheduler(self)
+
+    def is_cancel_requested(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._cancel_requested_tasks
+
+    def mark_upload_root_protected(self, upload_root: Path | str | None) -> None:
+        if upload_root is None:
+            return
+        with self._lock:
+            self._protected_upload_roots.add(str(Path(upload_root).resolve()))
+
+    def is_upload_root_protected(self, upload_root: Path | str | None) -> bool:
+        if upload_root is None:
+            return False
+        with self._lock:
+            return str(Path(upload_root).resolve()) in self._protected_upload_roots
 
     def _to_task_summary(
         self,
@@ -711,6 +735,12 @@ class BackendTaskManager:
                 self._mem_status_by_task[task_id] = (updated.status, updated.updated_at_iso)
                 if updated.status in _TERMINAL_TASK_STATUSES:
                     self.orchestrator.clear_manual_takeover(task_id)
+            if (
+                str(getattr(updated, "orchestration_mode", "SINGLE") or "SINGLE") == "CHILD_SUBTASK"
+                and getattr(updated, "parent_task_id", None)
+            ):
+                with suppress(Exception):
+                    self.dag_scheduler.on_subtask_status_changed(updated)
         return updated
 
     def _notify_users_best_effort(
@@ -817,6 +847,29 @@ class BackendTaskManager:
     def set_batch_terminal_callback(self, cb: Callable[..., Any] | None) -> None:
         self._batch_terminal_callback = cb
 
+    async def _notify_dag_subtask_terminal(
+        self,
+        *,
+        task_id: str,
+        event: str,
+        approval_id: str | None = None,
+        error_code: str = "",
+        error_message: str = "",
+        now: datetime | None = None,
+    ) -> None:
+        """W30 · lock-free 子任务终局/挂起通知钩子（绝不获取异步任务锁）。"""
+        _ = now
+        try:
+            self.dag_scheduler.on_subtask_terminal(
+                task_id=task_id,
+                event=event,
+                approval_id=approval_id,
+                error_code=error_code,
+                error_message=error_message,
+            )
+        except Exception as exc:
+            _LOGGER.warning("DAG subtask terminal callback failed on task %s (%s): %s", task_id, event, exc)
+
     async def _notify_batch_terminal(
         self,
         *,
@@ -829,22 +882,29 @@ class BackendTaskManager:
         now: datetime | None = None,
     ) -> None:
         cb = self._batch_terminal_callback
-        if cb is None:
-            return
-        try:
-            res = cb(
-                task_id=task_id,
-                event=event,
-                approval_id=approval_id,
-                error_code=error_code,
-                error_message=error_message,
-                is_offpeak_routed=is_offpeak_routed,
-                now=now,
-            )
-            if inspect.isawaitable(res):
-                await res
-        except Exception as exc:
-            _LOGGER.warning("Batch terminal callback failed on task %s (%s): %s", task_id, event, exc)
+        if cb is not None:
+            try:
+                res = cb(
+                    task_id=task_id,
+                    event=event,
+                    approval_id=approval_id,
+                    error_code=error_code,
+                    error_message=error_message,
+                    is_offpeak_routed=is_offpeak_routed,
+                    now=now,
+                )
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                _LOGGER.warning("Batch terminal callback failed on task %s (%s): %s", task_id, event, exc)
+        await self._notify_dag_subtask_terminal(
+            task_id=task_id,
+            event=event,
+            approval_id=approval_id,
+            error_code=error_code,
+            error_message=error_message,
+            now=now,
+        )
 
     def get_task_lock(self, task_id: str) -> asyncio.Lock:
         with self._lock:
@@ -894,6 +954,8 @@ class BackendTaskManager:
             with suppress(asyncio.CancelledError):
                 await self._reaper_task
             self._reaper_task = None
+
+        await self.dag_scheduler.stop_all()
 
         with self._lock:
             bg_list = list(self._bg_tasks.values())
@@ -2380,9 +2442,25 @@ class BackendTaskManager:
         now: datetime | None = None,
         wait_for_initial_pause: bool = True,
         category_code: str | None = None,
+        execution_strategy: str = "single",
+        orchestration_mode: str = "SINGLE",
+        parent_task_id: str | None = None,
+        subtask_key: str | None = None,
+        depends_on: Sequence[str] = (),
+        existing_task_id: str | None = None,
+        upload_root: Path | None = None,
     ) -> TaskSummaryResponse:
         """创建任务、前置超保活抢占巡检、启动执行并在需要时保留挂起浏览器席位。"""
         now_dt = _ensure_utc(now)
+        eff_strategy = str(execution_strategy or "single").strip().lower()
+        if eff_strategy not in ("single", "parallel_auto"):
+            raise TaskConflictError(
+                status_code=422,
+                error_code="INVALID_EXECUTION_STRATEGY",
+                detail=f"不支持的执行策略 {execution_strategy!r}，仅允许 'single' 或 'parallel_auto'",
+            )
+        if script_id or existing_task_id is not None or str(orchestration_mode or "SINGLE").strip().upper() != "SINGLE":
+            eff_strategy = "single"
         if credential_id:
             owner = self.state_store.get_resource_tenant("credential", credential_id)
             if owner != user.tenant_id:
@@ -2418,7 +2496,7 @@ class BackendTaskManager:
                     detail=f"剧本 {script_id!r} 钉死版本为 v{expected_script_version}，当前已发布版本为 v{published_script.version}",
                 )
 
-        task_id = f"task_{secrets.token_hex(8)}"
+        task_id = existing_task_id.strip() if (existing_task_id and existing_task_id.strip()) else f"task_{secrets.token_hex(8)}"
         is_free_browse = profile_id == FREE_BROWSE_PROFILE_ID
         if is_free_browse:
             if self.is_strict_allowlist_mode(user.tenant_id):
@@ -2564,21 +2642,28 @@ class BackendTaskManager:
                 forbidden_secrets=forbidden,
                 created_at=now_dt,
             )
-            created_task = self.state_store.create_task(
-                task_id=task_id,
-                tenant_id=user.tenant_id,
-                initiator_id=user.user_id,
-                initiator_role=user.role,
-                profile_id=profile_id,
-                credential_id=credential_id,
-                tier=eff_tier,
-                instruction=safe_instruction,
-                category_code=category_code,
-                amount_columns=amount_columns,
-                quantity_columns=quantity_columns,
-                attachment_paths=[str(a) for a in attachments],
-                now=now_dt,
-            )
+            if existing_task_id is not None:
+                created_task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+            else:
+                created_task = self.state_store.create_task(
+                    task_id=task_id,
+                    tenant_id=user.tenant_id,
+                    initiator_id=user.user_id,
+                    initiator_role=user.role,
+                    profile_id=profile_id,
+                    credential_id=credential_id,
+                    tier=eff_tier,
+                    instruction=safe_instruction,
+                    category_code=category_code,
+                    amount_columns=amount_columns,
+                    quantity_columns=quantity_columns,
+                    attachment_paths=[str(a) for a in attachments],
+                    orchestration_mode=orchestration_mode,
+                    parent_task_id=parent_task_id,
+                    subtask_key=subtask_key,
+                    depends_on=depends_on,
+                    now=now_dt,
+                )
             with self._lock:
                 self._mem_status_by_task[task_id] = (created_task.status, created_task.updated_at_iso)
             if batch_item_id:
@@ -2596,7 +2681,8 @@ class BackendTaskManager:
                         exc,
                     )
         except Exception:
-            self.orchestrator.clear_task_inputs(task_id)
+            if existing_task_id is None:
+                self.orchestrator.clear_task_inputs(task_id)
             raise
 
         should_navigate = bool(start_url)
@@ -2647,7 +2733,205 @@ class BackendTaskManager:
 
         async def _runner() -> TaskSummaryResponse:
             session: BrowserSession | None = None
+            decompose_resps: list[Any] = []
             try:
+                if eff_strategy == "parallel_auto" and published_script is None:
+                    cur_pre = self.state_store.get_task(task_id)
+                    if self.is_cancel_requested(task_id) or (
+                        cur_pre is not None and cur_pre.status in _TERMINAL_TASK_STATUSES
+                    ):
+                        await self._release_task_session(task_id, cleanup_state=True)
+                        return self._to_task_summary(cur_pre if cur_pre is not None else created_task)
+
+                    dag_graph = None
+                    dag_topo: list[str] = []
+                    max_sub = max(2, min(6, max(int(getattr(self.settings, "max_parallel_subtasks", 3) or 3), 6)))
+                    att_names = [Path(str(a)).name for a in attachments]
+                    cred_sum_for_dag = self.orchestrator._get_credential_summary(credential_id)
+                    self.sse_bus.publish(
+                        task_id,
+                        tenant_id=user.tenant_id,
+                        event_type="llm_thinking",
+                        data={"stage": "decompose", "channel": "text", "step_no": 0},
+                        forbidden_secrets=forbidden,
+                    )
+                    try:
+                        with self.orchestrator.bind_task_runtime(
+                            task_id,
+                            tenant_llm_context=llm_ctx,
+                            extra_forbidden_secrets=forbidden,
+                            budget_overrides=budget_ov,
+                            is_batch=is_batch,
+                            now_local=now_local,
+                        ):
+                            dag_graph, decompose_resps = await self.orchestrator._run_abortable_llm_call(
+                                task_id,
+                                self.orchestrator.task_planner.decompose_parallel_dag,
+                                safe_instruction,
+                                attachment_names=att_names,
+                                start_url=start_url,
+                                max_subtasks=max_sub,
+                                credential_summary=cred_sum_for_dag,
+                                forbidden_secrets=forbidden,
+                                tenant_llm_context=llm_ctx,
+                                is_batch=is_batch,
+                                now_local=now_local,
+                                text_scrubber=lambda s: self.orchestrator.replace_task_inputs_in_text(task_id, s),
+                            )
+                    except asyncio.CancelledError:
+                        await self._release_task_session(task_id, cleanup_state=True)
+                        raise
+                    except LLMCallAbortedError:
+                        cur_aborted = self.state_store.get_task(task_id)
+                        if self.is_cancel_requested(task_id) or (
+                            cur_aborted is not None and cur_aborted.status == "CANCELLED"
+                        ):
+                            await self._release_task_session(task_id, cleanup_state=True)
+                            return self._to_task_summary(cur_aborted if cur_aborted is not None else created_task)
+                        dag_graph = None
+                    except SecretLeakBlockedError as sec_exc:
+                        await self._release_task_session(task_id, cleanup_state=True)
+                        async with self.get_task_lock(task_id):
+                            with suppress(AuditPersistenceError):
+                                self._append_audit_strict(
+                                    tenant_id=user.tenant_id,
+                                    task_id=task_id,
+                                    actor_role=user.role,
+                                    actor_id=user.user_id,
+                                    event_kind=AuditEventKind.SECURITY_ALERT,
+                                    target_url=start_url,
+                                    payload={"reason": "TERMINATED_SECURITY", "detail": str(sec_exc)},
+                                    forbidden_secrets=forbidden,
+                                    created_at=now_dt,
+                                )
+                            row_leak = self._update_task_and_sync_takeover(
+                                task_id,
+                                status="TERMINATED_SECURITY",
+                                security_reason=str(sec_exc),
+                                error_message=str(sec_exc),
+                                now=now_dt,
+                            )
+                            self.sse_bus.publish(
+                                task_id,
+                                tenant_id=user.tenant_id,
+                                event_type="security_alert",
+                                data={"reason": "TERMINATED_SECURITY", "detail": str(sec_exc)},
+                                forbidden_secrets=forbidden,
+                            )
+                            self.sse_bus.publish(
+                                task_id,
+                                tenant_id=user.tenant_id,
+                                event_type="task_status",
+                                data={"status": "TERMINATED_SECURITY"},
+                                forbidden_secrets=forbidden,
+                            )
+                            await self._notify_batch_terminal(
+                                task_id=task_id,
+                                event="TERMINATED_SECURITY",
+                                error_code="SECRET_LEAK_BLOCKED",
+                                error_message=str(sec_exc),
+                                now=now_dt,
+                            )
+                            return self._to_task_summary(row_leak)
+                    except (SubtaskDagValidationError, StructuredRepairError, Exception) as deg_exc:
+                        _LOGGER.warning(
+                            "Parallel DAG decompose failed on task %s, falling back to SINGLE: %s",
+                            task_id,
+                            deg_exc,
+                        )
+                        dag_graph = None
+
+                    if dag_graph is not None and dag_graph.should_parallelize:
+                        try:
+                            dag_topo = validate_subtask_dag(
+                                dag_graph,
+                                max_subtasks=max_sub,
+                                attachment_count=len(attachments),
+                            )
+                        except SubtaskDagValidationError as val_exc:
+                            _LOGGER.warning(
+                                "Parallel DAG deterministic validation failed on task %s, falling back to SINGLE: %s",
+                                task_id,
+                                val_exc,
+                            )
+                            dag_topo = []
+
+                    if dag_graph is not None and dag_graph.should_parallelize and len(dag_topo) >= 2:
+                        upgraded = False
+                        async with self.get_task_lock(task_id):
+                            cur_up = self.state_store.get_task(task_id)
+                            if (
+                                self.is_cancel_requested(task_id)
+                                or (cur_up is not None and cur_up.status in _TERMINAL_TASK_STATUSES)
+                            ):
+                                await self._release_task_session(task_id, cleanup_state=True)
+                                return self._to_task_summary(cur_up if cur_up is not None else created_task)
+                            try:
+                                self._append_audit_strict(
+                                    tenant_id=user.tenant_id,
+                                    task_id=task_id,
+                                    step_index=0,
+                                    actor_role=user.role,
+                                    actor_id=user.user_id,
+                                    event_kind=AuditEventKind.ACTION_PLANNED,
+                                    target_url=start_url,
+                                    payload={
+                                        "plan_status": "READY",
+                                        "orchestration_mode": "PARENT_DAG",
+                                        "subtask_count": len(dag_topo),
+                                        "subtask_keys": list(dag_topo),
+                                    },
+                                    forbidden_secrets=forbidden,
+                                    created_at=now_dt,
+                                )
+                            except AuditPersistenceError as aud_exc:
+                                return await self._escalate_on_audit_failure(
+                                    task_id=task_id,
+                                    tenant_id=user.tenant_id,
+                                    reason=str(aud_exc),
+                                    forbidden=forbidden,
+                                    now=now_dt,
+                                )
+                            self._update_task_and_sync_takeover(
+                                task_id,
+                                orchestration_mode="PARENT_DAG",
+                                status="RUNNING",
+                                now=now_dt,
+                            )
+                            upgraded = True
+                        if upgraded:
+                            self.sse_bus.publish(
+                                task_id,
+                                tenant_id=user.tenant_id,
+                                event_type="task_status",
+                                data={"status": "RUNNING", "orchestration_mode": "PARENT_DAG"},
+                                forbidden_secrets=forbidden,
+                            )
+                            dag_ctx = await self.dag_scheduler.start_dag(
+                                parent_task_id=task_id,
+                                user=user,
+                                profile_id=profile_id,
+                                start_url=start_url,
+                                credential_id=credential_id,
+                                tier=eff_tier,
+                                category_code=category_code,
+                                attachments=[str(a) for a in attachments],
+                                amount_columns=amount_columns,
+                                quantity_columns=quantity_columns,
+                                extra_expected_fields=safe_extra_expected,
+                                is_batch=is_batch,
+                                now_local=now_local,
+                                now=now,
+                                upload_root=upload_root,
+                                graph=dag_graph,
+                                topo_order=dag_topo,
+                            )
+                            if wait_for_initial_pause:
+                                await dag_ctx.initial_dispatch_ready.wait()
+                            return self._to_task_summary(
+                                self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+                            )
+
                 try:
                     session = await self.browser_pool.acquire(task_id, profile_id)
                 except asyncio.CancelledError:
@@ -3066,6 +3350,8 @@ class BackendTaskManager:
                                 is_batch=is_batch,
                                 now_local=now_local,
                             )
+                    if decompose_resps:
+                        run_state = self.orchestrator.merge_extra_llm_responses(run_state, decompose_resps)
                     async with self.get_task_lock(task_id):
                         cur_row = self.state_store.get_task(task_id)
                         if cur_row is not None and cur_row.status == "CANCELLED":
@@ -3518,6 +3804,12 @@ class BackendTaskManager:
         _ = now
         task = self.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
         assert_owner_or_admin(user, task.initiator_id, resource_label="任务", resource_id=task.task_id)
+        if str(getattr(task, "orchestration_mode", "SINGLE") or "SINGLE") == "PARENT_DAG":
+            raise TaskConflictError(
+                status_code=409,
+                error_code="INVALID_TASK_STATE",
+                detail="并行编排父任务不持有独立浏览器会话，请切换至具体子任务页签发起人工接管",
+            )
         with self._lock:
             eff_status = task.status
             mem = self._mem_status_by_task.get(task_id)
@@ -3935,6 +4227,7 @@ class BackendTaskManager:
         with self._lock:
             self._cancel_requested_tasks.add(task_id)
         try:
+            self.dag_scheduler.request_cancel_parent(task_id)
             self.orchestrator.abort_task_llm(task_id)
             with self._lock:
                 bg = self._bg_tasks.pop(task_id, None)
@@ -3942,6 +4235,33 @@ class BackendTaskManager:
                 bg.cancel()
                 with suppress(asyncio.CancelledError):
                     await bg
+
+            # W30 锁序红线（Guardrail A）：在未持有父任务 get_task_lock(parent_id) 前级联取消全部子任务并停调度器
+            pre_children = self.state_store.list_subtasks_for_parent(task_id, tenant_id=user.tenant_id)
+            if (
+                str(getattr(task, "orchestration_mode", "SINGLE") or "SINGLE") == "PARENT_DAG"
+                or pre_children
+            ):
+                for sub_row in pre_children:
+                    if sub_row.status not in ("COMPLETED", "FAILED", "CANCELLED", "TERMINATED_SECURITY"):
+                        with suppress(Exception):
+                            await self.cancel_task(
+                                user=user,
+                                task_id=sub_row.task_id,
+                                reason=reason,
+                                now=now,
+                            )
+                await self.dag_scheduler.stop_parent(task_id)
+                late_children = self.state_store.list_subtasks_for_parent(task_id, tenant_id=user.tenant_id)
+                for sub_row in late_children:
+                    if sub_row.status not in ("COMPLETED", "FAILED", "CANCELLED", "TERMINATED_SECURITY"):
+                        with suppress(Exception):
+                            await self.cancel_task(
+                                user=user,
+                                task_id=sub_row.task_id,
+                                reason=reason,
+                                now=now,
+                            )
 
             async with self.get_task_lock(task_id):
                 with self._lock:
@@ -4100,6 +4420,13 @@ class BackendTaskManager:
                 pending_approval_id=None,
                 suspended_since_iso=None,
                 security_reason=violation_reason,
+                error_message=violation_reason,
+                now=now_dt,
+            )
+            await self._notify_batch_terminal(
+                task_id=task.task_id,
+                event="TERMINATED_SECURITY",
+                error_code="SESSION_LOCKED_HIGH_RISK_VIOLATION",
                 error_message=violation_reason,
                 now=now_dt,
             )

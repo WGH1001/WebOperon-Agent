@@ -522,6 +522,8 @@ class CancelTaskRequest(BaseModel):
 
 TaskModelSourceKind = Literal["CATALOG", "BYOK", "MIXED"]
 TenantCostStatusKind = Literal["MEASURED", "UNMETERED", "UNKNOWN"]
+OrchestrationModeKind = Literal["SINGLE", "PARENT_DAG", "CHILD_SUBTASK"]
+ExecutionStrategyKind = Literal["single", "parallel_auto"]
 
 
 class TaskSummaryResponse(BaseModel):
@@ -540,7 +542,7 @@ class TaskSummaryResponse(BaseModel):
     vision_calls_used: int
     total_tokens: int = 0
     total_cost_rmb: str
-    receipt_summary: dict[str, str]
+    receipt_summary: dict[str, Any] = Field(default_factory=dict)
     error_message: str
     security_reason: str
     pending_approval_id: str | None = None
@@ -550,6 +552,20 @@ class TaskSummaryResponse(BaseModel):
     model_source: TaskModelSourceKind | None = None
     tenant_cost_rmb: str | None = None
     tenant_cost_status: TenantCostStatusKind | None = None
+    orchestration_mode: OrchestrationModeKind = "SINGLE"
+    parent_task_id: str | None = None
+    subtask_key: str | None = None
+    depends_on: list[str] = Field(default_factory=list)
+
+
+class ParentOrchestrationDetailResponse(BaseModel):
+    parent: TaskSummaryResponse
+    subtasks: list[TaskSummaryResponse] = Field(default_factory=list)
+    running_count: int = 0
+    waiting_approval_count: int = 0
+    waiting_takeover_count: int = 0
+    completed_count: int = 0
+    failed_count: int = 0
 
 
 class CreateTaskResponse(BaseModel):

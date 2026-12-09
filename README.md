@@ -128,7 +128,7 @@ npm run dev
 | `JWT_SECRET_KEY` / `APPROVAL_HMAC_SECRET` | ≥32 字节鉴权与 L3 签章密钥 |
 | `MODEL_ENV` | `demo`（硅基流动）/ `prod`（企业内网网关） |
 | `SILICONFLOW_API_KEY` / `PRIVATE_API_KEY` | 平台模型通道密钥 |
-| `BROWSER_POOL_MAX_SESSIONS` | 浏览器并发席位（4C8G 起步建议 1~2） |
+| `BROWSER_POOL_MAX_SESSIONS` | 浏览器并发席位（4C8G 起步建议 1~2；启用多标签页并行执行时推荐调高至 `4`，配合 `MAX_PARALLEL_SUBTASKS` 默认 `3`） |
 | `AUDIT_FRAME_RETENTION_DAYS` / `AUDIT_MAX_DISK_GB` | 审计帧保留期与磁盘配额 |
 | `BATCH_MAX_*` / `MAX_UPLOAD_FILE_MB` / `NGINX_CLIENT_MAX_BODY_MB` | 批量预算与上传上限（默认单文件 `200MB`，Nginx 请求体 `410MB`） |
 

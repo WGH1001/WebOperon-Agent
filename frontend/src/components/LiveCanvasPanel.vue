@@ -38,10 +38,109 @@ const RECEIPT_KEY_LABELS: Record<string, string> = {
   verified_title: '页面标题',
   status: '状态',
   message: '说明',
+  orchestration_mode: '编排模式',
+  total_subtasks: '子任务总数',
+  completed_count: '已完成数',
+  failed_count: '未完成数',
+  cancelled_count: '已取消数',
+  completed_subtasks: '已完成子任务明细',
+  failed_subtasks: '未完成子任务明细',
 };
 
 function formatReceiptKey(key: string): string {
   return RECEIPT_KEY_LABELS[key] ?? key;
+}
+
+function formatReceiptValue(val: unknown): string {
+  if (val === null || val === undefined) {
+    return '—';
+  }
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+    return String(val);
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) {
+      return '无';
+    }
+    return val
+      .map((item) => {
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          const label = String(obj.title || obj.subtask_key || obj.task_id || '');
+          const st = obj.status ? formatTaskStatus(String(obj.status)) : '';
+          const err = obj.error_message ? `：${String(obj.error_message)}` : '';
+          if (label) {
+            return st ? `${label}（${st}${err}）` : `${label}${err}`;
+          }
+        }
+        return JSON.stringify(item);
+      })
+      .join('；');
+  }
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+const isParentDagTask = computed(() => cockpit.activeTask?.orchestration_mode === 'PARENT_DAG');
+
+const showSubtaskTabBar = computed(
+  () => Boolean(cockpit.activeDagParentId && cockpit.dagSubtasks.length > 0),
+);
+
+const dagSummaryCounts = computed(() => {
+  const subs = cockpit.dagSubtasks;
+  let running = 0;
+  let waitingApproval = 0;
+  let waitingTakeover = 0;
+  let completed = 0;
+  let failed = 0;
+  for (const s of subs) {
+    if (s.status === 'QUEUED' || s.status === 'RUNNING') {
+      running += 1;
+    } else if (s.status === 'PENDING_HUMAN_APPROVAL') {
+      waitingApproval += 1;
+    } else if (s.status === 'WAITING_HUMAN_TAKEOVER' || s.status === 'NEEDS_CLARIFICATION') {
+      waitingTakeover += 1;
+    } else if (s.status === 'COMPLETED') {
+      completed += 1;
+    } else if (isTerminalTaskStatus(s.status)) {
+      failed += 1;
+    }
+  }
+  return {
+    total: subs.length,
+    running,
+    waitingApproval,
+    waitingTakeover,
+    completed,
+    failed,
+  };
+});
+
+function subtaskBadgeClass(status: string): string {
+  if (status === 'COMPLETED') return 'badge-ok';
+  if (
+    status === 'PENDING_HUMAN_APPROVAL' ||
+    status === 'FAILED' ||
+    status === 'CIRCUIT_BROKEN' ||
+    status === 'TERMINATED_SECURITY'
+  ) {
+    return 'badge-danger';
+  }
+  if (status === 'WAITING_HUMAN_TAKEOVER' || status === 'NEEDS_CLARIFICATION' || status === 'NEEDS_RERUN') {
+    return 'badge-warn';
+  }
+  return 'badge-sky';
+}
+
+function subtaskJumpLabel(status: string): string {
+  if (status === 'PENDING_HUMAN_APPROVAL') return '去处理人工确认';
+  if (status === 'WAITING_HUMAN_TAKEOVER') return '去人工接管';
+  if (status === 'NEEDS_CLARIFICATION') return '去补充信息';
+  return '查看直播';
 }
 
 const statusBadgeClass = computed(() => {
@@ -208,7 +307,7 @@ const liveTaskCostText = computed(() => {
 
 const canRequestManualTakeover = computed(() => {
   const task = cockpit.activeTask;
-  if (!task || cockpit.isTakeoverUnlocked) {
+  if (!task || task.orchestration_mode === 'PARENT_DAG' || cockpit.isTakeoverUnlocked) {
     return false;
   }
   if (task.status !== 'RUNNING' && task.status !== 'QUEUED') {
@@ -240,7 +339,12 @@ const thinkingElapsedSec = computed(() => {
 
 const thinkingLabel = computed(() => {
   const stage = cockpit.aiThinking?.stage;
-  const actionText = stage === 'planning' ? '模型正在规划步骤' : '模型正在分析页面';
+  const actionText =
+    stage === 'decompose'
+      ? '模型正在拆解并行子任务'
+      : stage === 'planning'
+        ? '模型正在规划步骤'
+        : '模型正在分析页面';
   return `${actionText}（已等待 ${thinkingElapsedSec.value}s）`;
 });
 
@@ -500,6 +604,35 @@ function handleSendText(): void {
       {{ cockpit.streamNotice }}
     </div>
 
+    <!-- 并行子任务多页签切换条 -->
+    <div v-if="showSubtaskTabBar" class="subtask-tab-bar" role="tablist" data-testid="subtask-tab-bar">
+      <button
+        type="button"
+        class="btn btn-sm subtask-tab-btn"
+        :class="{ 'btn-primary': cockpit.activeTaskId === cockpit.activeDagParentId }"
+        data-testid="subtask-tab-overview"
+        @click="cockpit.activeDagParentId && cockpit.selectTask(cockpit.activeDagParentId)"
+      >
+        <span>总览聚合</span>
+        <span class="mono tab-count">{{ dagSummaryCounts.completed }}/{{ dagSummaryCounts.total }}</span>
+      </button>
+      <button
+        v-for="sub in cockpit.dagSubtasks"
+        :key="sub.task_id"
+        type="button"
+        class="btn btn-sm subtask-tab-btn"
+        :class="{ 'btn-primary': cockpit.activeTaskId === sub.task_id }"
+        :data-testid="`subtask-tab-${sub.task_id}`"
+        :title="`${sub.subtask_key || sub.task_id} · ${formatTaskStatus(sub.status)}`"
+        @click="cockpit.selectTask(sub.task_id)"
+      >
+        <span class="mono">{{ sub.subtask_key || sub.task_id }}</span>
+        <span class="badge tab-status-badge" :class="subtaskBadgeClass(sub.status)">
+          {{ formatTaskStatus(sub.status) }}
+        </span>
+      </button>
+    </div>
+
     <!-- 接管状态提示条 -->
     <div
       class="takeover-banner"
@@ -517,6 +650,9 @@ function handleSendText(): void {
         >
           {{ cockpit.takeoverCompleting ? '正在交回执行...' : '我已完成接管，交回继续' }}
         </button>
+      </template>
+      <template v-else-if="isParentDagTask">
+        <span>当前为并行编排父任务总览（不持有单独浏览器画面），请点击上方或下方子任务页签查看实时直播与处理人工确认/接管。</span>
       </template>
       <template v-else>
         <span :title="`任务状态：${cockpit.activeTask?.status ?? '-'} · 当前角色：${auth.role ?? '-'}`">
@@ -541,8 +677,75 @@ function handleSendText(): void {
       </template>
     </div>
 
+    <!-- 并行子任务总览聚合卡 -->
+    <div v-if="isParentDagTask" class="sub-panel dag-overview-card" data-testid="dag-overview-card">
+      <div class="dag-overview-head">
+        <span class="dag-overview-title">多标签页并行子任务总览</span>
+        <div class="dag-overview-stats mono">
+          <span>总计 {{ dagSummaryCounts.total }}</span>
+          <span>执行中 {{ dagSummaryCounts.running }}</span>
+          <span>待确认 {{ dagSummaryCounts.waitingApproval }}</span>
+          <span>待接管/补充 {{ dagSummaryCounts.waitingTakeover }}</span>
+          <span>已完成 {{ dagSummaryCounts.completed }}</span>
+          <span>未完成 {{ dagSummaryCounts.failed }}</span>
+        </div>
+      </div>
+
+      <div v-if="cockpit.dagSubtasks.length === 0" class="dag-empty">
+        正在拆解并派发并行子任务...
+      </div>
+
+      <div v-else class="dag-subtask-list">
+        <div
+          v-for="sub in cockpit.dagSubtasks"
+          :key="sub.task_id"
+          class="dag-subtask-row"
+          :data-testid="`dag-subtask-row-${sub.task_id}`"
+        >
+          <div class="dag-subtask-main">
+            <div class="dag-subtask-top">
+              <span class="mono dag-sub-key">{{ sub.subtask_key || sub.task_id }}</span>
+              <span class="badge" :class="subtaskBadgeClass(sub.status)">
+                {{ formatTaskStatus(sub.status) }}
+              </span>
+              <span class="dag-sub-deps mono">
+                {{
+                  sub.depends_on && sub.depends_on.length > 0
+                    ? `前置依赖：${sub.depends_on.join(', ')}`
+                    : '独立并行'
+                }}
+              </span>
+            </div>
+            <div class="dag-sub-inst">{{ sub.instruction }}</div>
+            <div class="dag-sub-meta mono">
+              <span>{{ sub.task_id }}</span>
+              <span>已执行 {{ sub.steps_used }} 步</span>
+              <span>Token {{ formatTokenCount(sub.total_tokens ?? 0) }}</span>
+              <span>费用 ¥{{ sub.total_cost_rmb }}</span>
+              <span v-if="sub.error_message" class="dag-sub-err">{{ sub.error_message }}</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="
+              sub.status === 'PENDING_HUMAN_APPROVAL' ||
+              sub.status === 'WAITING_HUMAN_TAKEOVER' ||
+              sub.status === 'NEEDS_CLARIFICATION'
+                ? 'btn-primary'
+                : ''
+            "
+            :data-testid="`subtask-jump-btn-${sub.task_id}`"
+            @click="cockpit.selectTask(sub.task_id)"
+          >
+            {{ subtaskJumpLabel(sub.status) }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- 页面结构纯内存脱敏视图 -->
-    <div v-if="cockpit.viewMode === 'axtree'" class="axtree-panel sub-panel" data-testid="axtree-viewer">
+    <div v-else-if="cockpit.viewMode === 'axtree'" class="axtree-panel sub-panel" data-testid="axtree-viewer">
       <div class="axtree-head">
         <span title="AXTree 实时脱敏快照，仅驻内存、不落本地存储">页面无障碍结构快照（仅驻内存，不写入本地缓存）</span>
         <span class="mono">{{ cockpit.latestFrame?.dom_hash || '-' }}</span>
@@ -660,7 +863,7 @@ function handleSendText(): void {
       <div class="field-label">任务完成结果摘要</div>
       <div class="receipt-grid mono">
         <div v-for="(val, key) in cockpit.activeTask.receipt_summary" :key="key" :title="String(key)">
-          {{ formatReceiptKey(String(key)) }}: {{ val }}
+          {{ formatReceiptKey(String(key)) }}: {{ formatReceiptValue(val) }}
         </div>
       </div>
     </div>
@@ -1078,5 +1281,126 @@ function handleSendText(): void {
   font-weight: 500;
   white-space: nowrap;
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.35);
+}
+
+.subtask-tab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+.subtask-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tab-count {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.tab-status-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+}
+
+.dag-overview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+
+.dag-overview-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.dag-overview-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dag-overview-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.dag-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 12px 0;
+}
+
+.dag-subtask-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dag-subtask-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.dag-subtask-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dag-subtask-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.dag-sub-key {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dag-sub-deps {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.dag-sub-inst {
+  font-size: 12px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.dag-sub-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.dag-sub-err {
+  color: var(--accent-danger, #dc2626);
 }
 </style>

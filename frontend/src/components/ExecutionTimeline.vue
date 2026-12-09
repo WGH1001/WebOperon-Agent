@@ -190,6 +190,15 @@ function formatEventSummary(item: SSEEventItem): string {
     const qs = Array.isArray(p.questions) ? p.questions.join('；') : '';
     return `等待补充信息：${qs || String(p.reason ?? '')}`;
   }
+  if (item.event === 'subtask_updated') {
+    const subKey = typeof p.subtask_key === 'string' && p.subtask_key ? p.subtask_key : '';
+    const stText = typeof p.status === 'string' && p.status ? formatTaskStatus(p.status) : '';
+    const done = typeof p.completed_count === 'number' ? p.completed_count : null;
+    const total = typeof p.total_subtasks === 'number' ? p.total_subtasks : null;
+    const prog = done !== null && total !== null && total > 0 ? `（已完成 ${done}/${total}）` : '';
+    const head = subKey ? `子任务 ${subKey}` : '并行子任务';
+    return `${head}${stText ? ` · ${stText}` : ''}${prog}`;
+  }
   if (typeof p.detail === 'string' && p.detail) {
     return p.detail;
   }
