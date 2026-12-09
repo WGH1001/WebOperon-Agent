@@ -1,6 +1,6 @@
 # W30 · 多标签页并行子代理编排、DAG 拆分并发执行与多页签画布卡
 
-> **状态**：已验收（待入库提交）
+> **状态**：已完成（代码与测试已入库 `5403422`）
 > **前置**：`W29.9`（代码 `5e69dec` / 文档回填 `71c21f2`；SQLite `292 passed` / PG16 `39 passed` [24 表] / 前端 `36 files / 145 passed` / `vue-tsc` 0 / `vite build` 通过 / 禁用词 `W18_FILES_TOTAL=39 W18_HITS=0`）
 > **性质**：V1.x 架构进阶特性卡（类 Antigravity 多标签页并行子代理）；**通过幂等补列复用 `backend.backend_tasks` 维持 PG 24 表不变**；**不新增第三方依赖**；六项冻结安全语义、租户强隔离、L3 物理硬拦截与 W14 红队门禁（R1–R10）**零降级、零回归**。
 
@@ -113,6 +113,7 @@
 
 ## 五、实测验收记录
 
+- **入库记录**：代码+测试+卡正文已入库 commit `5403422`（`feat(w30): 实现多标签页并行子代理编排、DAG 拆分并发执行与多页签画布及 W29.9 金额提示边界修复`）。
 - **SQLite 全量回归（`NO_PROXY=127.0.0.1,localhost`）**：`301 passed, 0 failed, 0 skipped`（42 个测试文件，335.94s，含 `tests/test_w30_parallel_dag_orchestration.py` 9 项与 `W14 R1–R10`、`W01`–`W29.9` 零回归）。
 - **PostgreSQL 16 全量回归**：`41 passed, 0 failed, 0 skipped`（14 个测试文件，64.59s，含 `tests_pg/test_w30_pg_parallel_dag_and_migration.py` 2 项与 `W14` 封板用例，实建四 Schema 严格保持 `24` 表）。
 - **前端门禁**：`npx vue-tsc --noEmit` `0` 错误；`npx vitest run` `37 files / 147 passed, 0 failed, 0 skipped`（含 `frontend/tests/w30_parallel_subtask_tabs.spec.ts` 2 项）；`npm run build`（`vite build`）成功；全站 `w18` 禁用词扫描 `W18_FILES_TOTAL=39 W18_HITS=0`。
