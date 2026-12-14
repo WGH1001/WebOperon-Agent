@@ -14,7 +14,7 @@
 - **交付形态**：
   - 五容器 Docker 编排：`postgres:16.8-alpine`、`redis:7.4.3-alpine`（容器保留、业务未接入）、`browser-farm`（Chromium + Noto CJK + 非 root + `shm_size: 1gb`）、`app`（FastAPI，单进程 `--workers 1`）、`nginx`（Node `24.15.0` 构建前端，`nginx:1.27.5-alpine` 承载）；
   - PostgreSQL 16 单库四 Schema（`backend` / `audit` / `vault` / `scripts`）共 **20 张表**；SQLite 仅作测试回退；
-  - `linux/amd64` 三卷离线安装包（`weboperon-app.tar` / `weboperon-browser-farm.tar` / `weboperon-infra.tar`）+ `SHA256SUMS` + `install_offline.sh`。
+  - `linux/amd64` 三卷离线安装包（`weboperon-app.tar` / `weboperon-browser-farm.tar` / `weboperon-infra.tar`）+ `SHA256SUMS` + `install.sh`。
 - **资源基准**：`BROWSER_POOL_MAX_SESSIONS=1~2`（4C8G 起步）、WSL2 单栈 6GB / 三项目并行 12GB。
 
 ## 二、功能清单（W01–W14）
@@ -72,7 +72,7 @@ V1.0 封板不改变以下五项安全语义，且已由 R1–R10 离线对抗�
 | 项目 | 状态 | 说明与替代验证 |
 |---|---|---|
 | BidGuard-Agent 人工实弹轨 | **待复验（环境阻塞）** | 本机 `127.0.0.1:8000` 有 BidGuard 容器、`bidguard_demo` 白名单已含 `127.0.0.1:8000`，但本会话未获用户提供的授权演示账号与人工签章演练窗口，严禁猜测口令。替代验证：内置靶场全自动机检轨全绿 + R1–R10 对抗用例 + W13.3 历史实机联调记录。 |
-| 干净 Debian 12 目标机 `sha256sum -c` + 安装演练 | **待复验（环境阻塞）** | 本地为 Windows 11 + Docker Desktop，无干净 Debian 12 目标机；`install_offline.sh` 需 root 并会启动生产五容器栈。替代验证：`linux/amd64` 构建三卷并本地 `sha256sum -c SHA256SUMS` 7/7 OK；安装脚本密钥/端口/上传约束静态核对。 |
+| 干净 Debian 12 目标机 `sha256sum -c` + 安装演练 | **待复验（环境阻塞）** | 本地为 Windows 11 + Docker Desktop，无干净 Debian 12 目标机；`install.sh` 需 root 并会启动生产五容器栈。替代验证：`linux/amd64` 构建三卷并本地 `sha256sum -c SHA256SUMS` 7/7 OK；安装脚本密钥/端口/上传约束静态核对。 |
 
 **未伪造任何通过记录**；上述两项不影响 V1.0 封板门禁（卡 §四.4 允许如实登记）。
 
@@ -83,7 +83,7 @@ V1.0 封板不改变以下五项安全语义，且已由 R1–R10 离线对抗�
 ```bash
 # 1. 解压/拷贝离线包到目标机，进入包目录
 cp deploy/.env.docker.example .env   # 填入 POSTGRES_PASSWORD / VAULT_MASTER_KEY / JWT_SECRET_KEY / APPROVAL_HMAC_SECRET
-sudo bash deploy/scripts/install_offline.sh
+sudo bash install.sh
 ```
 
 脚本依次执行 `sha256sum -c SHA256SUMS`、`docker load` 三卷、密钥与端口约束校验、`docker compose -f docker-compose.prod.yml up -d --no-build`，并等待五容器 healthy + `/health` 200。

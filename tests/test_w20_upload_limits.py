@@ -161,8 +161,8 @@ def test_w20_04_deploy_and_env_templates_match_200_410_and_rule() -> None:
         nginx_env = data["services"]["nginx"]["environment"]
         assert "NGINX_CLIENT_MAX_BODY_MB=${NGINX_CLIENT_MAX_BODY_MB:-410}" in nginx_env
 
-    # 3) install_offline.sh & nginx.conf
-    install_text = (repo_root / "deploy" / "scripts" / "install_offline.sh").read_text(encoding="utf-8")
+    # 3) install.sh & nginx.conf
+    install_text = (repo_root / "install.sh").read_text(encoding="utf-8")
     assert 'MAX_UPLOAD_FILE_MB="${MAX_UPLOAD_FILE_MB:-200}"' in install_text
     assert 'NGINX_CLIENT_MAX_BODY_MB="${NGINX_CLIENT_MAX_BODY_MB:-410}"' in install_text
     assert "MAX_UPLOAD_FILE_MB + 5" in install_text

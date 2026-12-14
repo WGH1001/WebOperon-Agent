@@ -592,7 +592,7 @@ def test_w19_04_container_names_tz_dockerfile_and_ctl_alignment() -> None:
         "weboperon-infra.tar",
         "deploy/nginx/nginx.conf",
         "deploy/.env.docker.example",
-        "deploy/scripts/install_offline.sh",
+        "install.sh",
     ):
         assert item in sh_bundle
         assert item in ps_bundle

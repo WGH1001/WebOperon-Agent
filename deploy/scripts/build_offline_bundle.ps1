@@ -6,7 +6,6 @@ $OutDir = if ($args.Count -ge 1 -and $args[0]) { $args[0] } else { Join-Path $Re
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "deploy\nginx") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "deploy\scripts") | Out-Null
 
 Push-Location $RepoRoot
 try {
@@ -32,7 +31,7 @@ try {
     Copy-Item "docker-compose.prod.yml" (Join-Path $OutDir "docker-compose.prod.yml") -Force
     Copy-Item "deploy\nginx\nginx.conf" (Join-Path $OutDir "deploy\nginx\nginx.conf") -Force
     Copy-Item "deploy\.env.docker.example" (Join-Path $OutDir "deploy\.env.docker.example") -Force
-    Copy-Item "deploy\scripts\install_offline.sh" (Join-Path $OutDir "deploy\scripts\install_offline.sh") -Force
+    Copy-Item "install.sh" (Join-Path $OutDir "install.sh") -Force
 
     Push-Location $OutDir
     try {
@@ -43,7 +42,7 @@ try {
             "docker-compose.prod.yml",
             "deploy/nginx/nginx.conf",
             "deploy/.env.docker.example",
-            "deploy/scripts/install_offline.sh"
+            "install.sh"
         )
         $Lines = foreach ($Rel in $Targets) {
             $Hash = (Get-FileHash -Algorithm SHA256 -Path $Rel).Hash.ToLowerInvariant()

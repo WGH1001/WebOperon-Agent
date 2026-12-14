@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT_DIR="${1:-${REPO_ROOT}/dist/offline-bundle}"
 
-mkdir -p "${OUT_DIR}/deploy/nginx" "${OUT_DIR}/deploy/scripts"
+mkdir -p "${OUT_DIR}/deploy/nginx"
 
 cd "${REPO_ROOT}"
 export DOCKER_DEFAULT_PLATFORM=linux/amd64
@@ -22,8 +22,8 @@ docker save -o "${OUT_DIR}/weboperon-infra.tar" weboperon-nginx:1.0.0 postgres:1
 cp docker-compose.prod.yml "${OUT_DIR}/docker-compose.prod.yml"
 cp deploy/nginx/nginx.conf "${OUT_DIR}/deploy/nginx/nginx.conf"
 cp deploy/.env.docker.example "${OUT_DIR}/deploy/.env.docker.example"
-cp deploy/scripts/install_offline.sh "${OUT_DIR}/deploy/scripts/install_offline.sh"
-chmod +x "${OUT_DIR}/deploy/scripts/install_offline.sh"
+cp install.sh "${OUT_DIR}/install.sh"
+chmod +x "${OUT_DIR}/install.sh"
 
 cd "${OUT_DIR}"
 sha256sum \
@@ -33,6 +33,6 @@ sha256sum \
   docker-compose.prod.yml \
   deploy/nginx/nginx.conf \
   deploy/.env.docker.example \
-  deploy/scripts/install_offline.sh > SHA256SUMS
+  install.sh > SHA256SUMS
 
 echo "Offline bundle created at: ${OUT_DIR}"
