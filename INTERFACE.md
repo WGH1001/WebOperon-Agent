@@ -947,3 +947,16 @@
 - **前端轻侵入多页签画布（`frontend/src/`）**：
   - 保留单 `activeTaskId` 主链路，新增 `activeDagParentId` / `dagSubtasks` / `dagDetail`；`PARENT_DAG` 仅连 SSE 不开 WS、隐藏手动接管按钮、渲染 `subtask-tab-bar` 与 `dag-overview-card`（含 `subtask-jump-btn-{task_id}` 与结构化 `receipt_summary` 安全渲染）；切页签复用 `selectTask(subtaskId)` 并联动待审确认单，`loadInitialWorkspace` 保留当前在看子任务；`TaskSubmitPanel` 新增 `parallel-auto-checkbox`；SSE 与时间线完整注册 `subtask_updated`；全站保持 `w18` 禁用词 0 命中。
 - **验收状态（W30 已入库 `5403422`）**：SQLite `301 passed, 0 failed, 0 skipped`（42 文件，335.94s，含 `tests/test_w30_parallel_dag_orchestration.py` 9 项与 W14 R1–R10 全绿）/ PG16 `41 passed, 0 failed, 0 skipped`（14 文件，64.59s，实建四 Schema 保持 `24` 表，含 `tests_pg/test_w30_pg_parallel_dag_and_migration.py` 2 项）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `37 files / 147 passed, 0 failed, 0 skipped`（含 `frontend/tests/w30_parallel_subtask_tabs.spec.ts` 2 项）、`vite build` 通过 / 禁用词扫描 `W18_FILES_TOTAL=39 W18_HITS=0` / `docker compose`（dev + prod）校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = `0`。
+
+## 66. W31 初始密码与快捷登录开关解耦及单套离线部署包对齐（W31）
+
+> 本卡为运维体验与部署对齐补丁卡；**不改变**六项冻结安全语义，**不新增或修改表结构**（PG 严格保持 `24` 表），**不新增第三方依赖**。
+
+- **配置与种子脚本（`core/settings.py`, `scripts/seed_dev_accounts.py`）**：
+  - `AppSettings` 新增 `admin_initial_password: SecretStr`（`ADMIN_INITIAL_PASSWORD`），`demo_login_enabled` 兼容读取 `DEMO_LOGIN_ENABLED`（优先）与 `SHOW_DEMO_LOGIN`，`demo_login_password` 兼容回落 `ADMIN_INITIAL_PASSWORD`；代码默认仍为 `demo_login_enabled=False`（fail-closed）；
+  - 移除 `_validate_demo_login` 中 `MODEL_ENV=prod` 抛 `ValueError` 的强绑定，保留 `tenant_id` 非空与密码 `>= 8` 位校验；
+  - `scripts/seed_dev_accounts.py` 优先读取 `ADMIN_INITIAL_PASSWORD`（兼容 `DEMO_LOGIN_PASSWORD`），无需开启 `SHOW_DEMO_LOGIN=1` 或临时覆写 `MODEL_ENV=demo`，输出零明文密码。
+- **生产编排、模板与 `./install.sh` 对齐（`docker-compose.prod.yml`, `deploy/.env.docker.example`, `install.sh`）**：
+  - `docker-compose.prod.yml` 透传 `ADMIN_INITIAL_PASSWORD`、`SHOW_DEMO_LOGIN`、`DEMO_LOGIN_ENABLED`、`DEMO_LOGIN_TENANT_ID`、`DEMO_LOGIN_PASSWORD`；`deploy/.env.docker.example` 默认写入 `ADMIN_INITIAL_PASSWORD=`、`SHOW_DEMO_LOGIN=1`、`DEMO_LOGIN_TENANT_ID=tenant_a`；
+  - `install.sh` 去掉全部 `sudo` 提示（Debian 12 `root` 下直接 `./install.sh`），新增 `--prod`（置 `SHOW_DEMO_LOGIN=0`）与 `--reset-password`（向种子脚本传 `--reset`），显式传 `--port` 时同步更新已有 `.env`，打印真实 `$SERVER_IP` 并修正改密提示；同步更新外部验收材料手册、两份 `.docx` 及重打 `weboperon-agent-deploy-1.0.0.tar.gz`（含新 `weboperon-app:1.0.0` 镜像），移出敏感 `env备份.txt`。
+- **验收状态（W31 已入库 `fd4102c`）**：SQLite `301 passed, 0 failed, 0 skipped`（42 文件，354.15s，含 `tests/test_w13_3_demo_login.py` 与 W14 R1–R10 全绿）/ PG16 `41 passed, 0 failed, 0 skipped`（14 文件，71.49s，保持 `24` 表）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `37 files / 147 passed`、`vite build` 通过（2.88s）/ 双 Compose 校验 `0` / `weboperon-app:1.0.0` 镜像重建 + `bash -n` + 离线包 `15` 文件校验通过 / `CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = `0`。
