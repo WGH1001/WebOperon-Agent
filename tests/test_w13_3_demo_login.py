@@ -154,14 +154,38 @@ def test_w13_3_03_settings_fail_closed_secret_str_and_seed_idempotent_reset(
     pw1 = "InitialDemoSecret_1!"
     pw2 = "RotatedDemoSecret_2!"
 
-    # 1) MODEL_ENV=prod + DEMO_LOGIN_ENABLED=1 -> ValueError
-    with pytest.raises(ValueError, match="prod"):
-        _make_settings(
-            tmp_path,
-            MODEL_ENV="prod",
-            DEMO_LOGIN_ENABLED="1",
-            DEMO_LOGIN_PASSWORD=pw1,
-        )
+    # 1) W31：MODEL_ENV=prod 与 DEMO_LOGIN_ENABLED=1 / SHOW_DEMO_LOGIN=1 已解耦（不再抛错）
+    cfg_prod_cards = _make_settings(
+        tmp_path,
+        MODEL_ENV="prod",
+        DEMO_LOGIN_ENABLED="1",
+        DEMO_LOGIN_PASSWORD=pw1,
+    )
+    assert cfg_prod_cards.model_env == "prod"
+    assert cfg_prod_cards.demo_login_enabled is True
+    assert cfg_prod_cards.demo_login_password.get_secret_value() == pw1
+
+    # 1b) W31：独立 ADMIN_INITIAL_PASSWORD + SHOW_DEMO_LOGIN 开关与 SecretStr 脱敏
+    cfg_show_off = _make_settings(
+        tmp_path,
+        MODEL_ENV="prod",
+        SHOW_DEMO_LOGIN="0",
+        ADMIN_INITIAL_PASSWORD=pw1,
+    )
+    assert cfg_show_off.demo_login_enabled is False
+    assert cfg_show_off.admin_initial_password.get_secret_value() == pw1
+    assert pw1 not in repr(cfg_show_off)
+    assert pw1 not in str(cfg_show_off)
+    assert pw1 not in repr(cfg_show_off.model_dump())
+
+    cfg_show_on = _make_settings(
+        tmp_path,
+        MODEL_ENV="prod",
+        SHOW_DEMO_LOGIN="1",
+        ADMIN_INITIAL_PASSWORD=pw1,
+    )
+    assert cfg_show_on.demo_login_enabled is True
+    assert cfg_show_on.demo_login_password.get_secret_value() == pw1
 
     # 2) 密码不足 8 位 -> ValueError；空 tenant_id -> ValueError
     with pytest.raises(ValueError, match="at least 8"):
@@ -222,6 +246,18 @@ def test_w13_3_03_settings_fail_closed_secret_str_and_seed_idempotent_reset(
     with pytest.raises(Exception):
         store.authenticate_user("tenant_a", "op1", pw1)
     assert store.authenticate_user("tenant_a", "op1", pw2).username == "op1"
+
+    # 6) W31：仅凭 ADMIN_INITIAL_PASSWORD（MODEL_ENV=prod、SHOW_DEMO_LOGIN=0）即可幂等建号与 --reset
+    monkeypatch.setenv("MODEL_ENV", "prod")
+    monkeypatch.delenv("DEMO_LOGIN_ENABLED", raising=False)
+    monkeypatch.delenv("DEMO_LOGIN_PASSWORD", raising=False)
+    monkeypatch.setenv("SHOW_DEMO_LOGIN", "0")
+    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", pw1)
+    assert seed_dev_accounts.main(["--reset"]) == 0
+    out4 = capsys.readouterr().out
+    assert out4.count("reset tenant_a ") == 2
+    assert pw1 not in out4
+    assert store.authenticate_user("tenant_a", "admin1", pw1).role == "ADMIN"
 
     # reset_user_password 参数与不存在异常边界
     with pytest.raises(ValueError):

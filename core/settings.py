@@ -130,7 +130,9 @@ class AppSettings(BaseModel):
     export_pdf_max_concurrency: int = Field(default=1, ge=1, le=4)
     export_pdf_timeout_sec: int = Field(default=60, ge=10, le=300)
 
-    # 本地演示快捷登录与开发种子配置（W13.3；生产默认关闭且严禁与 MODEL_ENV=prod 同时开启）
+    # 初始管理员与演示快捷登录配置（W13.3 / W31：拆分 ADMIN_INITIAL_PASSWORD 与 SHOW_DEMO_LOGIN，
+    # 与 MODEL_ENV 解耦，代码默认关闭快捷登录卡片，由部署环境 .env 自由开关）
+    admin_initial_password: SecretStr = Field(default_factory=lambda: SecretStr(""))
     demo_login_enabled: bool = Field(default=False)
     demo_login_tenant_id: str = Field(default="tenant_a")
     demo_login_password: SecretStr = Field(default_factory=lambda: SecretStr(""))
@@ -146,8 +148,6 @@ class AppSettings(BaseModel):
     @model_validator(mode="after")
     def _validate_demo_login(self) -> "AppSettings":
         if self.demo_login_enabled:
-            if self.model_env.strip().lower() == "prod":
-                raise ValueError("DEMO_LOGIN_ENABLED is forbidden when MODEL_ENV=prod")
             if not self.demo_login_tenant_id.strip():
                 raise ValueError("DEMO_LOGIN_TENANT_ID must not be empty when DEMO_LOGIN_ENABLED=1")
             if len(self.demo_login_password.get_secret_value()) < 8:
@@ -185,6 +185,16 @@ class AppSettings(BaseModel):
         raw_disk = (src.get("AUDIT_MAX_DISK_GB") or "10.00").strip()
         raw_cors = (src.get("CORS_ALLOWED_ORIGINS") or "http://127.0.0.1:5173,http://localhost:5173").strip()
         cors_origins = tuple(o.strip() for o in raw_cors.split(",") if o.strip())
+        raw_demo_enabled = src.get("DEMO_LOGIN_ENABLED")
+        raw_show_demo = src.get("SHOW_DEMO_LOGIN")
+        eff_demo_flag = (
+            raw_demo_enabled
+            if (raw_demo_enabled is not None and raw_demo_enabled.strip() != "")
+            else raw_show_demo
+        )
+        raw_admin_init_pw = src.get("ADMIN_INITIAL_PASSWORD") or ""
+        raw_demo_pw = src.get("DEMO_LOGIN_PASSWORD") or ""
+        eff_demo_pw = raw_demo_pw if raw_demo_pw else raw_admin_init_pw
         return cls(
             model_env=(src.get("MODEL_ENV") or "demo").strip() or "demo",
             strict_inner_model_only=_parse_bool(src.get("STRICT_INNER_MODEL_ONLY"), False),
@@ -265,13 +275,14 @@ class AppSettings(BaseModel):
             batch_parked_ttl_sec=int((src.get("BATCH_PARKED_TTL_SEC") or "604800").strip()),
             export_pdf_max_concurrency=int((src.get("EXPORT_PDF_MAX_CONCURRENCY") or "1").strip()),
             export_pdf_timeout_sec=int((src.get("EXPORT_PDF_TIMEOUT_SEC") or "60").strip()),
-            demo_login_enabled=_parse_bool(src.get("DEMO_LOGIN_ENABLED"), False),
+            admin_initial_password=SecretStr(raw_admin_init_pw),
+            demo_login_enabled=_parse_bool(eff_demo_flag, False),
             demo_login_tenant_id=(
                 "tenant_a"
                 if src.get("DEMO_LOGIN_TENANT_ID") is None
                 else str(src.get("DEMO_LOGIN_TENANT_ID")).strip()
             ),
-            demo_login_password=SecretStr(src.get("DEMO_LOGIN_PASSWORD") or ""),
+            demo_login_password=SecretStr(eff_demo_pw),
             login_captcha_required=_parse_bool(src.get("LOGIN_CAPTCHA_REQUIRED"), False),
             login_agreement_required=_parse_bool(src.get("LOGIN_AGREEMENT_REQUIRED"), False),
             traffic_log_max_rows=int((src.get("TRAFFIC_LOG_MAX_ROWS") or "50000").strip()),

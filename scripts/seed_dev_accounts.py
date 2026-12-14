@@ -19,12 +19,12 @@ from core.settings import AppSettings  # noqa: E402
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Idempotently seed the 2 fixed demo RBAC accounts from DEMO_LOGIN_* env vars.",
+        description="Idempotently seed the 2 fixed RBAC accounts from ADMIN_INITIAL_PASSWORD / DEMO_LOGIN_* env vars.",
     )
     parser.add_argument(
         "--reset",
         action="store_true",
-        help="Reset existing demo accounts to the current DEMO_LOGIN_PASSWORD.",
+        help="Reset existing accounts to the current ADMIN_INITIAL_PASSWORD / DEMO_LOGIN_PASSWORD.",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -34,10 +34,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: invalid runtime configuration ({exc})", file=sys.stderr)
         return 2
 
-    pw = settings.demo_login_password.get_secret_value()
-    if not settings.demo_login_enabled or len(pw) < 8:
+    pw = settings.admin_initial_password.get_secret_value() or settings.demo_login_password.get_secret_value()
+    if len(pw) < 8:
         print(
-            "ERROR: DEMO_LOGIN_ENABLED=1 and DEMO_LOGIN_PASSWORD (len >= 8) are required to seed demo accounts.",
+            "ERROR: ADMIN_INITIAL_PASSWORD (or DEMO_LOGIN_PASSWORD, len >= 8) is required to seed initial accounts.",
             file=sys.stderr,
         )
         return 2
