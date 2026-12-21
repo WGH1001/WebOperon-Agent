@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 import os
 from pathlib import Path
@@ -66,6 +66,23 @@ def _parse_decimal(raw: Any) -> Decimal | None:
     if raw is None or str(raw).strip() == "":
         return None
     return Decimal(str(raw).strip())
+
+
+def _fmt_price_4dp(value: Any) -> str | None:
+    if value is None or str(value).strip() == "":
+        return None
+    return f"{Decimal(str(value).strip()).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP):.4f}"
+
+
+def _price_pair(raw_1m: Any, raw_1k: Any) -> tuple[str | None, str | None]:
+    """W32 · 返回 (per_1m, per_1k)；老库缺 *_per_1m 列时由 *_per_1k × 1000 自动回填。"""
+    p_1m = _fmt_price_4dp(raw_1m)
+    p_1k = _fmt_price_4dp(raw_1k)
+    if p_1m is None and p_1k is not None:
+        p_1m = _fmt_price_4dp(Decimal(p_1k) * Decimal("1000"))
+    if p_1k is None and p_1m is not None:
+        p_1k = _fmt_price_4dp(Decimal(p_1m) / Decimal("1000"))
+    return p_1m, p_1k
 
 
 def _resolve_sqlite_db_files(sqlite_dir: Path) -> dict[str, Path]:
@@ -210,6 +227,17 @@ def _init_pg_schemas_and_tables(engine: Engine, database_url: str) -> None:
                 "ALTER TABLE backend.user_model_configs ADD COLUMN IF NOT EXISTS default_max_total_tokens INTEGER"
             )
         )
+        for _cfg_tbl in ("tenant_model_configs", "user_model_configs"):
+            conn.execute(
+                text(
+                    f"ALTER TABLE backend.{_cfg_tbl} ADD COLUMN IF NOT EXISTS tenant_price_in_per_1m VARCHAR(32)"
+                )
+            )
+            conn.execute(
+                text(
+                    f"ALTER TABLE backend.{_cfg_tbl} ADD COLUMN IF NOT EXISTS tenant_price_out_per_1m VARCHAR(32)"
+                )
+            )
         conn.execute(
             text(
                 "ALTER TABLE vault.vault_credentials ADD COLUMN IF NOT EXISTS revoked BOOLEAN NOT NULL DEFAULT FALSE"
@@ -513,8 +541,10 @@ def migrate_sqlite_to_pg(
                     "tenant_id", "enabled", "preferred_channel_env", "text_model", "vision_model",
                     "model_source", "require_byok_vision", "custom_base_url", "api_key_ciphertext",
                     "api_key_nonce", "api_key_masked", "default_tier", "default_max_steps",
-                    "default_max_vision_calls", "default_max_total_tokens", "default_max_cost_rmb", "tenant_price_in_per_1k",
-                    "tenant_price_out_per_1k", "updated_by", "created_at_iso", "updated_at_iso",
+                    "default_max_vision_calls", "default_max_total_tokens", "default_max_cost_rmb",
+                    "tenant_price_in_per_1m", "tenant_price_out_per_1m",
+                    "tenant_price_in_per_1k", "tenant_price_out_per_1k",
+                    "updated_by", "created_at_iso", "updated_at_iso",
                 ),
                 ("tenant_id",),
                 lambda r: {
@@ -538,8 +568,18 @@ def migrate_sqlite_to_pg(
                         int(r["default_max_total_tokens"]) if r.get("default_max_total_tokens") is not None else None
                     ),
                     "default_max_cost_rmb": r.get("default_max_cost_rmb"),
-                    "tenant_price_in_per_1k": r.get("tenant_price_in_per_1k"),
-                    "tenant_price_out_per_1k": r.get("tenant_price_out_per_1k"),
+                    "tenant_price_in_per_1m": _price_pair(
+                        r.get("tenant_price_in_per_1m"), r.get("tenant_price_in_per_1k")
+                    )[0],
+                    "tenant_price_out_per_1m": _price_pair(
+                        r.get("tenant_price_out_per_1m"), r.get("tenant_price_out_per_1k")
+                    )[0],
+                    "tenant_price_in_per_1k": _price_pair(
+                        r.get("tenant_price_in_per_1m"), r.get("tenant_price_in_per_1k")
+                    )[1],
+                    "tenant_price_out_per_1k": _price_pair(
+                        r.get("tenant_price_out_per_1m"), r.get("tenant_price_out_per_1k")
+                    )[1],
                     "updated_by": str(r.get("updated_by") or ""),
                     "created_at_iso": str(r["created_at_iso"]),
                     "updated_at_iso": str(r["updated_at_iso"]),
@@ -551,8 +591,10 @@ def migrate_sqlite_to_pg(
                     "tenant_id", "user_id", "enabled", "preferred_channel_env", "text_model", "vision_model",
                     "model_source", "require_byok_vision", "custom_base_url", "api_key_ciphertext",
                     "api_key_nonce", "api_key_masked", "default_tier", "default_max_steps",
-                    "default_max_vision_calls", "default_max_total_tokens", "default_max_cost_rmb", "tenant_price_in_per_1k",
-                    "tenant_price_out_per_1k", "updated_by", "created_at_iso", "updated_at_iso",
+                    "default_max_vision_calls", "default_max_total_tokens", "default_max_cost_rmb",
+                    "tenant_price_in_per_1m", "tenant_price_out_per_1m",
+                    "tenant_price_in_per_1k", "tenant_price_out_per_1k",
+                    "updated_by", "created_at_iso", "updated_at_iso",
                 ),
                 ("tenant_id", "user_id"),
                 lambda r: {
@@ -577,8 +619,18 @@ def migrate_sqlite_to_pg(
                         int(r["default_max_total_tokens"]) if r.get("default_max_total_tokens") is not None else None
                     ),
                     "default_max_cost_rmb": r.get("default_max_cost_rmb"),
-                    "tenant_price_in_per_1k": r.get("tenant_price_in_per_1k"),
-                    "tenant_price_out_per_1k": r.get("tenant_price_out_per_1k"),
+                    "tenant_price_in_per_1m": _price_pair(
+                        r.get("tenant_price_in_per_1m"), r.get("tenant_price_in_per_1k")
+                    )[0],
+                    "tenant_price_out_per_1m": _price_pair(
+                        r.get("tenant_price_out_per_1m"), r.get("tenant_price_out_per_1k")
+                    )[0],
+                    "tenant_price_in_per_1k": _price_pair(
+                        r.get("tenant_price_in_per_1m"), r.get("tenant_price_in_per_1k")
+                    )[1],
+                    "tenant_price_out_per_1k": _price_pair(
+                        r.get("tenant_price_out_per_1m"), r.get("tenant_price_out_per_1k")
+                    )[1],
                     "updated_by": str(r.get("updated_by") or ""),
                     "created_at_iso": str(r["created_at_iso"]),
                     "updated_at_iso": str(r["updated_at_iso"]),

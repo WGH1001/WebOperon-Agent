@@ -599,11 +599,11 @@ describe('W25 · SSE去心跳/终态历史回显、模板重命名与归档、�
     await flushPromises();
 
     const cases = [
-      { key: 'deepseek', model: 'deepseek-flash', inP: '0.0020', outP: '0.0080' },
-      { key: 'siliconflow', model: 'deepseek-ai/DeepSeek-V4.1-Flash', inP: '0.0020', outP: '0.0080' },
-      { key: 'zhipu', model: 'GLM-5.3-Flash', inP: '0.0008', outP: '0.0028' },
-      { key: 'qwen', model: 'qwen4-max', inP: '0.0100', outP: '0.0300' },
-      { key: 'kimi', model: 'kimi-k3.1-pro', inP: '0.0130', outP: '0.0680' },
+      { key: 'deepseek', model: 'deepseek-flash', inP: '2.0000', outP: '8.0000' },
+      { key: 'siliconflow', model: 'deepseek-ai/DeepSeek-V4.1-Flash', inP: '2.0000', outP: '8.0000' },
+      { key: 'zhipu', model: 'GLM-5.3-Flash', inP: '0.8000', outP: '2.8000' },
+      { key: 'qwen', model: 'qwen4-max', inP: '10.0000', outP: '30.0000' },
+      { key: 'kimi', model: 'kimi-k3.1-pro', inP: '13.0000', outP: '68.0000' },
     ];
 
     for (const c of cases) {
@@ -618,21 +618,21 @@ describe('W25 · SSE去心跳/终态历史回显、模板重命名与归档、�
       expect((wrap.find('[data-testid="tenant-price-out-input"]').element as HTMLInputElement).value).toBe(c.outP);
     }
 
-    // 精确正则先后顺序：kimi-k3.1-pro-highspeed、glm-5.3-flashx、qwen3.8-flash
+    // 精确正则先后顺序：kimi-k3.1-pro-highspeed、glm-5.3-flashx、qwen3.8-flash（元 / 百万 Tokens）
     await wrap.find('[data-testid="text-model-input"]').setValue('kimi-k3.1-pro-highspeed');
     await wrap.find('[data-testid="fill-ref-price-btn"]').trigger('click');
-    expect((wrap.find('[data-testid="tenant-price-in-input"]').element as HTMLInputElement).value).toBe('0.0260');
-    expect((wrap.find('[data-testid="tenant-price-out-input"]').element as HTMLInputElement).value).toBe('0.1360');
+    expect((wrap.find('[data-testid="tenant-price-in-input"]').element as HTMLInputElement).value).toBe('26.0000');
+    expect((wrap.find('[data-testid="tenant-price-out-input"]').element as HTMLInputElement).value).toBe('136.0000');
 
     await wrap.find('[data-testid="text-model-input"]').setValue('glm-5.3-flashx');
     await wrap.find('[data-testid="fill-ref-price-btn"]').trigger('click');
-    expect((wrap.find('[data-testid="tenant-price-in-input"]').element as HTMLInputElement).value).toBe('0.0020');
-    expect((wrap.find('[data-testid="tenant-price-out-input"]').element as HTMLInputElement).value).toBe('0.0070');
+    expect((wrap.find('[data-testid="tenant-price-in-input"]').element as HTMLInputElement).value).toBe('2.0000');
+    expect((wrap.find('[data-testid="tenant-price-out-input"]').element as HTMLInputElement).value).toBe('7.0000');
 
     await wrap.find('[data-testid="text-model-input"]').setValue('qwen3.8-flash');
     await wrap.find('[data-testid="fill-ref-price-btn"]').trigger('click');
-    expect((wrap.find('[data-testid="tenant-price-in-input"]').element as HTMLInputElement).value).toBe('0.0008');
-    expect((wrap.find('[data-testid="tenant-price-out-input"]').element as HTMLInputElement).value).toBe('0.0027');
+    expect((wrap.find('[data-testid="tenant-price-in-input"]').element as HTMLInputElement).value).toBe('0.8000');
+    expect((wrap.find('[data-testid="tenant-price-out-input"]').element as HTMLInputElement).value).toBe('2.7000');
 
     wrap.unmount();
   });

@@ -694,6 +694,8 @@ export interface CatalogModelItem {
   supports_vision: boolean;
   timeout_sec: number;
   temperature: number;
+  price_in_per_1m?: string;
+  price_out_per_1m?: string;
   price_in_per_1k: string;
   price_out_per_1k: string;
 }
@@ -707,6 +709,7 @@ export interface TenantCustomModelItem {
 
 export interface TenantModelCatalogResponse {
   strict_inner_model_only: boolean;
+  pricing_unit?: 'per_1m_tokens' | 'per_1k_tokens';
   platform_models: CatalogModelItem[];
   tenant_custom_models: TenantCustomModelItem[];
   default_tier: TierMode;
@@ -730,6 +733,8 @@ export interface TenantModelConfigStored {
   default_max_vision_calls: number | null;
   default_max_total_tokens?: number | null;
   default_max_cost_rmb: string | null;
+  tenant_price_in_per_1m?: string | null;
+  tenant_price_out_per_1m?: string | null;
   tenant_price_in_per_1k: string | null;
   tenant_price_out_per_1k: string | null;
   updated_by: string;
@@ -775,8 +780,10 @@ export interface TenantModelConfigUpdateRequest {
   default_max_vision_calls: number | null;
   default_max_total_tokens?: number | null;
   default_max_cost_rmb: string | null;
-  tenant_price_in_per_1k: string | null;
-  tenant_price_out_per_1k: string | null;
+  tenant_price_in_per_1m?: string | null;
+  tenant_price_out_per_1m?: string | null;
+  tenant_price_in_per_1k?: string | null;
+  tenant_price_out_per_1k?: string | null;
 }
 
 export interface TenantModelProbeRequest {

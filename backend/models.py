@@ -902,6 +902,8 @@ class CatalogModelItemResponse(BaseModel):
     supports_vision: bool
     timeout_sec: float
     temperature: float
+    price_in_per_1m: str
+    price_out_per_1m: str
     price_in_per_1k: str
     price_out_per_1k: str
 
@@ -915,6 +917,7 @@ class TenantCustomModelItemResponse(BaseModel):
 
 class TenantModelCatalogResponse(BaseModel):
     strict_inner_model_only: bool
+    pricing_unit: Literal["per_1m_tokens"] = "per_1m_tokens"
     platform_models: list[CatalogModelItemResponse]
     tenant_custom_models: list[TenantCustomModelItemResponse]
     default_tier: TierMode
@@ -938,6 +941,8 @@ class TenantModelConfigStoredResponse(BaseModel):
     default_max_vision_calls: int | None = None
     default_max_total_tokens: int | None = None
     default_max_cost_rmb: str | None = None
+    tenant_price_in_per_1m: str | None = None
+    tenant_price_out_per_1m: str | None = None
     tenant_price_in_per_1k: str | None = None
     tenant_price_out_per_1k: str | None = None
     updated_by: str = ""
@@ -994,6 +999,8 @@ class TenantModelConfigUpdateRequest(BaseModel):
     default_max_vision_calls: int | None = Field(default=None, ge=0, le=5000)
     default_max_total_tokens: int | None = None
     default_max_cost_rmb: str | int | Decimal | None = None
+    tenant_price_in_per_1m: str | int | Decimal | None = None
+    tenant_price_out_per_1m: str | int | Decimal | None = None
     tenant_price_in_per_1k: str | int | Decimal | None = None
     tenant_price_out_per_1k: str | int | Decimal | None = None
 
@@ -1022,6 +1029,8 @@ class TenantModelConfigUpdateRequest(BaseModel):
 
     @field_validator(
         "default_max_cost_rmb",
+        "tenant_price_in_per_1m",
+        "tenant_price_out_per_1m",
         "tenant_price_in_per_1k",
         "tenant_price_out_per_1k",
         mode="before",

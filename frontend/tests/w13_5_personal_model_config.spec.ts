@@ -213,6 +213,8 @@ describe('W13.5 personal model config, admin per-user management & allow_user_by
 
     expect(updateSpy).toHaveBeenCalledTimes(1);
     const sentPayload = updateSpy.mock.calls[0][0] as unknown as Record<string, unknown>;
+    expect('tenant_price_in_per_1m' in sentPayload).toBe(false);
+    expect('tenant_price_out_per_1m' in sentPayload).toBe(false);
     expect('tenant_price_in_per_1k' in sentPayload).toBe(false);
     expect('tenant_price_out_per_1k' in sentPayload).toBe(false);
 
@@ -307,6 +309,8 @@ describe('W13.5 personal model config, admin per-user management & allow_user_by
             text_model: 'alice-llm',
             has_custom_api_key: true,
             api_key_masked: '****4321',
+            tenant_price_in_per_1m: '2.0000',
+            tenant_price_out_per_1m: '6.0000',
             tenant_price_in_per_1k: '0.0020',
             tenant_price_out_per_1k: '0.0060',
           },
@@ -343,19 +347,28 @@ describe('W13.5 personal model config, admin per-user management & allow_user_by
     expect(listSpy).toHaveBeenCalledTimes(1);
     expect(wrap.find('[data-testid="admin-user-configs-table"]').text()).toContain('alice');
     expect(wrap.find('[data-testid="admin-user-configs-table"]').text()).toContain('****4321');
+    expect(wrap.find('[data-testid="admin-user-configs-table"]').text()).toContain('2.0000 / 6.0000');
 
     await wrap.find('[data-testid="admin-edit-user-cfg-u_alice"]').trigger('click');
     await flushPromises();
     expect(wrap.find('[data-testid="admin-user-editor"]').exists()).toBe(true);
-    await wrap.find('[data-testid="admin-user-price-in-input"]').setValue('0.0035');
-    await wrap.find('[data-testid="admin-user-price-out-input"]').setValue('0.0105');
+    expect(
+      (wrap.find('[data-testid="admin-user-price-in-input"]').element as HTMLInputElement).value,
+    ).toBe('2.0000');
+    expect(
+      (wrap.find('[data-testid="admin-user-price-out-input"]').element as HTMLInputElement).value,
+    ).toBe('6.0000');
+    await wrap.find('[data-testid="admin-user-price-in-input"]').setValue('2.8000');
+    await wrap.find('[data-testid="admin-user-price-out-input"]').setValue('9.6000');
     await wrap.find('[data-testid="admin-user-save-btn"]').trigger('click');
     await flushPromises();
 
     expect(adminSaveSpy).toHaveBeenCalledTimes(1);
     expect(adminSaveSpy.mock.calls[0][0]).toBe('u_alice');
-    expect(adminSaveSpy.mock.calls[0][1].tenant_price_in_per_1k).toBe('0.0035');
-    expect(adminSaveSpy.mock.calls[0][1].tenant_price_out_per_1k).toBe('0.0105');
+    expect(adminSaveSpy.mock.calls[0][1].tenant_price_in_per_1m).toBe('2.8000');
+    expect(adminSaveSpy.mock.calls[0][1].tenant_price_out_per_1m).toBe('9.6000');
+    expect('tenant_price_in_per_1k' in (adminSaveSpy.mock.calls[0][1] as Record<string, unknown>)).toBe(false);
+    expect('tenant_price_out_per_1k' in (adminSaveSpy.mock.calls[0][1] as Record<string, unknown>)).toBe(false);
   });
 
   it('AdminUsersView renders allow_user_byok switch alongside strict_admin_approval and calls updateTenantPolicy', async () => {

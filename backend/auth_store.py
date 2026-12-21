@@ -155,6 +155,8 @@ class TenantModelConfigORM(_AuthBase):
     default_max_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_price_in_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_price_out_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_price_in_per_1m: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_price_out_per_1m: Mapped[str | None] = mapped_column(String(32), nullable=True)
     updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -185,6 +187,8 @@ class UserModelConfigORM(_AuthBase):
     default_max_cost_rmb: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_price_in_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
     tenant_price_out_per_1k: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_price_in_per_1m: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tenant_price_out_per_1m: Mapped[str | None] = mapped_column(String(32), nullable=True)
     updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     created_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
     updated_at_iso: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -203,6 +207,72 @@ def _format_decimal_4dp(val: Decimal | str | None) -> str | None:
         return None
     dec = val if isinstance(val, Decimal) else Decimal(str(val).strip())
     return f"{dec.quantize(_COST_QUANT, rounding=ROUND_HALF_UP):.4f}"
+
+
+def _is_blank_decimal(val: Decimal | str | None) -> bool:
+    return val is None or (isinstance(val, str) and not val.strip())
+
+
+def _resolve_stored_price_pair(
+    *,
+    per_1m: Decimal | str | None,
+    per_1k: Decimal | str | None,
+) -> tuple[str | None, str | None]:
+    """W32 · 单价双向同步：返回 (存库 per_1m 4dp 字符串, 兼容 per_1k 4dp 字符串)。
+
+    - 提供 per_1m：精存 per_1m，并按 per_1m / 1000 派生兼容列 per_1k；
+    - 仅提供 per_1k：按旧口径存 per_1k，并 × 1000 派生 per_1m；
+    - 均为空：两对列同步置 None（计为「未计量」）。
+    """
+    if not _is_blank_decimal(per_1m):
+        fmt_1m = _format_decimal_4dp(per_1m)
+        fmt_1k = _format_decimal_4dp(Decimal(fmt_1m) / Decimal("1000")) if fmt_1m is not None else None
+        return fmt_1m, fmt_1k
+    if not _is_blank_decimal(per_1k):
+        fmt_1k = _format_decimal_4dp(per_1k)
+        fmt_1m = _format_decimal_4dp(Decimal(fmt_1k) * Decimal("1000")) if fmt_1k is not None else None
+        return fmt_1m, fmt_1k
+    return None, None
+
+
+def _backfill_model_config_per_1m_columns(conn: Any, *, schema_prefix: str) -> None:
+    """W32 · 幂等回填历史仅含 *_per_1k 的模型配置记录到 *_per_1m（Decimal × 1000）。"""
+    for cfg_tbl, pk_cols in (
+        ("tenant_model_configs", ("tenant_id",)),
+        ("user_model_configs", ("tenant_id", "user_id")),
+    ):
+        fq_tbl = f"{schema_prefix}{cfg_tbl}"
+        pk_sql = ", ".join(pk_cols)
+        where_sql = " AND ".join(f"{c} = :{c}" for c in pk_cols)
+        rows = conn.execute(
+            text(
+                f"SELECT {pk_sql}, tenant_price_in_per_1k, tenant_price_out_per_1k, "
+                f"tenant_price_in_per_1m, tenant_price_out_per_1m FROM {fq_tbl} "
+                "WHERE tenant_price_in_per_1m IS NULL OR tenant_price_out_per_1m IS NULL"
+            )
+        ).fetchall()
+        for row in rows:
+            rec = dict(row._mapping)
+            if rec.get("tenant_price_in_per_1m") is None and rec.get("tenant_price_in_per_1k"):
+                rec["tenant_price_in_per_1m"] = _format_decimal_4dp(
+                    Decimal(str(rec["tenant_price_in_per_1k"])) * Decimal("1000")
+                )
+            if rec.get("tenant_price_out_per_1m") is None and rec.get("tenant_price_out_per_1k"):
+                rec["tenant_price_out_per_1m"] = _format_decimal_4dp(
+                    Decimal(str(rec["tenant_price_out_per_1k"])) * Decimal("1000")
+                )
+            if rec.get("tenant_price_in_per_1m") is None and rec.get("tenant_price_out_per_1m") is None:
+                continue
+            params = {c: rec[c] for c in pk_cols}
+            params["in_1m"] = rec.get("tenant_price_in_per_1m")
+            params["out_1m"] = rec.get("tenant_price_out_per_1m")
+            conn.execute(
+                text(
+                    f"UPDATE {fq_tbl} SET tenant_price_in_per_1m = :in_1m, "
+                    f"tenant_price_out_per_1m = :out_1m WHERE {where_sql}"
+                ),
+                params,
+            )
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -381,12 +451,24 @@ class AuthStore:
                             str(r[1])
                             for r in conn.execute(text(f"PRAGMA table_info({cfg_tbl})")).fetchall()
                         }
-                        if cfg_cols and "default_max_total_tokens" not in cfg_cols:
-                            conn.execute(
-                                text(
-                                    f"ALTER TABLE {cfg_tbl} ADD COLUMN default_max_total_tokens INTEGER"
+                        if cfg_cols:
+                            if "default_max_total_tokens" not in cfg_cols:
+                                conn.execute(
+                                    text(
+                                        f"ALTER TABLE {cfg_tbl} ADD COLUMN default_max_total_tokens INTEGER"
+                                    )
                                 )
-                            )
+                            for price_col in (
+                                "tenant_price_in_per_1m",
+                                "tenant_price_out_per_1m",
+                            ):
+                                if price_col not in cfg_cols:
+                                    conn.execute(
+                                        text(
+                                            f"ALTER TABLE {cfg_tbl} ADD COLUMN {price_col} VARCHAR(32)"
+                                        )
+                                    )
+                    _backfill_model_config_per_1m_columns(conn, schema_prefix="")
                 else:
                     conn.execute(
                         text(
@@ -441,6 +523,18 @@ class AuthStore:
                             "ALTER TABLE backend.user_model_configs ADD COLUMN IF NOT EXISTS default_max_total_tokens INTEGER"
                         )
                     )
+                    for cfg_tbl in ("tenant_model_configs", "user_model_configs"):
+                        conn.execute(
+                            text(
+                                f"ALTER TABLE backend.{cfg_tbl} ADD COLUMN IF NOT EXISTS tenant_price_in_per_1m VARCHAR(32)"
+                            )
+                        )
+                        conn.execute(
+                            text(
+                                f"ALTER TABLE backend.{cfg_tbl} ADD COLUMN IF NOT EXISTS tenant_price_out_per_1m VARCHAR(32)"
+                            )
+                        )
+                    _backfill_model_config_per_1m_columns(conn, schema_prefix="backend.")
                 for old_role, new_role in LEGACY_ROLE_MAP.items():
                     conn.execute(
                         update(UserModel)
@@ -1195,6 +1289,8 @@ class AuthStore:
         default_max_cost_rmb: Decimal | str | None = None,
         tenant_price_in_per_1k: Decimal | str | None = None,
         tenant_price_out_per_1k: Decimal | str | None = None,
+        tenant_price_in_per_1m: Decimal | str | None = None,
+        tenant_price_out_per_1m: Decimal | str | None = None,
         updated_by: str = "",
         master_key: str | bytes | None = None,
         master_key_env: str | None = None,
@@ -1206,6 +1302,14 @@ class AuthStore:
         now_iso = _ensure_utc(now).isoformat()
         eff_key = master_key if master_key is not None else self._vault_master_key
         eff_env = master_key_env or self._vault_master_key_env
+        price_in_1m_fmt, price_in_1k_fmt = _resolve_stored_price_pair(
+            per_1m=tenant_price_in_per_1m,
+            per_1k=tenant_price_in_per_1k,
+        )
+        price_out_1m_fmt, price_out_1k_fmt = _resolve_stored_price_pair(
+            per_1m=tenant_price_out_per_1m,
+            per_1k=tenant_price_out_per_1k,
+        )
 
         enc_ct: str | None = None
         enc_nonce: str | None = None
@@ -1242,8 +1346,10 @@ class AuthStore:
                     default_max_vision_calls=default_max_vision_calls,
                     default_max_total_tokens=default_max_total_tokens,
                     default_max_cost_rmb=_format_decimal_4dp(default_max_cost_rmb),
-                    tenant_price_in_per_1k=_format_decimal_4dp(tenant_price_in_per_1k),
-                    tenant_price_out_per_1k=_format_decimal_4dp(tenant_price_out_per_1k),
+                    tenant_price_in_per_1k=price_in_1k_fmt,
+                    tenant_price_out_per_1k=price_out_1k_fmt,
+                    tenant_price_in_per_1m=price_in_1m_fmt,
+                    tenant_price_out_per_1m=price_out_1m_fmt,
                     updated_by=updated_by.strip(),
                     created_at_iso=now_iso,
                     updated_at_iso=now_iso,
@@ -1270,8 +1376,10 @@ class AuthStore:
                 row.default_max_vision_calls = default_max_vision_calls
                 row.default_max_total_tokens = default_max_total_tokens
                 row.default_max_cost_rmb = _format_decimal_4dp(default_max_cost_rmb)
-                row.tenant_price_in_per_1k = _format_decimal_4dp(tenant_price_in_per_1k)
-                row.tenant_price_out_per_1k = _format_decimal_4dp(tenant_price_out_per_1k)
+                row.tenant_price_in_per_1k = price_in_1k_fmt
+                row.tenant_price_out_per_1k = price_out_1k_fmt
+                row.tenant_price_in_per_1m = price_in_1m_fmt
+                row.tenant_price_out_per_1m = price_out_1m_fmt
                 row.updated_by = updated_by.strip()
                 row.updated_at_iso = now_iso
             db.commit()
@@ -1370,6 +1478,8 @@ class AuthStore:
         default_max_cost_rmb: Decimal | str | None = None,
         tenant_price_in_per_1k: Decimal | str | None = None,
         tenant_price_out_per_1k: Decimal | str | None = None,
+        tenant_price_in_per_1m: Decimal | str | None = None,
+        tenant_price_out_per_1m: Decimal | str | None = None,
         preserve_prices: bool = False,
         updated_by: str = "",
         master_key: str | bytes | None = None,
@@ -1383,6 +1493,14 @@ class AuthStore:
         now_iso = _ensure_utc(now).isoformat()
         eff_key = master_key if master_key is not None else self._vault_master_key
         eff_env = master_key_env or self._vault_master_key_env
+        price_in_1m_fmt, price_in_1k_fmt = _resolve_stored_price_pair(
+            per_1m=tenant_price_in_per_1m,
+            per_1k=tenant_price_in_per_1k,
+        )
+        price_out_1m_fmt, price_out_1k_fmt = _resolve_stored_price_pair(
+            per_1m=tenant_price_out_per_1m,
+            per_1k=tenant_price_out_per_1k,
+        )
 
         enc_ct: str | None = None
         enc_nonce: str | None = None
@@ -1420,12 +1538,10 @@ class AuthStore:
                     default_max_vision_calls=default_max_vision_calls,
                     default_max_total_tokens=default_max_total_tokens,
                     default_max_cost_rmb=_format_decimal_4dp(default_max_cost_rmb),
-                    tenant_price_in_per_1k=(
-                        None if preserve_prices else _format_decimal_4dp(tenant_price_in_per_1k)
-                    ),
-                    tenant_price_out_per_1k=(
-                        None if preserve_prices else _format_decimal_4dp(tenant_price_out_per_1k)
-                    ),
+                    tenant_price_in_per_1k=(None if preserve_prices else price_in_1k_fmt),
+                    tenant_price_out_per_1k=(None if preserve_prices else price_out_1k_fmt),
+                    tenant_price_in_per_1m=(None if preserve_prices else price_in_1m_fmt),
+                    tenant_price_out_per_1m=(None if preserve_prices else price_out_1m_fmt),
                     updated_by=updated_by.strip(),
                     created_at_iso=now_iso,
                     updated_at_iso=now_iso,
@@ -1453,8 +1569,10 @@ class AuthStore:
                 row.default_max_total_tokens = default_max_total_tokens
                 row.default_max_cost_rmb = _format_decimal_4dp(default_max_cost_rmb)
                 if not preserve_prices:
-                    row.tenant_price_in_per_1k = _format_decimal_4dp(tenant_price_in_per_1k)
-                    row.tenant_price_out_per_1k = _format_decimal_4dp(tenant_price_out_per_1k)
+                    row.tenant_price_in_per_1k = price_in_1k_fmt
+                    row.tenant_price_out_per_1k = price_out_1k_fmt
+                    row.tenant_price_in_per_1m = price_in_1m_fmt
+                    row.tenant_price_out_per_1m = price_out_1m_fmt
                 row.updated_by = updated_by.strip()
                 row.updated_at_iso = now_iso
             db.commit()

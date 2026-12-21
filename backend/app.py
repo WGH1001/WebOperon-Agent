@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import io
 import ipaddress
 import json
@@ -829,6 +829,33 @@ def _parse_json_str_dict(raw: str) -> dict[str, str]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"script_params 参数格式非法: {exc}",
         ) from None
+
+
+def _format_price_4dp(value: Decimal) -> str:
+    return f"{value.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP):.4f}"
+
+
+def _resolve_price_fields_from_row(row: Any) -> tuple[str | None, str | None, str | None, str | None]:
+    """W32 · 返回 (in_1m, out_1m, in_1k, out_1k)，优先 *_per_1m，历史仅存 *_per_1k 时自动 ×1000 派生。"""
+
+    def _one(raw_1m: Any, raw_1k: Any) -> tuple[str | None, str | None]:
+        s_1m = str(raw_1m).strip() if raw_1m is not None and str(raw_1m).strip() else None
+        s_1k = str(raw_1k).strip() if raw_1k is not None and str(raw_1k).strip() else None
+        if s_1m is None and s_1k is not None:
+            s_1m = _format_price_4dp(Decimal(s_1k) * Decimal("1000"))
+        if s_1k is None and s_1m is not None:
+            s_1k = _format_price_4dp(Decimal(s_1m) / Decimal("1000"))
+        return s_1m, s_1k
+
+    in_1m, in_1k = _one(
+        getattr(row, "tenant_price_in_per_1m", None),
+        getattr(row, "tenant_price_in_per_1k", None),
+    )
+    out_1m, out_1k = _one(
+        getattr(row, "tenant_price_out_per_1m", None),
+        getattr(row, "tenant_price_out_per_1k", None),
+    )
+    return in_1m, out_1m, in_1k, out_1k
 
 
 def _allowlist_admin_task_id(tenant_id: str, profile_id: str) -> str:
@@ -4445,6 +4472,8 @@ def create_backend_app(
                 default_max_vision_calls=None,
                 default_max_total_tokens=None,
                 default_max_cost_rmb=None,
+                tenant_price_in_per_1m=None,
+                tenant_price_out_per_1m=None,
                 tenant_price_in_per_1k=None,
                 tenant_price_out_per_1k=None,
                 updated_by="",
@@ -4456,8 +4485,11 @@ def create_backend_app(
             )
         else:
             api_key_plain = cur_ctx.auth_store.decrypt_tenant_model_api_key(tenant_id)
-            p_in = Decimal(row.tenant_price_in_per_1k) if row.tenant_price_in_per_1k else None
-            p_out = Decimal(row.tenant_price_out_per_1k) if row.tenant_price_out_per_1k else None
+            p_in_1m_str, p_out_1m_str, p_in_1k_str, p_out_1k_str = _resolve_price_fields_from_row(row)
+            p_in_1m = Decimal(p_in_1m_str) if p_in_1m_str else None
+            p_out_1m = Decimal(p_out_1m_str) if p_out_1m_str else None
+            p_in_1k = Decimal(p_in_1k_str) if p_in_1k_str else None
+            p_out_1k = Decimal(p_out_1k_str) if p_out_1k_str else None
             ctx_obj = TenantLLMContext(
                 tenant_id=tenant_id,
                 enabled=bool(row.enabled),
@@ -4468,8 +4500,10 @@ def create_backend_app(
                 require_byok_vision=bool(row.require_byok_vision),
                 custom_base_url=row.custom_base_url,
                 api_key=api_key_plain,
-                tenant_price_in_per_1k=p_in,
-                tenant_price_out_per_1k=p_out,
+                tenant_price_in_per_1k=p_in_1k,
+                tenant_price_out_per_1k=p_out_1k,
+                tenant_price_in_per_1m=p_in_1m,
+                tenant_price_out_per_1m=p_out_1m,
             )
             budget_ov: dict[str, Any] = {}
             if row.enabled:
@@ -4504,8 +4538,10 @@ def create_backend_app(
                 default_max_vision_calls=row.default_max_vision_calls,
                 default_max_total_tokens=getattr(row, "default_max_total_tokens", None),
                 default_max_cost_rmb=row.default_max_cost_rmb,
-                tenant_price_in_per_1k=row.tenant_price_in_per_1k,
-                tenant_price_out_per_1k=row.tenant_price_out_per_1k,
+                tenant_price_in_per_1m=p_in_1m_str,
+                tenant_price_out_per_1m=p_out_1m_str,
+                tenant_price_in_per_1k=p_in_1k_str,
+                tenant_price_out_per_1k=p_out_1k_str,
                 updated_by=row.updated_by,
                 updated_at_iso=row.updated_at_iso,
             )
@@ -4738,8 +4774,18 @@ def create_backend_app(
         if old_req_byok != bool(require_byok_vision):
             return True, "VISION_BYOK_REQUIRED_SET"
         if (
-            (existing.tenant_price_in_per_1k if existing else None) != saved.tenant_price_in_per_1k
-            or (existing.tenant_price_out_per_1k if existing else None) != saved.tenant_price_out_per_1k
+            (
+                getattr(existing, "tenant_price_in_per_1m", None) if existing else None,
+                getattr(existing, "tenant_price_out_per_1m", None) if existing else None,
+                getattr(existing, "tenant_price_in_per_1k", None) if existing else None,
+                getattr(existing, "tenant_price_out_per_1k", None) if existing else None,
+            )
+            != (
+                getattr(saved, "tenant_price_in_per_1m", None),
+                getattr(saved, "tenant_price_out_per_1m", None),
+                getattr(saved, "tenant_price_in_per_1k", None),
+                getattr(saved, "tenant_price_out_per_1k", None),
+            )
         ):
             return False, "TENANT_PRICE_UPDATED"
         if (
@@ -4778,11 +4824,14 @@ def create_backend_app(
                 default_max_vision_calls=None,
                 default_max_total_tokens=None,
                 default_max_cost_rmb=None,
+                tenant_price_in_per_1m=None,
+                tenant_price_out_per_1m=None,
                 tenant_price_in_per_1k=None,
                 tenant_price_out_per_1k=None,
                 updated_by="",
                 updated_at_iso=None,
             )
+        p_in_1m_str, p_out_1m_str, p_in_1k_str, p_out_1k_str = _resolve_price_fields_from_row(row)
         return UserModelConfigStoredResponse(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -4801,8 +4850,10 @@ def create_backend_app(
             default_max_vision_calls=row.default_max_vision_calls,
             default_max_total_tokens=getattr(row, "default_max_total_tokens", None),
             default_max_cost_rmb=row.default_max_cost_rmb,
-            tenant_price_in_per_1k=row.tenant_price_in_per_1k,
-            tenant_price_out_per_1k=row.tenant_price_out_per_1k,
+            tenant_price_in_per_1m=p_in_1m_str,
+            tenant_price_out_per_1m=p_out_1m_str,
+            tenant_price_in_per_1k=p_in_1k_str,
+            tenant_price_out_per_1k=p_out_1k_str,
             updated_by=row.updated_by,
             updated_at_iso=row.updated_at_iso,
         )
@@ -5039,6 +5090,8 @@ def create_backend_app(
             default_max_cost_rmb=req.default_max_cost_rmb,  # type: ignore[arg-type]
             tenant_price_in_per_1k=req.tenant_price_in_per_1k,  # type: ignore[arg-type]
             tenant_price_out_per_1k=req.tenant_price_out_per_1k,  # type: ignore[arg-type]
+            tenant_price_in_per_1m=req.tenant_price_in_per_1m,  # type: ignore[arg-type]
+            tenant_price_out_per_1m=req.tenant_price_out_per_1m,  # type: ignore[arg-type]
             updated_by=user.user_id,
         )
 
@@ -5064,6 +5117,8 @@ def create_backend_app(
             "key_tail_masked": saved.api_key_masked or old_masked or "",
             "has_custom_api_key": bool(saved.api_key_ciphertext),
             "default_tier": saved.default_tier,
+            "tenant_price_in_per_1m": saved.tenant_price_in_per_1m,
+            "tenant_price_out_per_1m": saved.tenant_price_out_per_1m,
             "tenant_price_in_per_1k": saved.tenant_price_in_per_1k,
             "tenant_price_out_per_1k": saved.tenant_price_out_per_1k,
         }
@@ -5446,6 +5501,8 @@ def create_backend_app(
             default_max_cost_rmb=req.default_max_cost_rmb,  # type: ignore[arg-type]
             tenant_price_in_per_1k=req.tenant_price_in_per_1k,  # type: ignore[arg-type]
             tenant_price_out_per_1k=req.tenant_price_out_per_1k,  # type: ignore[arg-type]
+            tenant_price_in_per_1m=req.tenant_price_in_per_1m,  # type: ignore[arg-type]
+            tenant_price_out_per_1m=req.tenant_price_out_per_1m,  # type: ignore[arg-type]
             preserve_prices=False,
             updated_by=user.user_id,
         )
@@ -5485,6 +5542,8 @@ def create_backend_app(
                 "key_tail_masked": saved.api_key_masked or old_masked or "",
                 "has_custom_api_key": bool(saved.api_key_ciphertext),
                 "default_tier": saved.default_tier,
+                "tenant_price_in_per_1m": saved.tenant_price_in_per_1m,
+                "tenant_price_out_per_1m": saved.tenant_price_out_per_1m,
                 "tenant_price_in_per_1k": saved.tenant_price_in_per_1k,
                 "tenant_price_out_per_1k": saved.tenant_price_out_per_1k,
             },

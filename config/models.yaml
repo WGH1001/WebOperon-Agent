@@ -5,7 +5,17 @@
 #       zai-org/GLM-5.3-Flash（可选：原生多模态 视觉输入 + 工具调用，1024K，供 W04 视觉横向评测对比）
 #   - prod (企业内网网关 http://10.0.2.81:3000/v1):
 #       DeepSeek-V4.1-Flash-1017（默认） / GLM-5.3-Flash（可选）
-default_env: "${MODEL_ENV:-demo}"
+# 单价口径：pricing_unit=per_1m_tokens（元 / 百万 Tokens），与合同审查 / 标书体检等智能体保持统一。
+default_env: "${MODEL_ENV:-prod}"
+pricing_unit: "per_1m_tokens"
+
+# YAML 锚点复用区：抽取 prod / demo 公共模型块，各通道仅覆盖 timeout_sec 等差异字段。
+x-models:
+  prod_deepseek_v41_flash: &prod_deepseek_v41_flash {model_name: "DeepSeek-V4.1-Flash-1017", base_url: "http://10.0.2.81:3000/v1", api_key_env: "PRIVATE_API_KEY", timeout_sec: 75, temperature: 0.1, price_in_per_1m: "2.0000", price_out_per_1m: "8.0000"}
+  prod_glm53_flash: &prod_glm53_flash {model_name: "GLM-5.3-Flash", base_url: "http://10.0.2.81:3000/v1", api_key_env: "PRIVATE_API_KEY", timeout_sec: 60, temperature: 0.1, price_in_per_1m: "0.8000", price_out_per_1m: "2.8000"}
+  demo_deepseek_v41_flash: &demo_deepseek_v41_flash {model_name: "deepseek-ai/DeepSeek-V4.1-Flash", base_url: "https://api.siliconflow.cn/v1", api_key_env: "SILICONFLOW_API_KEY", timeout_sec: 75, temperature: 0.1, price_in_per_1m: "2.0000", price_out_per_1m: "8.0000"}
+  demo_deepseek_v41_flash_offpeak: &demo_deepseek_v41_flash_offpeak {model_name: "deepseek-ai/DeepSeek-V4.1-Flash", base_url: "https://api.siliconflow.cn/v1", api_key_env: "SILICONFLOW_API_KEY", timeout_sec: 90, temperature: 0.1, price_in_per_1m: "1.0000", price_out_per_1m: "4.0000"}
+  demo_glm53_flash: &demo_glm53_flash {model_name: "zai-org/GLM-5.3-Flash", base_url: "https://api.siliconflow.cn/v1", api_key_env: "SILICONFLOW_API_KEY", timeout_sec: 60, temperature: 0.1, price_in_per_1m: "0.8000", price_out_per_1m: "2.8000"}
 
 environments:
   prod:
@@ -14,62 +24,20 @@ environments:
       text:
         default_model: "deepseek_v41_flash_inner"
         models:
-          deepseek_v41_flash_inner:
-            model_name: "DeepSeek-V4.1-Flash-1017"
-            base_url: "http://10.0.2.81:3000/v1"
-            api_key_env: "PRIVATE_API_KEY"
-            timeout_sec: 75
-            temperature: 0.1
-            price_in_per_1k: "0.0020"
-            price_out_per_1k: "0.0080"
-          glm53_flash_inner:
-            model_name: "GLM-5.3-Flash"
-            base_url: "http://10.0.2.81:3000/v1"
-            api_key_env: "PRIVATE_API_KEY"
-            timeout_sec: 60
-            temperature: 0.1
-            price_in_per_1k: "0.0008"
-            price_out_per_1k: "0.0028"
+          deepseek_v41_flash_inner: *prod_deepseek_v41_flash
+          glm53_flash_inner: *prod_glm53_flash
       vision:
         # 两者均原生支持视觉输入与工具调用，供 LLMGateway.list_vision_candidates() 与 W04 实测选型
         default_model: "deepseek_v41_flash_inner"
         models:
-          deepseek_v41_flash_inner:
-            model_name: "DeepSeek-V4.1-Flash-1017"
-            base_url: "http://10.0.2.81:3000/v1"
-            api_key_env: "PRIVATE_API_KEY"
-            timeout_sec: 90
-            temperature: 0.1
-            price_in_per_1k: "0.0020"
-            price_out_per_1k: "0.0080"
-          glm53_flash_inner:
-            model_name: "GLM-5.3-Flash"
-            base_url: "http://10.0.2.81:3000/v1"
-            api_key_env: "PRIVATE_API_KEY"
-            timeout_sec: 75
-            temperature: 0.1
-            price_in_per_1k: "0.0008"
-            price_out_per_1k: "0.0028"
+          deepseek_v41_flash_inner: {<<: *prod_deepseek_v41_flash, timeout_sec: 90}
+          glm53_flash_inner: {<<: *prod_glm53_flash, timeout_sec: 75}
       batch_offpeak:
         # 内网网关为平价无分时段折扣，夜间档用于错峰分流与独立计费统计
         default_model: "deepseek_v41_flash_inner"
         models:
-          deepseek_v41_flash_inner:
-            model_name: "DeepSeek-V4.1-Flash-1017"
-            base_url: "http://10.0.2.81:3000/v1"
-            api_key_env: "PRIVATE_API_KEY"
-            timeout_sec: 90
-            temperature: 0.1
-            price_in_per_1k: "0.0020"
-            price_out_per_1k: "0.0080"
-          glm53_flash_inner:
-            model_name: "GLM-5.3-Flash"
-            base_url: "http://10.0.2.81:3000/v1"
-            api_key_env: "PRIVATE_API_KEY"
-            timeout_sec: 90
-            temperature: 0.1
-            price_in_per_1k: "0.0008"
-            price_out_per_1k: "0.0028"
+          deepseek_v41_flash_inner: {<<: *prod_deepseek_v41_flash, timeout_sec: 90}
+          glm53_flash_inner: {<<: *prod_glm53_flash, timeout_sec: 90}
 
   demo:
     description: "硅基流动（SiliconFlow）公网开发与联调通道"
@@ -77,52 +45,17 @@ environments:
       text:
         default_model: "sf_deepseek_v41_flash"
         models:
-          sf_deepseek_v41_flash:
-            model_name: "deepseek-ai/DeepSeek-V4.1-Flash"
-            base_url: "https://api.siliconflow.cn/v1"
-            api_key_env: "SILICONFLOW_API_KEY"
-            timeout_sec: 75
-            temperature: 0.1
-            price_in_per_1k: "0.0020"
-            price_out_per_1k: "0.0080"
-          sf_glm53_flash:
-            model_name: "zai-org/GLM-5.3-Flash"
-            base_url: "https://api.siliconflow.cn/v1"
-            api_key_env: "SILICONFLOW_API_KEY"
-            timeout_sec: 60
-            temperature: 0.1
-            price_in_per_1k: "0.0008"
-            price_out_per_1k: "0.0028"
+          sf_deepseek_v41_flash: *demo_deepseek_v41_flash
+          sf_glm53_flash: *demo_glm53_flash
       vision:
         # 双原生多模态候选，供 LLMGateway.list_vision_candidates() 与 W04 实测选型
         default_model: "sf_deepseek_v41_flash"
         models:
-          sf_deepseek_v41_flash:
-            model_name: "deepseek-ai/DeepSeek-V4.1-Flash"
-            base_url: "https://api.siliconflow.cn/v1"
-            api_key_env: "SILICONFLOW_API_KEY"
-            timeout_sec: 90
-            temperature: 0.1
-            price_in_per_1k: "0.0020"
-            price_out_per_1k: "0.0080"
-          sf_glm53_flash:
-            model_name: "zai-org/GLM-5.3-Flash"
-            base_url: "https://api.siliconflow.cn/v1"
-            api_key_env: "SILICONFLOW_API_KEY"
-            timeout_sec: 75
-            temperature: 0.1
-            price_in_per_1k: "0.0008"
-            price_out_per_1k: "0.0028"
+          sf_deepseek_v41_flash: {<<: *demo_deepseek_v41_flash, timeout_sec: 90}
+          sf_glm53_flash: {<<: *demo_glm53_flash, timeout_sec: 75}
       batch_offpeak:
         # 硅基流动实测 deepseek-ai/DeepSeek-V4.1-Flash 02:00~08:00 低谷半价档：
-        # 输入 ¥0.0010/1K、输出 ¥0.0040/1K、缓存 ¥0.000020/1K
+        # 输入 ¥1.0000/百万 Tokens、输出 ¥4.0000/百万 Tokens
         default_model: "sf_deepseek_v41_flash_offpeak"
         models:
-          sf_deepseek_v41_flash_offpeak:
-            model_name: "deepseek-ai/DeepSeek-V4.1-Flash"
-            base_url: "https://api.siliconflow.cn/v1"
-            api_key_env: "SILICONFLOW_API_KEY"
-            timeout_sec: 90
-            temperature: 0.1
-            price_in_per_1k: "0.0010"
-            price_out_per_1k: "0.0040"
+          sf_deepseek_v41_flash_offpeak: *demo_deepseek_v41_flash_offpeak

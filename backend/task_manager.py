@@ -7,7 +7,7 @@ import base64
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import inspect
 import json
 import logging
@@ -277,6 +277,33 @@ def get_tenant_budget_ceilings(tenant_row: Any | None) -> tuple[int | None, Deci
     return tok_ceil, cost_ceil
 
 
+def _model_config_row_prices(
+    row: Any,
+) -> tuple[Decimal | None, Decimal | None, Decimal | None, Decimal | None]:
+    """W32 · 返回 (in_1m, out_1m, in_1k, out_1k)；优先 *_per_1m，历史仅 *_per_1k 时按 ×1000 派生。"""
+
+    def _one(raw_1m: Any, raw_1k: Any) -> tuple[Decimal | None, Decimal | None]:
+        s_1m = str(raw_1m).strip() if raw_1m is not None and str(raw_1m).strip() else None
+        s_1k = str(raw_1k).strip() if raw_1k is not None and str(raw_1k).strip() else None
+        dec_1m = Decimal(s_1m) if s_1m is not None else None
+        dec_1k = Decimal(s_1k) if s_1k is not None else None
+        if dec_1m is None and dec_1k is not None:
+            dec_1m = dec_1k * Decimal("1000")
+        if dec_1k is None and dec_1m is not None:
+            dec_1k = (dec_1m / Decimal("1000")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        return dec_1m, dec_1k
+
+    in_1m, in_1k = _one(
+        getattr(row, "tenant_price_in_per_1m", None),
+        getattr(row, "tenant_price_in_per_1k", None),
+    )
+    out_1m, out_1k = _one(
+        getattr(row, "tenant_price_out_per_1m", None),
+        getattr(row, "tenant_price_out_per_1k", None),
+    )
+    return in_1m, out_1m, in_1k, out_1k
+
+
 def resolve_effective_model_snapshot(
     auth_store: AuthStore,
     *,
@@ -344,8 +371,7 @@ def resolve_effective_model_snapshot(
                     "default_tier_override": None,
                 },
             )
-        t_p_in = Decimal(t_row.tenant_price_in_per_1k) if t_row.tenant_price_in_per_1k else None
-        t_p_out = Decimal(t_row.tenant_price_out_per_1k) if t_row.tenant_price_out_per_1k else None
+        t_p_in_1m, t_p_out_1m, t_p_in_1k, t_p_out_1k = _model_config_row_prices(t_row)
         t_raw_key = auth_store.decrypt_tenant_model_api_key(clean_tid)
         llm_ctx = TenantLLMContext(
             tenant_id=clean_tid,
@@ -357,8 +383,10 @@ def resolve_effective_model_snapshot(
             require_byok_vision=bool(t_row.require_byok_vision),
             custom_base_url=t_row.custom_base_url,
             api_key=t_raw_key,
-            tenant_price_in_per_1k=t_p_in,
-            tenant_price_out_per_1k=t_p_out,
+            tenant_price_in_per_1k=t_p_in_1k,
+            tenant_price_out_per_1k=t_p_out_1k,
+            tenant_price_in_per_1m=t_p_in_1m,
+            tenant_price_out_per_1m=t_p_out_1m,
             config_source="TENANT_CUSTOM",
         )
         t_tier_override: TierMode | None = t_row.default_tier if (t_enabled and t_row.default_tier) else None  # type: ignore[assignment]
@@ -407,8 +435,10 @@ def resolve_effective_model_snapshot(
     eff_model_source: str | None = None
     eff_custom_base_url: str | None = None
     eff_api_key: str | None = None
-    eff_p_in: Decimal | None = None
-    eff_p_out: Decimal | None = None
+    eff_p_in_1m: Decimal | None = None
+    eff_p_out_1m: Decimal | None = None
+    eff_p_in_1k: Decimal | None = None
+    eff_p_out_1k: Decimal | None = None
     eff_req_byok_vis: bool = False
     eff_text_model: str | None = None
     eff_vision_model: str | None = None
@@ -418,8 +448,7 @@ def resolve_effective_model_snapshot(
         eff_model_source = "BYOK"
         eff_custom_base_url = u_url
         eff_api_key = u_key
-        eff_p_in = Decimal(u_row.tenant_price_in_per_1k) if u_row.tenant_price_in_per_1k else None
-        eff_p_out = Decimal(u_row.tenant_price_out_per_1k) if u_row.tenant_price_out_per_1k else None
+        eff_p_in_1m, eff_p_out_1m, eff_p_in_1k, eff_p_out_1k = _model_config_row_prices(u_row)
         eff_req_byok_vis = tenant_req_byok_vis or bool(u_row.require_byok_vision)
         field_sources["custom_base_url"] = "USER_CUSTOM"
         if u_row.text_model:
@@ -433,8 +462,10 @@ def resolve_effective_model_snapshot(
         eff_model_source = "CATALOG"
         eff_custom_base_url = None
         eff_api_key = None
-        eff_p_in = None
-        eff_p_out = None
+        eff_p_in_1m = None
+        eff_p_out_1m = None
+        eff_p_in_1k = None
+        eff_p_out_1k = None
         eff_req_byok_vis = tenant_req_byok_vis or bool(u_row.require_byok_vision)
         tenant_is_catalog = bool(
             t_enabled and t_row is not None and (t_row.model_source or "CATALOG") == "CATALOG" and not t_row.custom_base_url
@@ -458,8 +489,7 @@ def resolve_effective_model_snapshot(
             eff_model_source = t_row.model_source
             eff_custom_base_url = t_row.custom_base_url
             eff_api_key = t_key
-            eff_p_in = Decimal(t_row.tenant_price_in_per_1k) if t_row.tenant_price_in_per_1k else None
-            eff_p_out = Decimal(t_row.tenant_price_out_per_1k) if t_row.tenant_price_out_per_1k else None
+            eff_p_in_1m, eff_p_out_1m, eff_p_in_1k, eff_p_out_1k = _model_config_row_prices(t_row)
             if eff_custom_base_url:
                 field_sources["custom_base_url"] = "TENANT_CUSTOM"
         else:
@@ -545,8 +575,10 @@ def resolve_effective_model_snapshot(
         require_byok_vision=eff_req_byok_vis,
         custom_base_url=eff_custom_base_url,
         api_key=eff_api_key,
-        tenant_price_in_per_1k=eff_p_in,
-        tenant_price_out_per_1k=eff_p_out,
+        tenant_price_in_per_1k=eff_p_in_1k,
+        tenant_price_out_per_1k=eff_p_out_1k,
+        tenant_price_in_per_1m=eff_p_in_1m,
+        tenant_price_out_per_1m=eff_p_out_1m,
         config_source="USER_CUSTOM",
         field_source_overrides=field_sources,
     )

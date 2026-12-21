@@ -39,6 +39,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_MODELS_YAML = _PROJECT_ROOT / "config" / "models.yaml"
 _ENV_EXPAND_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _COST_QUANT = Decimal("0.0001")
+_PRICE_UNIT_1K = Decimal("1000")
+_PRICE_UNIT_1M = Decimal("1000000")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _PROXY_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -248,6 +250,8 @@ class TenantLLMContext:
     api_key: str | None = None
     tenant_price_in_per_1k: Decimal | None = None
     tenant_price_out_per_1k: Decimal | None = None
+    tenant_price_in_per_1m: Decimal | None = None
+    tenant_price_out_per_1m: Decimal | None = None
     config_source: FieldSourceKind = "TENANT_CUSTOM"
     field_source_overrides: Mapping[str, FieldSourceKind] | None = None
 
@@ -285,6 +289,22 @@ class RouteSelection:
     route_source: FieldSourceKind = "DEFAULT_FALLBACK"
     vision_route_source: VisionRouteSourceKind = "NONE"
     uses_custom_api_key: bool = False
+    price_in_per_1m: Decimal | None = None
+    price_out_per_1m: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        if self.price_in_per_1m is None:
+            object.__setattr__(
+                self,
+                "price_in_per_1m",
+                _quantize_cost(self.price_in_per_1k * _PRICE_UNIT_1K),
+            )
+        if self.price_out_per_1m is None:
+            object.__setattr__(
+                self,
+                "price_out_per_1m",
+                _quantize_cost(self.price_out_per_1k * _PRICE_UNIT_1K),
+            )
 
 
 @dataclass(frozen=True)
@@ -326,6 +346,29 @@ def _quantize_cost(value: Decimal) -> Decimal:
 
 def _format_cost_str(value: Decimal) -> str:
     return f"{_quantize_cost(value):.4f}"
+
+
+def _parse_model_prices(m_cfg: Mapping[str, Any]) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """解析模型单价（元 / 百万 Tokens 为主口径），返回 (in_1m, out_1m, in_1k, out_1k)。
+
+    优先读取 price_*_per_1m；缺失（兼容旧版 YAML / 追加目录）时回落 price_*_per_1k × 1000，
+    并按 per_1m / 1000 派生 4 位小数的 per_1k 兼容值。
+    """
+    raw_in_1m = m_cfg.get("price_in_per_1m")
+    raw_out_1m = m_cfg.get("price_out_per_1m")
+    if raw_in_1m is not None:
+        p_in_1m = Decimal(str(raw_in_1m))
+    else:
+        p_in_1m = Decimal(str(m_cfg.get("price_in_per_1k", "0"))) * _PRICE_UNIT_1K
+    if raw_out_1m is not None:
+        p_out_1m = Decimal(str(raw_out_1m))
+    else:
+        p_out_1m = Decimal(str(m_cfg.get("price_out_per_1k", "0"))) * _PRICE_UNIT_1K
+    p_in_1m = _quantize_cost(p_in_1m)
+    p_out_1m = _quantize_cost(p_out_1m)
+    p_in_1k = (p_in_1m / _PRICE_UNIT_1K).quantize(_COST_QUANT, rounding=ROUND_HALF_UP)
+    p_out_1k = (p_out_1m / _PRICE_UNIT_1K).quantize(_COST_QUANT, rounding=ROUND_HALF_UP)
+    return p_in_1m, p_out_1m, p_in_1k, p_out_1k
 
 
 def _is_inner_host(base_url: str, extra_hosts: Sequence[str] = ()) -> bool:
@@ -650,8 +693,7 @@ class LLMGateway:
                 default_key = ch_cfg.get("default_model")
                 for mkey, mdata in (ch_cfg.get("models") or {}).items():
                     base_url = _expand_env_vars(str(mdata.get("base_url") or ""))
-                    p_in = _format_cost_str(Decimal(str(mdata.get("price_in_per_1k", "0"))))
-                    p_out = _format_cost_str(Decimal(str(mdata.get("price_out_per_1k", "0"))))
+                    p_in_1m, p_out_1m, p_in_1k, p_out_1k = _parse_model_prices(mdata)
                     out.append(
                         {
                             "channel_env": str(env_name),
@@ -663,8 +705,10 @@ class LLMGateway:
                             "supports_vision": bool(mdata.get("supports_vision", ch_kind == "vision")),
                             "timeout_sec": float(mdata.get("timeout_sec", 60)),
                             "temperature": float(mdata.get("temperature", 0.1)),
-                            "price_in_per_1k": p_in,
-                            "price_out_per_1k": p_out,
+                            "price_in_per_1m": _format_cost_str(p_in_1m),
+                            "price_out_per_1m": _format_cost_str(p_out_1m),
+                            "price_in_per_1k": _format_cost_str(p_in_1k),
+                            "price_out_per_1k": _format_cost_str(p_out_1k),
                         }
                     )
         return out
@@ -703,13 +747,16 @@ class LLMGateway:
         default_key = vis_cfg.get("default_model")
         out: list[dict[str, Any]] = []
         for mkey, mdata in (vis_cfg.get("models") or {}).items():
+            p_in_1m, p_out_1m, p_in_1k, p_out_1k = _parse_model_prices(mdata)
             out.append({
                 "model_key": mkey,
                 "model_name": mdata["model_name"],
                 "base_url": _expand_env_vars(str(mdata["base_url"])),
                 "is_default": mkey == default_key,
-                "price_in_per_1k": str(mdata.get("price_in_per_1k", "0")),
-                "price_out_per_1k": str(mdata.get("price_out_per_1k", "0")),
+                "price_in_per_1m": _format_cost_str(p_in_1m),
+                "price_out_per_1m": _format_cost_str(p_out_1m),
+                "price_in_per_1k": _format_cost_str(p_in_1k),
+                "price_out_per_1k": _format_cost_str(p_out_1k),
             })
         return out
 
@@ -791,6 +838,7 @@ class LLMGateway:
 
         m_cfg = models_map[chosen_key]
         base_url = _expand_env_vars(str(m_cfg["base_url"]))
+        p_in_1m, p_out_1m, p_in_1k, p_out_1k = _parse_model_prices(m_cfg)
 
         if self.settings.strict_inner_model_only and not _is_inner_host(
             base_url, self.settings.inner_model_extra_hosts
@@ -808,13 +856,15 @@ class LLMGateway:
             api_key_env=str(m_cfg["api_key_env"]),
             timeout_sec=float(m_cfg.get("timeout_sec", 60)),
             temperature=float(m_cfg.get("temperature", 0.1)),
-            price_in_per_1k=Decimal(str(m_cfg.get("price_in_per_1k", "0"))),
-            price_out_per_1k=Decimal(str(m_cfg.get("price_out_per_1k", "0"))),
+            price_in_per_1k=p_in_1k,
+            price_out_per_1k=p_out_1k,
             is_offpeak_active=(effective_channel == "batch_offpeak"),
             model_source="CATALOG",
             route_source=route_source,
             vision_route_source=("CATALOG" if effective_channel == "vision" else "NONE"),
             uses_custom_api_key=False,
+            price_in_per_1m=p_in_1m,
+            price_out_per_1m=p_out_1m,
         )
 
     def _resolve_catalog_route_with_offpeak_fallback(
@@ -1553,19 +1603,27 @@ class LLMGateway:
 
         if route.model_source == "BYOK":
             platform_cost = Decimal("0.0000")
-            if (
-                tenant_llm_context is not None
-                and tenant_llm_context.tenant_price_in_per_1k is not None
-                and tenant_llm_context.tenant_price_out_per_1k is not None
-            ):
-                t_in = (Decimal(p_tok + v_tok) / Decimal("1000")) * tenant_llm_context.tenant_price_in_per_1k
-                t_out = (Decimal(c_tok) / Decimal("1000")) * tenant_llm_context.tenant_price_out_per_1k
-                tenant_cost: Decimal | None = _quantize_cost(t_in + t_out)
-            else:
-                tenant_cost = None
+            tenant_cost: Decimal | None = None
+            if tenant_llm_context is not None:
+                t_in_1m = tenant_llm_context.tenant_price_in_per_1m
+                t_out_1m = tenant_llm_context.tenant_price_out_per_1m
+                if t_in_1m is None and tenant_llm_context.tenant_price_in_per_1k is not None:
+                    t_in_1m = tenant_llm_context.tenant_price_in_per_1k * _PRICE_UNIT_1K
+                if t_out_1m is None and tenant_llm_context.tenant_price_out_per_1k is not None:
+                    t_out_1m = tenant_llm_context.tenant_price_out_per_1k * _PRICE_UNIT_1K
+                if t_in_1m is not None and t_out_1m is not None:
+                    t_in = (Decimal(p_tok + v_tok) / _PRICE_UNIT_1M) * t_in_1m
+                    t_out = (Decimal(c_tok) / _PRICE_UNIT_1M) * t_out_1m
+                    tenant_cost = _quantize_cost(t_in + t_out)
         else:
-            cost_in = (Decimal(p_tok + v_tok) / Decimal("1000")) * route.price_in_per_1k
-            cost_out = (Decimal(c_tok) / Decimal("1000")) * route.price_out_per_1k
+            p_in_1m = route.price_in_per_1m
+            p_out_1m = route.price_out_per_1m
+            if p_in_1m is None:
+                p_in_1m = route.price_in_per_1k * _PRICE_UNIT_1K
+            if p_out_1m is None:
+                p_out_1m = route.price_out_per_1k * _PRICE_UNIT_1K
+            cost_in = (Decimal(p_tok + v_tok) / _PRICE_UNIT_1M) * p_in_1m
+            cost_out = (Decimal(c_tok) / _PRICE_UNIT_1M) * p_out_1m
             platform_cost = _quantize_cost(cost_in + cost_out)
             tenant_cost = None
 

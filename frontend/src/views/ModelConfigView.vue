@@ -94,50 +94,70 @@ interface ModelConfigDraft {
   unlimited_max_tokens: boolean;
   default_max_cost_rmb: string;
   unlimited_max_cost: boolean;
-  tenant_price_in_per_1k: string;
-  tenant_price_out_per_1k: string;
+  tenant_price_in_per_1m: string;
+  tenant_price_out_per_1m: string;
 }
 
 interface ReferencePriceEntry {
-  inPer1k: string;
-  outPer1k: string;
+  inPer1m: string;
+  outPer1m: string;
   label: string;
 }
 
 const REFERENCE_PRICE_TABLE: Array<{ match: RegExp; price: ReferencePriceEntry }> = [
   {
     match: /kimi-?k3\.1-?pro-?highspeed/i,
-    price: { inPer1k: '0.0260', outPer1k: '0.1360', label: 'Kimi K3.1 Pro Highspeed 参考价' },
+    price: { inPer1m: '26.0000', outPer1m: '136.0000', label: 'Kimi K3.1 Pro Highspeed 参考价' },
   },
   {
     match: /kimi-?k3\.1-?pro|kimi|moonshot/i,
-    price: { inPer1k: '0.0130', outPer1k: '0.0680', label: 'Kimi K3.1 Pro 参考价' },
+    price: { inPer1m: '13.0000', outPer1m: '68.0000', label: 'Kimi K3.1 Pro 参考价' },
   },
   {
     match: /glm-?5\.3-?flashx/i,
-    price: { inPer1k: '0.0020', outPer1k: '0.0070', label: '智谱 GLM-5.3-FlashX 参考价' },
+    price: { inPer1m: '2.0000', outPer1m: '7.0000', label: '智谱 GLM-5.3-FlashX 参考价' },
   },
   {
     match: /glm-?5\.3-?flash|glm.*4.*flash|glm-4v/i,
-    price: { inPer1k: '0.0008', outPer1k: '0.0028', label: '智谱 GLM-5.3-Flash 参考价' },
+    price: { inPer1m: '0.8000', outPer1m: '2.8000', label: '智谱 GLM-5.3-Flash 参考价' },
   },
   {
     match: /qwen3\.8-?flash/i,
-    price: { inPer1k: '0.0008', outPer1k: '0.0027', label: '通义千问 Qwen3.8 Flash 参考价' },
+    price: { inPer1m: '0.8000', outPer1m: '2.7000', label: '通义千问 Qwen3.8 Flash 参考价' },
   },
   {
     match: /qwen4-?max|qwen.*vl.*max|qwen/i,
-    price: { inPer1k: '0.0100', outPer1k: '0.0300', label: '通义千问 Qwen4 Max 参考价' },
+    price: { inPer1m: '10.0000', outPer1m: '30.0000', label: '通义千问 Qwen4 Max 参考价' },
   },
   {
     match: /deepseek.*r1|deepseek.*reasoner/i,
-    price: { inPer1k: '0.0040', outPer1k: '0.0160', label: 'DeepSeek 推理档参考价' },
+    price: { inPer1m: '4.0000', outPer1m: '16.0000', label: 'DeepSeek 推理档参考价' },
   },
   {
     match: /deepseek.*v4\.1.*flash|deepseek-?flash|deepseek.*v3|deepseek.*chat/i,
-    price: { inPer1k: '0.0020', outPer1k: '0.0080', label: 'DeepSeek Flash 高峰档参考价' },
+    price: { inPer1m: '2.0000', outPer1m: '8.0000', label: 'DeepSeek Flash 高峰档参考价' },
   },
 ];
+
+function toPer1mPrice(per1m: string | null | undefined, per1k: string | null | undefined): string {
+  const direct = String(per1m ?? '').trim();
+  if (direct) {
+    return direct;
+  }
+  const legacy = String(per1k ?? '').trim();
+  if (!legacy) {
+    return '';
+  }
+  const numeric = Number(legacy);
+  if (!Number.isFinite(numeric)) {
+    return legacy;
+  }
+  return (numeric * 1000).toFixed(4);
+}
+
+function formatStoredPrice(per1m: string | null | undefined, per1k: string | null | undefined): string {
+  return toPer1mPrice(per1m, per1k) || '-';
+}
 
 function createEmptyDraft(): ModelConfigDraft {
   return {
@@ -159,8 +179,8 @@ function createEmptyDraft(): ModelConfigDraft {
     unlimited_max_tokens: false,
     default_max_cost_rmb: '',
     unlimited_max_cost: false,
-    tenant_price_in_per_1k: '',
-    tenant_price_out_per_1k: '',
+    tenant_price_in_per_1m: '',
+    tenant_price_out_per_1m: '',
   };
 }
 
@@ -186,38 +206,42 @@ function resolveReferencePrice(draft: ModelConfigDraft): ReferencePriceEntry {
       }
     }
     const catHit = catalog.value?.platform_models.find((m) => m.model_name === name);
-    if (catHit && catHit.price_in_per_1k && catHit.price_out_per_1k) {
-      return {
-        inPer1k: catHit.price_in_per_1k,
-        outPer1k: catHit.price_out_per_1k,
-        label: `${name} 目录参考价`,
-      };
+    if (catHit) {
+      const catIn = toPer1mPrice(catHit.price_in_per_1m, catHit.price_in_per_1k);
+      const catOut = toPer1mPrice(catHit.price_out_per_1m, catHit.price_out_per_1k);
+      if (catIn && catOut) {
+        return {
+          inPer1m: catIn,
+          outPer1m: catOut,
+          label: `${name} 目录参考价`,
+        };
+      }
     }
   }
   const url = draft.custom_base_url.trim().toLowerCase();
   if (url.includes('bigmodel')) {
-    return { inPer1k: '0.0008', outPer1k: '0.0028', label: '智谱开放平台参考价' };
+    return { inPer1m: '0.8000', outPer1m: '2.8000', label: '智谱开放平台参考价' };
   }
   if (url.includes('moonshot')) {
-    return { inPer1k: '0.0130', outPer1k: '0.0680', label: 'Kimi K3.1 Pro 参考价' };
+    return { inPer1m: '13.0000', outPer1m: '68.0000', label: 'Kimi K3.1 Pro 参考价' };
   }
   if (url.includes('qianwen') || url.includes('dashscope')) {
-    return { inPer1k: '0.0100', outPer1k: '0.0300', label: '通义千问 Qwen4 Max 参考价' };
+    return { inPer1m: '10.0000', outPer1m: '30.0000', label: '通义千问 Qwen4 Max 参考价' };
   }
-  return { inPer1k: '0.0020', outPer1k: '0.0080', label: 'DeepSeek Flash 高峰档参考价' };
+  return { inPer1m: '2.0000', outPer1m: '8.0000', label: 'DeepSeek Flash 高峰档参考价' };
 }
 
 function fillReferencePrices(draft: ModelConfigDraft): void {
   const refPrice = resolveReferencePrice(draft);
-  draft.tenant_price_in_per_1k = refPrice.inPer1k;
-  draft.tenant_price_out_per_1k = refPrice.outPer1k;
+  draft.tenant_price_in_per_1m = refPrice.inPer1m;
+  draft.tenant_price_out_per_1m = refPrice.outPer1m;
   errorMsg.value = '';
-  successMsg.value = `已填入「${refPrice.label}」（${refPrice.inPer1k} / ${refPrice.outPer1k} 元/1K；DeepSeek 空闲档 02:00-08:00 约 0.0010/0.0040），可按实际服务商账单手动修改；中转接口可能与官方不同`;
+  successMsg.value = `已填入「${refPrice.label}」（${refPrice.inPer1m} / ${refPrice.outPer1m} 元/百万 Tokens；DeepSeek 空闲档 02:00-08:00 约 1.0000/4.0000 元/百万），可按实际服务商账单手动修改；中转接口可能与官方不同`;
 }
 
 function clearPrices(draft: ModelConfigDraft): void {
-  draft.tenant_price_in_per_1k = '';
-  draft.tenant_price_out_per_1k = '';
+  draft.tenant_price_in_per_1m = '';
+  draft.tenant_price_out_per_1m = '';
   errorMsg.value = '';
   successMsg.value = '已清空参考单价（保存后自建接口费用将计为「未计量」）';
 }
@@ -473,8 +497,8 @@ function syncDraftFromStored(target: ModelConfigDraft, s: TenantModelConfigStore
     target.unlimited_max_cost = false;
     target.default_max_cost_rmb = s.default_max_cost_rmb ?? '';
   }
-  target.tenant_price_in_per_1k = s.tenant_price_in_per_1k ?? '';
-  target.tenant_price_out_per_1k = s.tenant_price_out_per_1k ?? '';
+  target.tenant_price_in_per_1m = toPer1mPrice(s.tenant_price_in_per_1m, s.tenant_price_in_per_1k);
+  target.tenant_price_out_per_1m = toPer1mPrice(s.tenant_price_out_per_1m, s.tenant_price_out_per_1k);
 }
 
 function applyAllUnlimitedLimits(target: ModelConfigDraft): void {
@@ -616,8 +640,8 @@ async function handleSaveAdminUser(): Promise<void> {
       api_key: apiKeyPayload,
       default_tier: adminUserForm.default_tier || null,
       ...buildBudgetPayloadFields(adminUserForm),
-      tenant_price_in_per_1k: adminUserForm.tenant_price_in_per_1k.trim() || null,
-      tenant_price_out_per_1k: adminUserForm.tenant_price_out_per_1k.trim() || null,
+      tenant_price_in_per_1m: adminUserForm.tenant_price_in_per_1m.trim() || null,
+      tenant_price_out_per_1m: adminUserForm.tenant_price_out_per_1m.trim() || null,
     });
     selectedAdminUserDetail.value = detail;
     syncDraftFromStored(adminUserForm, detail.stored);
@@ -835,8 +859,8 @@ async function handleSave(): Promise<void> {
         api_key: apiKeyPayload,
         default_tier: form.default_tier || null,
         ...budgetFields,
-        tenant_price_in_per_1k: form.tenant_price_in_per_1k.trim() || null,
-        tenant_price_out_per_1k: form.tenant_price_out_per_1k.trim() || null,
+        tenant_price_in_per_1m: form.tenant_price_in_per_1m.trim() || null,
+        tenant_price_out_per_1m: form.tenant_price_out_per_1m.trim() || null,
       });
       tenantConfigData.value = res;
       syncDraftFromStored(form, res.stored);
@@ -1069,7 +1093,7 @@ onMounted(() => {
                   <th>配置状态</th>
                   <th>生效模型 / 视觉路线</th>
                   <th>已存密钥掩码</th>
-                  <th>自填单价（入/出）</th>
+                  <th>自填单价（入/出，元/百万 Tokens）</th>
                   <th>更新时间</th>
                   <th>操作</th>
                 </tr>
@@ -1103,7 +1127,7 @@ onMounted(() => {
                   </td>
                   <td class="mono">{{ item.stored.api_key_masked || '未配置' }}</td>
                   <td class="mono">
-                    {{ item.stored.tenant_price_in_per_1k || '-' }} / {{ item.stored.tenant_price_out_per_1k || '-' }}
+                    {{ formatStoredPrice(item.stored.tenant_price_in_per_1m, item.stored.tenant_price_in_per_1k) }} / {{ formatStoredPrice(item.stored.tenant_price_out_per_1m, item.stored.tenant_price_out_per_1k) }}
                   </td>
                   <td class="mono nowrap" :title="item.stored.updated_at_iso ?? ''">
                     {{ formatLocalDateTime(item.stored.updated_at_iso) }}
@@ -1299,25 +1323,25 @@ onMounted(() => {
             </label>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-pin">输入单价（元 / 1K Tokens，仅管理员可改）</label>
+              <label class="field-label" for="admin-u-pin">输入单价（元 / 百万 Tokens，仅管理员可改）</label>
               <input
                 id="admin-u-pin"
-                v-model="adminUserForm.tenant_price_in_per_1k"
+                v-model="adminUserForm.tenant_price_in_per_1m"
                 type="text"
                 class="input-control mono"
-                placeholder="如 0.0020"
+                placeholder="如 2.0000"
                 data-testid="admin-user-price-in-input"
               />
             </div>
 
             <div class="field-row">
-              <label class="field-label" for="admin-u-pout">输出单价（元 / 1K Tokens，仅管理员可改）</label>
+              <label class="field-label" for="admin-u-pout">输出单价（元 / 百万 Tokens，仅管理员可改）</label>
               <input
                 id="admin-u-pout"
-                v-model="adminUserForm.tenant_price_out_per_1k"
+                v-model="adminUserForm.tenant_price_out_per_1m"
                 type="text"
                 class="input-control mono"
-                placeholder="如 0.0080"
+                placeholder="如 8.0000"
                 data-testid="admin-user-price-out-input"
               />
             </div>
@@ -1711,24 +1735,24 @@ onMounted(() => {
               </p>
               <div class="two-col-grid">
                 <div v-if="isAdmin" class="field-row">
-                  <label class="field-label" for="price-in" title="Decimal 4 位小数">输入单价（元 / 1K Tokens）</label>
+                  <label class="field-label" for="price-in" title="Decimal 4 位小数">输入单价（元 / 百万 Tokens）</label>
                   <input
                     id="price-in"
-                    v-model="form.tenant_price_in_per_1k"
+                    v-model="form.tenant_price_in_per_1m"
                     type="text"
                     class="input-control mono"
-                    placeholder="如 0.0020"
+                    placeholder="如 2.0000"
                     data-testid="tenant-price-in-input"
                   />
                 </div>
                 <div v-if="isAdmin" class="field-row">
-                  <label class="field-label" for="price-out" title="Decimal 4 位小数">输出单价（元 / 1K Tokens）</label>
+                  <label class="field-label" for="price-out" title="Decimal 4 位小数">输出单价（元 / 百万 Tokens）</label>
                   <input
                     id="price-out"
-                    v-model="form.tenant_price_out_per_1k"
+                    v-model="form.tenant_price_out_per_1m"
                     type="text"
                     class="input-control mono"
-                    placeholder="如 0.0080"
+                    placeholder="如 8.0000"
                     data-testid="tenant-price-out-input"
                   />
                 </div>
@@ -1751,7 +1775,7 @@ onMounted(() => {
                       清空单价（不计量）
                     </button>
                     <span class="muted-text">
-                      参考单价，可按实际服务商账单手动修改；中转接口可能与官方不同（DeepSeek 按高峰档填入，空闲档 02:00-08:00 约 0.0010/0.0040 元/1K）。
+                      参考单价，可按实际服务商账单手动修改；中转接口可能与官方不同（DeepSeek 按高峰档填入，空闲档 02:00-08:00 约 1.0000/4.0000 元/百万 Tokens）。
                     </span>
                   </div>
                 </div>
