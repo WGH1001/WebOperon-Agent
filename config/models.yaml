@@ -11,7 +11,7 @@ pricing_unit: "per_1m_tokens"
 
 # YAML 锚点复用区：抽取 prod / demo 公共模型块，各通道仅覆盖 timeout_sec 等差异字段。
 x-models:
-  prod_deepseek_v41_flash: &prod_deepseek_v41_flash {model_name: "DeepSeek-V4.1-Flash-1017", base_url: "http://10.0.2.81:3000/v1", api_key_env: "PRIVATE_API_KEY", timeout_sec: 75, temperature: 0.1, price_in_per_1m: "2.0000", price_out_per_1m: "8.0000"}
+  prod_deepseek_v41_flash: &prod_deepseek_v41_flash {model_name: "DeepSeek-V4.1-Flash-1214", base_url: "http://10.0.2.81:3000/v1", api_key_env: "PRIVATE_API_KEY", timeout_sec: 75, temperature: 0.1, price_in_per_1m: "2.0000", price_out_per_1m: "8.0000"}
   prod_glm53_flash: &prod_glm53_flash {model_name: "GLM-5.3-Flash", base_url: "http://10.0.2.81:3000/v1", api_key_env: "PRIVATE_API_KEY", timeout_sec: 60, temperature: 0.1, price_in_per_1m: "0.8000", price_out_per_1m: "2.8000"}
   demo_deepseek_v41_flash: &demo_deepseek_v41_flash {model_name: "deepseek-ai/DeepSeek-V4.1-Flash", base_url: "https://api.siliconflow.cn/v1", api_key_env: "SILICONFLOW_API_KEY", timeout_sec: 75, temperature: 0.1, price_in_per_1m: "2.0000", price_out_per_1m: "8.0000"}
   demo_deepseek_v41_flash_offpeak: &demo_deepseek_v41_flash_offpeak {model_name: "deepseek-ai/DeepSeek-V4.1-Flash", base_url: "https://api.siliconflow.cn/v1", api_key_env: "SILICONFLOW_API_KEY", timeout_sec: 90, temperature: 0.1, price_in_per_1m: "1.0000", price_out_per_1m: "4.0000"}
