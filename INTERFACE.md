@@ -361,7 +361,7 @@
   - `backend/auth_store.py`（`schema="backend"`）、`backend/state_store.py`（`schema="backend"`，复用 `auth_store.engine`）、`core/credential_vault.py`（`schema="vault"`，`LargeBinary`→`BYTEA`）：均支持可选 `database_url` / `settings` 并在空串时回退 SQLite；
   - `core/audit_chain_store.py`（`schema="audit"`）：保留 `created_at: String(64)` 与 `payload_json: Text`，新增 `created_at_ts: DateTime(timezone=True)`；PG 分支采用 `pg_advisory_xact_lock` + 应用侧 `MAX(seq)+1` + `plpgsql` `append-only` 触发器；
   - `core/script_store.py`：抽象 `ScriptStoreBackend`，拆分 `SQLiteScriptBackend`（保留 `_conn`/`_lock`）与 `PostgresScriptBackend`（`scripts` schema + `IDENTITY` + `ON CONFLICT` + 双部分唯一索引）。
-- `backend/app.py`：`CredentialVault(..., settings=cfg)` 双驱动装配；`GET /health` 执行 `SELECT 1` 探针并返回 `{"status": "ok", "database": "ok", "db_dialect": ...}`（异常返 `503`）。
+- `backend/app.py`：`CredentialVault(..., settings=cfg)` 双驱动装配；`GET /health` 执行 `SELECT 1` 探针并返回 `{"status": "ok", "database": "ok", "db_dialect": ..., "version": APP_VERSION}`（W33 起含 `version`；异常返 `503`）。
 - `scripts/migrate_sqlite_to_pg.py`：`migrate_sqlite_to_pg(*, sqlite_dir, database_url, dry_run=False, vault_master_key=None, scripts_base_dir=None, truncate_existing=False) -> MigrationReport` 及 CLI 入口。
 
 ## 34. W12 只读聚合、时间轴分页、Vault 摘要契约与前端四视图（W12）
@@ -981,4 +981,21 @@
   - `ModelConfigView.vue` 输入框标签、用户列表表头、占位符与帮助文案全部切为「元 / 百万 Tokens」（保留全部既有 `data-testid`）；`REFERENCE_PRICE_TABLE` 升级百万口径（Kimi K3.1 Pro Highspeed `26.0000/136.0000`、Kimi K3.1 Pro `13.0000/68.0000`、GLM-5.3-FlashX `2.0000/7.0000`、GLM-5.3-Flash `0.8000/2.8000`、Qwen3.8 Flash `0.8000/2.7000`、Qwen4 Max `10.0000/30.0000`、DeepSeek 推理档 `4.0000/16.0000`、DeepSeek Flash 高峰档 `2.0000/8.0000`）；
   - `toPer1mPrice()`：优先展示 `*_per_1m`（目录项优先 `price_*_per_1m`），旧 mock / 历史响应仅返 `*_per_1k` 时自动 ×1000 格式化 4 位小数；管理员保存（全局与按用户）仅提交 `tenant_price_in_per_1m` / `tenant_price_out_per_1m`（不发送旧 `*_per_1k`），普通用户提交体不含任何 `tenant_price_*` 字段。
 - **测试**：新建 `tests/test_w32_per_1m_pricing_and_models_yaml.py`（6 项）、`tests_pg/test_w32_pg_per_1m_pricing_migration.py`（2 项）、`frontend/tests/w32_per_1m_pricing_ui.spec.ts`（3 项）；同步更新 `frontend/tests/w13_5_personal_model_config.spec.ts` 与 `frontend/tests/w25_sse_scripts_presets_and_policy.spec.ts` 的每百万输入断言。
-- **验收状态（W32 已落盘待入库）**：SQLite `307 passed, 0 failed, 0 skipped`（43 文件，412.62s，含 `tests/test_w32_per_1m_pricing_and_models_yaml.py` 6 项与 W14 R1–R10 全绿） / PG16 `43 passed, 0 failed, 0 skipped`（15 文件，72.95s，实建四 Schema 严格保持 `24` 表）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `38 files / 150 passed, 0 failed, 0 skipped`、`vite build` 通过（3.03s）/ 禁用词扫描 `W18_FILES_TOTAL=40 W18_HITS=0` / 双 Compose 校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = `0`。
+- **验收状态（W32 已入库 `c539949`）**：SQLite `307 passed, 0 failed, 0 skipped`（43 文件，412.62s，含 `tests/test_w32_per_1m_pricing_and_models_yaml.py` 6 项与 W14 R1–R10 全绿） / PG16 `43 passed, 0 failed, 0 skipped`（15 文件，72.95s，实建四 Schema 严格保持 `24` 表）/ 前端 `vue-tsc --noEmit` 0 错误、`vitest run` `38 files / 150 passed, 0 failed, 0 skipped`、`vite build` 通过（3.03s）/ 禁用词扫描 `W18_FILES_TOTAL=40 W18_HITS=0` / 双 Compose 校验 `0` / `CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = `0`。
+
+## 68. W33 版本单一事实源、绑定目录挂载与离线发版对齐（W33）
+
+> 本卡为工程与运维规范对齐卡；**保持 `APP_VERSION = "1.0.0"` 不递增版本号**；**不改变**六项冻结安全语义与数据库表结构（PG 严格保持 `24` 表）；**不新增第三方依赖**。
+
+- **版本单一事实源（`backend/version.py`, `backend/app.py`, `AGENTS.md`）**：
+  - 新增 `backend/version.py::APP_VERSION = "1.0.0"` 作为唯一权威版本源；
+  - `backend/app.py::create_backend_app` 改为 `FastAPI(..., version=APP_VERSION)`；`GET /health` 正常响应体新增 `"version": APP_VERSION`（保留 `status`/`database`/`db_dialect` 字段不变）；
+  - `AGENTS.md` 新增「三·六、版本号迭代与发版打包纪律（W33）」：平时开发不动版本号；仅发版打包时同步递增清单（`backend/version.py`、`frontend/package.json`、`docker-compose.yml`、`docker-compose.prod.yml`、`install.sh`）；严禁 `:latest` 与 `.env` 覆盖镜像版本 tag。
+- **绑定目录挂载（`docker-compose.yml`, `docker-compose.prod.yml`, `install.sh`）**：
+  - 双 Compose 顶层固定 `name: weboperon`、彻底移除 `weboperon_pgdata` 命名卷；`postgres` 挂载 `./data/pgdata:/var/lib/postgresql/data`、`redis` 挂载 `./data/redis-data:/data`、`app` 挂载 `./data/app-data:/app/data` 与 `./config:/app/config:ro`；保留既有全部环境变量、`container_name` 与镜像固定 tag；
+  - `install.sh` 头部定义并统一引用 `APP_VERSION="1.0.0"`（不再写死 `W31`），初始化 `data/pgdata`、`data/redis-data`、`data/app-data/{audit_frames,uploads,distilled_scripts}`，**仅**对 `data/app-data` 执行 `chown -R 10001:10001`，并在第 5 步 `/health` 通过后解析打印 `version` 校验。
+- **运维与离线打包脚本及手册（`deploy/ctl.sh`, `deploy/scripts/build_offline_bundle.{sh,ps1}`, `docs/新服务器部署手册_内网Debian12.md`）**：
+  - `deploy/ctl.sh` 自动识别部署包根目录（`./ctl.sh`）与仓库目录（`./deploy/ctl.sh`）；未显式设置 `COMPOSE_FILE` 时优先探测 `docker-compose.prod.yml`，否则回落 `docker-compose.yml`；新增 `recreate` 子命令（`compose up -d --force-recreate --no-build "${2:-app}"`）；
+  - 双离线打包脚本从 `backend/version.py` 动态解析 `APP_VERSION`，保留 W19 全部 7 项核心产物并同步拷入 `ctl.sh` 与 4 份 `config/*.yaml` 写入 `SHA256SUMS`（12 项），支持可选生成 `weboperon-deploy-${APP_VERSION}.tar.gz`（顶层目录 `weboperon-deploy-${APP_VERSION}/`）；
+  - 新增 `docs/新服务器部署手册_内网Debian12.md`（全新部署、常规换目录带数据升级、旧版命名卷一次性迁移、3 分钟快速回退 SOP）。
+- **测试与验收（W33 已落盘待入库）**：新建 `tests/test_w33_version_and_bind_mount_deploy.py`（4/4 通过）；双 Compose `config --quiet` 均为 `0`；Git Bash `bash -n` 均为 `0`、`build_offline_bundle.ps1` 语法错误 `0`、`ctl.sh` 三场景冒烟 `CTL_BEHAVIOR_OK`；前端 `vue-tsc` 0、`vitest` `38 files / 150 passed`、`vite build` 2.56s；`CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check = 0`。SQLite `306 passed / 5 既有失败`（4 项源自 `9d67796` 未同步断言、1 项源自 `test_w12` 硬编码日期超 30 天 TTL）、PG16 `42 passed / 1 既有失败`（11 处表数断言保持 `24` 表；1 项源自 `test_w12` 硬编码日期超 30 天 TTL）。

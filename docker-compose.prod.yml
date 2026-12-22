@@ -1,6 +1,7 @@
 # 行者 · WebOperon 五容器独立 Linux 离线生产编排（postgres + redis [保留未接入] + browser-farm + app + nginx）
 # 配套环境变量模板：deploy/.env.docker.example（默认 NGINX_HTTP_PORT=80、PG 仅容器内网访问、CORS=http://127.0.0.1,http://localhost）
 # 说明：独立生产交付保留 80 口径不变；严禁在同机或生产环境分配禁用端口 8081（VMware NAT）
+name: weboperon
 services:
   postgres:
     image: postgres:16.8-alpine
@@ -13,7 +14,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       POSTGRES_DB: ${POSTGRES_DB:-weboperon}
     volumes:
-      - weboperon_pgdata:/var/lib/postgresql/data
+      - ./data/pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-weboperon} -d ${POSTGRES_DB:-weboperon}"]
       interval: 5s
@@ -29,6 +30,8 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
     # W11 容器保留但未接入业务（预留后续队列/多副本任务卡）
+    volumes:
+      - ./data/redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -122,7 +125,8 @@ services:
       FREE_BROWSE_ALLOW_PRIVATE_IP: ${FREE_BROWSE_ALLOW_PRIVATE_IP:-1}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://127.0.0.1,http://localhost}
     volumes:
-      - ./data:/app/data
+      - ./data/app-data:/app/data
+      - ./config:/app/config:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -159,6 +163,3 @@ services:
       timeout: 3s
       retries: 10
       start_period: 10s
-
-volumes:
-  weboperon_pgdata:

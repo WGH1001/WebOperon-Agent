@@ -105,6 +105,7 @@ from backend.models import (
     UserModelConfigUpdateRequest,
     UserProfileResponse,
 )
+from backend.version import APP_VERSION
 from backend.rbac import (
     PERM_ALLOWLIST_CHECK,
     PERM_ALLOWLIST_READ,
@@ -1584,7 +1585,7 @@ def create_backend_app(
             eff_chain_store.close()
             auth_store.close()
 
-    app = FastAPI(title="行者 · WebOperon Multi-Tenant Backend", version="1.0.0", lifespan=_lifespan)
+    app = FastAPI(title="行者 · WebOperon Multi-Tenant Backend", version=APP_VERSION, lifespan=_lifespan)
     app.state.backend_ctx = ctx
 
     @app.exception_handler(AuditPersistenceError)
@@ -1632,6 +1633,7 @@ def create_backend_app(
                 "status": "ok",
                 "database": "ok",
                 "db_dialect": cur_ctx.auth_store.engine.dialect.name,
+                "version": APP_VERSION,
             }
         except Exception as exc:
             _LOGGER.warning("Health probe database check failed: %s", exc)

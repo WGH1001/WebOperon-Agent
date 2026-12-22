@@ -75,6 +75,20 @@
 
 ---
 
+## 三·六、版本号迭代与发版打包纪律（W33）
+
+- **单一事实源**：应用版本号以 `backend/version.py` 中的 `APP_VERSION` 为唯一权威来源，`FastAPI(..., version=APP_VERSION)`、`GET /health` 响应体的 `"version"` 字段及离线打包脚本统一以此为准。
+- **平时开发不动版本号**：日常开发、新增功能、修复缺陷或合入任务卡期间，**一律不更新版本号**（保持当前发版号不变）。
+- **发版同步清单**：仅当用户明确要求**打包部署包 / 正式发版**时，才按以下单一清单同步递增版本号（语义化版本 `MAJOR.MINOR.PATCH`）：
+  1. `backend/version.py`（`APP_VERSION`）
+  2. `frontend/package.json`（`version`，并同步 `frontend/package-lock.json` 顶层版本号）
+  3. `docker-compose.yml`（`weboperon-{browser-farm,app,nginx}:<ver>` 显式固定 tag）
+  4. `docker-compose.prod.yml`（`weboperon-{browser-farm,app,nginx}:<ver>` 显式固定 tag）
+  5. `install.sh`（`APP_VERSION="<ver>"`）
+- **镜像标签红线**：**严禁使用 `:latest`**；**严禁在 `docker-compose*.yml` 中使用 `.env` 变量覆盖镜像版本 tag**（如 `${APP_VERSION}`），避免 `.env` 残留旧值导致换目录升级误拉旧镜像。
+
+---
+
 ## 四、commit 确认纪律
 
 1. **严禁未经用户确认自行 `git commit` 或 `git amend`**。

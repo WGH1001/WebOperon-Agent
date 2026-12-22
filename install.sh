@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 行者 · WebOperon V1.0.0（W31）一键安装脚本（对齐 BidGuard-Agent ./install.sh 风格）
+# 行者 · WebOperon 一键安装脚本（对齐 BidGuard-Agent ./install.sh 风格）
 #
 # 支持两种目录：
 #   1) 离线部署包（根目录有 images/*.tar.gz 或 *.tar）：加载离线镜像后启动；
@@ -25,6 +25,8 @@
 # ==============================================================================
 set -euo pipefail
 cd "$(dirname "$0")"
+
+APP_VERSION="1.0.0"
 
 PORT="80"
 PORT_SET=0
@@ -51,7 +53,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "[X] 请切换到 root 执行（su - 或在拥有权限的终端直接运行 ./install.sh），以便设置 data/ 目录权限（uid 10001）。"
+  echo "[X] 请切换到 root 执行（su - 或在拥有权限的终端直接运行 ./install.sh），以便设置 data/app-data/ 目录权限（uid 10001）。"
   exit 1
 fi
 command -v docker >/dev/null 2>&1 || { echo "[X] 未检测到 docker，请先安装 Docker Engine >= 24"; exit 1; }
@@ -200,8 +202,9 @@ if [ "$PREPARE_ONLY" -eq 1 ]; then
 fi
 
 echo "[3/6] 准备数据目录..."
-mkdir -p data/audit_frames data/uploads data/distilled_scripts
-chown -R 10001:10001 data 2>/dev/null || true
+mkdir -p data/pgdata data/redis-data data/app-data/audit_frames data/app-data/uploads data/app-data/distilled_scripts
+# 仅对 data/app-data 设置 uid 10001；严禁对 data/pgdata 执行 chown 10001（避免破坏 postgres uid 70 权限）
+chown -R 10001:10001 data/app-data 2>/dev/null || true
 
 echo "[4/6] 启动镜像..."
 if [ "$OFFLINE" -eq 1 ]; then
@@ -237,8 +240,9 @@ echo "[5/6] 等待 /health 返回 200（最多 180 秒）..."
 EFF_PORT="$(get_env NGINX_HTTP_PORT)"
 EFF_PORT="${EFF_PORT:-80}"
 READY=0
+HEALTH_BODY=""
 for _ in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:${EFF_PORT}/health" >/dev/null 2>&1; then
+  if HEALTH_BODY="$(curl -fsS "http://127.0.0.1:${EFF_PORT}/health" 2>/dev/null)"; then
     READY=1
     break
   fi
@@ -247,6 +251,11 @@ done
 if [ "$READY" -ne 1 ]; then
   echo "[X] 健康探针超时，请排查：docker compose -f docker-compose.prod.yml ps / logs app nginx postgres browser-farm"
   exit 1
+fi
+HEALTH_VER="$(printf '%s' "$HEALTH_BODY" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+echo "      /health 探针通过：version=${HEALTH_VER:-unknown}（期望 ${APP_VERSION}）"
+if [ -n "$HEALTH_VER" ] && [ "$HEALTH_VER" != "$APP_VERSION" ]; then
+  echo "      [!] 警告：运行中版本（${HEALTH_VER}）与安装脚本版本（${APP_VERSION}）不一致，请检查已加载镜像与 docker-compose.prod.yml。"
 fi
 
 echo "[6/6] 初始化账号 admin1 / op1..."
@@ -278,7 +287,8 @@ if [ -z "$EFF_SHOW_CARDS" ]; then
 fi
 echo ""
 echo "======================================================"
-echo "  行者 · WebOperon V1.0.0（W31）部署完成"
+echo "  行者 · WebOperon V${APP_VERSION} 部署完成"
+echo "  运行版本: ${HEALTH_VER:-unknown}（期望 ${APP_VERSION}）"
 echo "  浏览器访问: ${URL}"
 echo "  初始账号: admin1（管理员） / op1（普通用户），租户: ${SEED_TENANT}"
 echo "  快捷登录卡片: SHOW_DEMO_LOGIN=${EFF_SHOW_CARDS:-0}（改 .env 后执行 ./ctl.sh recreate app 即切换）"
