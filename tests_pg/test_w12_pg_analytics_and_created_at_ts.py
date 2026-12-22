@@ -26,6 +26,13 @@ from core.script_models import (
 )
 from core.settings import AppSettings
 
+_BASE_DAY_UTC = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)
+_DAY0 = _BASE_DAY_UTC
+_DAY1 = _BASE_DAY_UTC + timedelta(days=1)
+_DAY2 = _BASE_DAY_UTC + timedelta(days=2)
+_DAY3 = _BASE_DAY_UTC + timedelta(days=3)
+_DAY4 = _BASE_DAY_UTC + timedelta(days=4)
+
 
 def _build_pg_settings(pg_test_url: str, tmp_path: Path) -> AppSettings:
     return AppSettings.from_env(
@@ -115,7 +122,7 @@ def _make_script(
         steps=steps,
         expected_field_templates=(),
     )
-    now_iso = datetime(2026, 11, 20, 10, 0, 0, tzinfo=UTC).isoformat()
+    now_iso = _DAY0.replace(hour=10).isoformat()
     return DistilledScriptVersion(
         script_id=script_id,
         tenant_id=tenant_id,
@@ -212,10 +219,10 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
     users_a = _seed_tenant_users(ctx, "tenant_a")
     _seed_tenant_users(ctx, "tenant_b", prefix="b_")
 
-    day1 = datetime(2026, 11, 20, 10, 0, 0, tzinfo=UTC)
-    day2 = datetime(2026, 11, 21, 10, 0, 0, tzinfo=UTC)
-    win_from = datetime(2026, 11, 20, 0, 0, 0, tzinfo=UTC)
-    win_to = datetime(2026, 11, 22, 0, 0, 0, tzinfo=UTC)
+    day1 = _DAY0.replace(hour=10)
+    day2 = _DAY1.replace(hour=10)
+    win_from = _DAY0
+    win_to = _DAY2
 
     # 批量写入 1000 条 0.0001 任务到 PG backend.backend_tasks（NUMERIC(18,4) + TIMESTAMPTZ）
     batch_rows: list[BackendTaskModel] = []
@@ -285,7 +292,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         assert len(pts) == 2
         assert_cost_point_shape(
             pts[0],
-            bucket_start="2026-11-20T00:00:00+00:00",
+            bucket_start=_DAY0.isoformat(),
             task_count=600,
             cost_rmb="0.0600",
             tenant_cost_status="UNKNOWN",
@@ -293,7 +300,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         )
         assert_cost_point_shape(
             pts[1],
-            bucket_start="2026-11-21T00:00:00+00:00",
+            bucket_start=_DAY1.isoformat(),
             task_count=400,
             cost_rmb="0.0400",
             tenant_cost_status="UNKNOWN",
@@ -302,8 +309,8 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         assert sum(Decimal(p["cost_rmb"]) for p in pts) == Decimal("0.1000")
 
         # 补充有 ledger 的 MEASURED / UNMETERED PG 任务覆盖三态全键精确等值
-        day_m = datetime(2026, 11, 22, 8, 0, 0, tzinfo=UTC)
-        day_u = datetime(2026, 11, 23, 8, 0, 0, tzinfo=UTC)
+        day_m = _DAY2.replace(hour=8)
+        day_u = _DAY3.replace(hour=8)
         for tid, dt in (("pg_dec_measured", day_m), ("pg_dec_unmetered", day_u)):
             ctx.state_store.create_task(
                 task_id=tid,
@@ -337,7 +344,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
             vision_route_sources=["NONE"],
             now=day_u,
         )
-        q_to_all = quote(datetime(2026, 11, 24, 0, 0, 0, tzinfo=UTC).isoformat())
+        q_to_all = quote(_DAY4.isoformat())
         series_all = client.get(
             f"/api/v1/analytics/cost-series?from={q_from}&to={q_to_all}&granularity=day&scope=all",
             headers=_auth_header(tok),
@@ -347,7 +354,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         assert len(pts_all) == 4
         assert_cost_point_shape(
             pts_all[0],
-            bucket_start="2026-11-20T00:00:00+00:00",
+            bucket_start=_DAY0.isoformat(),
             task_count=600,
             cost_rmb="0.0600",
             tenant_cost_status="UNKNOWN",
@@ -355,7 +362,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         )
         assert_cost_point_shape(
             pts_all[1],
-            bucket_start="2026-11-21T00:00:00+00:00",
+            bucket_start=_DAY1.isoformat(),
             task_count=400,
             cost_rmb="0.0400",
             tenant_cost_status="UNKNOWN",
@@ -363,7 +370,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         )
         assert_cost_point_shape(
             pts_all[2],
-            bucket_start="2026-11-22T00:00:00+00:00",
+            bucket_start=_DAY2.isoformat(),
             task_count=1,
             cost_rmb="0.0000",
             tenant_cost_rmb="0.1234",
@@ -376,7 +383,7 @@ def test_w12_pg_decimal_1000_tasks_and_replay_task_count(pg_test_url: str, tmp_p
         )
         assert_cost_point_shape(
             pts_all[3],
-            bucket_start="2026-11-23T00:00:00+00:00",
+            bucket_start=_DAY3.isoformat(),
             task_count=1,
             cost_rmb="0.0000",
             tenant_cost_rmb=None,
@@ -395,8 +402,8 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
     users_a = _seed_tenant_users(ctx, "tenant_a")
 
     tz_plus8 = timezone(timedelta(hours=8))
-    cross_day = datetime(2026, 11, 21, 1, 30, 0, tzinfo=tz_plus8)  # UTC 2026-11-20 17:30
-    same_day = datetime(2026, 11, 21, 10, 0, 0, tzinfo=tz_plus8)  # UTC 2026-11-21 02:00
+    cross_day = datetime(_DAY1.year, _DAY1.month, _DAY1.day, 1, 30, 0, tzinfo=tz_plus8)  # UTC _DAY0 17:30
+    same_day = datetime(_DAY1.year, _DAY1.month, _DAY1.day, 10, 0, 0, tzinfo=tz_plus8)  # UTC _DAY1 02:00
 
     ctx.state_store.create_task(
         task_id="pg_tz_1",
@@ -423,7 +430,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
     )
     ctx.state_store.update_task("pg_tz_2", total_cost_rmb=Decimal("0.0250"), now=same_day)
 
-    hist_created_at = "2026-11-21T01:00:00+08:00"
+    hist_created_at = datetime(_DAY1.year, _DAY1.month, _DAY1.day, 1, 0, 0, tzinfo=tz_plus8).isoformat()
     hist_payload = json.dumps({"tenant_id": "tenant_a", "legacy": True}, sort_keys=True, separators=(",", ":"))
     hist_hash = compute_entry_hash(
         seq=1,
@@ -488,7 +495,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         payload={"tz": "+08:00"},
         created_at=same_day,
     )
-    assert e2.created_at_ts == datetime(2026, 11, 20, 17, 30, 0, tzinfo=UTC)
+    assert e2.created_at_ts == _DAY0.replace(hour=17, minute=30)
     assert ctx.chain_store.verify_chain().valid is True
 
     with TestClient(app) as client:
@@ -502,13 +509,13 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         assert entries_nf[2]["created_at"] == hist_created_at
         assert entries_nf[2]["created_at_ts"] is None
 
-        q_from = quote("2026-11-20T00:00:00+00:00")
-        q_to = quote("2026-11-21T00:00:00+00:00")
+        q_from = quote(_DAY0.isoformat())
+        q_to = quote(_DAY1.isoformat())
         win = client.get(f"/api/v1/audit/timeline?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok))
         assert win.status_code == 200
         assert [e["seq"] for e in win.json()["entries"]] == [2]
 
-        s_to = quote("2026-11-22T00:00:00+00:00")
+        s_to = quote(_DAY2.isoformat())
         series = client.get(
             f"/api/v1/analytics/cost-series?from={q_from}&to={s_to}&granularity=day&scope=all",
             headers=_auth_header(tok),
@@ -518,7 +525,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         assert len(pts) == 2
         assert_cost_point_shape(
             pts[0],
-            bucket_start="2026-11-20T00:00:00+00:00",
+            bucket_start=_DAY0.isoformat(),
             task_count=1,
             cost_rmb="0.0150",
             tenant_cost_status="UNKNOWN",
@@ -526,15 +533,15 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         )
         assert_cost_point_shape(
             pts[1],
-            bucket_start="2026-11-21T00:00:00+00:00",
+            bucket_start=_DAY1.isoformat(),
             task_count=1,
             cost_rmb="0.0250",
             tenant_cost_status="UNKNOWN",
             tenant_cost_unknown_count=1,
         )
 
-        day_m = datetime(2026, 11, 22, 5, 0, 0, tzinfo=UTC)
-        day_u = datetime(2026, 11, 23, 5, 0, 0, tzinfo=UTC)
+        day_m = _DAY2.replace(hour=5)
+        day_u = _DAY3.replace(hour=5)
         for tid, dt in (("pg_tz_3_measured", day_m), ("pg_tz_4_unmetered", day_u)):
             ctx.state_store.create_task(
                 task_id=tid,
@@ -568,7 +575,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
             vision_route_sources=["NONE"],
             now=day_u,
         )
-        s_to_all = quote("2026-11-24T00:00:00+00:00")
+        s_to_all = quote(_DAY4.isoformat())
         series_all = client.get(
             f"/api/v1/analytics/cost-series?from={q_from}&to={s_to_all}&granularity=day&scope=all",
             headers=_auth_header(tok),
@@ -578,7 +585,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         assert len(pts_all) == 4
         assert_cost_point_shape(
             pts_all[0],
-            bucket_start="2026-11-20T00:00:00+00:00",
+            bucket_start=_DAY0.isoformat(),
             task_count=1,
             cost_rmb="0.0150",
             tenant_cost_status="UNKNOWN",
@@ -586,7 +593,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         )
         assert_cost_point_shape(
             pts_all[1],
-            bucket_start="2026-11-21T00:00:00+00:00",
+            bucket_start=_DAY1.isoformat(),
             task_count=1,
             cost_rmb="0.0250",
             tenant_cost_status="UNKNOWN",
@@ -594,7 +601,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         )
         assert_cost_point_shape(
             pts_all[2],
-            bucket_start="2026-11-22T00:00:00+00:00",
+            bucket_start=_DAY2.isoformat(),
             task_count=1,
             cost_rmb="0.0000",
             tenant_cost_rmb="0.0550",
@@ -607,7 +614,7 @@ def test_w12_pg_created_at_ts_timezone_and_null_history(pg_test_url: str, tmp_pa
         )
         assert_cost_point_shape(
             pts_all[3],
-            bucket_start="2026-11-23T00:00:00+00:00",
+            bucket_start=_DAY3.isoformat(),
             task_count=1,
             cost_rmb="0.0000",
             tenant_cost_rmb=None,

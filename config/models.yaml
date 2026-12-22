@@ -4,7 +4,7 @@
 #       deepseek-ai/DeepSeek-V4.1-Flash（默认：原生多模态 视觉输入 + 工具调用，1024K；02:00~08:00 享半价低谷档）
 #       zai-org/GLM-5.3-Flash（可选：原生多模态 视觉输入 + 工具调用，1024K，供 W04 视觉横向评测对比）
 #   - prod (企业内网网关 http://10.0.2.81:3000/v1):
-#       DeepSeek-V4.1-Flash-1017（默认） / GLM-5.3-Flash（可选）
+#       DeepSeek-V4.1-Flash-1214（默认） / GLM-5.3-Flash（可选）
 # 单价口径：pricing_unit=per_1m_tokens（元 / 百万 Tokens），与合同审查 / 标书体检等智能体保持统一。
 default_env: "${MODEL_ENV:-prod}"
 pricing_unit: "per_1m_tokens"

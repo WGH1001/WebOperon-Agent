@@ -702,8 +702,8 @@ const ENDPOINT_PRESETS: EndpointPreset[] = [
     model_source: 'BYOK',
     preferred_channel_env: '',
     custom_base_url: 'http://10.0.2.81:3000/v1',
-    text_model: 'DeepSeek-V4.1-Flash-1017',
-    vision_model: 'DeepSeek-V4.1-Flash-1017',
+    text_model: 'DeepSeek-V4.1-Flash-1214',
+    vision_model: 'DeepSeek-V4.1-Flash-1214',
   },
   {
     key: 'siliconflow',

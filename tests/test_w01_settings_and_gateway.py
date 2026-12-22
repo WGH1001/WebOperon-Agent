@@ -42,7 +42,7 @@ def test_default_text_channel_routes_to_deepseek_v41_flash() -> None:
     gw_prod = LLMGateway(settings=prod_settings, transport=lambda r, m, t, to: {"content": "ok"})
     route_prod = gw_prod.resolve_route("text")
     assert route_prod.channel == "text"
-    assert route_prod.model_name == "DeepSeek-V4.1-Flash-1017"
+    assert route_prod.model_name == "DeepSeek-V4.1-Flash-1214"
     assert route_prod.base_url == "http://10.0.2.81:3000/v1"
     prod_glm = gw_prod.resolve_route("text", model_override="glm53_flash_inner")
     assert prod_glm.model_name == "GLM-5.3-Flash"
@@ -90,12 +90,12 @@ def test_vision_channel_supports_candidate_model_override() -> None:
     prod_candidates = gw_prod.list_vision_candidates()
     assert len(prod_candidates) >= 2
     assert {c["model_name"] for c in prod_candidates} >= {
-        "DeepSeek-V4.1-Flash-1017",
+        "DeepSeek-V4.1-Flash-1214",
         "GLM-5.3-Flash",
     }
     prod_default = gw_prod.resolve_route("vision")
     assert prod_default.model_key == "deepseek_v41_flash_inner"
-    assert prod_default.model_name == "DeepSeek-V4.1-Flash-1017"
+    assert prod_default.model_name == "DeepSeek-V4.1-Flash-1214"
     prod_override = gw_prod.resolve_route("vision", model_override="glm53_flash_inner")
     assert prod_override.model_name == "GLM-5.3-Flash"
 
@@ -360,6 +360,7 @@ def test_models_yaml_only_uses_verified_platform_models_and_offpeak_prices() -> 
     prod_channels = parsed["environments"]["prod"]["channels"]
     allowed_prod_models = {
         "GLM-5.3-Flash",
+        "DeepSeek-V4.1-Flash-1214",
         "DeepSeek-V4.1-Flash-1017",
         "DeepSeek-V4.1-Flash",
     }

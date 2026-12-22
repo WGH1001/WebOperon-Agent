@@ -121,9 +121,9 @@ def test_w32_01_models_yaml_anchor_slimming_and_per_1m_prices() -> None:
 
     expected_models = {
         "prod": {
-            "text": {"deepseek_v41_flash_inner": "DeepSeek-V4.1-Flash-1017", "glm53_flash_inner": "GLM-5.3-Flash"},
-            "vision": {"deepseek_v41_flash_inner": "DeepSeek-V4.1-Flash-1017", "glm53_flash_inner": "GLM-5.3-Flash"},
-            "batch_offpeak": {"deepseek_v41_flash_inner": "DeepSeek-V4.1-Flash-1017", "glm53_flash_inner": "GLM-5.3-Flash"},
+            "text": {"deepseek_v41_flash_inner": "DeepSeek-V4.1-Flash-1214", "glm53_flash_inner": "GLM-5.3-Flash"},
+            "vision": {"deepseek_v41_flash_inner": "DeepSeek-V4.1-Flash-1214", "glm53_flash_inner": "GLM-5.3-Flash"},
+            "batch_offpeak": {"deepseek_v41_flash_inner": "DeepSeek-V4.1-Flash-1214", "glm53_flash_inner": "GLM-5.3-Flash"},
         },
         "demo": {
             "text": {"sf_deepseek_v41_flash": "deepseek-ai/DeepSeek-V4.1-Flash", "sf_glm53_flash": "zai-org/GLM-5.3-Flash"},

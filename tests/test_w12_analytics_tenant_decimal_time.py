@@ -28,6 +28,12 @@ from core.settings import AppSettings
 from core.tier_controller import TierPolicyStore
 
 ROOT = Path(__file__).resolve().parents[1]
+_BASE_DAY_UTC = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)
+_DAY0 = _BASE_DAY_UTC
+_DAY1 = _BASE_DAY_UTC + timedelta(days=1)
+_DAY2 = _BASE_DAY_UTC + timedelta(days=2)
+_DAY3 = _BASE_DAY_UTC + timedelta(days=3)
+_DAY4 = _BASE_DAY_UTC + timedelta(days=4)
 
 
 def _build_test_settings(tmp_path: Path, **env_overrides: str) -> AppSettings:
@@ -124,7 +130,7 @@ def _make_script(
         steps=steps,
         expected_field_templates=(),
     )
-    now_iso = datetime(2026, 11, 20, 10, 0, 0, tzinfo=UTC).isoformat()
+    now_iso = _DAY0.replace(hour=10).isoformat()
     return DistilledScriptVersion(
         script_id=script_id,
         tenant_id=tenant_id,
@@ -221,9 +227,9 @@ def test_w12_tenant_isolation_chain_projection_and_pagination(tmp_path: Path, ca
     users_a = _seed_tenant_users(ctx, "tenant_a", prefix="a_")
     users_b = _seed_tenant_users(ctx, "tenant_b", prefix="b_")
 
-    t_in = datetime(2026, 11, 20, 8, 0, 0, tzinfo=UTC)
-    t_to = datetime(2026, 11, 21, 0, 0, 0, tzinfo=UTC)
-    t_out = datetime(2026, 11, 22, 1, 0, 0, tzinfo=UTC)
+    t_in = _DAY0.replace(hour=8)
+    t_to = _DAY1
+    t_out = _DAY2.replace(hour=1)
 
     # 创建两租户任务
     ctx.state_store.create_task(
@@ -460,8 +466,8 @@ def test_w12_decimal_1000_tasks_ax_tree_and_script_inventory(tmp_path: Path) -> 
     users_a = _seed_tenant_users(ctx, "tenant_a")
     _seed_tenant_users(ctx, "tenant_b", prefix="b_")
 
-    day1 = datetime(2026, 11, 20, 10, 0, 0, tzinfo=UTC)
-    day2 = datetime(2026, 11, 21, 10, 0, 0, tzinfo=UTC)
+    day1 = _DAY0.replace(hour=10)
+    day2 = _DAY1.replace(hour=10)
 
     # 1000 条 0.0001 任务，其中前 600 条在 day1（含 1 条 vision_calls_used > steps_used 边界保护），后 400 条在 day2
     for idx in range(1000):
@@ -500,8 +506,8 @@ def test_w12_decimal_1000_tasks_ax_tree_and_script_inventory(tmp_path: Path) -> 
 
     with TestClient(app) as client:
         tok = _login(client, "tenant_a", *users_a["AUDITOR"])
-        q_from = quote(datetime(2026, 11, 20, 0, 0, 0, tzinfo=UTC).isoformat())
-        q_to = quote(datetime(2026, 11, 22, 0, 0, 0, tzinfo=UTC).isoformat())
+        q_from = quote(_DAY0.isoformat())
+        q_to = quote(_DAY2.isoformat())
 
         resp = client.get(f"/api/v1/analytics/summary?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok))
         assert resp.status_code == 200, resp.text
@@ -526,8 +532,9 @@ def test_w12_decimal_1000_tasks_ax_tree_and_script_inventory(tmp_path: Path) -> 
         assert all_denied.status_code == 403
 
         # 空未来时间窗：任务数为 0，script_count/proposal_count 仍为当前存量
-        fut_from = quote(datetime(2027, 1, 1, 0, 0, 0, tzinfo=UTC).isoformat())
-        fut_to = quote(datetime(2027, 1, 2, 0, 0, 0, tzinfo=UTC).isoformat())
+        fut_base = _BASE_DAY_UTC + timedelta(days=30)
+        fut_from = quote(fut_base.isoformat())
+        fut_to = quote((fut_base + timedelta(days=1)).isoformat())
         empty_resp = client.get(f"/api/v1/analytics/summary?from={fut_from}&to={fut_to}&scope=all", headers=_auth_header(tok))
         assert empty_resp.status_code == 200
         ed = empty_resp.json()
@@ -546,10 +553,10 @@ def test_w12_decimal_1000_tasks_ax_tree_and_script_inventory(tmp_path: Path) -> 
         assert sd["granularity"] == "day"
         assert sd["timezone"] == "UTC"
         assert len(sd["points"]) == 2
-        assert sd["points"][0]["bucket_start"] == "2026-11-20T00:00:00+00:00"
+        assert sd["points"][0]["bucket_start"] == _DAY0.isoformat()
         assert sd["points"][0]["task_count"] == 600
         assert sd["points"][0]["cost_rmb"] == "0.0600"
-        assert sd["points"][1]["bucket_start"] == "2026-11-21T00:00:00+00:00"
+        assert sd["points"][1]["bucket_start"] == _DAY1.isoformat()
         assert sd["points"][1]["task_count"] == 400
         assert sd["points"][1]["cost_rmb"] == "0.0400"
         assert sum(Decimal(p["cost_rmb"]) for p in sd["points"]) == Decimal("0.1000")
@@ -567,10 +574,10 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
     users_a = _seed_tenant_users(ctx, "tenant_a")
 
     tz_plus8 = timezone(timedelta(hours=8))
-    # 2026-11-21 01:30:00+08:00 == 2026-11-20 17:30:00+00:00（UTC 归属 11-20）
-    local_cross_day = datetime(2026, 11, 21, 1, 30, 0, tzinfo=tz_plus8)
-    # 2026-11-21 10:00:00+08:00 == 2026-11-21 02:00:00+00:00（UTC 归属 11-21）
-    local_same_utc_day = datetime(2026, 11, 21, 10, 0, 0, tzinfo=tz_plus8)
+    # _DAY1 01:30:00+08:00 == _DAY0 17:30:00+00:00（UTC 归属 _DAY0）
+    local_cross_day = datetime(_DAY1.year, _DAY1.month, _DAY1.day, 1, 30, 0, tzinfo=tz_plus8)
+    # _DAY1 10:00:00+08:00 == _DAY1 02:00:00+00:00（UTC 归属 _DAY1）
+    local_same_utc_day = datetime(_DAY1.year, _DAY1.month, _DAY1.day, 10, 0, 0, tzinfo=tz_plus8)
 
     ctx.state_store.create_task(
         task_id="tz_t1",
@@ -598,7 +605,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
     ctx.state_store.update_task("tz_t2", total_cost_rmb=Decimal("0.0200"), now=local_same_utc_day)
 
     # 先写入一条历史无 created_at_ts 记录（seq=1），保持合法哈希链与非 UTC created_at 字符串
-    hist_created_at = "2026-11-21T01:00:00+08:00"
+    hist_created_at = datetime(_DAY1.year, _DAY1.month, _DAY1.day, 1, 0, 0, tzinfo=tz_plus8).isoformat()
     hist_payload = json.dumps({"tenant_id": "tenant_a", "hist": True}, sort_keys=True, separators=(",", ":"))
     hist_hash = compute_entry_hash(
         seq=1,
@@ -664,8 +671,8 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         payload={"tz": "+08:00"},
         created_at=local_same_utc_day,
     )
-    assert e2.created_at_ts == datetime(2026, 11, 20, 17, 30, 0, tzinfo=UTC)
-    assert e3.created_at_ts == datetime(2026, 11, 21, 2, 0, 0, tzinfo=UTC)
+    assert e2.created_at_ts == _DAY0.replace(hour=17, minute=30)
+    assert e3.created_at_ts == _DAY1.replace(hour=2)
     assert ctx.chain_store.verify_chain().valid is True
 
     with TestClient(app) as client:
@@ -679,18 +686,18 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         assert nf_entries[2]["created_at"] == hist_created_at
         assert nf_entries[2]["created_at_ts"] is None
 
-        # 传时间窗（2026-11-20 UTC 全天）：仅命中 seq=2（17:30Z），历史 NULL（即使 created_at 含 +08:00 跨日）被排除
-        q_from = quote("2026-11-20T00:00:00+00:00")
-        q_to = quote("2026-11-21T00:00:00+00:00")
+        # 传时间窗（_DAY0 UTC 全天）：仅命中 seq=2（17:30Z），历史 NULL（即使 created_at 含 +08:00 跨日）被排除
+        q_from = quote(_DAY0.isoformat())
+        q_to = quote(_DAY1.isoformat())
         win = client.get(f"/api/v1/audit/timeline?from={q_from}&to={q_to}&scope=all", headers=_auth_header(tok))
         assert win.status_code == 200
         win_entries = win.json()["entries"]
         assert [e["seq"] for e in win_entries] == [2]
-        assert win_entries[0]["created_at_ts"] == "2026-11-20T17:30:00+00:00"
+        assert win_entries[0]["created_at_ts"] == _DAY0.replace(hour=17, minute=30).isoformat()
 
         # 按 UTC 天分桶验证跨时区任务成本分桶
-        s_from = quote("2026-11-20T00:00:00+00:00")
-        s_to = quote("2026-11-22T00:00:00+00:00")
+        s_from = quote(_DAY0.isoformat())
+        s_to = quote(_DAY2.isoformat())
         series = client.get(
             f"/api/v1/analytics/cost-series?from={s_from}&to={s_to}&granularity=day&scope=all",
             headers=_auth_header(tok),
@@ -700,7 +707,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         assert len(pts) == 2
         assert_cost_point_shape(
             pts[0],
-            bucket_start="2026-11-20T00:00:00+00:00",
+            bucket_start=_DAY0.isoformat(),
             task_count=1,
             cost_rmb="0.0100",
             tenant_cost_status="UNKNOWN",
@@ -708,7 +715,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         )
         assert_cost_point_shape(
             pts[1],
-            bucket_start="2026-11-21T00:00:00+00:00",
+            bucket_start=_DAY1.isoformat(),
             task_count=1,
             cost_rmb="0.0200",
             tenant_cost_status="UNKNOWN",
@@ -716,8 +723,8 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         )
 
         # 补充有 ledger 的 MEASURED 与 UNMETERED 桶，验证三态全键精确等值
-        day_measured = datetime(2026, 11, 22, 6, 0, 0, tzinfo=UTC)
-        day_unmetered = datetime(2026, 11, 23, 6, 0, 0, tzinfo=UTC)
+        day_measured = _DAY2.replace(hour=6)
+        day_unmetered = _DAY3.replace(hour=6)
         ctx.state_store.create_task(
             task_id="tz_t3_measured",
             tenant_id="tenant_a",
@@ -763,7 +770,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
             now=day_unmetered,
         )
 
-        s_to_all = quote("2026-11-24T00:00:00+00:00")
+        s_to_all = quote(_DAY4.isoformat())
         series_all = client.get(
             f"/api/v1/analytics/cost-series?from={s_from}&to={s_to_all}&granularity=day&scope=all",
             headers=_auth_header(tok),
@@ -773,7 +780,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         assert len(pts_all) == 4
         assert_cost_point_shape(
             pts_all[0],
-            bucket_start="2026-11-20T00:00:00+00:00",
+            bucket_start=_DAY0.isoformat(),
             task_count=1,
             cost_rmb="0.0100",
             tenant_cost_status="UNKNOWN",
@@ -781,7 +788,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         )
         assert_cost_point_shape(
             pts_all[1],
-            bucket_start="2026-11-21T00:00:00+00:00",
+            bucket_start=_DAY1.isoformat(),
             task_count=1,
             cost_rmb="0.0200",
             tenant_cost_status="UNKNOWN",
@@ -789,7 +796,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         )
         assert_cost_point_shape(
             pts_all[2],
-            bucket_start="2026-11-22T00:00:00+00:00",
+            bucket_start=_DAY2.isoformat(),
             task_count=1,
             cost_rmb="0.0000",
             tenant_cost_rmb="0.0880",
@@ -802,7 +809,7 @@ def test_w12_created_at_ts_timezone_bucketing_and_null_history(tmp_path: Path) -
         )
         assert_cost_point_shape(
             pts_all[3],
-            bucket_start="2026-11-23T00:00:00+00:00",
+            bucket_start=_DAY3.isoformat(),
             task_count=1,
             cost_rmb="0.0000",
             tenant_cost_rmb=None,
