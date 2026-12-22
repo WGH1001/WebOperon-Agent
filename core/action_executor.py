@@ -25,6 +25,7 @@ from core.decimal_reconciler import DecimalReconciler, parse_decimal_yuan
 from core.domain_allowlist import DomainNotAllowedError
 from core.executor_models import (
     BrowserAction,
+    DownloadedFileRecord,
     ExecutionPhase,
     ExecutionResult,
     FieldComparison,
@@ -35,6 +36,8 @@ from core.executor_models import (
     ReconciliationReport,
     ApprovalSignature,
 )
+
+_EXPORT_HINT_RE = re.compile(r"(?:导出|下载|export|download|excel|csv|xlsx|另存为|报表导出)", re.IGNORECASE)
 from core.perception_models import AXNode, AXSnapshot, VisionFrame
 from core.safety_gate import (
     ApprovalAuthority,
@@ -725,6 +728,10 @@ class ActionExecutor:
                 now=now,
             )
             session.page = new_page
+            attach_fn = getattr(session, "attach_download_listeners", None)
+            if callable(attach_fn):
+                with suppress(Exception):
+                    attach_fn()
             bring_front = getattr(new_page, "bring_to_front", None)
             if callable(bring_front):
                 with suppress(Exception):
@@ -1405,6 +1412,7 @@ class ActionExecutor:
             with suppress(Exception):
                 observed_requests.append((str(req.method), str(req.url)))
 
+        dl_before_count = len(getattr(session, "downloaded_files", ()))
         alerts_before_count = len(session.allowlist_guard.get_alerts())
         on_fn = getattr(session.page, "on", None)
         rm_fn = getattr(session.page, "remove_listener", None)
@@ -1534,6 +1542,19 @@ class ActionExecutor:
                     error_message=str(exc),
                 )
 
+        wait_dl_fn = getattr(session, "wait_for_downloads", None)
+        is_export_click = action.action == "click" and bool(
+            _EXPORT_HINT_RE.search(f"{gate_dec.target_label} {action.selector_hint} {action.reason}")
+        )
+        if callable(wait_dl_fn):
+            if getattr(session, "has_active_downloads", False):
+                with suppress(Exception):
+                    await wait_dl_fn(timeout_sec=10.0, grace_sec=0.0)
+            elif is_export_click:
+                with suppress(Exception):
+                    await wait_dl_fn(timeout_sec=10.0, grace_sec=1.5)
+        captured_downloads = tuple(getattr(session, "downloaded_files", ())[dl_before_count:])
+
         if (
             action.action == "wait_network_idle"
             and adaptive_wait
@@ -1587,6 +1608,7 @@ class ActionExecutor:
                 blind_injection=inj_result,
                 violation_alert=violation,
                 error_message=violation.reason,
+                downloaded_files=captured_downloads,
             )
 
         return ExecutionResult(
@@ -1607,6 +1629,7 @@ class ActionExecutor:
             receipt_summary=receipt_summary,
             reconciliation=reconciliation,
             blind_injection=inj_result,
+            downloaded_files=captured_downloads,
         )
 
     async def resume_l3_approved(
@@ -1697,6 +1720,7 @@ class ActionExecutor:
                 now=now,
             )
 
+        dl_before_l3 = len(getattr(session, "downloaded_files", ()))
         inj_result, table_rows = await self._perform_playwright_action(
             session,
             packet.pending_action,
@@ -1707,6 +1731,21 @@ class ActionExecutor:
         )
         state.phase = "BUSINESS"
         state.business_writes_count += 1
+
+        wait_dl_l3 = getattr(session, "wait_for_downloads", None)
+        is_export_l3 = packet.pending_action.action == "click" and bool(
+            _EXPORT_HINT_RE.search(
+                f"{packet.gate_decision.target_label} {packet.pending_action.selector_hint} {packet.pending_action.reason}"
+            )
+        )
+        if callable(wait_dl_l3):
+            if getattr(session, "has_active_downloads", False):
+                with suppress(Exception):
+                    await wait_dl_l3(timeout_sec=10.0, grace_sec=0.0)
+            elif is_export_l3:
+                with suppress(Exception):
+                    await wait_dl_l3(timeout_sec=10.0, grace_sec=1.5)
+        captured_l3_downloads = tuple(getattr(session, "downloaded_files", ())[dl_before_l3:])
 
         await self._settle_after_l3_click(
             session,
@@ -1751,6 +1790,7 @@ class ActionExecutor:
             receipt_summary=receipt_summary,
             reconciliation=rec_now,
             blind_injection=inj_result,
+            downloaded_files=captured_l3_downloads,
         )
 
     async def resume_after_human_takeover(

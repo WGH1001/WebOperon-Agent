@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -333,7 +333,7 @@ class AgentRunState:
     heal_history: tuple[HealFeedback, ...] = ()
     pending_l3_packet: L3ApprovalPacket | None = None
     pending_takeover_packet: HumanTakeoverPacket | None = None
-    receipt_summary: dict[str, str] = field(default_factory=dict)
+    receipt_summary: dict[str, Any] = field(default_factory=dict)
     security_reason: str = ""
     error_message: str = ""
     tenant_id: str = ""

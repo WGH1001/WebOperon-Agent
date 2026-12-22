@@ -10,6 +10,7 @@ import {
   formatDecision,
   formatErrorSource,
   formatExecutionStatus,
+  formatFileSize,
   formatLocalDateTime,
   formatSSEEventKind,
   formatTaskStatus,
@@ -189,6 +190,11 @@ function formatEventSummary(item: SSEEventItem): string {
   if (item.event === 'clarification_required') {
     const qs = Array.isArray(p.questions) ? p.questions.join('；') : '';
     return `等待补充信息：${qs || String(p.reason ?? '')}`;
+  }
+  if (item.event === 'file_downloaded') {
+    const fname = typeof p.filename === 'string' && p.filename ? p.filename : '未知文件';
+    const sizeText = formatFileSize(typeof p.size_bytes === 'number' ? p.size_bytes : Number(p.size_bytes ?? 0));
+    return `已成功捕获并保存下载文件 ${fname}（${sizeText}）`;
   }
   if (item.event === 'subtask_updated') {
     const subKey = typeof p.subtask_key === 'string' && p.subtask_key ? p.subtask_key : '';

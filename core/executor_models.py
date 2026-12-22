@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from core.blind_injector import BlindInjectionResult
+from core.browser_pool import DownloadedFileRecord
 from core.perception_models import AXSnapshot, VisionFrame
 
 ActionKind = Literal[
@@ -205,10 +206,11 @@ class ExecutionResult:
     page_alerts: tuple[str, ...] = ()
     status_notices: tuple[str, ...] = ()
     extracted_table: tuple[tuple[str, ...], ...] = ()
-    receipt_summary: dict[str, str] = field(default_factory=dict)
+    receipt_summary: dict[str, Any] = field(default_factory=dict)
     reconciliation: ReconciliationReport | None = None
     blind_injection: BlindInjectionResult | None = None
     l3_packet: L3ApprovalPacket | None = None
     takeover_packet: HumanTakeoverPacket | None = None
     violation_alert: HighRiskViolationAlert | None = None
     error_message: str = ""
+    downloaded_files: tuple[DownloadedFileRecord, ...] = ()

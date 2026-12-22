@@ -47,6 +47,10 @@ from core.browser_pool import (
     BrowserPoolExhaustedError,
     BrowserSession,
     BrowserSessionClosedError,
+    ensure_no_symlink_escape,
+    resolve_downloads_root,
+    resolve_task_download_dir,
+    validate_download_subdir,
 )
 from core.credential_vault import AuthorizationSpec, CredentialVault
 from core.domain_allowlist import (
@@ -87,7 +91,12 @@ from core.script_store import (
     ScriptVersionConflictError,
 )
 from core.settings import AppSettings, TierMode
-from core.task_planner import AgentOrchestrator, SubtaskDagValidationError, validate_subtask_dag
+from core.task_planner import (
+    AgentOrchestrator,
+    SubtaskDagValidationError,
+    merge_downloaded_files_into_receipt,
+    validate_subtask_dag,
+)
 from core.trajectory_distiller import DistillationError, TrajectoryDistiller
 
 _LOGGER = logging.getLogger(__name__)
@@ -714,6 +723,8 @@ class BackendTaskManager:
         self._authorizations_by_task: dict[str, AuthorizationSpec | None] = {}
         self._llm_contexts_by_task: dict[str, TenantLLMContext] = {}
         self._budget_overrides_by_task: dict[str, dict[str, Any]] = {}
+        self._download_subdir_by_task: dict[str, str] = {}
+        self._emitted_download_ids_by_task: dict[str, set[str]] = {}
         self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
         self._task_async_locks: dict[str, asyncio.Lock] = {}
         self._reaper_task: asyncio.Task[None] | None = None
@@ -1364,6 +1375,8 @@ class BackendTaskManager:
                 self._authorizations_by_task.pop(task_id, None)
                 self._llm_contexts_by_task.pop(task_id, None)
                 self._budget_overrides_by_task.pop(task_id, None)
+                self._download_subdir_by_task.pop(task_id, None)
+                self._emitted_download_ids_by_task.pop(task_id, None)
                 self._bg_tasks.pop(task_id, None)
                 self._batch_park_l3_tasks.discard(task_id)
                 self._batch_is_batch_tasks.discard(task_id)
@@ -1676,6 +1689,144 @@ class BackendTaskManager:
             sanitized, _ = sanitize_text(text, forbidden_secrets=())
         return sanitized[:limit]
 
+    def downloads_root(self) -> Path:
+        return resolve_downloads_root(self.settings)
+
+    def _apply_unlimited_budget_overrides(
+        self,
+        *,
+        tenant_id: str,
+        user_role: str,
+        base_budget_ov: dict[str, Any],
+    ) -> dict[str, Any]:
+        """W34 · 在不突破租户正数硬上限的前提下，为本次任务跳过步数与看图次数上限。"""
+        merged = dict(base_budget_ov)
+        if user_role == "ADMIN":
+            merged["default_max_steps"] = 0
+            merged["default_max_vision_calls"] = 0
+            return merged
+        t_row = self.auth_store.get_tenant_model_config(tenant_id)
+        t_enabled = bool(t_row is not None and t_row.enabled)
+        t_max_steps = (
+            int(t_row.default_max_steps)
+            if (t_enabled and t_row is not None and t_row.default_max_steps is not None)
+            else None
+        )
+        t_max_vis = (
+            int(t_row.default_max_vision_calls)
+            if (t_enabled and t_row is not None and t_row.default_max_vision_calls is not None)
+            else None
+        )
+        merged["default_max_steps"] = t_max_steps if (t_max_steps is not None and t_max_steps > 0) else 0
+        merged["default_max_vision_calls"] = t_max_vis if (t_max_vis is not None and t_max_vis > 0) else 0
+        return merged
+
+    def _record_downloaded_file(
+        self,
+        *,
+        tenant_id: str,
+        task_id: str,
+        download_dir_rel: str,
+        record_dict: dict[str, Any],
+        forbidden_secrets: Sequence[str],
+        publish_sse: bool = True,
+    ) -> None:
+        fid = str(record_dict.get("file_id") or "").strip()
+        if not fid:
+            return
+        should_emit = False
+        with self._lock:
+            emitted = self._emitted_download_ids_by_task.setdefault(task_id, set())
+            if fid not in emitted:
+                emitted.add(fid)
+                should_emit = True
+        with suppress(Exception):
+            cur_row = self.state_store.get_task(task_id)
+            if cur_row is not None:
+                cur_receipt = json.loads(cur_row.receipt_summary_json or "{}")
+                merged = merge_downloaded_files_into_receipt(
+                    cur_receipt if isinstance(cur_receipt, dict) else {},
+                    download_dir_rel=download_dir_rel,
+                    records=(record_dict,),
+                )
+                self.state_store.update_task(task_id, receipt_summary=merged)
+        if publish_sse and should_emit:
+            self.sse_bus.publish(
+                task_id,
+                tenant_id=tenant_id,
+                event_type="file_downloaded",
+                data={"download_dir": download_dir_rel, **record_dict},
+                forbidden_secrets=forbidden_secrets,
+            )
+
+    def _configure_session_downloads(
+        self,
+        session: BrowserSession,
+        *,
+        tenant_id: str,
+        task_id: str,
+        download_subdir: str,
+        forbidden_secrets: Sequence[str],
+    ) -> None:
+        cfg_fn = getattr(session, "configure_downloads", None)
+        if not callable(cfg_fn):
+            return
+
+        def _on_dl(rec: Any) -> None:
+            rec_dict = rec.to_dict() if hasattr(rec, "to_dict") else dict(rec)
+            self._record_downloaded_file(
+                tenant_id=tenant_id,
+                task_id=task_id,
+                download_dir_rel=str(getattr(session, "download_dir_rel", "") or ""),
+                record_dict=rec_dict,
+                forbidden_secrets=forbidden_secrets,
+                publish_sse=True,
+            )
+
+        try:
+            cfg_fn(
+                downloads_root=self.downloads_root(),
+                tenant_id=tenant_id,
+                download_subdir=download_subdir,
+                on_download_captured=_on_dl,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Failed to configure downloads for task %s: %s", task_id, exc)
+
+    def get_task_downloads_info(self, task_row: BackendTaskModel) -> tuple[str, list[dict[str, Any]]]:
+        """读取任务作用域内的受控下载目录与文件清单（绝不跨任务泄露共享目录中他人文件）。"""
+        raw_rcpt = json.loads(task_row.receipt_summary_json or "{}")
+        rcpt = raw_rcpt if isinstance(raw_rcpt, dict) else {}
+        files = [
+            dict(item)
+            for item in (rcpt.get("downloaded_files") or [])
+            if isinstance(item, dict) and item.get("file_id") and item.get("rel_path")
+        ]
+        dl_dir = str(rcpt.get("download_dir") or "").strip()
+        if not dl_dir:
+            with self._lock:
+                sub = self._download_subdir_by_task.get(task_row.task_id, "")
+            leaf = sub if sub else task_row.task_id
+            dl_dir = f"downloads/{task_row.tenant_id}/{leaf}"
+        return dl_dir, files
+
+    def resolve_task_download_file(self, task_row: BackendTaskModel, file_id: str) -> tuple[dict[str, Any], Path]:
+        """解析并物理校验单个任务下载文件（防路径穿越与符号链接逃逸）。"""
+        _, files = self.get_task_downloads_info(task_row)
+        hit = next((item for item in files if str(item.get("file_id")) == file_id), None)
+        if hit is None:
+            raise FileNotFoundError(f"下载文件不存在: {file_id}")
+        rel_path_str = str(hit.get("rel_path") or "").strip().replace("\\", "/")
+        if not rel_path_str or rel_path_str.startswith("/") or ".." in rel_path_str.split("/"):
+            raise ValueError("下载文件路径非法")
+        root = self.downloads_root()
+        tenant_root = root / task_row.tenant_id
+        ensure_no_symlink_escape(root, tenant_root)
+        target_path = ensure_no_symlink_escape(tenant_root, root / rel_path_str)
+        if not target_path.is_file():
+            raise FileNotFoundError(f"下载文件已缺失或被清理: {file_id}")
+        return hit, target_path
+
     def _build_event_callback(
         self,
         *,
@@ -1708,6 +1859,22 @@ class BackendTaskManager:
                     s_bucket = self._deferred_suspend_sse_by_task.setdefault(task_id, [])
                     s_bucket.append((etype, data))
                 return
+            if etype == "file_downloaded":
+                fid = str(data.get("file_id") or "").strip()
+                if fid:
+                    with self._lock:
+                        emitted = self._emitted_download_ids_by_task.setdefault(task_id, set())
+                        if fid in emitted:
+                            return
+                        emitted.add(fid)
+                    self._record_downloaded_file(
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        download_dir_rel=str(data.get("download_dir") or ""),
+                        record_dict={k: v for k, v in data.items() if k not in ("download_dir", "task_id")},
+                        forbidden_secrets=forbidden,
+                        publish_sse=False,
+                    )
             self.sse_bus.publish(
                 task_id,
                 tenant_id=tenant_id,
@@ -2253,6 +2420,31 @@ class BackendTaskManager:
             forbidden_secrets=forbidden,
         )
 
+        # 合并运行时捕获的下载文件与既有 DB receipt_summary，防止终态写盘覆盖下载清单
+        final_receipt_summary: dict[str, Any] = dict(state.receipt_summary or {})
+        with suppress(Exception):
+            cur_db_row = self.state_store.get_task(state.task_id)
+            if cur_db_row is not None:
+                db_rcpt = json.loads(cur_db_row.receipt_summary_json or "{}")
+                if isinstance(db_rcpt, dict):
+                    merged_base = dict(db_rcpt)
+                    for k, v in final_receipt_summary.items():
+                        if k == "downloaded_files":
+                            continue
+                        merged_base[k] = v
+                    final_receipt_summary = merge_downloaded_files_into_receipt(
+                        merged_base,
+                        download_dir_rel=str(final_receipt_summary.get("download_dir") or db_rcpt.get("download_dir") or ""),
+                        records=tuple(final_receipt_summary.get("downloaded_files") or ()),
+                    )
+        if session is not None:
+            final_receipt_summary = merge_downloaded_files_into_receipt(
+                final_receipt_summary,
+                download_dir_rel=str(getattr(session, "download_dir_rel", "") or ""),
+                records=tuple(getattr(session, "downloaded_files", ()) or ()),
+            )
+        state = replace(state, receipt_summary=final_receipt_summary)
+
         emit_manager_task_failed = False
         if state.status == "COMPLETED":
             self._append_audit_strict(
@@ -2481,8 +2673,18 @@ class BackendTaskManager:
         depends_on: Sequence[str] = (),
         existing_task_id: str | None = None,
         upload_root: Path | None = None,
+        download_subdir: str = "",
+        unlimited_budget: bool = False,
     ) -> TaskSummaryResponse:
         """创建任务、前置超保活抢占巡检、启动执行并在需要时保留挂起浏览器席位。"""
+        try:
+            clean_download_subdir = validate_download_subdir(download_subdir)
+        except ValueError as exc:
+            raise TaskConflictError(
+                status_code=422,
+                error_code="INVALID_DOWNLOAD_SUBDIR",
+                detail=str(exc),
+            ) from None
         now_dt = _ensure_utc(now)
         eff_strategy = str(execution_strategy or "single").strip().lower()
         if eff_strategy not in ("single", "parallel_auto"):
@@ -2590,6 +2792,12 @@ class BackendTaskManager:
             user_id=user.user_id,
             explicit_tier=tier,
         )
+        if unlimited_budget:
+            budget_ov = self._apply_unlimited_budget_overrides(
+                tenant_id=user.tenant_id,
+                user_role=user.role,
+                base_budget_ov=budget_ov,
+            )
         if llm_ctx.require_byok_vision:
             try:
                 self.orchestrator.llm_gateway.validate_vision_byok_ready(llm_ctx)
@@ -2731,6 +2939,7 @@ class BackendTaskManager:
             self._authorizations_by_task[task_id] = authorization
             self._llm_contexts_by_task[task_id] = llm_ctx
             self._budget_overrides_by_task[task_id] = budget_ov
+            self._download_subdir_by_task[task_id] = clean_download_subdir
             if published_script is not None:
                 self._origin_script_by_task[task_id] = (published_script.script_id, published_script.version)
             if park_on_l3:
@@ -2739,6 +2948,20 @@ class BackendTaskManager:
                 self._batch_is_batch_tasks.add(task_id)
             if now_local is not None:
                 self._batch_now_local_by_task[task_id] = now_local
+
+        if clean_download_subdir:
+            _, init_dl_dir_rel = resolve_task_download_dir(
+                self.downloads_root(),
+                tenant_id=user.tenant_id,
+                task_id=task_id,
+                download_subdir=clean_download_subdir,
+            )
+            with suppress(Exception):
+                cur_init = self.state_store.get_task(task_id)
+                cur_init_rcpt = json.loads(cur_init.receipt_summary_json or "{}") if cur_init else {}
+                if isinstance(cur_init_rcpt, dict):
+                    cur_init_rcpt["download_dir"] = init_dl_dir_rel
+                    self.state_store.update_task(task_id, receipt_summary=cur_init_rcpt)
 
         self.sse_bus.publish(
             task_id,
@@ -3154,6 +3377,13 @@ class BackendTaskManager:
                             return to_task_summary(cur_row)
                         with self._lock:
                             self._sessions_by_task[task_id] = session
+                        self._configure_session_downloads(
+                            session,
+                            tenant_id=user.tenant_id,
+                            task_id=task_id,
+                            download_subdir=clean_download_subdir,
+                            forbidden_secrets=forbidden,
+                        )
                         self._update_task_and_sync_takeover(
                             task_id,
                             status="RUNNING",
@@ -3352,6 +3582,7 @@ class BackendTaskManager:
                                 actor_id=user.user_id,
                                 authorization=authorization,
                                 now=now_dt,
+                                now_local=now_local,
                                 on_event=on_event,
                                 on_audit=on_audit,
                             )

@@ -41,7 +41,14 @@ from core.script_models import (
 )
 from core.script_store import DistilledScriptStore, ScriptIntegrityTamperedError
 from core.settings import TierMode
-from core.task_planner import AgentOrchestrator, TaskAuditCallback, TaskEventCallback, _emit_audit, _emit_event
+from core.task_planner import (
+    AgentOrchestrator,
+    TaskAuditCallback,
+    TaskEventCallback,
+    _emit_audit,
+    _emit_event,
+    get_beijing_date_context,
+)
 from core.tier_controller import TierCircuitBreaker
 
 _ZERO = Decimal("0.0000")
@@ -50,7 +57,17 @@ _VAULT_ANY_RE = re.compile(r"\{\{vault\.([A-Za-z0-9_\-]+)\.([A-Za-z0-9_\-]+)\}\}
 _VAULT_FIELD_RE = re.compile(r"^\{\{vault_field\.([A-Za-z0-9_\-]+)\}\}$")
 _PARAM_SLOT_RE = re.compile(r"^\{\{param\.([A-Za-z0-9_\-]+)\}\}$")
 _ATT_SLOT_RE = re.compile(r"^\{\{attachment\.(\d+)\}\}$")
+_DATE_MACRO_RE = re.compile(r"\{\{date\.(today|yesterday|month_start|prev_month_start|prev_month_end)\}\}")
 _BRACE_RE = re.compile(r"\{\{|\}\}")
+
+
+def resolve_dynamic_date_macros(text: str, *, now: datetime | None = None) -> str:
+    """W34 · 按当前北京时间（Asia/Shanghai）确定性解析动态日期宏。"""
+    raw = str(text or "")
+    if "{{date." not in raw:
+        return raw
+    date_ctx = get_beijing_date_context(now)
+    return _DATE_MACRO_RE.sub(lambda m: date_ctx[m.group(1)], raw)
 
 
 @dataclass(frozen=True)
@@ -187,6 +204,7 @@ class HybridReplayRunner:
         attachment_paths: Sequence[str],
         script_params: Mapping[str, str],
         extra_expected_fields: Sequence[FieldExpectation],
+        now_local: datetime | None = None,
     ) -> tuple[
         list[BrowserAction] | None,
         tuple[FieldExpectation, ...],
@@ -307,7 +325,7 @@ class HybridReplayRunner:
                             None,
                         )
 
-        # 5) 构造期望对账字段（绑定当次参数与附件重算值）
+        # 5) 构造期望对账字段（绑定当次参数、动态日期宏与附件重算值）
         exp_by_key: dict[str, FieldExpectation] = {}
         missing_param_msg = ""
         for tpl_exp in verified.expected_field_templates:
@@ -319,6 +337,7 @@ class HybridReplayRunner:
                     val_str = effective_params[pk]
                 else:
                     missing_param_msg = f"对账字段 {pk!r} 缺少当次参数值"
+            val_str = resolve_dynamic_date_macros(val_str, now=now_local)
             exp_by_key[tpl_exp.field_key] = FieldExpectation(
                 field_key=tpl_exp.field_key,
                 label=tpl_exp.label,
@@ -395,6 +414,10 @@ class HybridReplayRunner:
                             if fallback_reason is None:
                                 fallback_reason = "MISSING_REQUIRED_PARAM"
                                 fallback_msg = f"步骤 {step.step_index} 缺少必需业务参数 {pk!r}"
+
+            # 动态日期宏 {{date.*}} 按当前北京时间确定性解析
+            mat_val = resolve_dynamic_date_macros(mat_val, now=now_local)
+            mat_opt = resolve_dynamic_date_macros(mat_opt, now=now_local)
 
             # 附件槽 {{attachment.<idx>}} 物化 + 白名单路径授权
             if step.action == "upload_file":
@@ -540,6 +563,7 @@ class HybridReplayRunner:
         actor_id: str,
         authorization: AuthorizationSpec | None,
         now: datetime | None,
+        now_local: datetime | None = None,
         on_event: TaskEventCallback | None = None,
         on_audit: TaskAuditCallback | None = None,
     ) -> HybridReplayState:
@@ -556,6 +580,7 @@ class HybridReplayRunner:
                 attachment_paths=norm_paths,
                 script_params=clean_params,
                 extra_expected_fields=extra_expected_fields,
+                now_local=now_local,
             )
         )
         effective_script = verified_script or script

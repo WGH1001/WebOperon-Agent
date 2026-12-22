@@ -307,6 +307,22 @@ export interface TaskSummary {
   depends_on?: string[];
 }
 
+export interface DownloadedFileItem {
+  file_id: string;
+  filename: string;
+  rel_path: string;
+  size_bytes: number;
+  sha256: string;
+  source_url?: string;
+  captured_at_iso?: string;
+}
+
+export interface TaskDownloadsResponse {
+  task_id: string;
+  download_dir: string;
+  files: DownloadedFileItem[];
+}
+
 export interface ParentOrchestrationDetail {
   parent: TaskSummary;
   subtasks: TaskSummary[];
@@ -398,6 +414,7 @@ export type SSEEventName =
   | 'task_completed'
   | 'task_failed'
   | 'subtask_updated'
+  | 'file_downloaded'
   | 'frame_captured'
   | 'heartbeat';
 

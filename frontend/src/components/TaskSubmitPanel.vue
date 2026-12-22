@@ -163,6 +163,20 @@ const parallelAuto = computed<boolean>({
     cockpit.taskSubmitDraft.parallelAuto = val;
   },
 });
+
+const downloadSubdir = computed<string>({
+  get: () => cockpit.taskSubmitDraft.downloadSubdir,
+  set: (val) => {
+    cockpit.taskSubmitDraft.downloadSubdir = val;
+  },
+});
+
+const unlimitedBudget = computed<boolean>({
+  get: () => cockpit.taskSubmitDraft.unlimitedBudget,
+  set: (val) => {
+    cockpit.taskSubmitDraft.unlimitedBudget = val;
+  },
+});
 const selectedFiles = computed<File[]>({
   get: () => cockpit.taskSubmitFiles,
   set: (val) => {
@@ -608,6 +622,8 @@ async function handleCreateTask(): Promise<void> {
           }
         : {}),
       ...(parallelAuto.value ? { execution_strategy: 'parallel_auto' as const } : {}),
+      ...(downloadSubdir.value.trim() ? { download_subdir: downloadSubdir.value.trim() } : {}),
+      ...(unlimitedBudget.value ? { unlimited_budget: true } : {}),
     };
     await cockpit.createTaskAndFocus(payload as Parameters<typeof cockpit.createTaskAndFocus>[0]);
     selectedFiles.value = [];
@@ -1006,6 +1022,37 @@ function switchScope(next: 'own' | 'all'): void {
               </label>
               <div class="profile-meta">
                 开启后，多子目标任务将自动拆分为多个独立标签页并发执行（选用已发布操作模板时仍按单流程回放）。
+              </div>
+            </div>
+
+            <div>
+              <label for="download-subdir-input" class="field-label">
+                下载保存子目录（可选，如 eeka_weekly/2026-12）
+              </label>
+              <input
+                id="download-subdir-input"
+                v-model="downloadSubdir"
+                type="text"
+                class="input-control mono"
+                placeholder="例如：eeka_weekly/2026-12（留空自动按任务编号归档）"
+                data-testid="download-subdir-input"
+              />
+              <div class="profile-meta">
+                文件会统一保存至受控下载目录；仅允许安全相对路径段，禁止 .. 与绝对路径。
+              </div>
+            </div>
+
+            <div>
+              <label class="confirm-check" data-testid="unlimited-budget-option">
+                <input
+                  v-model="unlimitedBudget"
+                  type="checkbox"
+                  data-testid="unlimited-budget-checkbox"
+                />
+                <span>本次不限步数与看图次数（防长任务熔断）</span>
+              </label>
+              <div class="profile-meta">
+                仅在管理员或企业未设置更严格上限时跳过本次步数与看图次数限制，仍受企业硬上限约束。
               </div>
             </div>
 

@@ -29,6 +29,7 @@ import type {
   TenantPolicyUpdateRequest,
   TenantUserListQuery,
   TaskAuditBundleResponse,
+  TaskDownloadsResponse,
   TierMode,
   TokenResponse,
   UpdateUserRequest,
@@ -81,6 +82,8 @@ export interface CreateTaskFormPayload {
   script_params?: Record<string, string>;
   execution_strategy?: ExecutionStrategy;
   wait_for_initial_pause?: boolean;
+  download_subdir?: string;
+  unlimited_budget?: boolean;
 }
 
 export class ApiClient {
@@ -292,6 +295,50 @@ export class ApiClient {
     );
   }
 
+  listTaskDownloads(taskId: string): Promise<TaskDownloadsResponse> {
+    return this.requestJson<TaskDownloadsResponse>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/downloads`,
+    );
+  }
+
+  private async requestBlob(path: string): Promise<Blob> {
+    const headers = new Headers();
+    const token = this.getToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const resp = await fetch(path, { method: 'GET', headers });
+    if (resp.status === 401) {
+      this.onUnauthorized();
+      throw new ApiError('登录已失效，请重新登录', 401, 'UNAUTHORIZED');
+    }
+    if (!resp.ok) {
+      let detail = `下载失败（HTTP ${resp.status}）`;
+      try {
+        const body = (await resp.json()) as Record<string, unknown>;
+        if (typeof body.detail === 'string' && body.detail) {
+          detail = body.detail;
+        }
+      } catch {
+        // 非 JSON 错误体忽略
+      }
+      throw new ApiError(detail, resp.status, 'DOWNLOAD_FAILED');
+    }
+    return resp.blob();
+  }
+
+  fetchTaskDownloadBlob(taskId: string, fileId: string): Promise<Blob> {
+    return this.requestBlob(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/downloads/${encodeURIComponent(fileId)}`,
+    );
+  }
+
+  fetchTaskDownloadsZipBlob(taskId: string): Promise<Blob> {
+    return this.requestBlob(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/downloads/archive.zip`,
+    );
+  }
+
   getTaskAuditBundle(taskId: string): Promise<TaskAuditBundleResponse> {
     return this.requestJson<TaskAuditBundleResponse>(
       `/api/v1/audit/tasks/${encodeURIComponent(taskId)}`,
@@ -317,6 +364,12 @@ export class ApiClient {
     }
     if (payload.execution_strategy) {
       fd.append('execution_strategy', payload.execution_strategy);
+    }
+    if (payload.download_subdir && payload.download_subdir.trim()) {
+      fd.append('download_subdir', payload.download_subdir.trim());
+    }
+    if (payload.unlimited_budget) {
+      fd.append('unlimited_budget', 'true');
     }
     for (const file of payload.files) {
       fd.append('files', file, file.name);

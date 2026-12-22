@@ -4,17 +4,232 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import hashlib
+import inspect
+import json
+import logging
 import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
 from typing import Any, Callable, Protocol
 
 from core.domain_allowlist import CheckContext, DomainAllowlistGuard, DomainNotAllowedError
+from core.privacy_sanitizer import sanitize_text
 from core.settings import AppSettings
 
+
+@dataclass(frozen=True)
+class DownloadedFileRecord:
+    """W34 · 浏览器下载捕获并受控落盘的单文件元数据。"""
+
+    file_id: str
+    filename: str
+    rel_path: str
+    size_bytes: int
+    sha256: str
+    source_url: str
+    captured_at_iso: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file_id": self.file_id,
+            "filename": self.filename,
+            "rel_path": self.rel_path,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "source_url": self.source_url,
+            "captured_at_iso": self.captured_at_iso,
+        }
+
 _IGNORED_SCHEMES = ("about:", "data:", "blob:")
+_LOGGER = logging.getLogger(__name__)
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._\u4e00-\u9fff-]+$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_MANIFEST_LOCKS_GUARD = threading.Lock()
+_MANIFEST_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_manifest_lock(resolved_dir: str) -> threading.Lock:
+    with _MANIFEST_LOCKS_GUARD:
+        lock = _MANIFEST_LOCKS.get(resolved_dir)
+        if lock is None:
+            lock = threading.Lock()
+            _MANIFEST_LOCKS[resolved_dir] = lock
+        return lock
+
+
+def resolve_downloads_root(settings: AppSettings) -> Path:
+    """W34 · 由 upload_dir 推导受控下载根目录（容器内即 /app/data/downloads）。"""
+    upload_path = Path(settings.upload_dir)
+    base_dir = upload_path.parent if str(upload_path.parent) not in ("", ".") else Path("data")
+    return base_dir / "downloads"
+
+
+def _validate_path_id(raw: str, *, label: str) -> str:
+    clean = str(raw or "").strip()
+    if not clean or ".." in clean or not _SAFE_ID_RE.match(clean):
+        raise ValueError(f"非法 {label}: {raw!r}")
+    return clean
+
+
+def validate_download_subdir(raw: str) -> str:
+    """W34 · 校验用户指定的下载保存子目录（仅允许安全相对路径段，严禁穿越与绝对路径）。"""
+    clean = str(raw or "").strip()
+    if not clean:
+        return ""
+    if len(clean) > 128:
+        raise ValueError("download_subdir 长度不能超过 128 字符")
+    if "\x00" in clean or "\\" in clean or ":" in clean:
+        raise ValueError("download_subdir 禁止包含空字符、反斜杠或盘符/冒号")
+    if clean.startswith("/") or clean.endswith("/") or "//" in clean:
+        raise ValueError("download_subdir 必须为相对路径且禁止空路径段或首尾斜杠")
+    parts = clean.split("/")
+    if len(parts) > 6:
+        raise ValueError("download_subdir 目录层级不能超过 6 层")
+    for seg in parts:
+        if (
+            not seg
+            or seg in (".", "..")
+            or seg.startswith(".")
+            or seg.endswith(".")
+            or not _SAFE_SEGMENT_RE.match(seg)
+        ):
+            raise ValueError(f"download_subdir 包含非法路径段: {seg!r}")
+    return "/".join(parts)
+
+
+def ensure_no_symlink_escape(base_dir: Path, candidate: Path) -> Path:
+    """校验 candidate 及中间每一级路径均无符号链接且严格位于 base_dir 内。"""
+    base_resolved = base_dir.resolve()
+    raw_base = Path(os.path.abspath(str(base_dir)))
+    raw_cand = Path(os.path.abspath(str(candidate)))
+    if not raw_cand.is_relative_to(raw_base):
+        raise ValueError("下载路径超出授权根目录")
+    cur = raw_base
+    if cur.is_symlink():
+        raise ValueError("下载根目录不允许为符号链接")
+    rel_parts = raw_cand.relative_to(raw_base).parts
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"下载路径不允许经过符号链接: {part!r}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(base_resolved):
+        raise ValueError("下载路径解析后逃逸授权根目录")
+    return resolved
+
+
+def resolve_task_download_dir(
+    downloads_root: Path,
+    *,
+    tenant_id: str,
+    task_id: str,
+    download_subdir: str = "",
+) -> tuple[Path, str]:
+    """返回 (宿主机/容器绝对 Path, 相对 data_dir 的 POSIX 描述字符串 downloads/<tenant>/<leaf>)。"""
+    clean_tenant = _validate_path_id(tenant_id, label="tenant_id")
+    clean_task = _validate_path_id(task_id, label="task_id")
+    clean_sub = validate_download_subdir(download_subdir)
+    leaf = clean_sub if clean_sub else clean_task
+
+    raw_root = Path(os.path.abspath(str(downloads_root)))
+    tenant_raw = raw_root / clean_tenant
+    target_raw = tenant_raw / leaf
+    ensure_no_symlink_escape(raw_root, tenant_raw)
+    resolved_target = ensure_no_symlink_escape(tenant_raw, target_raw)
+    if resolved_target == tenant_raw.resolve():
+        raise ValueError("下载目录不能直接指向租户根目录")
+    return resolved_target, f"downloads/{clean_tenant}/{leaf}"
+
+
+def sanitize_download_filename(raw_name: str) -> str:
+    """清理浏览器 suggested_filename，剥离路径与非法字符，保留安全扩展名。"""
+    text = str(raw_name or "")
+    pieces = [p for p in re.split(r"[\\/]", text) if p]
+    base = pieces[-1] if pieces else "download.bin"
+    base = _INVALID_FILENAME_CHARS_RE.sub("_", base).strip().strip(".")
+    if not base or base in (".", ".."):
+        return "download.bin"
+    if len(base) > 180:
+        p = Path(base)
+        suffix = p.suffix[:24]
+        stem = p.stem[: max(1, 180 - len(suffix))]
+        base = f"{stem}{suffix}"
+    return base
+
+
+def _pick_unique_download_path(target_dir: Path, filename: str) -> tuple[Path, str]:
+    candidate = target_dir / filename
+    if not candidate.exists():
+        return candidate, filename
+    p = Path(filename)
+    stem = p.stem or "download"
+    suffix = p.suffix
+    idx = 1
+    while True:
+        alt_name = f"{stem}_{idx}{suffix}"
+        alt_path = target_dir / alt_name
+        if not alt_path.exists():
+            return alt_path, alt_name
+        idx += 1
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _update_download_manifest_atomic(
+    download_dir: Path,
+    *,
+    tenant_id: str,
+    task_id: str,
+    download_dir_rel: str,
+    record: DownloadedFileRecord,
+) -> None:
+    lock = _get_manifest_lock(str(download_dir.resolve()))
+    manifest_path = download_dir / "manifest.json"
+    with lock:
+        existing_files: list[dict[str, Any]] = []
+        if manifest_path.is_file() and not manifest_path.is_symlink():
+            with suppress(Exception):
+                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("files"), list):
+                    existing_files = [
+                        item for item in loaded["files"] if isinstance(item, dict) and item.get("file_id") != record.file_id
+                    ]
+        existing_files.append(record.to_dict())
+        payload = {
+            "tenant_id": tenant_id,
+            "task_id": task_id,
+            "download_dir": download_dir_rel,
+            "updated_at_iso": datetime.now(UTC).isoformat(),
+            "files": existing_files,
+        }
+        tmp_path = download_dir / f".manifest.{secrets.token_hex(6)}.tmp"
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            os.replace(tmp_path, manifest_path)
+        finally:
+            if tmp_path.exists():
+                with suppress(OSError):
+                    tmp_path.unlink()
 
 
 class BrowserPoolExhaustedError(TimeoutError):
@@ -189,6 +404,209 @@ class BrowserSession:
         self.created_at = now
         self.last_used_at = now
         self.closed = False
+        self.downloads_root: Path | None = None
+        self.download_dir: Path | None = None
+        self.download_dir_rel: str = ""
+        self.tenant_id: str = ""
+        self.download_subdir: str = ""
+        self.on_download_captured: Callable[[DownloadedFileRecord], Any] | None = None
+        self.downloaded_files: list[DownloadedFileRecord] = []
+        self._active_download_tasks: set[asyncio.Task[None]] = set()
+        self._attached_page_ids: set[int] = set()
+        self._page_download_handlers: list[tuple[Any, Any]] = []
+        self._context_page_handler: Any = None
+        self._download_lock = asyncio.Lock()
+
+    @property
+    def has_active_downloads(self) -> bool:
+        return any(not t.done() for t in self._active_download_tasks)
+
+    def configure_downloads(
+        self,
+        *,
+        downloads_root: Path,
+        tenant_id: str,
+        download_subdir: str = "",
+        on_download_captured: Callable[[DownloadedFileRecord], Any] | None = None,
+    ) -> Path:
+        """W34 · 绑定受控下载落盘目录，并向主页面/所有弹窗页面挂接 download 监听器。"""
+        target_dir, rel_dir = resolve_task_download_dir(
+            downloads_root,
+            tenant_id=tenant_id,
+            task_id=self.task_id,
+            download_subdir=download_subdir,
+        )
+        self.downloads_root = Path(os.path.abspath(str(downloads_root)))
+        self.tenant_id = str(tenant_id).strip()
+        self.download_subdir = validate_download_subdir(download_subdir)
+        self.download_dir = target_dir
+        self.download_dir_rel = rel_dir
+        self.on_download_captured = on_download_captured
+        self.attach_download_listeners()
+        return target_dir
+
+    def _attach_page_download_listener(self, page: Any) -> None:
+        if page is None:
+            return
+        on_fn = getattr(page, "on", None)
+        if not callable(on_fn):
+            return
+        pid = id(page)
+        if pid in self._attached_page_ids:
+            return
+
+        def _on_download(download: Any) -> None:
+            if self.closed or self.download_dir is None:
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            task = loop.create_task(self._handle_download(download))
+            self._active_download_tasks.add(task)
+            task.add_done_callback(self._active_download_tasks.discard)
+
+        try:
+            on_fn("download", _on_download)
+            self._attached_page_ids.add(pid)
+            self._page_download_handlers.append((page, _on_download))
+        except Exception as exc:
+            _LOGGER.warning("Failed to attach download listener on session %s: %s", self.session_id, exc)
+
+    def attach_download_listeners(self) -> None:
+        """幂等挂接主页面、现有弹窗页面及后续 context.on('page') 新弹窗的下载监听。"""
+        self._attach_page_download_listener(self.page)
+        ctx_pages = getattr(self.context, "pages", None)
+        if isinstance(ctx_pages, (list, tuple)):
+            for existing_page in ctx_pages:
+                self._attach_page_download_listener(existing_page)
+        ctx_on = getattr(self.context, "on", None)
+        if callable(ctx_on) and self._context_page_handler is None:
+            def _on_new_page(popup_page: Any) -> None:
+                self._attach_page_download_listener(popup_page)
+
+            try:
+                ctx_on("page", _on_new_page)
+                self._context_page_handler = _on_new_page
+            except Exception as exc:
+                _LOGGER.warning("Failed to attach context page listener on session %s: %s", self.session_id, exc)
+
+    def detach_download_listeners(self) -> None:
+        """会话关闭时清理事件监听器与残留异步下载任务。"""
+        ctx_rm = getattr(self.context, "remove_listener", None)
+        if callable(ctx_rm) and self._context_page_handler is not None:
+            with suppress(Exception):
+                ctx_rm("page", self._context_page_handler)
+        self._context_page_handler = None
+        for page, handler in list(self._page_download_handlers):
+            page_rm = getattr(page, "remove_listener", None)
+            if callable(page_rm):
+                with suppress(Exception):
+                    page_rm("download", handler)
+        self._page_download_handlers.clear()
+        self._attached_page_ids.clear()
+        for task in list(self._active_download_tasks):
+            if not task.done():
+                task.cancel()
+        self._active_download_tasks.clear()
+
+    async def _handle_download(self, download: Any) -> None:
+        if self.download_dir is None or self.downloads_root is None:
+            return
+        raw_url = str(getattr(download, "url", "") or "").strip()
+        if raw_url.startswith(("http://", "https://")):
+            try:
+                self.allowlist_guard.assert_allowed(
+                    raw_url,
+                    profile_id=self.profile_id,
+                    context="api_call",
+                )
+            except DomainNotAllowedError as exc:
+                _LOGGER.warning("Blocked download from disallowed domain on session %s: %s", self.session_id, exc)
+                cancel_fn = getattr(download, "cancel", None)
+                if callable(cancel_fn):
+                    with suppress(Exception):
+                        await cancel_fn()
+                return
+
+        suggested = str(getattr(download, "suggested_filename", "") or "download.bin")
+        safe_name = sanitize_download_filename(suggested)
+        safe_url, _ = sanitize_text(raw_url[:500], forbidden_secrets=()) if raw_url else ("", [])
+
+        rec: DownloadedFileRecord | None = None
+        async with self._download_lock:
+            tenant_root = self.downloads_root / self.tenant_id
+            ensure_no_symlink_escape(self.downloads_root, tenant_root)
+            target_dir = ensure_no_symlink_escape(tenant_root, self.download_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            ensure_no_symlink_escape(tenant_root, target_dir)
+
+            target_path, final_name = _pick_unique_download_path(target_dir, safe_name)
+            ensure_no_symlink_escape(target_dir, target_path)
+            try:
+                await download.save_as(str(target_path))
+                size_bytes = target_path.stat().st_size
+                sha256_hex = _sha256_file(target_path)
+            except Exception as exc:
+                _LOGGER.warning("Failed to save download %s on session %s: %s", safe_name, self.session_id, exc)
+                if target_path.exists():
+                    with suppress(OSError):
+                        target_path.unlink()
+                return
+
+            leaf = self.download_subdir if self.download_subdir else self.task_id
+            rec = DownloadedFileRecord(
+                file_id=f"dl_{secrets.token_hex(6)}",
+                filename=final_name,
+                rel_path=f"{self.tenant_id}/{leaf}/{final_name}",
+                size_bytes=size_bytes,
+                sha256=sha256_hex,
+                source_url=safe_url,
+                captured_at_iso=datetime.now(UTC).isoformat(),
+            )
+            self.downloaded_files.append(rec)
+            _update_download_manifest_atomic(
+                target_dir,
+                tenant_id=self.tenant_id,
+                task_id=self.task_id,
+                download_dir_rel=self.download_dir_rel,
+                record=rec,
+            )
+
+        if rec is not None and self.on_download_captured is not None:
+            try:
+                res = self.on_download_captured(rec)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                _LOGGER.warning("on_download_captured callback failed on session %s: %s", self.session_id, exc)
+
+    async def wait_for_downloads(
+        self,
+        *,
+        timeout_sec: float = 10.0,
+        grace_sec: float = 0.0,
+    ) -> list[DownloadedFileRecord]:
+        """短暂等待下载事件触发并等待进行中的下载任务落盘收口。"""
+        if grace_sec > 0.0 and not self.has_active_downloads:
+            grace_deadline = time.monotonic() + grace_sec
+            while not self.has_active_downloads:
+                remaining = grace_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(0.05, remaining))
+
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        while self._active_download_tasks:
+            pending = [t for t in list(self._active_download_tasks) if not t.done()]
+            if not pending:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.wait(pending, timeout=remaining)
+            await asyncio.sleep(0)
+        return list(self.downloaded_files)
 
     @property
     def current_url(self) -> str:
@@ -320,6 +738,8 @@ class AsyncBrowserPool:
         if sess is None:
             return
         sess.closed = True
+        with suppress(Exception):
+            sess.detach_download_listeners()
         try:
             with suppress(Exception):
                 await sess.context.close()

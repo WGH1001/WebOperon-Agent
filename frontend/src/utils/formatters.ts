@@ -139,6 +139,7 @@ const SSE_EVENT_LABELS: Record<string, string> = {
   task_failed: '任务失败',
   task_cancelled: '任务已取消',
   subtask_updated: '子任务进度更新',
+  file_downloaded: '文件已下载',
   frame_captured: '画面已留存',
   heartbeat: '连接保活',
 };
@@ -146,6 +147,20 @@ const SSE_EVENT_LABELS: Record<string, string> = {
 export function formatSSEEventKind(kind: string | null | undefined): string {
   const key = String(kind ?? '').trim();
   return SSE_EVENT_LABELS[key] || key || '状态事件';
+}
+
+export function formatFileSize(bytes: number | null | undefined): string {
+  const n = Number(bytes ?? 0);
+  if (!Number.isFinite(n) || n <= 0) {
+    return '0 B';
+  }
+  if (n < 1024) {
+    return `${Math.round(n)} B`;
+  }
+  if (n < 1024 * 1024) {
+    return `${(n / 1024).toFixed(1)} KB`;
+  }
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 const ACTION_NAME_LABELS: Record<string, string> = {

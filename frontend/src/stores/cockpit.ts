@@ -58,6 +58,8 @@ export interface TaskSubmitDraft {
   qrNotice: string;
   advancedOpen: boolean;
   parallelAuto: boolean;
+  downloadSubdir: string;
+  unlimitedBudget: boolean;
   userTouchedProfile: boolean;
   userTouchedCredential: boolean;
 }
@@ -79,6 +81,8 @@ function createDefaultTaskSubmitDraft(): TaskSubmitDraft {
     qrNotice: '',
     advancedOpen: false,
     parallelAuto: false,
+    downloadSubdir: '',
+    unlimitedBudget: false,
     userTouchedProfile: false,
     userTouchedCredential: false,
   };
@@ -1244,6 +1248,44 @@ export const useCockpitStore = defineStore('cockpit', () => {
         if (item.event === 'step_trace') {
           aiThinking.value = null;
           triggerActionHighlight(item.payload);
+        }
+
+        if (item.event === 'file_downloaded') {
+          const fid = typeof item.payload.file_id === 'string' ? item.payload.file_id.trim() : '';
+          const fname = typeof item.payload.filename === 'string' ? item.payload.filename.trim() : '';
+          const relPath = typeof item.payload.rel_path === 'string' ? item.payload.rel_path.trim() : '';
+          const dlDir = typeof item.payload.download_dir === 'string' ? item.payload.download_dir.trim() : '';
+          if (activeTask.value && fid && fname) {
+            const curRcpt = (activeTask.value.receipt_summary || {}) as Record<string, unknown>;
+            const prevFiles = Array.isArray(curRcpt.downloaded_files)
+              ? (curRcpt.downloaded_files as Array<Record<string, unknown>>)
+              : [];
+            const exists = prevFiles.some((f) => String(f?.file_id || '') === fid);
+            const nextFiles = exists
+              ? prevFiles
+              : [
+                  ...prevFiles,
+                  {
+                    file_id: fid,
+                    filename: fname,
+                    rel_path: relPath,
+                    size_bytes: Number(item.payload.size_bytes ?? 0) || 0,
+                    sha256: typeof item.payload.sha256 === 'string' ? item.payload.sha256 : '',
+                    source_url: typeof item.payload.source_url === 'string' ? item.payload.source_url : '',
+                    captured_at_iso:
+                      typeof item.payload.captured_at_iso === 'string' ? item.payload.captured_at_iso : '',
+                  },
+                ];
+            activeTask.value = {
+              ...activeTask.value,
+              receipt_summary: {
+                ...curRcpt,
+                ...(dlDir ? { download_dir: dlDir } : {}),
+                downloaded_files: nextFiles,
+              },
+            };
+          }
+          return;
         }
 
         if (item.event === 'subtask_updated') {

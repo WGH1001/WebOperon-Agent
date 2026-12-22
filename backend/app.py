@@ -55,6 +55,7 @@ from backend.models import (
     DemoLoginRequest,
     DictionaryTypeKind,
     DistillScriptRequest,
+    DownloadedFileItemResponse,
     ExportFormat,
     HttpTrafficLogListResponse,
     LoginOptionsResponse,
@@ -74,6 +75,7 @@ from backend.models import (
     StreamTicketRequest,
     StreamTicketResponse,
     TakeoverCompleteRequest,
+    TaskDownloadsResponse,
     TenantAllowlistProfileCreateRequest,
     TenantAllowlistProfileDisableRequest,
     TenantBrandingPublicResponse,
@@ -162,7 +164,7 @@ from core.audit_chain_store import AuditChainStore
 from core.audit_frame_store import AuditFrameStore
 from core.audit_models import AuditEventKind, FrameStatusKind
 from core.axtree_extractor import AXTreeExtractor
-from core.browser_pool import AsyncBrowserPool
+from core.browser_pool import AsyncBrowserPool, validate_download_subdir
 from core.credential_vault import (
     CredentialVault,
     VaultAuthorizationError,
@@ -3415,10 +3417,19 @@ def create_backend_app(
         script_params: str = Form(default=""),
         execution_strategy: str = Form(default="single"),
         wait_for_initial_pause: bool = Form(default=True),
+        download_subdir: str = Form(default=""),
+        unlimited_budget: bool = Form(default=False),
         files: list[UploadFile] = File(default=[]),
         user=Depends(authenticate_bearer_request),
     ) -> Any:
         assert_permission(user, PERM_TASK_CREATE)
+        try:
+            clean_download_subdir = validate_download_subdir(download_subdir)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from None
         eff_strategy = str(execution_strategy or "single").strip().lower()
         if eff_strategy not in ("single", "parallel_auto"):
             raise HTTPException(
@@ -3477,6 +3488,8 @@ def create_backend_app(
                 execution_strategy=eff_strategy,
                 wait_for_initial_pause=wait_for_initial_pause,
                 upload_root=upload_root,
+                download_subdir=clean_download_subdir,
+                unlimited_budget=bool(unlimited_budget),
             )
         except TenantIsolationViolationError as exc:
             _cleanup_upload_if_unspawned()
@@ -3590,6 +3603,159 @@ def create_backend_app(
         assert_owner_or_admin(user, row.initiator_id, resource_label="任务", resource_id=row.task_id)
         ledger = cur_ctx.state_store.get_task_cost_ledger(row.task_id)
         return to_task_summary(row, cost_ledger=ledger).model_dump()
+
+    def _build_attachment_disposition(filename: str) -> str:
+        from urllib.parse import quote as _url_quote
+
+        clean_name = filename.replace("\r", "_").replace("\n", "_").replace('"', "_")
+        ascii_fallback = "".join(ch if 32 <= ord(ch) < 127 and ch not in '\\/"' else "_" for ch in clean_name) or "download"
+        encoded = _url_quote(clean_name, safe="")
+        return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+    @app.get("/api/v1/tasks/{task_id}/downloads", response_model=TaskDownloadsResponse)
+    def list_task_downloads(
+        task_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        assert_owner_or_admin(user, row.initiator_id, resource_label="任务", resource_id=row.task_id)
+        dl_dir, files = cur_ctx.task_manager.get_task_downloads_info(row)
+        return TaskDownloadsResponse(
+            task_id=row.task_id,
+            download_dir=dl_dir,
+            files=[DownloadedFileItemResponse(**item) for item in files],
+        ).model_dump()
+
+    @app.get("/api/v1/tasks/{task_id}/downloads/archive.zip")
+    def download_task_downloads_archive(
+        task_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        import tempfile
+        import zipfile
+
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        assert_owner_or_admin(user, row.initiator_id, resource_label="任务", resource_id=row.task_id)
+        dl_dir, files = cur_ctx.task_manager.get_task_downloads_info(row)
+        if not files:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="当前任务尚无已下载文件")
+
+        spool = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)
+        included: list[dict[str, Any]] = []
+        used_names: set[str] = set()
+        try:
+            with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for item in files:
+                    fid = str(item.get("file_id") or "")
+                    try:
+                        rec, abs_path = cur_ctx.task_manager.resolve_task_download_file(row, fid)
+                    except (FileNotFoundError, ValueError):
+                        continue
+                    arc_name = str(rec.get("filename") or abs_path.name)
+                    if arc_name in used_names:
+                        p = Path(arc_name)
+                        idx = 1
+                        while f"{p.stem}_{idx}{p.suffix}" in used_names:
+                            idx += 1
+                        arc_name = f"{p.stem}_{idx}{p.suffix}"
+                    used_names.add(arc_name)
+                    zf.write(abs_path, arcname=arc_name)
+                    included.append(rec)
+                if not included:
+                    spool.close()
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="当前任务已下载文件均已不存在")
+                manifest_payload = {
+                    "tenant_id": row.tenant_id,
+                    "task_id": row.task_id,
+                    "download_dir": dl_dir,
+                    "files": included,
+                }
+                zf.writestr(
+                    "manifest.json",
+                    (json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                )
+            spool.seek(0)
+        except HTTPException:
+            raise
+        except Exception:
+            spool.close()
+            raise
+
+        def _iter_zip():
+            try:
+                while True:
+                    chunk = spool.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                spool.close()
+
+        zip_filename = f"{row.task_id}_downloads.zip"
+        return StreamingResponse(
+            _iter_zip(),
+            media_type="application/zip",
+            headers={"Content-Disposition": _build_attachment_disposition(zip_filename)},
+        )
+
+    @app.get("/api/v1/tasks/{task_id}/downloads/{file_id}")
+    def download_task_single_file(
+        task_id: str,
+        file_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> Any:
+        import mimetypes
+
+        assert_permission(user, PERM_TASK_READ)
+        cur_ctx = _get_ctx(request)
+        try:
+            row = cur_ctx.state_store.get_task_for_tenant(task_id, tenant_id=user.tenant_id)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在") from None
+        except TenantIsolationViolationError as exc:
+            raise _handle_tenant_violation(cur_ctx, user.tenant_id, user.user_id, user.role, exc, task_id=task_id)
+        assert_owner_or_admin(user, row.initiator_id, resource_label="任务", resource_id=row.task_id)
+        try:
+            rec, abs_path = cur_ctx.task_manager.resolve_task_download_file(row, file_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="下载文件不存在") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+        dl_name = str(rec.get("filename") or abs_path.name)
+        guessed, _ = mimetypes.guess_type(dl_name)
+        media_type = guessed or "application/octet-stream"
+
+        def _iter_file():
+            with abs_path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            _iter_file(),
+            media_type=media_type,
+            headers={"Content-Disposition": _build_attachment_disposition(dl_name)},
+        )
 
     @app.get("/api/v1/tasks/{task_id}/subtasks", response_model=ParentOrchestrationDetailResponse)
     def get_task_subtasks(

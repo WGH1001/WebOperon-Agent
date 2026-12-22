@@ -998,4 +998,31 @@
   - `deploy/ctl.sh` 自动识别部署包根目录（`./ctl.sh`）与仓库目录（`./deploy/ctl.sh`）；未显式设置 `COMPOSE_FILE` 时优先探测 `docker-compose.prod.yml`，否则回落 `docker-compose.yml`；新增 `recreate` 子命令（`compose up -d --force-recreate --no-build "${2:-app}"`）；
   - 双离线打包脚本从 `backend/version.py` 动态解析 `APP_VERSION`，保留 W19 全部 7 项核心产物并同步拷入 `ctl.sh` 与 4 份 `config/*.yaml` 写入 `SHA256SUMS`（12 项），支持可选生成 `weboperon-deploy-${APP_VERSION}.tar.gz`（顶层目录 `weboperon-deploy-${APP_VERSION}/`）；
   - 新增 `docs/新服务器部署手册_内网Debian12.md`（全新部署、常规换目录带数据升级、旧版命名卷一次性迁移、3 分钟快速回退 SOP）。
-- **测试与验收（W33 已落盘待入库）**：新建 `tests/test_w33_version_and_bind_mount_deploy.py`（4/4 通过）；双 Compose `config --quiet` 均为 `0`；Git Bash `bash -n` 均为 `0`、`build_offline_bundle.ps1` 语法错误 `0`、`ctl.sh` 三场景冒烟 `CTL_BEHAVIOR_OK`；前端 `vue-tsc` 0、`vitest` `38 files / 150 passed`、`vite build` 2.56s；`CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check = 0`。SQLite `306 passed / 5 既有失败`（4 项源自 `9d67796` 未同步断言、1 项源自 `test_w12` 硬编码日期超 `TASK_SOURCE_TRACE_TTL_DAYS=30`）、PG16 `42 passed / 1 既有失败`（11 处表数断言保持 `24` 表；1 项源自 `test_w12` 硬编码日期超 `TASK_SOURCE_TRACE_TTL_DAYS=30`）。
+- **测试与验收（W33 已入库 `02fe219`，后续补丁 `cbe4a29`）**：新建 `tests/test_w33_version_and_bind_mount_deploy.py`（4/4 通过）；双 Compose `config --quiet` 均为 `0`；Git Bash `bash -n` 均为 `0`、`build_offline_bundle.ps1` 语法错误 `0`、`ctl.sh` 三场景冒烟 `CTL_BEHAVIOR_OK`；前端 `vue-tsc` 0、`vitest` `38 files / 150 passed`、`vite build` 2.56s；`CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check = 0`。W33 入库时 SQLite `306 passed / 5 既有失败`、PG16 `42 passed / 1 既有失败`（保持 `24` 表），后续 `cbe4a29` 对齐内网默认模型 `DeepSeek-V4.1-Flash-1214` 并修复 `W12` 动态相对日期用例后全量恢复全绿。
+
+## 69. W34 浏览器文件下载捕获落盘、预设保存目录、当前日期注入与动态日期宏（W34）
+
+> 本卡为核心执行与 BI 报表导出能力增强卡；**保持 `APP_VERSION = "1.0.0"` 不递增版本号**；**不改变**六项冻结安全语义与数据库表结构（PG16 严格保持 `24` 表，下载清单存入任务 `receipt_summary` 与宿主机目录 `manifest.json`）；**不新增第三方依赖**。
+
+- **安全目录与下载捕获内核（`core/browser_pool.py`, `core/executor_models.py`, `core/planner_models.py`, `core/action_executor.py`）**：
+  - `core/browser_pool.py` 定义 `DownloadedFileRecord`（`file_id`/`filename`/`rel_path`/`size_bytes`/`sha256`/`source_url`/`captured_at_iso`），并由 `core/executor_models.py` 再导出以避免循环导入；`ExecutionResult` 与 `AgentRunState` 的 `receipt_summary` 放宽为 `dict[str, Any]`，新增 `ExecutionResult.downloaded_files: tuple[DownloadedFileRecord, ...] = ()`；
+  - 目录安全工具：`resolve_downloads_root(settings)`（派生 `<data_dir>/downloads`，容器内 `/app/data/downloads`、宿主机 `./data/app-data/downloads`）、`validate_download_subdir`（仅允许安全相对路径段，禁止 `..`、绝对路径、盘符/冒号、反斜杠、空段、首尾点与空字节）、`ensure_no_symlink_escape`、`resolve_task_download_dir`（锁定 `<data_dir>/downloads/<tenant_id>/<download_subdir_or_task_id>/`）与 `sanitize_download_filename`；
+  - `BrowserSession` 扩展 `configure_downloads`、`attach_download_listeners`、`detach_download_listeners`、`wait_for_downloads`、`has_active_downloads`、`download_dir_rel`、`downloaded_files`：同时挂接 `page.on("download")` 与 `context.on("page")` 新弹页（兼容帆软 BI 导出弹窗），校验 `http(s)` 下载 URL 白名单（越域 `cancel()`）、`save_as` 落盘（同名 `_1`/`_2` 去重）、流式 SHA-256 并原子更新 `manifest.json`；`AsyncBrowserPool.release` 调用 `detach_download_listeners()`；
+  - `ActionExecutor` 在 `switch_tab` 补挂监听，并在 `execute_action` 与 `resume_l3_approved` 后对进行中下载或匹配 `_EXPORT_HINT_RE`（导出/下载/Export/Excel 等）的点击短暂等待收口（活跃/导出最长 `10s`，导出提示宽限 `1.5s`），回填 `ExecutionResult.downloaded_files`。
+- **北京时间上下文、防重复导出与动态日期宏（`core/task_planner.py`, `core/hybrid_replay.py`）**：
+  - `get_beijing_date_context(now_local)` 与 `format_date_context_prompt` 在规划与每步决策 Prompt 顶部注入 `Asia/Shanghai` 真实日期（今天 `YYYY-MM-DD`、昨日、本月 1 号 `YYYY-MM-01`、上月起止），硬约束禁止编造 `2024` 等历史年份；
+  - 捕获下载后合并至 `state.receipt_summary`、写入 `status_notices` 与 `step_trace.note`、推送 `file_downloaded` SSE，并视为 `step_progressed = True`；规则 8（规划）/规则 9（决策）明确「已成功捕获并保存下载文件 xxx」即代表导出完成，严禁重复点击导出或擅自篡改日期区间重试；终局 `COMPLETE`、`receipt_no` 与 L3 恢复路径均通过 `merge_downloaded_files_into_receipt` 防覆盖；
+  - `core/hybrid_replay.py` 新增 `resolve_dynamic_date_macros(text, now=...)`，按北京时间确定性解析 `{{date.today}}`、`{{date.yesterday}}`、`{{date.month_start}}`、`{{date.prev_month_start}}`、`{{date.prev_month_end}}`（覆盖 `expected_field_templates` 与步骤 `mat_val`/`mat_opt`）；`start_replay` 与 `_prepare_and_validate_script` 支持可选 `now_local`。
+- **后端任务下发、防熔断与下载 API（`backend/models.py`, `backend/task_manager.py`, `backend/app.py`）**：
+  - 新增响应模型 `DownloadedFileItemResponse` 与 `TaskDownloadsResponse`；
+  - `POST /api/v1/tasks` Multipart 新增 `download_subdir: str = Form(default="")`（非法路径段前置返回 HTTP `422 INVALID_DOWNLOAD_SUBDIR`）与 `unlimited_budget: bool = Form(default=False)`（仅在 `ADMIN` 或租户未设更严正数上限时跳过步数/看图上限，不突破租户硬上限）；
+  - 捕获文件即时同步写入任务 `receipt_summary["downloaded_files"]` 与 `receipt_summary["download_dir"]`，经 `_emitted_download_ids_by_task` 对 `file_downloaded` SSE 去重并在 `_finalize_orchestrator_state` 合并防覆盖；
+  - 新增 3 个下载接口（均校验 `PERM_TASK_READ`、租户隔离及 `assert_owner_or_admin`，**按任务 `receipt_summary` 授权，不直接列共享子目录**）：
+    - `GET /api/v1/tasks/{task_id}/downloads`：返回下载目录与文件清单；
+    - `GET /api/v1/tasks/{task_id}/downloads/archive.zip`（注册在 `/{file_id}` 之前）：`SpooledTemporaryFile(16MB)` 一键打包本任务已捕获文件与作用域 `manifest.json`；
+    - `GET /api/v1/tasks/{task_id}/downloads/{file_id}`：64KB 分块流式下载单文件，附 RFC 5987 `Content-Disposition` 附件头。
+- **前端下发预设与产物下载区（`frontend/src/`）**：
+  - `types/api.ts`、`api/sse.ts`、`utils/formatters.ts` 注册 `file_downloaded`（「文件已下载」）与 `formatFileSize`；`api/client.ts` 扩展 `createTask` 并新增 `listTaskDownloads`、`fetchTaskDownloadBlob`、`fetchTaskDownloadsZipBlob`（Bearer 请求头鉴权，禁止 URL 拼接 Token）；
+  - `stores/cockpit.ts` 维护 `downloadSubdir`/`unlimitedBudget` 草稿字段并实时将 `file_downloaded` SSE 合并进 `activeTask.receipt_summary`；
+  - `TaskSubmitPanel.vue` 高级选项区新增 `download-subdir-input` 与 `unlimited-budget-checkbox`；`LiveCanvasPanel.vue` 新增 `task-downloads-panel`（保存目录、逐文件下载按钮、一键 ZIP 下载按钮，并将 `downloaded_files`/`download_dir` 过滤出通用 `receipt-grid`）；`ExecutionTimeline.vue` 中文渲染 `file_downloaded`。
+- **测试与验收（W34 已落盘待入库）**：新建 `tests/test_w34_download_capture_and_dynamic_date.py`（5/5 通过）与 `frontend/tests/w34_download_subdir_and_files.spec.ts`（3/3 通过）；PG16 `43 passed, 0 failed, 0 skipped`（76.78s，严格保持 `24` 表）；前端 `vue-tsc --noEmit` 0、`vitest run` `39 files / 153 passed, 0 failed, 0 skipped`（12.88s，含 `w18`/`w29_6` 禁用词 0 命中）、`vite build` 通过（3.19s）；双 Compose `config --quiet` 均为 `0`；`CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check = 0`。SQLite 全量 `315 passed, 1 failed`（398.96s），唯一瞬时失败为未改动的 `tests/test_w08_backend_rbac_sse_ws.py::test_l3_challenge_expired_semantic_relocalization_reissue` 第 903 行，单独复跑 `1 passed`（8.37s）、整文件复跑 `14 passed`（69.86s）。

@@ -17,6 +17,7 @@ const SSE_EVENT_NAMES: readonly SSEEventName[] = [
   'task_completed',
   'task_failed',
   'subtask_updated',
+  'file_downloaded',
   'heartbeat',
 ];
 

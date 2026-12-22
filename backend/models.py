@@ -558,6 +558,26 @@ class TaskSummaryResponse(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
 
 
+class DownloadedFileItemResponse(BaseModel):
+    """W34 · 浏览器受控捕获并落盘的单文件元数据响应。"""
+
+    file_id: str
+    filename: str
+    rel_path: str
+    size_bytes: int = Field(ge=0)
+    sha256: str
+    source_url: str = ""
+    captured_at_iso: str = ""
+
+
+class TaskDownloadsResponse(BaseModel):
+    """W34 · 任务下载目录与已捕获文件清单响应。"""
+
+    task_id: str
+    download_dir: str
+    files: list[DownloadedFileItemResponse] = Field(default_factory=list)
+
+
 class ParentOrchestrationDetailResponse(BaseModel):
     parent: TaskSummaryResponse
     subtasks: list[TaskSummaryResponse] = Field(default_factory=list)

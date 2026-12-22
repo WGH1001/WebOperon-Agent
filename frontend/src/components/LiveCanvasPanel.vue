@@ -2,9 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useAuthStore } from '../stores/auth';
 import { formatCursorActionLabel, useCockpitStore } from '../stores/cockpit';
-import type { LiveViewMode } from '../types/api';
+import type { DownloadedFileItem, LiveViewMode } from '../types/api';
 import {
   formatConnState,
+  formatFileSize,
   formatRoleLabel,
   formatTaskStatus,
   formatTokenCount,
@@ -45,6 +46,8 @@ const RECEIPT_KEY_LABELS: Record<string, string> = {
   cancelled_count: '已取消数',
   completed_subtasks: '已完成子任务明细',
   failed_subtasks: '未完成子任务明细',
+  downloaded_files: '已下载数据文件',
+  download_dir: '保存目录',
 };
 
 function formatReceiptKey(key: string): string {
@@ -180,6 +183,84 @@ const isStageRunning = computed(
 const isActiveTaskTerminal = computed(() =>
   isTerminalTaskStatus(cockpit.activeTask?.status),
 );
+
+const downloadError = ref('');
+const downloadingKey = ref('');
+
+const taskDownloadDir = computed(() => {
+  const raw = cockpit.activeTask?.receipt_summary?.download_dir;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : '';
+});
+
+const taskDownloadedFiles = computed<DownloadedFileItem[]>(() => {
+  const raw = cockpit.activeTask?.receipt_summary?.downloaded_files;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      file_id: String(item.file_id || ''),
+      filename: String(item.filename || ''),
+      rel_path: String(item.rel_path || ''),
+      size_bytes: Number(item.size_bytes ?? 0) || 0,
+      sha256: String(item.sha256 || ''),
+      source_url: typeof item.source_url === 'string' ? item.source_url : '',
+      captured_at_iso: typeof item.captured_at_iso === 'string' ? item.captured_at_iso : '',
+    }))
+    .filter((item) => item.file_id && item.filename);
+});
+
+const visibleReceiptEntries = computed(() => {
+  const rcpt = cockpit.activeTask?.receipt_summary;
+  if (!rcpt || typeof rcpt !== 'object') {
+    return [] as Array<[string, unknown]>;
+  }
+  return Object.entries(rcpt).filter(
+    ([key]) => key !== 'downloaded_files' && key !== 'download_dir',
+  );
+});
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function handleDownloadSingleFile(file: DownloadedFileItem): Promise<void> {
+  const taskId = cockpit.activeTask?.task_id;
+  if (!taskId || downloadingKey.value) return;
+  downloadError.value = '';
+  downloadingKey.value = file.file_id;
+  try {
+    const blob = await auth.client.fetchTaskDownloadBlob(taskId, file.file_id);
+    triggerBlobDownload(blob, file.filename);
+  } catch (err) {
+    downloadError.value = err instanceof Error ? err.message : '文件下载失败';
+  } finally {
+    downloadingKey.value = '';
+  }
+}
+
+async function handleDownloadAllZip(): Promise<void> {
+  const taskId = cockpit.activeTask?.task_id;
+  if (!taskId || downloadingKey.value || taskDownloadedFiles.value.length === 0) return;
+  downloadError.value = '';
+  downloadingKey.value = '__zip__';
+  try {
+    const blob = await auth.client.fetchTaskDownloadsZipBlob(taskId);
+    triggerBlobDownload(blob, `${taskId}_downloads.zip`);
+  } catch (err) {
+    downloadError.value = err instanceof Error ? err.message : '打包下载失败';
+  } finally {
+    downloadingKey.value = '';
+  }
+}
 
 function toNonNegInt(v: unknown): number {
   if (typeof v === 'boolean' || v === null || v === undefined || v === '') {
@@ -859,10 +940,59 @@ function handleSendText(): void {
       </button>
     </div>
 
-    <div v-if="cockpit.activeTask?.receipt_summary && Object.keys(cockpit.activeTask.receipt_summary).length > 0" class="sub-panel receipt-panel" data-testid="task-receipt-panel">
+    <div
+      v-if="taskDownloadedFiles.length > 0 || taskDownloadDir"
+      class="sub-panel downloads-panel"
+      data-testid="task-downloads-panel"
+    >
+      <div class="downloads-head">
+        <div>
+          <div class="field-label">已下载数据文件（{{ taskDownloadedFiles.length }}）</div>
+          <div v-if="taskDownloadDir" class="downloads-dir mono" data-testid="task-download-dir">
+            保存目录：{{ taskDownloadDir }}
+          </div>
+        </div>
+        <button
+          v-if="taskDownloadedFiles.length > 0"
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="downloadingKey !== ''"
+          data-testid="download-all-zip-btn"
+          @click="handleDownloadAllZip"
+        >
+          {{ downloadingKey === '__zip__' ? '打包中…' : '一键打包下载（ZIP）' }}
+        </button>
+      </div>
+      <div v-if="downloadError" class="error-box" data-testid="task-download-error">{{ downloadError }}</div>
+      <ul v-if="taskDownloadedFiles.length > 0" class="downloads-list">
+        <li
+          v-for="file in taskDownloadedFiles"
+          :key="file.file_id"
+          class="download-row"
+          :data-testid="`downloaded-file-row-${file.file_id}`"
+        >
+          <div class="download-file-meta">
+            <span class="download-filename mono" :title="file.rel_path || file.filename">{{ file.filename }}</span>
+            <span class="download-size mono">{{ formatFileSize(file.size_bytes) }}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="downloadingKey !== ''"
+            :data-testid="`download-file-btn-${file.file_id}`"
+            @click="handleDownloadSingleFile(file)"
+          >
+            {{ downloadingKey === file.file_id ? '下载中…' : '下载' }}
+          </button>
+        </li>
+      </ul>
+      <div v-else class="downloads-empty">等待捕获导出文件…</div>
+    </div>
+
+    <div v-if="visibleReceiptEntries.length > 0" class="sub-panel receipt-panel" data-testid="task-receipt-panel">
       <div class="field-label">任务完成结果摘要</div>
       <div class="receipt-grid mono">
-        <div v-for="(val, key) in cockpit.activeTask.receipt_summary" :key="key" :title="String(key)">
+        <div v-for="[key, val] in visibleReceiptEntries" :key="key" :title="String(key)">
           {{ formatReceiptKey(String(key)) }}: {{ formatReceiptValue(val) }}
         </div>
       </div>
@@ -899,6 +1029,74 @@ function handleSendText(): void {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.downloads-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.downloads-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.downloads-dir {
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.downloads-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.download-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+}
+
+.download-file-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.download-filename {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.download-size {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.downloads-empty {
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .live-head {
