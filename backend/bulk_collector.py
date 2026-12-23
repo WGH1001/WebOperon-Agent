@@ -180,6 +180,127 @@ class BulkCollectorService:
         self.max_jobs = max_jobs
         self._jobs: dict[str, BulkJob] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self.reload_from_disk()
+
+    def _manifest_extra(self, job: BulkJob) -> dict[str, Any]:
+        extra: dict[str, Any] = {
+            "owner_user_id": job.owner_user_id,
+            "subdir": job.subdir,
+            "status": job.status,
+            "created_at": job.created_at,
+            "started_at": job.started_at,
+            "finished_at": job.finished_at,
+        }
+        if job.error:
+            extra["error"] = job.error
+        return extra
+
+    def reload_from_disk(self) -> int:
+        """启动时扫描受控下载目录，将已落盘的终态 manifest.json 安全重载进内存注册表。"""
+        try:
+            root = Path(os.path.abspath(str(resolve_downloads_root(self.settings))))
+        except Exception:
+            return 0
+        if not root.is_dir():
+            return 0
+
+        loaded = 0
+        for tenant_dir in sorted(root.iterdir()):
+            try:
+                if tenant_dir.is_symlink() or not tenant_dir.is_dir():
+                    continue
+                tenant_id = tenant_dir.name
+                if not re.match(r"^[A-Za-z0-9_-]+$", tenant_id):
+                    continue
+                ensure_no_symlink_escape(root, tenant_dir)
+            except Exception:
+                continue
+
+            for manifest_path in tenant_dir.rglob("manifest.json"):
+                try:
+                    if manifest_path.is_symlink():
+                        continue
+                    rel_parts = manifest_path.relative_to(tenant_dir).parts
+                    if len(rel_parts) > 6 or len(rel_parts) < 2:
+                        continue
+                    batch_dir = manifest_path.parent
+                    resolved_batch = ensure_no_symlink_escape(tenant_dir, batch_dir)
+                    if resolved_batch == tenant_dir.resolve():
+                        continue
+                    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        continue
+                    if not str(data.get("schema_version") or "").startswith("w35.manifest."):
+                        continue
+                    job_id = str(data.get("job_id") or "").strip()
+                    if not re.match(r"^bc_[A-Za-z0-9_-]+$", job_id):
+                        continue
+                    if job_id in self._jobs:
+                        continue
+                    if str(data.get("tenant_id") or "").strip() != tenant_id:
+                        continue
+                    raw_reports = data.get("reports")
+                    if not isinstance(raw_reports, list) or not raw_reports:
+                        continue
+                    reports = [dict(r) for r in raw_reports if isinstance(r, Mapping)]
+                    if not reports:
+                        continue
+                    summary = _compute_summary(reports)
+                    finished_at_raw = data.get("finished_at")
+                    finished_at = str(finished_at_raw) if finished_at_raw else None
+                    raw_status = str(data.get("status") or "").strip()
+                    if raw_status in ("completed", "partial_failed", "failed", "cancelled"):
+                        status_val = raw_status
+                    elif summary["total"] > 0 and summary["success"] == summary["total"]:
+                        status_val = "completed"
+                    elif summary.get("cancelled", 0) > 0:
+                        status_val = "cancelled"
+                    elif summary["success"] > 0 and (finished_at or summary["pending"] == 0):
+                        status_val = "partial_failed"
+                    elif finished_at or (summary["failed"] > 0 and summary["pending"] == 0):
+                        status_val = "failed"
+                    else:
+                        # 未进入终态的初始清单不重载
+                        continue
+                    mtime_iso = datetime.fromtimestamp(
+                        manifest_path.stat().st_mtime, tz=timezone.utc
+                    ).isoformat()
+                    created_at = str(
+                        data.get("created_at")
+                        or data.get("generated_at")
+                        or finished_at
+                        or mtime_iso
+                    )
+                    started_at_raw = data.get("started_at")
+                    started_at = str(started_at_raw) if started_at_raw else None
+                    rel_leaf = resolved_batch.relative_to(tenant_dir.resolve()).as_posix()
+                    download_dir = str(data.get("download_dir") or f"downloads/{tenant_id}/{rel_leaf}")
+                    subdir = str(data.get("subdir") or ("" if rel_leaf == job_id else rel_leaf))
+                    job = BulkJob(
+                        job_id=job_id,
+                        tenant_id=tenant_id,
+                        owner_user_id=str(data.get("owner_user_id") or ""),
+                        actor_role="USER",
+                        target_month=str(data.get("target_month") or ""),
+                        area_code=str(data.get("area_code") or DEFAULT_AREA_CODE),
+                        subdir=subdir,
+                        download_dir=download_dir,
+                        batch_dir=resolved_batch,
+                        status=status_val,
+                        created_at=created_at,
+                        started_at=started_at,
+                        finished_at=finished_at or created_at,
+                        error=str(data["error"]) if data.get("error") else None,
+                        reports=reports,
+                        summary=summary,
+                    )
+                    self._jobs[job_id] = job
+                    loaded += 1
+                except Exception:
+                    continue
+
+        self._trim_jobs()
+        return loaded
 
     def _resolve_allowlist_guard(self, tenant_id: str) -> Any:
         """优先按租户动态构建白名单守卫（含租户「安全与记录」自定义网站规则），失败时回退静态守卫。"""
@@ -280,6 +401,7 @@ class BulkCollectorService:
             area_code=area_code,
             download_dir=rel_dir,
             items=reports,
+            extra=self._manifest_extra(job),
         )
         write_manifest_atomic(batch_dir, initial_manifest)
         self._jobs[job_id] = job
@@ -330,7 +452,7 @@ class BulkCollectorService:
                     area_code=job.area_code,
                     download_dir=job.download_dir,
                     items=job.reports,
-                    extra={"status": "cancelled", "finished_at": job.finished_at},
+                    extra=self._manifest_extra(job),
                 ),
             )
         except Exception:
@@ -410,20 +532,6 @@ class BulkCollectorService:
                         if rk in index and (retry_set is None or rk in retry_set):
                             job.reports[index[rk]].update(dict(rec))
                 job.summary = _compute_summary(job.reports)
-                manifest_path = job.batch_dir / "manifest.json"
-                if retry_set is not None or not manifest_path.exists():
-                    write_manifest_atomic(
-                        job.batch_dir,
-                        build_manifest(
-                            job_id=job.job_id,
-                            tenant_id=job.tenant_id,
-                            target_month=job.target_month,
-                            area_code=job.area_code,
-                            download_dir=job.download_dir,
-                            items=job.reports,
-                            extra={"finished_at": datetime.now(timezone.utc).isoformat()},
-                        ),
-                    )
             success = job.summary.get("success", 0)
             if success == len(job.reports):
                 job.status = "completed"
@@ -432,6 +540,21 @@ class BulkCollectorService:
             else:
                 job.status = "failed"
             job.finished_at = datetime.now(timezone.utc).isoformat()
+            try:
+                write_manifest_atomic(
+                    job.batch_dir,
+                    build_manifest(
+                        job_id=job.job_id,
+                        tenant_id=job.tenant_id,
+                        target_month=job.target_month,
+                        area_code=job.area_code,
+                        download_dir=job.download_dir,
+                        items=job.reports,
+                        extra=self._manifest_extra(job),
+                    ),
+                )
+            except Exception:
+                pass
         except asyncio.CancelledError:
             self._mark_job_cancelled(job)
             raise
@@ -454,7 +577,7 @@ class BulkCollectorService:
                         area_code=job.area_code,
                         download_dir=job.download_dir,
                         items=job.reports,
-                        extra={"error": job.error, "finished_at": job.finished_at},
+                        extra=self._manifest_extra(job),
                     ),
                 )
             except Exception:
@@ -603,12 +726,53 @@ class BulkCollectorService:
     def _trim_jobs(self) -> None:
         if len(self._jobs) <= self.max_jobs:
             return
-        for jid in list(self._jobs.keys()):
+        terminal = sorted(
+            (
+                job
+                for job in self._jobs.values()
+                if job.status in ("completed", "partial_failed", "failed", "cancelled")
+            ),
+            key=lambda j: (j.created_at or "", j.job_id),
+        )
+        for job in terminal:
             if len(self._jobs) <= self.max_jobs:
                 break
-            job = self._jobs[jid]
-            if job.status in ("completed", "partial_failed", "failed", "cancelled"):
-                self._jobs.pop(jid, None)
+            self._jobs.pop(job.job_id, None)
+
+    def get_latest_job(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        role: str,
+        target_month: str | None = None,
+        area_code: str | None = None,
+    ) -> BulkJob:
+        month_filter = str(target_month or "").strip()
+        area_filter = str(area_code or "").strip()
+        candidates: list[BulkJob] = []
+        for job in self._jobs.values():
+            if job.tenant_id != tenant_id:
+                continue
+            if role != "ADMIN" and job.owner_user_id != user_id:
+                continue
+            if job.status not in ("completed", "partial_failed"):
+                continue
+            if month_filter and job.target_month != month_filter:
+                continue
+            if area_filter and job.area_code != area_filter:
+                continue
+            candidates.append(job)
+        if not candidates:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="未找到符合条件的已完成采集批次",
+            )
+        candidates.sort(
+            key=lambda j: (j.finished_at or j.created_at or "", j.created_at or "", j.job_id),
+            reverse=True,
+        )
+        return candidates[0]
 
     # ------------------------------------------------------------------
     # 查询
@@ -722,6 +886,23 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
             "ec": payload.credentials.ec.strip(),
         }
         service.start_job(job.job_id, cred_ids)
+        return job.to_dict()
+
+    @app.get("/api/v1/bulk-collect/latest")
+    def get_bulk_collect_latest(
+        request: Request,
+        target_month: str | None = Query(default=None, max_length=7),
+        area_code: str | None = Query(default=None, max_length=32),
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_READ)
+        job = service.get_latest_job(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            role=user.role,
+            target_month=target_month,
+            area_code=area_code,
+        )
         return job.to_dict()
 
     @app.get("/api/v1/bulk-collect/jobs")

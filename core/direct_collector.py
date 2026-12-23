@@ -431,7 +431,11 @@ def resolve_collection_period(target_month: str, *, now: datetime | None = None)
         raise ValueError("target_month 过早，无法推导去年同期")
     prior_year = year - 1
     prior_start = date(prior_year, month, 1)
-    prior_end = _month_last_day(prior_year, month)
+    prior_month_end = _month_last_day(prior_year, month)
+    if target_ym == now_ym:
+        prior_end = date(prior_year, month, min(current_end.day, prior_month_end.day))
+    else:
+        prior_end = prior_month_end
     prior_prev_end = (
         _month_last_day(prior_year - 1, 12) if month == 1 else _month_last_day(prior_year, month - 1)
     )
@@ -452,7 +456,7 @@ def resolve_collection_period(target_month: str, *, now: datetime | None = None)
 
 def build_output_filename(spec: ReportSpec, target_month: str, area_code: str) -> str:
     area_label = area_code if spec.area_policy == "region" else "ALL"
-    return f"{spec.report_key}_{target_month}_{area_label}{spec.ext}"
+    return f"{spec.file_stem}_{target_month}_{area_label}{spec.ext}"
 
 
 def resolve_batch_dir(
@@ -1096,9 +1100,11 @@ def _ec_filter_params(spec: ReportSpec, period: CollectionPeriod) -> dict[str, s
             "creationDateEnd": f"{end.isoformat()} 23:59:59",
         }
     if spec.ec_date_filter_mode == "start_end":
+        # 月度邀约任务多从当月 1 号开始、次月 1 号上午结束；EC 后台按 task.start>=startTime AND task.end<=endTime 过滤
+        end_plus_two = period.natural_end + timedelta(days=2)
         return {
-            "startTime": f"{start.isoformat()} 00:00:00",
-            "endTime": f"{end.isoformat()} 23:59:59",
+            "startTime": f"{period.natural_start.isoformat()} 00:00:00",
+            "endTime": f"{end_plus_two.isoformat()} 23:59:59",
         }
     return {}
 
@@ -1309,6 +1315,9 @@ async def _launch_browser(playwright: Any, settings: AppSettings) -> Any:
     return await playwright.chromium.launch(**kwargs)
 
 
+_BI_SUBMIT_SELECTOR = 'input[type="submit"], button[type="submit"], .btn-submit, #loginBtn'
+
+
 async def _login_bi(
     browser: Any,
     *,
@@ -1318,6 +1327,8 @@ async def _login_bi(
     blocked_out: list[str],
     timeout_sec: float = 35.0,
     poll_interval_sec: float = 0.5,
+    max_login_attempts: int = 2,
+    submit_stabilize_sec: float = 0.8,
 ) -> tuple[Any, dict[str, str], str]:
     context = await browser.new_context(
         ignore_https_errors=True,
@@ -1329,6 +1340,8 @@ async def _login_bi(
     page = await context.new_page()
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
+    max_attempts = max(1, int(max_login_attempts))
+    stabilize_sec = max(0.0, float(submit_stabilize_sec))
 
     async def _extract_bi_session() -> tuple[dict[str, str], str]:
         cookies_list = await context.cookies()
@@ -1342,62 +1355,86 @@ async def _login_bi(
         return "/decision" in low and "login" not in low
 
     try:
-        await page.goto(
-            f"{BI_BASE}/webroot/decision#/directory?activeTab=dec-tabs-homepage",
-            wait_until="domcontentloaded",
-            timeout=60000,
-        )
-        # 兼容已登录直接跳入 /decision 的场景：轮询等待登录表单出现或已持有会话令牌
-        login_form_found = False
-        form_deadline = time.monotonic() + min(25.0, max_wait)
-        while True:
-            cookies, token = await _extract_bi_session()
-            cur_url = str(getattr(page, "url", "") or "")
-            if _is_decision_logged_in(cur_url, token):
-                return context, cookies, token
-            has_username = False
-            try:
-                query_fn = getattr(page, "query_selector", None)
-                if callable(query_fn):
-                    has_username = (await query_fn("#username")) is not None
-                else:
-                    await page.wait_for_selector("#username", timeout=int(poll_step * 1000))
-                    has_username = True
-            except Exception:
+        for attempt in range(1, max_attempts + 1):
+            await page.goto(
+                f"{BI_BASE}/webroot/decision#/directory?activeTab=dec-tabs-homepage",
+                wait_until="domcontentloaded",
+                timeout=60000,
+            )
+            # 兼容已登录直接跳入 /decision 的场景：轮询等待登录表单出现或已持有会话令牌
+            login_form_found = False
+            form_deadline = time.monotonic() + min(25.0, max_wait)
+            while True:
+                cookies, token = await _extract_bi_session()
+                cur_url = str(getattr(page, "url", "") or "")
+                if _is_decision_logged_in(cur_url, token):
+                    return context, cookies, token
                 has_username = False
-            if has_username:
-                login_form_found = True
-                break
-            if time.monotonic() >= form_deadline:
-                break
-            await asyncio.sleep(poll_step)
+                try:
+                    query_fn = getattr(page, "query_selector", None)
+                    if callable(query_fn):
+                        has_username = (await query_fn("#username")) is not None
+                    else:
+                        await page.wait_for_selector("#username", timeout=int(poll_step * 1000))
+                        has_username = True
+                except Exception:
+                    has_username = False
+                if has_username:
+                    login_form_found = True
+                    break
+                if time.monotonic() >= form_deadline:
+                    break
+                await asyncio.sleep(poll_step)
 
-        if not login_form_found:
-            cookies, token = await _extract_bi_session()
-            if token:
-                return context, cookies, token
-            diag = await _safe_page_diag(page, (username, password))
-            raise ValueError(f"BI 登录页面未就绪且未获取到会话令牌 ({diag})")
+            if not login_form_found:
+                cookies, token = await _extract_bi_session()
+                if token:
+                    return context, cookies, token
+                cur_url = str(getattr(page, "url", "") or "")
+                if "/cas/login" in cur_url.lower() and attempt < max_attempts:
+                    continue
+                diag = await _safe_page_diag(page, (username, password))
+                raise ValueError(f"BI 登录页面未就绪且未获取到会话令牌 ({diag})")
 
-        await page.fill("#username", username)
-        await page.fill("#password", password)
-        clicked = False
-        try:
-            async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
-                await page.click('input[type="submit"], button[type="submit"], .btn-submit, #loginBtn')
-                clicked = True
-        except Exception:
-            if not clicked:
-                raise
+            # 等待提交按钮可点击并短暂停顿，降低三系统并发冷启动时 CAS 表单脚本未就绪概率
+            try:
+                wait_fn = getattr(page, "wait_for_selector", None)
+                if callable(wait_fn):
+                    await wait_fn(_BI_SUBMIT_SELECTOR, state="visible", timeout=5000)
+            except Exception:
+                pass
+            if stabilize_sec > 0:
+                await asyncio.sleep(min(stabilize_sec, max_wait))
 
-        deadline = time.monotonic() + max_wait
-        while True:
-            cookies, token = await _extract_bi_session()
-            if token:
-                return context, cookies, token
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(poll_step)
+            await page.fill("#username", username)
+            await page.fill("#password", password)
+            clicked = False
+            try:
+                async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+                    await page.click(_BI_SUBMIT_SELECTOR)
+                    clicked = True
+            except Exception:
+                if not clicked:
+                    raise
+
+            attempt_wait = (
+                max_wait
+                if attempt == max_attempts
+                else max(min(max_wait, 15.0), max_wait / 2.0)
+            )
+            deadline = time.monotonic() + attempt_wait
+            while True:
+                cookies, token = await _extract_bi_session()
+                if token:
+                    return context, cookies, token
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(poll_step)
+
+            cur_url = str(getattr(page, "url", "") or "")
+            if "/cas/login" in cur_url.lower() and attempt < max_attempts:
+                continue
+            break
 
         diag = await _safe_page_diag(page, (username, password))
         raise ValueError(f"BI 登录后未获取到会话令牌 ({diag})")
@@ -1591,38 +1628,161 @@ async def _click_leaf_text(
     return True
 
 
-async def _set_finebi_dates(page: Any, start: date, end: date) -> None:
-    dates = await page.evaluate(
-        """() => {
-            const out = [];
-            for (const el of document.querySelectorAll('*')) {
-                if (el.children.length > 0) continue;
-                const t = (el.textContent || '').trim();
-                if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(t)) continue;
-                const r = el.getBoundingClientRect();
-                const cs = getComputedStyle(el);
-                if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && r.y < 170) {
-                    out.push({ t, x: r.x + r.width / 2, y: r.y + r.height / 2 });
-                }
+_FINEBI_DATE_CONTROLS_JS = """() => {
+    const out = [];
+    const dateRe = /^\\d{4}-\\d{2}-\\d{2}$/;
+    for (const el of document.querySelectorAll('input')) {
+        const val = (el.value || '').trim();
+        if (!dateRe.test(val)) continue;
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && r.y <= 320) {
+            out.push({ t: val, x: r.x + r.width / 2, y: r.y + r.height / 2, isInput: true });
+        }
+    }
+    for (const el of document.querySelectorAll('*')) {
+        if (el.tagName === 'INPUT' || el.children.length > 0) continue;
+        const t = (el.textContent || '').trim();
+        if (!dateRe.test(t)) continue;
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && r.y <= 320) {
+            const cx = r.x + r.width / 2;
+            const cy = r.y + r.height / 2;
+            const dup = out.some(item => Math.abs(item.x - cx) < 16 && Math.abs(item.y - cy) < 16);
+            if (!dup) {
+                out.push({ t, x: cx, y: cy, isInput: false });
             }
-            out.sort((a,b) => a.x - b.x);
-            return out;
-        }"""
-    )
-    if not dates or len(dates) < 2:
-        return
+        }
+    }
+    out.sort((a, b) => (Math.abs(a.y - b.y) <= 40 ? a.x - b.x : a.y - b.y));
+    return out;
+}"""
+
+_TAG_FINEBI_DATE_INPUTS_JS = """() => {
+    const dateRe = /^\\d{4}-\\d{2}-\\d{2}$/;
+    const matched = [];
+    for (const el of document.querySelectorAll('input[data-w35-date-idx]')) {
+        el.removeAttribute('data-w35-date-idx');
+    }
+    for (const el of document.querySelectorAll('input')) {
+        const val = (el.value || '').trim();
+        if (!dateRe.test(val)) continue;
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && r.y <= 320) {
+            matched.push({ el, x: r.x + r.width / 2, y: r.y + r.height / 2 });
+        }
+    }
+    matched.sort((a, b) => (Math.abs(a.y - b.y) <= 40 ? a.x - b.x : a.y - b.y));
+    matched.forEach((item, idx) => item.el.setAttribute('data-w35-date-idx', String(idx)));
+    return matched.length;
+}"""
+
+
+async def _set_finebi_dates(
+    page: Any,
+    start: date,
+    end: date,
+    *,
+    period: str = "current",
+    settle_ms: int = 500,
+) -> bool:
+    """修改 FineBI 仪表板起止日期并回读校验；未生效时定位 <input> 重试 1 次，同期仍未生效则显式报错。"""
     targets = [start.isoformat(), end.isoformat()]
+
+    async def _read_dates() -> list[dict[str, Any]]:
+        res = await page.evaluate(_FINEBI_DATE_CONTROLS_JS)
+        return list(res) if isinstance(res, list) else []
+
+    def _matches(items: list[dict[str, Any]]) -> bool:
+        return len(items) >= 2 and str(items[0].get("t", "")) == targets[0] and str(items[1].get("t", "")) == targets[1]
+
+    dates = await _read_dates()
+    if len(dates) < 2:
+        if period == "prior":
+            raise ValueError(f"未在页面找到同期日期筛选控件（期望 {targets[0]} ~ {targets[1]}）")
+        return False
+
+    if _matches(dates):
+        return True
+
+    # 第一轮：点击日期显示项并通过键盘全选输入 + Enter 提交
     for idx in range(2):
-        old = str(dates[idx]["t"])
+        old = str(dates[idx].get("t", ""))
         new = targets[idx]
         if old == new:
             continue
         await page.mouse.click(float(dates[idx]["x"]), float(dates[idx]["y"]))
-        await page.wait_for_timeout(300)
+        await page.wait_for_timeout(min(300, settle_ms))
         await page.keyboard.press("Control+A")
         await page.keyboard.type(new)
         await page.keyboard.press("Enter")
-        await page.wait_for_timeout(500)
+        if settle_ms > 0:
+            await page.wait_for_timeout(settle_ms)
+
+    after_first = await _read_dates()
+    if _matches(after_first):
+        return True
+
+    # 第二轮：定位实际 <input> 执行 fill + Enter + 失焦重试 1 次
+    tagged_count = 0
+    try:
+        tagged_raw = await page.evaluate(_TAG_FINEBI_DATE_INPUTS_JS)
+        tagged_count = int(tagged_raw or 0)
+    except Exception:
+        tagged_count = 0
+
+    locator_fn = getattr(page, "locator", None)
+    cur_dates = after_first if len(after_first) >= 2 else dates
+    for idx in range(2):
+        new = targets[idx]
+        if idx < len(cur_dates) and str(cur_dates[idx].get("t", "")) == new:
+            continue
+        filled_via_input = False
+        if tagged_count >= 2 and callable(locator_fn):
+            try:
+                inp = locator_fn(f'input[data-w35-date-idx="{idx}"]').first
+                await inp.fill(new)
+                await inp.press("Enter")
+                filled_via_input = True
+            except Exception:
+                filled_via_input = False
+        if not filled_via_input and idx < len(cur_dates):
+            await page.mouse.click(float(cur_dates[idx]["x"]), float(cur_dates[idx]["y"]))
+            await page.wait_for_timeout(min(300, settle_ms))
+            # 点击后控件可能动态切换为 <input>，尝试直接对当前聚焦 input 填值
+            if callable(locator_fn):
+                try:
+                    focused_inp = locator_fn("input:focus").first
+                    await focused_inp.fill(new)
+                    await focused_inp.press("Enter")
+                    filled_via_input = True
+                except Exception:
+                    filled_via_input = False
+            if not filled_via_input:
+                await page.keyboard.press("Control+A")
+                await page.keyboard.press("Backspace")
+                await page.keyboard.type(new)
+                await page.keyboard.press("Enter")
+        try:
+            await page.evaluate(
+                "() => { if (document.activeElement && typeof document.activeElement.blur === 'function') document.activeElement.blur(); }"
+            )
+        except Exception:
+            pass
+        if settle_ms > 0:
+            await page.wait_for_timeout(settle_ms)
+
+    after_retry = await _read_dates()
+    if _matches(after_retry):
+        return True
+
+    actual = [str(d.get("t", "")) for d in after_retry[:2]]
+    if period == "prior":
+        raise ValueError(f"同期日期修改未生效：期望 {targets[0]} ~ {targets[1]}，实际 {actual}")
+    _LOGGER.warning("FineBI 当期日期回读与目标不一致：期望 %s，实际 %s", targets, actual)
+    return False
 
 
 async def _apply_finebi_region_filter(
@@ -1846,6 +2006,11 @@ async def _collect_finebi_dashboard(
     *,
     area_code: str,
     wait_secs: float,
+    init_wait_ms: int = 14000,
+    tab_wait_ms: int = 6000,
+    post_filter_wait_ms: int = 4000,
+    query_wait_ms: int = 12000,
+    date_settle_ms: int = 500,
 ) -> tuple[bytes, str | None]:
     page = await context.new_page()
     downloads: list[Any] = []
@@ -1857,24 +2022,29 @@ async def _collect_finebi_dashboard(
             wait_until="domcontentloaded",
             timeout=60000,
         )
-        await page.wait_for_timeout(14000)
-        start, end = period.window_for(spec)
-        await _set_finebi_dates(page, start, end)
+        if init_wait_ms > 0:
+            await page.wait_for_timeout(init_wait_ms)
+        # 必须先切目标页签并等待该页签控件渲染完成后再改日期，避免切页签重置日期筛选栏
         if spec.tab:
             ok = await _click_leaf_text(page, spec.tab, prefer="last_y")
             if not ok:
                 raise ValueError(f"未找到页签「{spec.tab}」")
-            await page.wait_for_timeout(6000)
+            if tab_wait_ms > 0:
+                await page.wait_for_timeout(tab_wait_ms)
+        start, end = period.window_for(spec)
+        await _set_finebi_dates(page, start, end, period=spec.period, settle_ms=date_settle_ms)
         if spec.needs_region_filter and spec.filter_label:
             err = await _apply_finebi_region_filter(page, spec.filter_label, DEFAULT_REGION_NAME)
             if err:
                 raise ValueError(err)
-            await page.wait_for_timeout(4000)
+            if post_filter_wait_ms > 0:
+                await page.wait_for_timeout(post_filter_wait_ms)
         if await _click_leaf_text(page, "查询", prefer="first", max_y=400):
-            await page.wait_for_timeout(12000)
+            if query_wait_ms > 0:
+                await page.wait_for_timeout(query_wait_ms)
         if not await _click_leaf_text(page, "导出", prefer="first_y"):
             raise ValueError("未找到导出按钮")
-        await page.wait_for_timeout(900)
+        await page.wait_for_timeout(min(900, max(50, date_settle_ms * 2)))
         if not await _click_leaf_text(page, "导出Excel", prefer="first"):
             if not await _click_leaf_text(page, "Excel", prefer="first"):
                 raise ValueError("未找到导出 Excel 菜单项")

@@ -253,6 +253,16 @@ async function loadInitial(): Promise<void> {
     errorMsg.value = err instanceof ApiError ? err.message : '加载采集配置失败';
   }
   await refreshJobs();
+  if (!activeJob.value && jobs.value.length > 0) {
+    const running = jobs.value.find((j) => isJobRunning(j));
+    if (running) {
+      activeJob.value = running;
+      detailsCollapsed.value = false;
+      schedulePoll(running.job_id);
+    } else {
+      activeJob.value = jobs.value[0];
+    }
+  }
 }
 
 async function submitJob(): Promise<void> {

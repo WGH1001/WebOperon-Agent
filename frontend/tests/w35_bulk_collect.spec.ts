@@ -446,4 +446,63 @@ describe('W35 BulkCollectView 一键批量采集', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('W35.4 auto-restores running job progress & polling on mount, and shows latest terminal job when idle', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+
+      const runningJob = makeJob({
+        job_id: 'bc_inflight_99',
+        status: 'running',
+        summary: { total: 20, success: 5, failed: 0, pending: 15 },
+      });
+      const doneJob = makeJob({
+        job_id: 'bc_inflight_99',
+        status: 'completed',
+        summary: { total: 20, success: 20, failed: 0, pending: 0 },
+      });
+      const olderJob = makeJob({
+        job_id: 'bc_older_01',
+        status: 'partial_failed',
+        summary: { total: 20, success: 18, failed: 2, pending: 0 },
+      });
+
+      // 场景 1：切页返回时历史列表存在运行中作业 -> 自动选中、默认展开明细并恢复轮询
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [olderJob, runningJob] });
+      vi.mocked(bulkApi.fetchBulkCollectJob).mockResolvedValue(doneJob);
+
+      const wrapper1 = await mountView();
+      expect(wrapper1.find('[data-testid="bulk-progress-panel"]').exists()).toBe(true);
+      expect(wrapper1.find('[data-testid="bulk-job-status"]').text()).toBe('采集中');
+      expect(wrapper1.find('[data-testid="bulk-report-table"]').exists()).toBe(true);
+      expect(wrapper1.find('[data-testid="bulk-cancel-btn"]').exists()).toBe(true);
+      expect(wrapper1.text()).not.toMatch(BANNED_TERM_RE);
+
+      // 推进 1.5s 触发恢复后的轮询，状态刷新为全部完成
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushPromises();
+      expect(bulkApi.fetchBulkCollectJob).toHaveBeenCalledWith('bc_inflight_99');
+      expect(wrapper1.find('[data-testid="bulk-job-status"]').text()).toBe('全部完成');
+      wrapper1.unmount();
+
+      // 场景 2：无运行中作业且列表非空 -> 自动展示最近一笔作业摘要且支持收起/展开
+      vi.clearAllMocks();
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [olderJob] });
+
+      const wrapper2 = await mountView();
+      expect(wrapper2.find('[data-testid="bulk-progress-panel"]').exists()).toBe(true);
+      expect(wrapper2.find('[data-testid="bulk-job-status"]').text()).toBe('部分成功');
+      expect(wrapper2.find('[data-testid="bulk-report-table"]').exists()).toBe(true);
+      await wrapper2.find('[data-testid="bulk-toggle-details-btn"]').trigger('click');
+      expect(wrapper2.find('[data-testid="bulk-report-table"]').exists()).toBe(false);
+      expect(bulkApi.fetchBulkCollectJob).not.toHaveBeenCalled();
+      wrapper2.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

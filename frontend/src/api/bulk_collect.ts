@@ -96,8 +96,20 @@ async function fetchAuthedBlob(path: string, fallbackName: string): Promise<{ bl
     throw new ApiError(resp.status, msg, code, parsed);
   }
   const cd = resp.headers.get('Content-Disposition') || '';
-  const match = /filename="?([^";]+)"?/i.exec(cd);
-  const filename = match?.[1] ? match[1] : fallbackName;
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  let filename = fallbackName;
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      filename = fallbackName;
+    }
+  } else {
+    const match = /filename="?([^";]+)"?/i.exec(cd);
+    if (match?.[1]) {
+      filename = match[1];
+    }
+  }
   const blob = await resp.blob();
   return { blob, filename };
 }

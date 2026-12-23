@@ -24,11 +24,14 @@ from core.direct_collector import (
     CATALOG_BY_KEY,
     REPORT_CATALOG,
     _apply_finebi_region_filter,
+    _collect_finebi_dashboard,
+    _ec_filter_params,
     _launch_browser,
     _login_bi,
     _login_ec,
     _login_pos,
     _normalize_spec_result,
+    _set_finebi_dates,
     _UrlGuard,
     build_manifest,
     build_output_filename,
@@ -271,22 +274,47 @@ def test_w35_02_period_windows_4302_anchor_and_4115_natural_month() -> None:
     p = resolve_collection_period("2026-12", now=now)
     assert p.target_month == "2026-12"
     assert (p.current_start, p.current_end) == (date(2026, 12, 1), date(2026, 12, 22))
-    assert (p.prior_start, p.prior_end) == (date(2025, 12, 1), date(2025, 12, 31))
+    # W35.4：月中当期同期对齐去年同月同日（2025-12-22）
+    assert (p.prior_start, p.prior_end) == (date(2025, 12, 1), date(2025, 12, 22))
     assert (p.natural_start, p.natural_end) == (date(2026, 12, 1), date(2026, 12, 31))
     assert p.current_p_date_range == date(2026, 11, 30)
     assert p.prior_p_date_range == date(2025, 11, 30)
-    # 4115 固定自然月整月；其余常规表当期 1 号至昨日、同期去年整月
+    # 4115 固定自然月整月；其余常规表当期 1 号至昨日、同期去年同月同日
     assert p.window_for(CATALOG_BY_KEY["bi_4115_current"]) == (date(2026, 12, 1), date(2026, 12, 31))
     assert p.window_for(CATALOG_BY_KEY["bi_4105_current"]) == (date(2026, 12, 1), date(2026, 12, 22))
-    assert p.window_for(CATALOG_BY_KEY["bi_4105_prior"]) == (date(2025, 12, 1), date(2025, 12, 31))
+    assert p.window_for(CATALOG_BY_KEY["bi_4105_prior"]) == (date(2025, 12, 1), date(2025, 12, 22))
     assert p.window_for(CATALOG_BY_KEY["pos_recharge_current"]) == (date(2026, 12, 1), date(2026, 12, 22))
 
-    # 历史月份：整月 + 1 月跨年锚点
+    # W35.4：EC 邀约任务 start_end 取当月 1 日至次月 2 日（兼容跨年），creation 仍取当期窗口
+    ec_task_params = _ec_filter_params(CATALOG_BY_KEY["ec_task_store_current"], p)
+    assert ec_task_params == {
+        "startTime": "2026-12-01 00:00:00",
+        "endTime": "2027-01-02 23:59:59",
+    }
+    ec_moment_params = _ec_filter_params(CATALOG_BY_KEY["ec_moment_current"], p)
+    assert ec_moment_params == {
+        "creationDateStart": "2026-12-01 00:00:00",
+        "creationDateEnd": "2026-12-22 23:59:59",
+    }
+
+    # 历史月份：整月 + 同期整月末 + 1 月跨年锚点
     p_hist = resolve_collection_period("2026-01", now=datetime(2026, 3, 5, tzinfo=BEIJING_TZ))
     assert (p_hist.current_start, p_hist.current_end) == (date(2026, 1, 1), date(2026, 1, 31))
     assert p_hist.current_p_date_range == date(2025, 12, 31)
     assert p_hist.prior_p_date_range == date(2024, 12, 31)
     assert (p_hist.prior_start, p_hist.prior_end) == (date(2025, 1, 1), date(2025, 1, 31))
+    assert _ec_filter_params(CATALOG_BY_KEY["ec_task_store_current"], p_hist) == {
+        "startTime": "2026-01-01 00:00:00",
+        "endTime": "2026-02-02 23:59:59",
+    }
+
+    # 闰年 2 月安全截断（历史整月 2024-02 -> 2023-02-28；月中 2024-02-29 -> 2023-02-28）
+    p_leap_hist = resolve_collection_period("2024-02", now=datetime(2024, 3, 5, tzinfo=BEIJING_TZ))
+    assert (p_leap_hist.current_start, p_leap_hist.current_end) == (date(2024, 2, 1), date(2024, 2, 29))
+    assert (p_leap_hist.prior_start, p_leap_hist.prior_end) == (date(2023, 2, 1), date(2023, 2, 28))
+    p_leap_mid = resolve_collection_period("2024-02", now=datetime(2024, 2, 29, 12, 0, tzinfo=BEIJING_TZ))
+    assert (p_leap_mid.current_start, p_leap_mid.current_end) == (date(2024, 2, 1), date(2024, 2, 28))
+    assert (p_leap_mid.prior_start, p_leap_mid.prior_end) == (date(2023, 2, 1), date(2023, 2, 28))
 
 
 def test_w35_03_period_rejects_invalid_future_and_first_day() -> None:
@@ -303,9 +331,15 @@ def test_w35_03_period_rejects_invalid_future_and_first_day() -> None:
 
 def test_w35_04_manifest_and_filename_and_row_counters(tmp_path: Path) -> None:
     spec = CATALOG_BY_KEY["bi_4105_current"]
-    assert build_output_filename(spec, "2026-12", "QY1201") == "bi_4105_current_2026-12_QY1201.xlsx"
+    assert (
+        build_output_filename(spec, "2026-12", "QY1201")
+        == "4105_新开发及消费_主维护店铺_当期_2026-12_QY1201.xlsx"
+    )
     spec_all = CATALOG_BY_KEY["bi_4203_current"]
-    assert build_output_filename(spec_all, "2026-12", "QY1201") == "bi_4203_current_2026-12_ALL.xlsx"
+    assert (
+        build_output_filename(spec_all, "2026-12", "QY1201")
+        == "4203_新老顾客消费行为分析_区域_2026-12_ALL.xlsx"
+    )
 
     xlsx = _xlsx_bytes(5)
     assert count_xlsx_rows(xlsx) == 5
@@ -387,10 +421,11 @@ def _fake_runner_factory(counter: dict[str, int]):
         progress_cb = kwargs.get("progress_cb")
         manifest0 = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
         items = manifest0["reports"]
+        fname0 = build_output_filename(REPORT_CATALOG[0], kwargs["target_month"], kwargs["area_code"])
         items[0].update(
             {
                 "status": "success",
-                "filename": "bi_4204_current_2025-12_QY1201.xlsx",
+                "filename": fname0,
                 "size_bytes": len(xlsx),
                 "sha256": "deadbeef",
                 "row_count": 3,
@@ -398,7 +433,7 @@ def _fake_runner_factory(counter: dict[str, int]):
                 "duration_ms": 12,
             }
         )
-        (batch_dir / "bi_4204_current_2025-12_QY1201.xlsx").write_bytes(xlsx)
+        (batch_dir / fname0).write_bytes(xlsx)
         if progress_cb:
             progress_cb(dict(items[0]))
         items[1].update(
@@ -502,18 +537,20 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert manifest["reports"][0]["report_key"] == "bi_4204_current"
         assert manifest["summary"]["success"] == 1
 
-        # 单文件下载与 ZIP 打包
+        # 单文件下载与 ZIP 打包（验证中文可读文件名与 RFC 5987 响应头）
+        expected_cn_name = "4204_新老顾客消费行为分析_门店_2025-12_QY1201.xlsx"
         file_resp = client.get(
             f"/api/v1/bulk-collect/jobs/{job_id}/files/bi_4204_current", headers=usr_hdr
         )
         assert file_resp.status_code == 200
         assert file_resp.content[:4] == b"PK\x03\x04"
+        assert "filename*=UTF-8''" in file_resp.headers["content-disposition"]
         zip_resp = client.get(f"/api/v1/bulk-collect/jobs/{job_id}/archive.zip", headers=usr_hdr)
         assert zip_resp.status_code == 200
         assert zip_resp.headers["content-type"].startswith("application/zip")
         names = _extract_zip_names(zip_resp.content)
         assert "manifest.json" in names
-        assert "bi_4204_current_2025-12_QY1201.xlsx" in names
+        assert expected_cn_name in names
 
         # 列表接口（USER 仅见自己；ADMIN 可见）
         list_usr = client.get("/api/v1/bulk-collect/jobs", headers=usr_hdr)
@@ -1415,3 +1452,494 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
             ).status_code
             == 403
         )
+
+
+def test_w35_12_finebi_tab_before_dates_verify_retry_and_bi_cas_retry() -> None:
+    """W35.4 · FineBI 先切 Tab 后改日期顺序、日期回读校验/input 重试/同期未生效报错及 BI CAS 自动重试。"""
+
+    # 1. _set_finebi_dates：首轮键盘输入不生效时通过 <input> fill + Enter 重试生效；同期仍未生效则显式抛错
+    class _DateInputLocator:
+        def __init__(self, page_obj: Any, idx: int) -> None:
+            self._page = page_obj
+            self._idx = idx
+            self.first = self
+
+        async def fill(self, val: str) -> None:
+            self._page.input_fills.append((self._idx, val))
+            if self._page.allow_input_retry_success:
+                self._page.current_dates[self._idx] = val
+
+        async def press(self, key: str) -> None:
+            self._page.input_presses.append((self._idx, key))
+
+    class _FakeDateMouse:
+        def __init__(self, page_obj: Any) -> None:
+            self._page = page_obj
+
+        async def click(self, x: float, y: float) -> None:
+            self._page.events.append(f"click:{int(x)},{int(y)}")
+
+    class _FakeDateKeyboard:
+        def __init__(self, page_obj: Any) -> None:
+            self._page = page_obj
+
+        async def press(self, key: str) -> None:
+            self._page.events.append(f"key:{key}")
+
+        async def type(self, text: str) -> None:
+            self._page.events.append(f"type:{text}")
+
+    class _FakeDatePage:
+        def __init__(self, *, allow_input_retry_success: bool) -> None:
+            self.current_dates = ["2026-12-01", "2026-12-22"]
+            self.allow_input_retry_success = allow_input_retry_success
+            self.events: list[str] = []
+            self.input_fills: list[tuple[int, str]] = []
+            self.input_presses: list[tuple[int, str]] = []
+            self.mouse = _FakeDateMouse(self)
+            self.keyboard = _FakeDateKeyboard(self)
+
+        async def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+        def locator(self, sel: str) -> Any:
+            if 'data-w35-date-idx="0"' in sel:
+                return _DateInputLocator(self, 0)
+            if 'data-w35-date-idx="1"' in sel:
+                return _DateInputLocator(self, 1)
+            return _DateInputLocator(self, 0)
+
+        async def evaluate(self, script: str, *_a: Any) -> Any:
+            if "data-w35-date-idx" in script:
+                return 2
+            if "dateRe" in script:
+                return [
+                    {"t": self.current_dates[0], "x": 120, "y": 240, "isInput": True},
+                    {"t": self.current_dates[1], "x": 260, "y": 240, "isInput": True},
+                ]
+            return None
+
+    async def _run() -> None:
+        # 1a. 首轮不生效，第二轮 <input> fill + Enter 成功
+        p_retry_ok = _FakeDatePage(allow_input_retry_success=True)
+        ok = await _set_finebi_dates(
+            p_retry_ok, date(2025, 12, 1), date(2025, 12, 22), period="prior", settle_ms=0
+        )
+        assert ok is True
+        assert p_retry_ok.input_fills == [(0, "2025-12-01"), (1, "2025-12-22")]
+        assert p_retry_ok.current_dates == ["2025-12-01", "2025-12-22"]
+
+        # 1b. 两轮均未生效且 period == "prior" 必须报错（绝不静默导出当期冒充同期）
+        p_stuck = _FakeDatePage(allow_input_retry_success=False)
+        with pytest.raises(ValueError, match="同期日期修改未生效"):
+            await _set_finebi_dates(
+                p_stuck, date(2025, 12, 1), date(2025, 12, 22), period="prior", settle_ms=0
+            )
+
+        # 2. _collect_finebi_dashboard：验证严格先切 Tab，再设置日期，再筛选区域，再导出
+        order_log: list[str] = []
+        xlsx = _xlsx_bytes(3)
+
+        class _FakeDownload:
+            async def save_as(self, dst: str) -> None:
+                Path(dst).write_bytes(xlsx)
+
+        class _DashboardMouse:
+            def __init__(self, page_obj: Any) -> None:
+                self._p = page_obj
+
+            async def click(self, x: float, y: float) -> None:
+                tag = self._p.coord_map.get((int(x), int(y)), f"xy:{int(x)},{int(y)}")
+                order_log.append(f"click:{tag}")
+                if tag == "tab:新开发及消费-主维护店铺":
+                    self._p.tab_switched = True
+                    # 模拟切 Tab 会把日期筛选栏重置为当期
+                    self._p.dates = ["2026-12-01", "2026-12-22"]
+                elif tag == "date0":
+                    self._p.active_date_idx = 0
+                elif tag == "date1":
+                    self._p.active_date_idx = 1
+                elif tag == "menu:导出Excel":
+                    for cb in self._p.download_cbs:
+                        cb(_FakeDownload())
+
+        class _DashboardKeyboard:
+            def __init__(self, page_obj: Any) -> None:
+                self._p = page_obj
+
+            async def press(self, _k: str) -> None:
+                return None
+
+            async def type(self, text: str) -> None:
+                if self._p.active_date_idx is not None:
+                    self._p.dates[self._p.active_date_idx] = text
+                    order_log.append(f"set_date[{self._p.active_date_idx}]={text}")
+
+        class _DashboardPage:
+            def __init__(self) -> None:
+                self.tab_switched = False
+                self.dates = ["2026-12-01", "2026-12-22"]
+                self.active_date_idx: int | None = None
+                self.download_cbs: list[Any] = []
+                self.coord_map = {
+                    (11, 22): "tab:新开发及消费-主维护店铺",
+                    (100, 210): "date0",
+                    (220, 210): "date1",
+                    (300, 120): "btn:查询",
+                    (400, 80): "btn:导出",
+                    (410, 110): "menu:导出Excel",
+                }
+                self.mouse = _DashboardMouse(self)
+                self.keyboard = _DashboardKeyboard(self)
+
+            def on(self, event: str, cb: Any) -> None:
+                if event == "download":
+                    self.download_cbs.append(cb)
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                order_log.append("goto")
+
+            async def wait_for_timeout(self, _ms: int) -> None:
+                return None
+
+            async def evaluate(self, script: str, arg: Any = None) -> Any:
+                if "dateRe" in script:
+                    return [
+                        {"t": self.dates[0], "x": 100, "y": 210, "isInput": False},
+                        {"t": self.dates[1], "x": 220, "y": 210, "isInput": False},
+                    ]
+                if isinstance(arg, list) and arg:
+                    txt = arg[0]
+                    if txt == "新开发及消费-主维护店铺":
+                        return {"x": 11, "y": 22}
+                    if txt == "查询":
+                        return {"x": 300, "y": 120}
+                    if txt == "导出":
+                        return {"x": 400, "y": 80}
+                    if txt == "导出Excel":
+                        return {"x": 410, "y": 110}
+                return None
+
+            async def close(self) -> None:
+                return None
+
+        class _DashboardCtx:
+            async def new_page(self) -> Any:
+                return _DashboardPage()
+
+        # 复用 4105_prior 但关闭区域筛选以专注验证 Tab -> Date -> Query -> Export 顺序
+        spec_4105_prior = CATALOG_BY_KEY["bi_4105_prior"]
+        spec_no_region = type(spec_4105_prior)(
+            **{**spec_4105_prior.__dict__, "needs_region_filter": False}
+        )
+        period = resolve_collection_period("2026-12", now=datetime(2026, 12, 23, 10, 0, tzinfo=BEIJING_TZ))
+        raw_bytes, _note = await _collect_finebi_dashboard(
+            _DashboardCtx(),
+            spec_no_region,
+            period,
+            area_code="QY1201",
+            wait_secs=1.0,
+            init_wait_ms=0,
+            tab_wait_ms=0,
+            post_filter_wait_ms=0,
+            query_wait_ms=0,
+            date_settle_ms=0,
+        )
+        assert raw_bytes == xlsx
+        tab_idx = order_log.index("click:tab:新开发及消费-主维护店铺")
+        date0_idx = order_log.index("set_date[0]=2025-12-01")
+        date1_idx = order_log.index("set_date[1]=2025-12-22")
+        query_idx = order_log.index("click:btn:查询")
+        assert tab_idx < date0_idx < date1_idx < query_idx
+
+        # 3. _login_bi：首次提交停在 /cas/login 无令牌时自动重进入口重试第 2 次并成功
+        bi_state = {"gotos": 0, "submits": 0}
+
+        class _NoopGuard:
+            def check(self, url: str, *, context: str = "api_call") -> None:
+                return None
+
+        class _NavCtx:
+            async def __aenter__(self) -> None:
+                return None
+
+            async def __aexit__(self, *_a: Any) -> bool:
+                return False
+
+        class _CasRetryPage:
+            url = "https://sso.eeka.com/cas/login"
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                bi_state["gotos"] += 1
+                self.url = "https://sso.eeka.com/cas/login"
+
+            async def query_selector(self, sel: str) -> Any:
+                return object() if sel == "#username" else None
+
+            async def wait_for_selector(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def fill(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            def expect_navigation(self, **_k: Any) -> Any:
+                return _NavCtx()
+
+            async def click(self, *_a: Any, **_k: Any) -> None:
+                bi_state["submits"] += 1
+                if bi_state["submits"] >= 2:
+                    self.url = "https://fbi.eeka.com:47797/webroot/decision#/directory"
+
+            async def title(self) -> str:
+                return "CAS 登录"
+
+        class _CasRetryCtx:
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return _CasRetryPage()
+
+            async def cookies(self) -> list[dict[str, str]]:
+                if bi_state["submits"] >= 2:
+                    return [{"name": "fine_auth_token", "value": "tok-cas-retry-ok"}]
+                return []
+
+            async def close(self) -> None:
+                return None
+
+        class _CasRetryBrowser:
+            async def new_context(self, **_k: Any) -> Any:
+                return _CasRetryCtx()
+
+        _ctx, _cks, tok = await _login_bi(
+            _CasRetryBrowser(),
+            username="bi_u",
+            password="bi_p",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            blocked_out=[],
+            timeout_sec=0.3,
+            poll_interval_sec=0.05,
+            max_login_attempts=2,
+            submit_stabilize_sec=0.01,
+        )
+        assert tok == "tok-cas-retry-ok"
+        assert bi_state["gotos"] == 2 and bi_state["submits"] == 2
+
+    asyncio.run(_run())
+
+
+def test_w35_13_disk_manifest_reload_and_latest_api_tenant_isolation(tmp_path: Path) -> None:
+    """W35.4 · 重启从磁盘重载终态 manifest.json、忽略未完成/篡改清单、以及 /latest 租户隔离查询。"""
+    app1 = _build_app(tmp_path)
+    ctx1 = app1.state.backend_ctx
+    users_a = _seed_tenant(ctx1, "tenant_a")
+    users_b = _seed_tenant(ctx1, "tenant_b")
+    users_c = _seed_tenant(ctx1, "tenant_c")
+    _, adm_a_pw = users_a["adm"]
+    _, usr_a_pw = users_a["usr"]
+    _, adm_b_pw = users_b["adm"]
+    _, adm_c_pw = users_c["adm"]
+
+    xlsx = _xlsx_bytes(5)
+    mode_queue = ["completed", "partial_failed", "failed", "completed"]
+
+    async def _scripted_runner(**kwargs: Any) -> dict[str, Any]:
+        mode = mode_queue.pop(0)
+        batch_dir: Path = kwargs["batch_dir"]
+        manifest0 = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
+        items = manifest0["reports"]
+        if mode == "completed":
+            for it in items:
+                spec = CATALOG_BY_KEY[it["report_key"]]
+                fname = build_output_filename(spec, kwargs["target_month"], kwargs["area_code"])
+                (batch_dir / fname).write_bytes(xlsx)
+                it.update(
+                    {
+                        "status": "success",
+                        "filename": fname,
+                        "size_bytes": len(xlsx),
+                        "sha256": "ok-sha",
+                        "row_count": 5,
+                        "attempts": 1,
+                        "duration_ms": 5,
+                    }
+                )
+        elif mode == "partial_failed":
+            spec0 = CATALOG_BY_KEY[items[0]["report_key"]]
+            fname0 = build_output_filename(spec0, kwargs["target_month"], kwargs["area_code"])
+            (batch_dir / fname0).write_bytes(xlsx)
+            items[0].update(
+                {
+                    "status": "success",
+                    "filename": fname0,
+                    "size_bytes": len(xlsx),
+                    "sha256": "part-sha",
+                    "row_count": 5,
+                    "attempts": 1,
+                    "duration_ms": 5,
+                }
+            )
+            for it in items[1:]:
+                it.update({"status": "failed", "error": "mock err", "attempts": 2})
+        else:
+            for it in items:
+                it.update({"status": "failed", "error": "all failed", "attempts": 2})
+        manifest = build_manifest(
+            job_id=kwargs["job_id"],
+            tenant_id=kwargs["tenant_id"],
+            target_month=kwargs["target_month"],
+            area_code=kwargs["area_code"],
+            download_dir=kwargs["download_dir"],
+            items=items,
+        )
+        write_manifest_atomic(batch_dir, manifest)
+        return manifest
+
+    ctx1.bulk_collector.runner = _scripted_runner
+    job_ids: dict[str, str] = {}
+
+    with TestClient(app1) as client1:
+        adm_a_hdr = _hdr(_login(client1, "tenant_a", "adm", adm_a_pw))
+        usr_a_hdr = _hdr(_login(client1, "tenant_a", "usr", usr_a_pw))
+        adm_b_hdr = _hdr(_login(client1, "tenant_b", "adm", adm_b_pw))
+        for cid in ("cred_bi", "cred_pos", "cred_ec"):
+            _create_credential(client1, adm_a_hdr, adm_a_pw, cid, "ua", "PassA123!")
+        for cid in ("cred_bi_b", "cred_pos_b", "cred_ec_b"):
+            _create_credential(client1, adm_b_hdr, adm_b_pw, cid, "ub", "PassB123!")
+
+        def _create_and_wait(hdr: dict[str, str], body: dict[str, Any]) -> str:
+            r = client1.post("/api/v1/bulk-collect/jobs", json=body, headers=hdr)
+            assert r.status_code == 201, r.text
+            jid = r.json()["job_id"]
+            for _ in range(100):
+                cur = client1.get(f"/api/v1/bulk-collect/jobs/{jid}", headers=hdr).json()
+                if cur["status"] in ("completed", "partial_failed", "failed", "cancelled"):
+                    break
+                time.sleep(0.02)
+            return jid
+
+        # 1) tenant_a 2025-11 completed (by usr)
+        job_ids["a_nov_ok"] = _create_and_wait(
+            usr_a_hdr,
+            {
+                "target_month": "2025-11",
+                "area_code": "QY1201",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+            },
+        )
+        time.sleep(0.05)
+        # 2) tenant_a 2025-12 partial_failed (by usr)
+        job_ids["a_dec_part"] = _create_and_wait(
+            usr_a_hdr,
+            {
+                "target_month": "2025-12",
+                "area_code": "QY1201",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+            },
+        )
+        time.sleep(0.05)
+        # 3) tenant_a 2025-12 failed (by adm) — 不应被 /latest 选中
+        job_ids["a_dec_fail"] = _create_and_wait(
+            adm_a_hdr,
+            {
+                "target_month": "2025-12",
+                "area_code": "QY1201",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+            },
+        )
+        # 4) tenant_b 2025-12 completed (by adm_b)
+        job_ids["b_dec_ok"] = _create_and_wait(
+            adm_b_hdr,
+            {
+                "target_month": "2025-12",
+                "area_code": "QY9999",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi_b", "pos": "cred_pos_b", "ec": "cred_ec_b"},
+            },
+        )
+
+    # 在 tenant_a 下载目录写入两份不应被重载的异常清单：1) 跨租户篡改；2) 未终态初始清单
+    dl_root = tmp_path / "data" / "downloads"
+    tampered_dir = dl_root / "tenant_a" / "bc_tampered_001"
+    tampered_dir.mkdir(parents=True, exist_ok=True)
+    write_manifest_atomic(
+        tampered_dir,
+        build_manifest(
+            job_id="bc_tampered_001",
+            tenant_id="tenant_b",
+            target_month="2025-12",
+            area_code="QY1201",
+            download_dir="downloads/tenant_a/bc_tampered_001",
+            items=[{**new_item_state(REPORT_CATALOG[0], "2025-12", "QY1201"), "status": "success"}],
+            extra={"status": "completed", "finished_at": "2099-01-01T00:00:00+00:00"},
+        ),
+    )
+    unfinished_dir = dl_root / "tenant_a" / "bc_unfinished_001"
+    unfinished_dir.mkdir(parents=True, exist_ok=True)
+    write_manifest_atomic(
+        unfinished_dir,
+        build_manifest(
+            job_id="bc_unfinished_001",
+            tenant_id="tenant_a",
+            target_month="2025-12",
+            area_code="QY1201",
+            download_dir="downloads/tenant_a/bc_unfinished_001",
+            items=[new_item_state(REPORT_CATALOG[0], "2025-12", "QY1201")],
+            extra={"status": "queued"},
+        ),
+    )
+
+    # 模拟容器重启：新建全新应用实例（内存 _jobs 为空），验证 __init__ 自动从磁盘重载
+    app2 = _build_app(tmp_path)
+    with TestClient(app2) as client2:
+        adm_a_hdr2 = _hdr(_login(client2, "tenant_a", "adm", adm_a_pw))
+        usr_a_hdr2 = _hdr(_login(client2, "tenant_a", "usr", usr_a_pw))
+        adm_b_hdr2 = _hdr(_login(client2, "tenant_b", "adm", adm_b_pw))
+        adm_c_hdr2 = _hdr(_login(client2, "tenant_c", "adm", adm_c_pw))
+
+        # 重启后历史列表恢复，且篡改/未终态清单未混入
+        listed_a = client2.get("/api/v1/bulk-collect/jobs", headers=adm_a_hdr2).json()["jobs"]
+        listed_ids_a = {j["job_id"] for j in listed_a}
+        assert {job_ids["a_nov_ok"], job_ids["a_dec_part"], job_ids["a_dec_fail"]} <= listed_ids_a
+        assert "bc_tampered_001" not in listed_ids_a
+        assert "bc_unfinished_001" not in listed_ids_a
+
+        # 重启后单文件与 ZIP 下载依然可用
+        dl_resp = client2.get(
+            f"/api/v1/bulk-collect/jobs/{job_ids['a_dec_part']}/files/bi_4204_current",
+            headers=usr_a_hdr2,
+        )
+        assert dl_resp.status_code == 200 and dl_resp.content[:4] == b"PK\x03\x04"
+
+        # /latest 返回本租户最新 completed / partial_failed（跳过最新的 failed！）
+        latest_a = client2.get("/api/v1/bulk-collect/latest", headers=adm_a_hdr2)
+        assert latest_a.status_code == 200, latest_a.text
+        la = latest_a.json()
+        assert la["job_id"] == job_ids["a_dec_part"]
+        assert la["status"] == "partial_failed"
+        assert la["manifest_url"] == f"/api/v1/bulk-collect/jobs/{job_ids['a_dec_part']}/manifest"
+        assert la["archive_url"] == f"/api/v1/bulk-collect/jobs/{job_ids['a_dec_part']}/archive.zip"
+
+        # 按 target_month / area_code 精准筛选
+        latest_a_nov = client2.get(
+            "/api/v1/bulk-collect/latest?target_month=2025-11&area_code=QY1201",
+            headers=usr_a_hdr2,
+        )
+        assert latest_a_nov.status_code == 200
+        assert latest_a_nov.json()["job_id"] == job_ids["a_nov_ok"]
+
+        # 无匹配月份返回 404
+        assert (
+            client2.get("/api/v1/bulk-collect/latest?target_month=2020-01", headers=adm_a_hdr2).status_code
+            == 404
+        )
+        # 租户隔离：tenant_b 只能拿到 tenant_b 自己的 latest；无记录的 tenant_c 返回 404
+        latest_b = client2.get("/api/v1/bulk-collect/latest", headers=adm_b_hdr2)
+        assert latest_b.status_code == 200
+        assert latest_b.json()["job_id"] == job_ids["b_dec_ok"]
+        assert latest_b.json()["tenant_id"] == "tenant_b"
+        assert client2.get("/api/v1/bulk-collect/latest", headers=adm_c_hdr2).status_code == 404

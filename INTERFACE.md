@@ -1085,4 +1085,23 @@
   - `views/BulkCollectView.vue`：进度面板右上角「收起详情 / 展开详情」仅折叠 20 行明细表、运行中显示「中断采集」、终态按需显示「仅重试失败项」与「重新全量采集」、`cancelled -> 已中断`、历史记录每行右侧「删除」（运行中禁用，带二次确认与可选清理磁盘文件）；
   - `components/AllowlistManagementPanel.vue`：网址检测增加「检测中...」状态、结果条回显规则编号/检测网址/本地时间（`HH:mm:ss`）、修改规则或网址输入自动清空旧结果；
   - `api/analytics.ts`：`requestAnalyticsJson` 解析 FastAPI 422 数组 `detail` 为可读字段提示。
-- **验收状态（W35.3 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（11/11）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `21 passed`（23.53s）；前端 `vue-tsc` 0、`vitest run` `40 files / 159 passed`（10.62s，含 `w35_bulk_collect.spec.ts` 6/6 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.46s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+- **验收状态（W35.3 已入库 `3969348`）**：`tests/test_w35_deterministic_bulk_collect.py`（11/11）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `21 passed`（23.53s）；前端 `vue-tsc` 0、`vitest run` `40 files / 159 passed`（10.62s，含 `w35_bulk_collect.spec.ts` 6/6 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.46s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+
+## 73. W35.4 批量直采同期口径、中文命名、切页恢复与跨机对接收口
+
+> 保持 `APP_VERSION = "1.0.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；新增磁盘 `manifest.json` 启动重载与 `GET /api/v1/bulk-collect/latest` 跨机对接端点。
+
+- **直采内核口径与稳健性修复（`core/direct_collector.py`）**：
+  - `resolve_collection_period()`：当 `target_month` 为当月（未到月末）时，去年同期 `prior_end` 对齐去年同月同日（`min(current_end.day, prior_month_end.day)`，闰年 2 月 29 日安全截断至 2 月 28 日）；历史整月仍取整月末；
+  - `_collect_finebi_dashboard()`：调整为先切换 `spec.tab` 页签等待渲染，再调用 `_set_finebi_dates()`；
+  - `_set_finebi_dates()`：兼容 `r.y <= 320` 且同时扫描 `<input>.value` 与叶子节点 `textContent`；修改后回读页面日期校验，未生效时定位实际 `<input>` 执行 `fill + Enter` + 失焦重试 1 次；仍未生效且 `period == "prior"` 直接报错拦截；
+  - `_login_bi()`：检测到 `#username` 后等待提交按钮可见并停顿 `0.8s` 再提交；提交后轮询仍停留在 `/cas/login` 时自动重新访问 BI 入口重试 1 次（最多 2 次尝试）；
+  - `build_output_filename()`：改为使用 `spec.file_stem` 中文命名（`f"{spec.file_stem}_{target_month}_{area_label}{spec.ext}"`），`manifest.json` 保留固定 `report_key`；
+  - `_ec_filter_params()`：对 `ec_date_filter_mode == "start_end"`（`ec_task_store_current`）使用 `startTime = <natural_start> 00:00:00`、`endTime = <natural_end + 2 days> 23:59:59`（兼容跨年，如 `2026-12 -> 2027-01-02 23:59:59`），保留空表回退全量兜底。
+- **后端磁盘重载与跨机拉取接口（`backend/bulk_collector.py`）**：
+  - `BulkCollectorService.reload_from_disk()`：在 `__init__` 自动扫描 `<downloads_root>/<tenant_id>/**/manifest.json`（校核符号链接安全与 `tenant_id` 一致性，忽略未终态/篡改清单），将历史终态批次安全重载进内存注册表，容器重启后历史记录与下载链接不丢失；
+  - `GET /api/v1/bulk-collect/latest`（`PERM_TASK_READ`，可选 query `target_month`、`area_code`）：严格租户与归属隔离，仅返回最新一笔 `completed` 或 `partial_failed` 作业完整摘要（含 `manifest_url` 与 `archive_url`），无记录返回 `404`。
+- **前端恢复进度与中文下载文件名（`frontend/src/views/BulkCollectView.vue`、`frontend/src/api/bulk_collect.ts`）**：
+  - `BulkCollectView.vue` `loadInitial()` 在加载历史后若未选中 `activeJob`：优先自动选中运行中/排队中作业、默认展开进度并恢复 1.5s 轮询；否则自动展示最近一笔历史作业摘要；
+  - `bulk_collect.ts` `fetchAuthedBlob()` 优先解码 RFC 5987 `filename*=UTF-8''...` 保留中文下载文件名。
+- **验收状态（W35.4 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（13/13）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `23 passed`（30.88s）；前端 `vue-tsc` 0、`vitest run` `40 files / 160 passed`（10.73s，含 `w35_bulk_collect.spec.ts` 7/7 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.81s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
