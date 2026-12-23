@@ -1026,3 +1026,28 @@
   - `stores/cockpit.ts` 维护 `downloadSubdir`/`unlimitedBudget` 草稿字段并实时将 `file_downloaded` SSE 合并进 `activeTask.receipt_summary`；
   - `TaskSubmitPanel.vue` 高级选项区新增 `download-subdir-input` 与 `unlimited-budget-checkbox`；`LiveCanvasPanel.vue` 新增 `task-downloads-panel`（保存目录、逐文件下载按钮、一键 ZIP 下载按钮，并将 `downloaded_files`/`download_dir` 过滤出通用 `receipt-grid`）；`ExecutionTimeline.vue` 中文渲染 `file_downloaded`。
 - **测试与验收（W34 已落盘待入库）**：新建 `tests/test_w34_download_capture_and_dynamic_date.py`（5/5 通过）与 `frontend/tests/w34_download_subdir_and_files.spec.ts`（3/3 通过）；PG16 `43 passed, 0 failed, 0 skipped`（76.78s，严格保持 `24` 表）；前端 `vue-tsc --noEmit` 0、`vitest run` `39 files / 153 passed, 0 failed, 0 skipped`（12.88s，含 `w18`/`w29_6` 禁用词 0 命中）、`vite build` 通过（3.19s）；双 Compose `config --quiet` 均为 `0`；`CORE_PRINTS=0 BOM=0 CRLF=0 NO_NL=0`、`git diff --check = 0`。SQLite 全量 `315 passed, 1 failed`（398.96s），唯一瞬时失败为未改动的 `tests/test_w08_backend_rbac_sse_ws.py::test_l3_challenge_expired_semantic_relocalization_reissue` 第 903 行，单独复跑 `1 passed`（8.37s）、整文件复跑 `14 passed`（69.86s）。
+
+## 70. W35 确定性批量直采通道（20 份标准表一键采集、0 大模型、无实时画面）
+
+> 本卡新增跨系统确定性批量数据采集通道；**保持 `APP_VERSION = "1.0.0"` 不递增版本号**；**不改变**六项冻结安全语义与数据库表结构（PG16 严格保持 `24` 表，作业状态内存态 + 批次目录 `manifest.json`）；**不新增第三方依赖**；**不触碰** `core/safety_gate.py`、`core/credential_vault.py`、`core/domain_allowlist.py`。
+
+- **直采内核（`core/direct_collector.py`，新增）**：
+  - `REPORT_CATALOG` 固定 20 份标准表：`bi_finereport` 8 份（`bi_4204_current`、`bi_4203_current`、`bi_4302_current`、`bi_4302_prior`、`bi_4112_current`、`bi_4112_prior`、`bi_4113_current`、`bi_4411_current`）、`bi_finebi` 8 份（`bi_4105_current`、`bi_4105_prior`、`bi_4404_current`、`bi_2101_area_current`、`bi_2101_store_current`、`bi_2106_current`、`bi_4104_current`、`bi_4115_current`）、`pos` 1 份（`pos_recharge_current`）、`ec` 3 份（`ec_moment_current`、`ec_chat_current`、`ec_task_store_current`）；
+  - 区域策略：`QY1201` 东北过滤 = 4204、4113、4411、4105 当期/同期（主维护店铺 Tab）、4404、2101 店铺明细 Tab、2106、4104（仅东北过滤 1 份）、POS；全区域 = 4203、4302、4112、2101 区域 Tab、4115、EC 三张；
+  - `resolve_collection_period(target_month, now)` 按北京时间计算：当期 `月初~昨日`（历史月整月；当月 1 号报错提示选择上一月）、同期 `去年同月整月`、4115 自然月整月、4302 `P_DATE_RANGE` = 目标月/去年同月上月最后一天（1 月自动跨年）；非法/未来月份 `ValueError`；
+  - FineReport 纯 HTTP（入口 sid → `parameters_d` / v10 `para/submit` → `export`）；FineBI 无头 Playwright 改日期/切页签/弹层清空并选区域/确认/查询/导出；POS 固化 `FMTypeCode=40`、`CardCategory=10`、`chargeCardType=0`、`SaleOfficeCode=area_code`、`DocumentDate=起~止`；EC 异步导出轮询 `fileUrl`，过滤仅表头时自动回退全量并写 `note`；
+  - `inspect_table_bytes` / `count_xlsx_rows` / `count_xls_rows`：纯标准库统计行数并校验二进制有效（零新依赖）；
+  - 安全：登录账密仅经 `CredentialVault.resolve_secret_for_injection` 解密进内存，错误经 `_scrub_secrets` 脱敏；浏览器 `context.route` 与所有 HTTP 请求均经 `DomainAllowlistGuard.assert_allowed` 校验；
+  - 产物：`resolve_batch_dir()` 锁定 `downloads/<tenant_id>/<batch_dir>/`（禁路径穿越/符号链接逃逸），`manifest.json` 原子写入（`schema_version: "w35.manifest.v1"`），每条含 `report_key`、`system`、`period`、`area_code`、`filename`、`size_bytes`、`sha256`、`row_count`、`status`、`attempts`、`duration_ms`、`error`、`note`。
+- **后端作业服务与接口（`backend/bulk_collector.py` 新增；`backend/app.py` 调用 `register_bulk_collect_routes(app, ctx)`）**：
+  - `GET /api/v1/bulk-collect/catalog`（`task:read`）：返回 20 份报表目录、默认月份与默认区域；
+  - `POST /api/v1/bulk-collect/jobs`（`task:create`）：请求体 `{target_month?, area_code?, subdir?, credentials:{bi,pos,ec}}`；校验月份/区域/子目录与三系统托管账号（租户归属、角色允许、授权有效），创建作业并异步启动，返回作业快照（20 条 `reports` 初始 `pending`）；
+  - `GET /api/v1/bulk-collect/jobs`、`GET /api/v1/bulk-collect/jobs/{job_id}`：列表/详情（租户隔离；USER 仅本人，同租户 ADMIN 可见）；
+  - `GET /api/v1/bulk-collect/jobs/{job_id}/manifest`：返回 `manifest.json`；
+  - `GET /api/v1/bulk-collect/jobs/{job_id}/archive.zip`：流式 ZIP（成功文件 + 最新 `manifest.json`）；
+  - `GET /api/v1/bulk-collect/jobs/{job_id}/files/{report_key}`：单表文件流式下载；
+  - 作业终态：`completed`（20/20 成功）、`partial_failed`（部分成功，保留已下载文件与失败明细）、`failed`。
+- **前端（`frontend/src/views/BulkCollectView.vue`、`api/bulk_collect.ts`、`types/api.ts`、`router/index.ts`、`components/TopNavShell.vue`）**：
+  - 新增 `/collect` 路由与「⑦ 一键采集」导航；表单支持目标月份（默认当月）、区域编码（默认 `QY1201`）、保存子目录、BI/POS/EC 托管账号选择（按名称关键词自动匹配）；
+  - 1.5 秒轮询展示进度条、成功/失败/待处理计数、20 张表逐行状态/行数/大小/耗时/失败原因或回退说明、单表下载与一键 ZIP 下载、最近采集记录列表。
+- **验收状态（W35 已落盘待入库）**：`tests/test_w35_deterministic_bulk_collect.py` `6 passed`（4.58s）；`frontend/tests/w35_bulk_collect.spec.ts` `4 passed`；SQLite 全量 `326 passed, 0 failed, 0 skipped`（461.96s）；PG16 `43 passed, 0 failed, 0 skipped`（126.17s，严格保持 `24` 表）；前端 `vue-tsc --noEmit` 0、`vitest run` `40 files / 157 passed`、`vite build` 通过；双 Compose `config --quiet` = 0；`BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = 0；真机复验 4105/2106/2101 店铺/4404/4104 东北过滤导出成功。

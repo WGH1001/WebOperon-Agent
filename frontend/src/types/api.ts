@@ -1055,3 +1055,86 @@ export interface HttpTrafficLogListResponse {
   summary: HttpTrafficLogSummary;
 }
 
+
+// ---------- W35 批量直采 ----------
+
+export interface BulkCollectReportSpec {
+  report_key: string;
+  name: string;
+  system: string;
+  system_label: string;
+  period: 'current' | 'prior';
+  area_policy: 'region' | 'all';
+  date_mode: 'range' | 'natural_month';
+}
+
+export interface BulkCollectCatalog {
+  target_month_default: string;
+  area_code_default: string;
+  total: number;
+  systems: { key: string; label: string }[];
+  reports: BulkCollectReportSpec[];
+}
+
+export interface BulkCollectItem {
+  report_key: string;
+  name: string;
+  system: string;
+  system_label: string;
+  period: 'current' | 'prior';
+  area_code: string;
+  area_filter: string;
+  filename: string | null;
+  size_bytes: number;
+  sha256: string | null;
+  row_count: number | null;
+  status: 'pending' | 'running' | 'success' | 'failed';
+  attempts: number;
+  duration_ms: number;
+  error: string | null;
+  note: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  target_month: string;
+}
+
+export interface BulkCollectSummary {
+  total: number;
+  success: number;
+  failed: number;
+  pending: number;
+}
+
+export interface BulkCollectJob {
+  job_id: string;
+  tenant_id: string;
+  owner_user_id: string;
+  target_month: string;
+  area_code: string;
+  subdir: string;
+  download_dir: string;
+  status: 'queued' | 'running' | 'completed' | 'partial_failed' | 'failed';
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+  summary: BulkCollectSummary;
+  reports: BulkCollectItem[];
+  total: number;
+  success_count: number;
+  failed_count: number;
+  archive_ready: boolean;
+  manifest_url: string;
+  archive_url: string;
+}
+
+export interface BulkCollectCreatePayload {
+  target_month: string;
+  area_code: string;
+  subdir: string;
+  credentials: {
+    bi: string;
+    pos: string;
+    ec: string;
+  };
+}

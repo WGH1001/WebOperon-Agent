@@ -1,0 +1,671 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { useRouter } from 'vue-router';
+import {
+  createBulkCollectJob,
+  downloadBulkCollectArchive,
+  downloadBulkCollectFile,
+  fetchBulkCollectCatalog,
+  fetchBulkCollectCredentialOptions,
+  fetchBulkCollectJob,
+  fetchBulkCollectJobs,
+} from '../api/bulk_collect';
+import { ApiError } from '../api/client';
+import TopNavShell from '../components/TopNavShell.vue';
+import { useAuthStore } from '../stores/auth';
+import type {
+  BulkCollectCatalog,
+  BulkCollectItem,
+  BulkCollectJob,
+  CredentialOption,
+} from '../types/api';
+
+const auth = useAuthStore();
+const router = useRouter();
+
+const catalog = ref<BulkCollectCatalog | null>(null);
+const credentialOptions = ref<CredentialOption[]>([]);
+const jobs = ref<BulkCollectJob[]>([]);
+const activeJob = ref<BulkCollectJob | null>(null);
+const loading = ref(false);
+const downloading = ref(false);
+const errorMsg = ref('');
+const successMsg = ref('');
+let pollTimer: number | null = null;
+
+const form = reactive({
+  targetMonth: '',
+  areaCode: 'QY1201',
+  subdir: '',
+  biCred: '',
+  posCred: '',
+  ecCred: '',
+});
+
+const TERMINAL_JOB = new Set(['completed', 'partial_failed', 'failed']);
+
+const isRunning = computed(() => {
+  const st = activeJob.value?.status || '';
+  return st === 'queued' || st === 'running';
+});
+
+const progressPercent = computed(() => {
+  const job = activeJob.value;
+  if (!job || !job.total) {
+    return 0;
+  }
+  const done = job.summary.success + job.summary.failed;
+  return Math.min(100, Math.round((done / job.total) * 100));
+});
+
+const canSubmit = computed(() => {
+  return (
+    !loading.value &&
+    /^\d{4}-(0[1-9]|1[0-2])$/.test(form.targetMonth.trim()) &&
+    Boolean(form.biCred && form.posCred && form.ecCred) &&
+    Boolean(auth.canCreateTask)
+  );
+});
+
+function itemStatusLabel(status: string): string {
+  switch (status) {
+    case 'success':
+      return '已完成';
+    case 'failed':
+      return '失败';
+    case 'running':
+      return '采集中';
+    default:
+      return '等待中';
+  }
+}
+
+function jobStatusLabel(status: string): string {
+  switch (status) {
+    case 'completed':
+      return '全部完成';
+    case 'partial_failed':
+      return '部分成功';
+    case 'failed':
+      return '采集失败';
+    case 'running':
+      return '采集中';
+    default:
+      return '排队中';
+  }
+}
+
+function periodLabel(period: string): string {
+  return period === 'prior' ? '同期' : '当期';
+}
+
+function formatSize(bytes: number | null | undefined): string {
+  const value = Number(bytes || 0);
+  if (!value) {
+    return '-';
+  }
+  if (value >= 1024 * 1024) {
+    return `${(value / 1024 / 1024).toFixed(2)} MB`;
+  }
+  if (value >= 1024) {
+    return `${(value / 1024).toFixed(1)} KB`;
+  }
+  return `${value} B`;
+}
+
+function formatDuration(ms: number | null | undefined): string {
+  const value = Number(ms || 0);
+  if (!value) {
+    return '-';
+  }
+  return value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${value} ms`;
+}
+
+function formatTime(raw: string | null | undefined): string {
+  if (!raw) {
+    return '-';
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) {
+    return raw;
+  }
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+
+function guessCredential(kind: 'bi' | 'pos' | 'ec', options: CredentialOption[]): string {
+  if (!options.length) {
+    return '';
+  }
+  const keywords: Record<string, RegExp> = {
+    bi: /(^|[^a-z])(bi|fine|finer)|帆软|报表/i,
+    pos: /pos|收银|门店/i,
+    ec: /(^|[^a-z])ec([^a-z]|$)|企微|社群/i,
+  };
+  const matched = options.find((o) => keywords[kind].test(`${o.display_name} ${o.credential_id}`));
+  return matched ? matched.credential_id : '';
+}
+
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function schedulePoll(jobId: string): void {
+  stopPolling();
+  pollTimer = window.setTimeout(() => {
+    void pollJob(jobId);
+  }, 1500);
+}
+
+async function pollJob(jobId: string): Promise<void> {
+  try {
+    const job = await fetchBulkCollectJob(jobId);
+    if (activeJob.value?.job_id === jobId) {
+      activeJob.value = job;
+    }
+    if (TERMINAL_JOB.has(job.status)) {
+      stopPolling();
+      void refreshJobs();
+      return;
+    }
+    schedulePoll(jobId);
+  } catch (err) {
+    stopPolling();
+    if (err instanceof ApiError) {
+      errorMsg.value = err.message;
+    } else {
+      errorMsg.value = '获取采集进度失败，请稍后重试';
+    }
+  }
+}
+
+async function refreshJobs(): Promise<void> {
+  try {
+    const resp = await fetchBulkCollectJobs();
+    jobs.value = resp.jobs || [];
+  } catch {
+    // 历史列表加载失败不影响当前采集展示
+  }
+}
+
+async function loadInitial(): Promise<void> {
+  errorMsg.value = '';
+  try {
+    const [cat, opts] = await Promise.all([
+      fetchBulkCollectCatalog(),
+      fetchBulkCollectCredentialOptions(),
+    ]);
+    catalog.value = cat;
+    credentialOptions.value = opts;
+    form.targetMonth = cat.target_month_default;
+    form.areaCode = cat.area_code_default || 'QY1201';
+    form.biCred = guessCredential('bi', opts);
+    form.posCred = guessCredential('pos', opts);
+    form.ecCred = guessCredential('ec', opts);
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '加载采集配置失败';
+  }
+  await refreshJobs();
+}
+
+async function submitJob(): Promise<void> {
+  if (!canSubmit.value) {
+    return;
+  }
+  loading.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const job = await createBulkCollectJob({
+      target_month: form.targetMonth.trim(),
+      area_code: form.areaCode.trim() || catalog.value?.area_code_default || 'QY1201',
+      subdir: form.subdir.trim(),
+      credentials: {
+        bi: form.biCred,
+        pos: form.posCred,
+        ec: form.ecCred,
+      },
+    });
+    activeJob.value = job;
+    successMsg.value = `已启动 ${job.target_month} 批量采集（共 ${job.total} 份报表）`;
+    if (!TERMINAL_JOB.has(job.status)) {
+      schedulePoll(job.job_id);
+    }
+    await refreshJobs();
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '启动批量采集失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+function selectHistoryJob(job: BulkCollectJob): void {
+  activeJob.value = job;
+  stopPolling();
+  if (!TERMINAL_JOB.has(job.status)) {
+    schedulePoll(job.job_id);
+  }
+}
+
+function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function downloadArchive(): Promise<void> {
+  const job = activeJob.value;
+  if (!job || !job.archive_ready || downloading.value) {
+    return;
+  }
+  downloading.value = true;
+  errorMsg.value = '';
+  try {
+    const { blob, filename } = await downloadBulkCollectArchive(job.job_id, `${job.job_id}.zip`);
+    triggerBrowserDownload(blob, filename);
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '下载压缩包失败';
+  } finally {
+    downloading.value = false;
+  }
+}
+
+async function downloadSingle(item: BulkCollectItem): Promise<void> {
+  const job = activeJob.value;
+  if (!job || item.status !== 'success') {
+    return;
+  }
+  errorMsg.value = '';
+  try {
+    const { blob, filename } = await downloadBulkCollectFile(
+      job.job_id,
+      item.report_key,
+      item.filename || `${item.report_key}.xlsx`,
+    );
+    triggerBrowserDownload(blob, filename);
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '下载单表失败';
+  }
+}
+
+function handleLogout(): void {
+  stopPolling();
+  auth.logout();
+  void router.push('/login');
+}
+
+onMounted(() => {
+  void loadInitial();
+});
+
+onBeforeUnmount(() => {
+  stopPolling();
+});
+</script>
+
+<template>
+  <div class="view-shell" data-testid="bulk-collect-view">
+    <TopNavShell @logout="handleLogout" />
+    <main class="view-container">
+      <div class="view-header-row">
+        <div>
+          <h1 class="view-title">一键批量采集本月数据</h1>
+          <p class="view-subtitle">
+            零模型调用，按北京时间自动计算目标月份日期区间，一次性采集 BI / POS / EC 三个系统共
+            {{ catalog?.total ?? 20 }} 份标准报表并生成数据清单
+          </p>
+        </div>
+        <span class="badge badge-sky" data-testid="bulk-catalog-badge">
+          标准报表 {{ catalog?.total ?? 20 }} 份
+        </span>
+      </div>
+
+      <div v-if="errorMsg" class="state-error" data-testid="bulk-error-box">
+        <span>{{ errorMsg }}</span>
+      </div>
+      <div v-if="successMsg" class="state-ok" data-testid="bulk-success-box">
+        <span>{{ successMsg }}</span>
+      </div>
+
+      <section class="panel-card" data-testid="bulk-form-panel">
+        <h2 class="panel-title">采集参数</h2>
+        <div class="form-grid">
+          <div class="field-row">
+            <label class="field-label" for="bulk-month">目标月份（默认当月，格式 YYYY-MM）</label>
+            <input
+              id="bulk-month"
+              v-model="form.targetMonth"
+              type="text"
+              class="input-control"
+              placeholder="2026-12"
+              data-testid="bulk-month-input"
+            />
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="bulk-area">区域编码（默认东北区域 QY1201）</label>
+            <input
+              id="bulk-area"
+              v-model="form.areaCode"
+              type="text"
+              class="input-control"
+              placeholder="QY1201"
+              data-testid="bulk-area-input"
+            />
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="bulk-subdir">保存子目录（可选，相对下载根目录）</label>
+            <input
+              id="bulk-subdir"
+              v-model="form.subdir"
+              type="text"
+              class="input-control"
+              placeholder="如 eeka_retail/2026-12"
+              data-testid="bulk-subdir-input"
+            />
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="bulk-cred-bi">BI 系统托管账号</label>
+            <select id="bulk-cred-bi" v-model="form.biCred" class="select-control" data-testid="bulk-cred-bi">
+              <option value="">请选择</option>
+              <option v-for="c in credentialOptions" :key="c.credential_id" :value="c.credential_id">
+                {{ c.display_name }}（{{ c.credential_id }}）
+              </option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="bulk-cred-pos">POS 系统托管账号</label>
+            <select id="bulk-cred-pos" v-model="form.posCred" class="select-control" data-testid="bulk-cred-pos">
+              <option value="">请选择</option>
+              <option v-for="c in credentialOptions" :key="c.credential_id" :value="c.credential_id">
+                {{ c.display_name }}（{{ c.credential_id }}）
+              </option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="bulk-cred-ec">EC 系统托管账号</label>
+            <select id="bulk-cred-ec" v-model="form.ecCred" class="select-control" data-testid="bulk-cred-ec">
+              <option value="">请选择</option>
+              <option v-for="c in credentialOptions" :key="c.credential_id" :value="c.credential_id">
+                {{ c.display_name }}（{{ c.credential_id }}）
+              </option>
+            </select>
+          </div>
+        </div>
+        <div class="action-row">
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="!canSubmit"
+            data-testid="bulk-start-btn"
+            @click="submitJob"
+          >
+            {{ loading ? '正在启动…' : '一键批量采集本月数据' }}
+          </button>
+          <span class="field-hint">
+            账号密码由账号保险柜加密保管，采集过程仅在内存中解密使用，不落盘、不写日志
+          </span>
+        </div>
+      </section>
+
+      <section v-if="activeJob" class="panel-card" data-testid="bulk-progress-panel">
+        <div class="progress-header">
+          <div>
+            <h2 class="panel-title">
+              采集进度 · {{ activeJob.target_month }}（{{ activeJob.area_code }}）
+            </h2>
+            <p class="field-hint">
+              作业编号 {{ activeJob.job_id }} ｜ 保存目录 {{ activeJob.download_dir }}
+            </p>
+          </div>
+          <div class="progress-actions">
+            <span class="badge badge-sky" data-testid="bulk-job-status">{{ jobStatusLabel(activeJob.status) }}</span>
+            <button
+              type="button"
+              class="btn btn-success"
+              :disabled="!activeJob.archive_ready || downloading"
+              data-testid="bulk-zip-btn"
+              @click="downloadArchive"
+            >
+              {{ downloading ? '正在打包…' : '一键下载 ZIP' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="progress-bar-wrap">
+          <div class="progress-bar-track">
+            <div
+              class="progress-bar-fill"
+              :style="{ width: progressPercent + '%' }"
+              data-testid="bulk-progress-bar"
+            />
+          </div>
+          <span class="progress-text" data-testid="bulk-progress-summary">
+            已完成 {{ activeJob.summary.success }} / {{ activeJob.summary.total }}，失败
+            {{ activeJob.summary.failed }}，待处理 {{ activeJob.summary.pending }}（{{ progressPercent }}%）
+          </span>
+        </div>
+
+        <div v-if="activeJob.error" class="state-error" data-testid="bulk-job-error">
+          <span>{{ activeJob.error }}</span>
+        </div>
+
+        <table class="report-table" data-testid="bulk-report-table">
+          <thead>
+            <tr>
+              <th>报表</th>
+              <th>系统</th>
+              <th>期间</th>
+              <th>区域</th>
+              <th>状态</th>
+              <th>行数</th>
+              <th>大小</th>
+              <th>耗时</th>
+              <th>说明</th>
+              <th>文件</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="item in activeJob.reports"
+              :key="item.report_key"
+              :data-testid="`bulk-report-row-${item.report_key}`"
+            >
+              <td>
+                <div class="report-name">{{ item.name }}</div>
+                <div class="report-key">{{ item.report_key }}</div>
+              </td>
+              <td>{{ item.system_label }}</td>
+              <td>{{ periodLabel(item.period) }}</td>
+              <td>{{ item.area_code }}</td>
+              <td>
+                <span
+                  class="badge"
+                  :class="item.status === 'success' ? 'badge-ok' : item.status === 'failed' ? 'badge-danger' : 'badge-sky'"
+                  :data-testid="`bulk-report-status-${item.report_key}`"
+                >
+                  {{ itemStatusLabel(item.status) }}
+                </span>
+              </td>
+              <td>{{ item.row_count ?? '-' }}</td>
+              <td>{{ formatSize(item.size_bytes) }}</td>
+              <td>{{ formatDuration(item.duration_ms) }}</td>
+              <td class="note-cell">
+                <span v-if="item.error">{{ item.error }}</span>
+                <span v-else-if="item.note">{{ item.note }}</span>
+                <span v-else>-</span>
+              </td>
+              <td>
+                <button
+                  v-if="item.status === 'success'"
+                  type="button"
+                  class="btn btn-sm"
+                  :data-testid="`bulk-download-${item.report_key}`"
+                  @click="downloadSingle(item)"
+                >
+                  下载
+                </button>
+                <span v-else>-</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="panel-card" data-testid="bulk-history-panel">
+        <h2 class="panel-title">最近采集记录</h2>
+        <p v-if="!jobs.length" class="field-hint">暂无采集记录</p>
+        <ul v-else class="job-list">
+          <li v-for="(job, idx) in jobs" :key="job.job_id" class="job-item">
+            <button
+              type="button"
+              class="job-link"
+              :data-testid="`bulk-history-item-${idx}`"
+              @click="selectHistoryJob(job)"
+            >
+              <span>{{ job.target_month }} · {{ job.area_code }}</span>
+              <span class="job-meta">
+                {{ jobStatusLabel(job.status) }} ｜ 成功 {{ job.summary.success }} / {{ job.summary.total }} ｜
+                {{ formatTime(job.created_at) }}
+              </span>
+            </button>
+          </li>
+        </ul>
+      </section>
+    </main>
+  </div>
+</template>
+
+<style scoped>
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.action-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.field-hint {
+  color: var(--text-muted, #6b7280);
+  font-size: 12px;
+}
+
+.progress-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.progress-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.progress-bar-wrap {
+  margin: 10px 0 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.progress-bar-track {
+  height: 10px;
+  border-radius: 6px;
+  background: rgba(100, 116, 139, 0.18);
+  overflow: hidden;
+}
+
+.progress-bar-fill {
+  height: 100%;
+  border-radius: 6px;
+  background: linear-gradient(90deg, #3b82f6, #22c55e);
+  transition: width 0.3s ease;
+}
+
+.progress-text {
+  font-size: 12px;
+  color: var(--text-muted, #4b5563);
+}
+
+.report-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.report-table th,
+.report-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+  text-align: left;
+  vertical-align: top;
+}
+
+.report-name {
+  font-weight: 600;
+}
+
+.report-key {
+  color: var(--text-muted, #6b7280);
+  font-family: monospace;
+  font-size: 11px;
+}
+
+.note-cell {
+  max-width: 260px;
+  word-break: break-word;
+}
+
+.badge-danger {
+  background: rgba(239, 68, 68, 0.15);
+  color: #b91c1c;
+}
+
+.job-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.job-link {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.job-meta {
+  color: var(--text-muted, #6b7280);
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

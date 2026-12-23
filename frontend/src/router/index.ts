@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router';
 import { registerUnauthorizedHandler, useAuthStore } from '../stores/auth';
 import ComplianceView from '../views/ComplianceView.vue';
 import BatchView from '../views/BatchView.vue';
+import BulkCollectView from '../views/BulkCollectView.vue';
 import CockpitView from '../views/CockpitView.vue';
 import CostView from '../views/CostView.vue';
 import DistillView from '../views/DistillView.vue';
@@ -53,6 +54,12 @@ const router = createRouter({
       path: '/model-config',
       name: 'model-config',
       component: ModelConfigView,
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/collect',
+      name: 'collect',
+      component: BulkCollectView,
       meta: { requiresAuth: true },
     },
     {

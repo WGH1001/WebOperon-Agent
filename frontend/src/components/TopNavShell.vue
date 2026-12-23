@@ -116,6 +116,15 @@ onMounted(() => {
           ⑥ 模型配置
         </button>
         <button
+          type="button"
+          class="tab-btn"
+          :class="{ 'tab-active': currentRouteName === 'collect' }"
+          data-testid="tab-collect"
+          @click="navigateTab('/collect')"
+        >
+          ⑦ 一键采集
+        </button>
+        <button
           v-if="isAdmin"
           type="button"
           class="tab-btn tab-admin"

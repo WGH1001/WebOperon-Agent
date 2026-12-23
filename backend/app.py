@@ -30,6 +30,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from backend.analytics import register_analytics_routes
 from backend.auth_store import AuthenticationError, AuthStore, PasswordPolicyViolationError
 from backend.batch_manager import BatchManager, BatchValidationError
+from backend.bulk_collector import register_bulk_collect_routes
 from backend.live_stream import LiveStreamHub
 from backend.models import (
     AdminUserModelConfigItemResponse,
@@ -6112,4 +6113,5 @@ def create_backend_app(
             offset=offset,
         )
 
+    register_bulk_collect_routes(app, ctx)
     return app
