@@ -1119,4 +1119,18 @@
 - **前端展示优化（`frontend/src/views/BulkCollectView.vue`）**：
   - 采集进度头部实时展示 `已用 MM:SS`（运行中 1s 跳动）或 `总耗时 MM:SS`（终态），「最近采集记录」每行同步展示总耗时；
   - 采集区域输入框明确标注「采集区域（当前仅支持东北区域 QY1201，留空默认东北区域；汇总对标表自动采集全区域）」并提供预设项提示。
-- **验收状态（W35.5 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（15/15）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `25 passed`（31.33s）；前端 `vue-tsc` 0、`vitest run` `40 files / 161 passed`（11.34s，含 `w35_bulk_collect.spec.ts` 8/8 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.94s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+- **验收状态（W35.5 已入库 `850e8ab`）**：`tests/test_w35_deterministic_bulk_collect.py`（15/15）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `25 passed`（31.33s）；前端 `vue-tsc` 0、`vitest run` `40 files / 161 passed`（11.34s，含 `w35_bulk_collect.spec.ts` 8/8 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.94s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+
+## 75. W35.6 批量直采登录错峰自动重试、FineBI 三并发与重试累计耗时收口
+
+> 保持 `APP_VERSION = "1.0.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；不改对外 REST 路径与响应键结构，仅强化登录稳健性、FineBI 并发度与 `failed_only` 累计耗时语义。
+
+- **登录错峰与统一自动重试（`core/direct_collector.py`）**：
+  - `run_collect_batch()` 新增可选参数 `login_stagger_sec: float = 1.5` 与 `finebi_max_concurrency: int = DEFAULT_FINEBI_MAX_CONCURRENCY`（`3`）；全量任务按活跃系统顺延启动（BI `0s` / POS `1.5s` / EC `3.0s`），单系统重采无额外等待；
+  - `_login_bi()` / `_login_pos()` / `_login_ec()` 统一支持 `max_login_attempts: int = 3` 与 `retry_backoff_sec: float = 2.0`，任意登录失败均关闭旧 `context` 并等待后开启全新 `context` 重试（取消异常不重试）；
+  - `_login_ec()` 填表后等待 `submit_stabilize_sec = 0.6s` 再点击登录，点击后 `reclick_after_sec = 5.0s` 内无 token 且登录按钮仍可见时自动补点一次；
+  - `DEFAULT_FINEBI_MAX_CONCURRENCY = 3`（同 `entry_id` 组内仍严格串行）。
+- **重试累计总耗时语义（`backend/bulk_collector.py`, `frontend/src/views/BulkCollectView.vue`）**：
+  - `BulkJob` 新增内存字段 `prior_duration_ms: int = 0`；`retry_job(mode="failed_only")` 保存上一轮 `effective_duration_ms()`，运行中与终态均按 `prior_duration_ms + 本轮耗时` 返回并持久化 `total_duration_ms`（不归零、不计人工空闲等待）；
+  - `BulkCollectView.vue` 锚定同步时刻平滑递增后端返回的累计 `total_duration_ms`。
+- **验收状态（W35.6 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（17/17）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `27 passed`（41.79s）；前端 `vue-tsc` 0、`vitest run` `40 files / 161 passed`（13.07s，含 `w35_bulk_collect.spec.ts` 8/8 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.36s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。

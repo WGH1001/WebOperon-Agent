@@ -22,6 +22,7 @@ from core.credential_vault import CredentialVault
 from core.direct_collector import (
     BEIJING_TZ,
     CATALOG_BY_KEY,
+    DEFAULT_FINEBI_MAX_CONCURRENCY,
     REPORT_CATALOG,
     _apply_finebi_region_filter,
     _collect_finebi_dashboard,
@@ -2143,3 +2144,464 @@ def test_w35_15_finebi_grouped_concurrency_and_smart_wait() -> None:
         assert elapsed < 1.0
 
     asyncio.run(_run())
+
+
+def test_w35_16_unified_login_auto_retry_fresh_context_and_ec_reclick() -> None:
+    """W35.6 · BI/POS/EC 统一 3 次自动重试（关旧 context 开新 context）与 EC 5s 补点登录按钮。"""
+
+    class _NoopGuard:
+        def check(self, url: str, *, context: str = "api_call") -> None:
+            return None
+
+    class _NavCtx:
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+    class _FakeLoc:
+        def __init__(self, on_click: Any = None) -> None:
+            self._on_click = on_click
+            self.first = self
+            self.last = self
+
+        async def click(self, **_k: Any) -> None:
+            if self._on_click:
+                self._on_click()
+
+    async def _run() -> None:
+        # 1. BI：第 1 次非 CAS 网络抖动失败 -> 关闭旧 context -> 第 2 次开启全新 context 成功
+        bi_ctxs: list[Any] = []
+
+        class _BiFlakyPage:
+            def __init__(self, attempt_no: int) -> None:
+                self.attempt_no = attempt_no
+                self.url = "https://fbi.eeka.com:47797/webroot/decision/login"
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                if self.attempt_no == 1:
+                    raise RuntimeError("transient net jitter")
+
+            async def query_selector(self, sel: str) -> Any:
+                return object() if sel == "#username" else None
+
+            async def wait_for_selector(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def fill(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            def expect_navigation(self, **_k: Any) -> Any:
+                return _NavCtx()
+
+            async def click(self, *_a: Any, **_k: Any) -> None:
+                self.url = "https://fbi.eeka.com:47797/webroot/decision#/directory"
+
+            async def title(self) -> str:
+                return "BI"
+
+        class _BiFlakyCtx:
+            def __init__(self, attempt_no: int) -> None:
+                self.attempt_no = attempt_no
+                self.closed = False
+
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return _BiFlakyPage(self.attempt_no)
+
+            async def cookies(self) -> list[dict[str, str]]:
+                if self.attempt_no >= 2:
+                    return [{"name": "fine_auth_token", "value": "tok-bi-retry-2"}]
+                return []
+
+            async def close(self) -> None:
+                self.closed = True
+
+        class _BiFlakyBrowser:
+            async def new_context(self, **_k: Any) -> Any:
+                c = _BiFlakyCtx(len(bi_ctxs) + 1)
+                bi_ctxs.append(c)
+                return c
+
+        ctx_bi, _cks_bi, tok_bi = await _login_bi(
+            _BiFlakyBrowser(),
+            username="u",
+            password="p",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            blocked_out=[],
+            timeout_sec=0.4,
+            poll_interval_sec=0.05,
+            max_login_attempts=3,
+            submit_stabilize_sec=0.01,
+            retry_backoff_sec=0.02,
+        )
+        assert tok_bi == "tok-bi-retry-2"
+        assert len(bi_ctxs) == 2
+        assert bi_ctxs[0].closed is True and ctx_bi is bi_ctxs[1] and bi_ctxs[1].closed is False
+
+        # 2. POS：第 1 次无 Cookie 超时 -> 关闭旧 context -> 第 2 次全新 context 登录成功
+        pos_ctxs: list[Any] = []
+
+        class _PosFlakyPage:
+            def __init__(self, attempt_no: int) -> None:
+                self.attempt_no = attempt_no
+                self.url = "https://pos.eeka.info:2022/Login/Index"
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def wait_for_selector(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def fill(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            def get_by_text(self, *_a: Any, **_k: Any) -> Any:
+                def _click() -> None:
+                    if self.attempt_no >= 2:
+                        self.url = "https://pos.eeka.info:2022/Home/Index"
+
+                return _FakeLoc(_click)
+
+            async def evaluate(self, _script: str) -> str:
+                return "POS 首页"
+
+            async def title(self) -> str:
+                return "POS"
+
+        class _PosFlakyCtx:
+            def __init__(self, attempt_no: int) -> None:
+                self.attempt_no = attempt_no
+                self.closed = False
+
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return _PosFlakyPage(self.attempt_no)
+
+            async def cookies(self) -> list[dict[str, str]]:
+                if self.attempt_no >= 2:
+                    return [{"name": "ASP.NET_SessionId", "value": "pos-retry-ok"}]
+                return []
+
+            async def close(self) -> None:
+                self.closed = True
+
+        class _PosFlakyBrowser:
+            async def new_context(self, **_k: Any) -> Any:
+                c = _PosFlakyCtx(len(pos_ctxs) + 1)
+                pos_ctxs.append(c)
+                return c
+
+        ctx_pos, cks_pos = await _login_pos(
+            _PosFlakyBrowser(),
+            username="u",
+            password="p",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            region_name="东北区域",
+            timeout_sec=0.25,
+            poll_interval_sec=0.05,
+            max_login_attempts=3,
+            retry_backoff_sec=0.02,
+        )
+        assert cks_pos["ASP.NET_SessionId"] == "pos-retry-ok"
+        assert len(pos_ctxs) == 2
+        assert pos_ctxs[0].closed is True and ctx_pos is pos_ctxs[1] and pos_ctxs[1].closed is False
+
+        # 3a. EC：首次点击未触发，超过 reclick_after_sec 且按钮仍可见时补点一次即成功
+        ec_reclick_clicks = {"n": 0}
+
+        class _EcReclickMouse:
+            async def click(self, *_a: Any) -> None:
+                ec_reclick_clicks["n"] += 1
+
+        class _EcReclickPage:
+            url = "https://ec-console.eeka.com/login"
+            mouse = _EcReclickMouse()
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def wait_for_selector(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def fill(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def evaluate(self, script: str, *_a: Any) -> Any:
+                if "querySelectorAll" in script:
+                    return [{"x": 100, "y": 200, "w": 4000}]
+                if ec_reclick_clicks["n"] >= 2:
+                    return {"UVYC3FE78": "ec-reclick-ok"}
+                return {}
+
+            async def title(self) -> str:
+                return ""
+
+        class _EcReclickCtx:
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return _EcReclickPage()
+
+            async def cookies(self) -> list[dict[str, str]]:
+                return [{"name": "sid", "value": "c", "domain": ".eeka.com"}]
+
+            async def close(self) -> None:
+                return None
+
+        class _EcReclickBrowser:
+            async def new_context(self, **_k: Any) -> Any:
+                return _EcReclickCtx()
+
+        _ctx_ec1, _cks_ec1, tok_ec1 = await _login_ec(
+            _EcReclickBrowser(),
+            username="u",
+            password="p",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            timeout_sec=0.6,
+            poll_interval_sec=0.05,
+            max_login_attempts=3,
+            submit_stabilize_sec=0.01,
+            reclick_after_sec=0.08,
+            retry_backoff_sec=0.02,
+        )
+        assert tok_ec1 == "ec-reclick-ok"
+        assert ec_reclick_clicks["n"] == 2
+
+        # 3b. EC：第 1 次尝试超时失败 -> 关旧 context -> 第 2 次开启全新 context 成功
+        ec_ctxs: list[Any] = []
+
+        class _EcRetryMouse:
+            async def click(self, *_a: Any) -> None:
+                return None
+
+        class _EcRetryPage:
+            def __init__(self, attempt_no: int) -> None:
+                self.attempt_no = attempt_no
+                self.url = "https://ec-console.eeka.com/login"
+                self.mouse = _EcRetryMouse()
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def wait_for_selector(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def fill(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def evaluate(self, script: str, *_a: Any) -> Any:
+                if "querySelectorAll" in script:
+                    return [{"x": 100, "y": 200, "w": 4000}]
+                if self.attempt_no >= 2:
+                    return {"UVYC3FE78": "ec-fresh-ctx-ok"}
+                return {}
+
+            async def title(self) -> str:
+                return "EC"
+
+        class _EcRetryCtx:
+            def __init__(self, attempt_no: int) -> None:
+                self.attempt_no = attempt_no
+                self.closed = False
+
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return _EcRetryPage(self.attempt_no)
+
+            async def cookies(self) -> list[dict[str, str]]:
+                return [{"name": "sid", "value": "c2", "domain": ".eeka.com"}]
+
+            async def close(self) -> None:
+                self.closed = True
+
+        class _EcRetryBrowser:
+            async def new_context(self, **_k: Any) -> Any:
+                c = _EcRetryCtx(len(ec_ctxs) + 1)
+                ec_ctxs.append(c)
+                return c
+
+        ctx_ec2, _cks_ec2, tok_ec2 = await _login_ec(
+            _EcRetryBrowser(),
+            username="u",
+            password="p",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            timeout_sec=0.22,
+            poll_interval_sec=0.05,
+            max_login_attempts=3,
+            submit_stabilize_sec=0.01,
+            reclick_after_sec=1.0,
+            retry_backoff_sec=0.02,
+        )
+        assert tok_ec2 == "ec-fresh-ctx-ok"
+        assert len(ec_ctxs) == 2
+        assert ec_ctxs[0].closed is True and ctx_ec2 is ec_ctxs[1] and ec_ctxs[1].closed is False
+
+    asyncio.run(_run())
+
+
+def test_w35_17_finebi_default_concurrency_3_and_failed_only_cumulative_duration(tmp_path: Path) -> None:
+    """W35.6 · FineBI 默认并发=3（同 entry_id 仍串行）及 failed_only 重试累加总耗时（不计空闲间隔）。"""
+    assert DEFAULT_FINEBI_MAX_CONCURRENCY == 3
+    finebi_specs = [s for s in REPORT_CATALOG if s.system == "bi_finebi"]
+
+    async def _check_c3() -> None:
+        in_flight = 0
+        max_in_flight = 0
+        active_entries: set[str] = set()
+        overlap = False
+
+        async def _run_one(spec: Any) -> None:
+            nonlocal in_flight, max_in_flight, overlap
+            if spec.entry_id in active_entries:
+                overlap = True
+            active_entries.add(spec.entry_id)
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.05)
+            finally:
+                in_flight -= 1
+                active_entries.discard(spec.entry_id)
+
+        await run_finebi_grouped_specs(finebi_specs, _run_one)
+        assert max_in_flight == 3
+        assert overlap is False
+
+    asyncio.run(_check_c3())
+
+    # failed_only 重试累加总耗时（不归零、不把人工空闲等待计入总耗时）
+    app1 = _build_app(tmp_path)
+    ctx1 = app1.state.backend_ctx
+    seeded = _seed_tenant(ctx1, "tenant_a")
+    _, adm_pw = seeded["adm"]
+    _, usr_pw = seeded["usr"]
+    xlsx = _xlsx_bytes(3)
+    round_no = {"n": 0}
+
+    async def _two_round_runner(**kwargs: Any) -> dict[str, Any]:
+        round_no["n"] += 1
+        await asyncio.sleep(0.14)
+        batch_dir: Path = kwargs["batch_dir"]
+        manifest0 = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
+        items = manifest0["reports"]
+        if round_no["n"] == 1:
+            spec0 = CATALOG_BY_KEY[items[0]["report_key"]]
+            fname0 = build_output_filename(spec0, kwargs["target_month"], kwargs["area_code"])
+            (batch_dir / fname0).write_bytes(xlsx)
+            items[0].update(
+                {
+                    "status": "success",
+                    "filename": fname0,
+                    "size_bytes": len(xlsx),
+                    "sha256": "r1",
+                    "row_count": 3,
+                    "attempts": 1,
+                    "duration_ms": 10,
+                }
+            )
+            for it in items[1:]:
+                it.update({"status": "failed", "error": "transient login err", "attempts": 1})
+        else:
+            only_keys = set(kwargs.get("only_report_keys") or [])
+            for it in items:
+                if it["report_key"] in only_keys:
+                    spec = CATALOG_BY_KEY[it["report_key"]]
+                    fname = build_output_filename(spec, kwargs["target_month"], kwargs["area_code"])
+                    (batch_dir / fname).write_bytes(xlsx)
+                    it.update(
+                        {
+                            "status": "success",
+                            "filename": fname,
+                            "size_bytes": len(xlsx),
+                            "sha256": "r2",
+                            "row_count": 3,
+                            "attempts": 1,
+                            "duration_ms": 10,
+                        }
+                    )
+        manifest = build_manifest(
+            job_id=kwargs["job_id"],
+            tenant_id=kwargs["tenant_id"],
+            target_month=kwargs["target_month"],
+            area_code=kwargs["area_code"],
+            download_dir=kwargs["download_dir"],
+            items=items,
+        )
+        write_manifest_atomic(batch_dir, manifest)
+        return manifest
+
+    ctx1.bulk_collector.runner = _two_round_runner
+
+    with TestClient(app1) as client1:
+        adm_hdr = _hdr(_login(client1, "tenant_a", "adm", adm_pw))
+        usr_hdr = _hdr(_login(client1, "tenant_a", "usr", usr_pw))
+        for cid in ("cred_bi", "cred_pos", "cred_ec"):
+            _create_credential(client1, adm_hdr, adm_pw, cid, "u_cum", "PassCum1!")
+
+        r1 = client1.post(
+            "/api/v1/bulk-collect/jobs",
+            json={
+                "target_month": "2025-12",
+                "area_code": "QY1201",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+            },
+            headers=usr_hdr,
+        )
+        assert r1.status_code == 201, r1.text
+        job_id = r1.json()["job_id"]
+
+        after_r1: dict[str, Any] = {}
+        for _ in range(100):
+            cur = client1.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_hdr).json()
+            if cur["status"] in ("completed", "partial_failed", "failed", "cancelled"):
+                after_r1 = cur
+                break
+            time.sleep(0.02)
+        assert after_r1["status"] == "partial_failed"
+        dur_r1 = after_r1["total_duration_ms"]
+        assert dur_r1 >= 120
+
+        # 模拟人工操作前空闲等待 0.35s，不应被计入累计总耗时
+        time.sleep(0.35)
+
+        retry_resp = client1.post(
+            f"/api/v1/bulk-collect/jobs/{job_id}/retry",
+            json={"mode": "failed_only"},
+            headers=usr_hdr,
+        )
+        assert retry_resp.status_code == 200, retry_resp.text
+        # 重试发起瞬间已保留上一轮累计耗时，绝不归零
+        assert retry_resp.json()["total_duration_ms"] >= dur_r1
+
+        after_r2: dict[str, Any] = {}
+        for _ in range(100):
+            cur = client1.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_hdr).json()
+            if cur["status"] in ("completed", "partial_failed", "failed", "cancelled"):
+                after_r2 = cur
+                break
+            time.sleep(0.02)
+        assert after_r2["status"] == "completed"
+        dur_total = after_r2["total_duration_ms"]
+        # 累计耗时 >= 两轮运行之和，且明显小于「两轮 + 350ms 空闲」
+        assert dur_total >= dur_r1 + 120
+        assert dur_total < dur_r1 + 330
+
+        man = client1.get(f"/api/v1/bulk-collect/jobs/{job_id}/manifest", headers=usr_hdr).json()
+        assert man["total_duration_ms"] == dur_total
+
+    # 重启恢复校验累计总耗时保留
+    app2 = _build_app(tmp_path)
+    with TestClient(app2) as client2:
+        adm_hdr2 = _hdr(_login(client2, "tenant_a", "adm", adm_pw))
+        reloaded = client2.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=adm_hdr2).json()
+        assert reloaded["total_duration_ms"] == dur_total

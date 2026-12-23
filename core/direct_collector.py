@@ -1347,6 +1347,10 @@ async def _launch_browser(playwright: Any, settings: AppSettings) -> Any:
 
 
 _BI_SUBMIT_SELECTOR = 'input[type="submit"], button[type="submit"], .btn-submit, #loginBtn'
+_EC_LOGIN_BTN_JS = """() => { const cands=[]; for (const el of document.querySelectorAll('button,[role=button],a,span,div')) {
+    const t=(el.textContent||'').trim(); if (t==='登录') { const r=el.getBoundingClientRect(); const cs=getComputedStyle(el);
+    if (r.width>0 && r.height>0 && cs.visibility!=='hidden' && cs.display!=='none') cands.push({x:r.x+r.width/2,y:r.y+r.height/2,w:r.width*r.height});
+} } cands.sort((a,b)=>b.w-a.w); return cands; }"""
 
 
 async def _login_bi(
@@ -1358,35 +1362,39 @@ async def _login_bi(
     blocked_out: list[str],
     timeout_sec: float = 35.0,
     poll_interval_sec: float = 0.5,
-    max_login_attempts: int = 2,
+    max_login_attempts: int = 3,
     submit_stabilize_sec: float = 0.8,
+    retry_backoff_sec: float = 2.0,
 ) -> tuple[Any, dict[str, str], str]:
-    context = await browser.new_context(
-        ignore_https_errors=True,
-        viewport={"width": 1600, "height": 1000},
-        locale="zh-CN",
-        accept_downloads=True,
-    )
-    await _BrowserGuard.install(context, url_guard)
-    page = await context.new_page()
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
     max_attempts = max(1, int(max_login_attempts))
     stabilize_sec = max(0.0, float(submit_stabilize_sec))
+    backoff_sec = min(max(0.0, float(retry_backoff_sec)), max(0.05, max_wait))
+    last_exc: Exception | None = None
 
-    async def _extract_bi_session() -> tuple[dict[str, str], str]:
-        cookies_list = await context.cookies()
-        cookies = {c["name"]: c["value"] for c in cookies_list if c.get("name") and c.get("value")}
-        return cookies, cookies.get("fine_auth_token", "")
+    for attempt in range(1, max_attempts + 1):
+        context = await browser.new_context(
+            ignore_https_errors=True,
+            viewport={"width": 1600, "height": 1000},
+            locale="zh-CN",
+            accept_downloads=True,
+        )
+        await _BrowserGuard.install(context, url_guard)
+        page = await context.new_page()
 
-    def _is_decision_logged_in(cur_url: str, token: str) -> bool:
-        if not token:
-            return False
-        low = cur_url.lower()
-        return "/decision" in low and "login" not in low
+        async def _extract_bi_session() -> tuple[dict[str, str], str]:
+            cookies_list = await context.cookies()
+            cookies = {c["name"]: c["value"] for c in cookies_list if c.get("name") and c.get("value")}
+            return cookies, cookies.get("fine_auth_token", "")
 
-    try:
-        for attempt in range(1, max_attempts + 1):
+        def _is_decision_logged_in(cur_url: str, token: str) -> bool:
+            if not token:
+                return False
+            low = cur_url.lower()
+            return "/decision" in low and "login" not in low
+
+        try:
             await page.goto(
                 f"{BI_BASE}/webroot/decision#/directory?activeTab=dec-tabs-homepage",
                 wait_until="domcontentloaded",
@@ -1421,13 +1429,10 @@ async def _login_bi(
                 cookies, token = await _extract_bi_session()
                 if token:
                     return context, cookies, token
-                cur_url = str(getattr(page, "url", "") or "")
-                if "/cas/login" in cur_url.lower() and attempt < max_attempts:
-                    continue
                 diag = await _safe_page_diag(page, (username, password))
                 raise ValueError(f"BI 登录页面未就绪且未获取到会话令牌 ({diag})")
 
-            # 等待提交按钮可点击并短暂停顿，降低三系统并发冷启动时 CAS 表单脚本未就绪概率
+            # 等待提交按钮可点击并短暂停顿，降低并发冷启动时 CAS 表单脚本未就绪概率
             try:
                 wait_fn = getattr(page, "wait_for_selector", None)
                 if callable(wait_fn):
@@ -1462,16 +1467,22 @@ async def _login_bi(
                     break
                 await asyncio.sleep(poll_step)
 
-            cur_url = str(getattr(page, "url", "") or "")
-            if "/cas/login" in cur_url.lower() and attempt < max_attempts:
+            diag = await _safe_page_diag(page, (username, password))
+            raise ValueError(f"BI 登录后未获取到会话令牌 ({diag})")
+        except asyncio.CancelledError:
+            await context.close()
+            raise
+        except Exception as exc:
+            await context.close()
+            last_exc = exc
+            if attempt < max_attempts:
+                if backoff_sec > 0:
+                    await asyncio.sleep(backoff_sec)
                 continue
-            break
+            raise
 
-        diag = await _safe_page_diag(page, (username, password))
-        raise ValueError(f"BI 登录后未获取到会话令牌 ({diag})")
-    except Exception:
-        await context.close()
-        raise
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _login_pos(
@@ -1483,71 +1494,89 @@ async def _login_pos(
     region_name: str,
     timeout_sec: float = 35.0,
     poll_interval_sec: float = 0.5,
+    max_login_attempts: int = 3,
+    retry_backoff_sec: float = 2.0,
 ) -> tuple[Any, dict[str, str]]:
-    context = await browser.new_context(
-        ignore_https_errors=True,
-        viewport={"width": 1500, "height": 950},
-        locale="zh-CN",
-        accept_downloads=True,
-    )
-    await _BrowserGuard.install(context, url_guard)
-    page = await context.new_page()
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
-    try:
-        await page.goto(f"{POS_BASE}/Login/Index", wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_selector("#username", timeout=20000)
-        await page.fill("#username", username)
-        await page.fill("#password", password)
-        await page.get_by_text("登 录", exact=False).last.click(timeout=8000)
+    max_attempts = max(1, int(max_login_attempts))
+    backoff_sec = min(max(0.0, float(retry_backoff_sec)), max(0.05, max_wait))
+    last_exc: Exception | None = None
 
-        region_handled = False
-        deadline = time.monotonic() + max_wait
-        while True:
-            txt = ""
-            try:
-                raw_txt = await page.evaluate(
-                    "() => (document.body && document.body.innerText || '').replace(/\\s+/g,' ').slice(0,600)"
-                )
-                txt = str(raw_txt or "")
-            except Exception:
+    for attempt in range(1, max_attempts + 1):
+        context = await browser.new_context(
+            ignore_https_errors=True,
+            viewport={"width": 1500, "height": 950},
+            locale="zh-CN",
+            accept_downloads=True,
+        )
+        await _BrowserGuard.install(context, url_guard)
+        page = await context.new_page()
+        try:
+            await page.goto(f"{POS_BASE}/Login/Index", wait_until="domcontentloaded", timeout=60000)
+            await page.wait_for_selector("#username", timeout=20000)
+            await page.fill("#username", username)
+            await page.fill("#password", password)
+            await page.get_by_text("登 录", exact=False).last.click(timeout=8000)
+
+            region_handled = False
+            deadline = time.monotonic() + max_wait
+            while True:
                 txt = ""
+                try:
+                    raw_txt = await page.evaluate(
+                        "() => (document.body && document.body.innerText || '').replace(/\\s+/g,' ').slice(0,600)"
+                    )
+                    txt = str(raw_txt or "")
+                except Exception:
+                    txt = ""
 
-            if "门店区域" in txt and not region_handled:
-                await page.locator(".layui-form-select").first.click()
-                await page.wait_for_timeout(800)
-                dds = await page.locator("dd").all_inner_texts()
-                labels = [d.strip() for d in dds if d.strip()]
-                pick = region_name if any(region_name == x for x in labels) else None
-                if not pick:
-                    cands = [x for x in labels if "请选择" not in x]
-                    pick = cands[0] if cands else None
-                if pick:
-                    await page.get_by_text(pick, exact=True).last.click()
-                    await page.wait_for_timeout(500)
-                    await page.get_by_text("保存", exact=True).first.click()
-                region_handled = True
+                if "门店区域" in txt and not region_handled:
+                    await page.locator(".layui-form-select").first.click()
+                    await page.wait_for_timeout(800)
+                    dds = await page.locator("dd").all_inner_texts()
+                    labels = [d.strip() for d in dds if d.strip()]
+                    pick = region_name if any(region_name == x for x in labels) else None
+                    if not pick:
+                        cands = [x for x in labels if "请选择" not in x]
+                        pick = cands[0] if cands else None
+                    if pick:
+                        await page.get_by_text(pick, exact=True).last.click()
+                        await page.wait_for_timeout(500)
+                        await page.get_by_text("保存", exact=True).first.click()
+                    region_handled = True
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(poll_step)
+                    continue
+
+                cookies_list = await context.cookies()
+                cookies = {c["name"]: c["value"] for c in cookies_list if c.get("name") and c.get("value")}
+                cur_url = str(getattr(page, "url", "") or "")
+                on_login_page = "/login" in cur_url.lower()
+                if cookies and "门店区域" not in txt and not on_login_page:
+                    return context, cookies
+
                 if time.monotonic() >= deadline:
                     break
                 await asyncio.sleep(poll_step)
+
+            diag = await _safe_page_diag(page, (username, password))
+            raise ValueError(f"POS 登录后未获取到会话 Cookie ({diag})")
+        except asyncio.CancelledError:
+            await context.close()
+            raise
+        except Exception as exc:
+            await context.close()
+            last_exc = exc
+            if attempt < max_attempts:
+                if backoff_sec > 0:
+                    await asyncio.sleep(backoff_sec)
                 continue
+            raise
 
-            cookies_list = await context.cookies()
-            cookies = {c["name"]: c["value"] for c in cookies_list if c.get("name") and c.get("value")}
-            cur_url = str(getattr(page, "url", "") or "")
-            on_login_page = "/login" in cur_url.lower()
-            if cookies and "门店区域" not in txt and not on_login_page:
-                return context, cookies
-
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(poll_step)
-
-        diag = await _safe_page_diag(page, (username, password))
-        raise ValueError(f"POS 登录后未获取到会话 Cookie ({diag})")
-    except Exception:
-        await context.close()
-        raise
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _login_ec(
@@ -1558,67 +1587,100 @@ async def _login_ec(
     url_guard: _UrlGuard,
     timeout_sec: float = 35.0,
     poll_interval_sec: float = 0.5,
+    max_login_attempts: int = 3,
+    submit_stabilize_sec: float = 0.6,
+    reclick_after_sec: float = 5.0,
+    retry_backoff_sec: float = 2.0,
 ) -> tuple[Any, dict[str, str], str]:
-    context = await browser.new_context(
-        ignore_https_errors=True,
-        viewport={"width": 1500, "height": 950},
-        locale="zh-CN",
-        accept_downloads=True,
-    )
-    await _BrowserGuard.install(context, url_guard)
-    page = await context.new_page()
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
-    try:
-        await page.goto(f"{EC_CONSOLE_BASE}/workplace", wait_until="domcontentloaded", timeout=90000)
-        await page.wait_for_selector('input[placeholder*="登录名"]', timeout=45000)
-        await page.fill('input[placeholder*="登录名"]', username)
-        await page.fill('input[type="password"]', password)
-        pt = await page.evaluate(
-            """() => { const cands=[]; for (const el of document.querySelectorAll('button,[role=button],a,span,div')) {
-                const t=(el.textContent||'').trim(); if (t==='登录') { const r=el.getBoundingClientRect(); const cs=getComputedStyle(el);
-                if (r.width>0 && r.height>0 && cs.visibility!=='hidden' && cs.display!=='none') cands.push({x:r.x+r.width/2,y:r.y+r.height/2,w:r.width*r.height});
-            } } cands.sort((a,b)=>b.w-a.w); return cands; }"""
+    max_attempts = max(1, int(max_login_attempts))
+    stabilize_sec = max(0.0, float(submit_stabilize_sec))
+    reclick_wait = max(0.05, float(reclick_after_sec))
+    backoff_sec = min(max(0.0, float(retry_backoff_sec)), max(0.05, max_wait))
+    last_exc: Exception | None = None
+
+    for attempt in range(1, max_attempts + 1):
+        context = await browser.new_context(
+            ignore_https_errors=True,
+            viewport={"width": 1500, "height": 950},
+            locale="zh-CN",
+            accept_downloads=True,
         )
-        if not pt:
-            await page.get_by_text("登录", exact=True).last.click(timeout=8000)
-        else:
-            await page.mouse.click(pt[0]["x"], pt[0]["y"])
+        await _BrowserGuard.install(context, url_guard)
+        page = await context.new_page()
+        try:
+            await page.goto(f"{EC_CONSOLE_BASE}/workplace", wait_until="domcontentloaded", timeout=90000)
+            await page.wait_for_selector('input[placeholder*="登录名"]', timeout=45000)
+            await page.fill('input[placeholder*="登录名"]', username)
+            await page.fill('input[type="password"]', password)
+            if stabilize_sec > 0:
+                await asyncio.sleep(min(stabilize_sec, max_wait))
 
-        deadline = time.monotonic() + max_wait
-        while True:
-            token = ""
-            try:
-                ls = await page.evaluate("() => Object.fromEntries(Object.entries(localStorage))")
-            except Exception:
-                ls = None
-            if isinstance(ls, dict):
-                if isinstance(ls.get("UVYC3FE78"), str) and ls["UVYC3FE78"].strip():
-                    token = ls["UVYC3FE78"].strip()
-                else:
-                    for _k, v in ls.items():
-                        if isinstance(v, str) and re.match(
-                            r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
-                            v,
-                        ):
-                            token = v
-                            break
-            if token:
-                cookies = {
-                    c["name"]: c["value"]
-                    for c in await context.cookies()
-                    if c.get("name") and "eeka" in str(c.get("domain", ""))
-                }
-                return context, cookies, token
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(poll_step)
+            pt = await page.evaluate(_EC_LOGIN_BTN_JS)
+            if not pt:
+                await page.get_by_text("登录", exact=True).last.click(timeout=8000)
+            else:
+                await page.mouse.click(pt[0]["x"], pt[0]["y"])
 
-        diag = await _safe_page_diag(page, (username, password))
-        raise ValueError(f"EC 登录后未获取到访问令牌 ({diag})")
-    except Exception:
-        await context.close()
-        raise
+            click_ts = time.monotonic()
+            reclicked = False
+            deadline = click_ts + max_wait
+            while True:
+                token = ""
+                try:
+                    ls = await page.evaluate("() => Object.fromEntries(Object.entries(localStorage))")
+                except Exception:
+                    ls = None
+                if isinstance(ls, dict):
+                    if isinstance(ls.get("UVYC3FE78"), str) and ls["UVYC3FE78"].strip():
+                        token = ls["UVYC3FE78"].strip()
+                    else:
+                        for _k, v in ls.items():
+                            if isinstance(v, str) and re.match(
+                                r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                                v,
+                            ):
+                                token = v
+                                break
+                if token:
+                    cookies = {
+                        c["name"]: c["value"]
+                        for c in await context.cookies()
+                        if c.get("name") and "eeka" in str(c.get("domain", ""))
+                    }
+                    return context, cookies, token
+
+                # 点击后 5s 仍未取到 token 且登录按钮仍可见时，补点一次登录按钮（防偶发首次点击未触发）
+                if not reclicked and (time.monotonic() - click_ts) >= reclick_wait:
+                    reclicked = True
+                    try:
+                        retry_pt = await page.evaluate(_EC_LOGIN_BTN_JS)
+                        if retry_pt:
+                            await page.mouse.click(retry_pt[0]["x"], retry_pt[0]["y"])
+                    except Exception:
+                        pass
+
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(poll_step)
+
+            diag = await _safe_page_diag(page, (username, password))
+            raise ValueError(f"EC 登录后未获取到访问令牌 ({diag})")
+        except asyncio.CancelledError:
+            await context.close()
+            raise
+        except Exception as exc:
+            await context.close()
+            last_exc = exc
+            if attempt < max_attempts:
+                if backoff_sec > 0:
+                    await asyncio.sleep(backoff_sec)
+                continue
+            raise
+
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _click_leaf_text(
@@ -2134,11 +2196,14 @@ def group_specs_by_entry_id(specs: Sequence[ReportSpec]) -> list[tuple[str, list
     return [(k, groups[k]) for k in order]
 
 
+DEFAULT_FINEBI_MAX_CONCURRENCY = 3
+
+
 async def run_finebi_grouped_specs(
     specs: Sequence[ReportSpec],
     run_one: Callable[[ReportSpec], Awaitable[None]],
     *,
-    max_concurrency: int = 2,
+    max_concurrency: int = DEFAULT_FINEBI_MAX_CONCURRENCY,
 ) -> None:
     """FineBI 分组并发编排：同 entry_id 组内串行防会话冲突，不同 entry_id 间受信号量限制并发。"""
     groups = group_specs_by_entry_id(specs)
@@ -2292,6 +2357,8 @@ async def run_collect_batch(
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     max_attempts: int = 2,
     finebi_wait_secs: float = 120.0,
+    finebi_max_concurrency: int = DEFAULT_FINEBI_MAX_CONCURRENCY,
+    login_stagger_sec: float = 1.5,
     ec_poll_interval_sec: float = 4.0,
     ec_poll_timeout_sec: float = 150.0,
     now: datetime | None = None,
@@ -2538,7 +2605,7 @@ async def run_collect_batch(
                                 wait_secs=finebi_wait_secs,
                             ),
                         ),
-                        max_concurrency=2,
+                        max_concurrency=finebi_max_concurrency,
                     )
 
                 bi_subtasks = [
@@ -2666,10 +2733,27 @@ async def run_collect_batch(
                 except Exception:
                     pass
 
+        stagger = max(0.0, float(login_stagger_sec))
+        active_order = [
+            name
+            for name, has_work in (
+                ("bi", bool(fr_specs or finebi_specs)),
+                ("pos", bool(pos_specs)),
+                ("ec", bool(ec_specs)),
+            )
+            if has_work
+        ]
+        delay_by_sys = {name: idx * stagger for idx, name in enumerate(active_order)}
+
+        async def _with_stagger(delay_sec: float, coro_fn: Callable[[], Awaitable[None]]) -> None:
+            if delay_sec > 0:
+                await asyncio.sleep(delay_sec)
+            await coro_fn()
+
         sys_tasks = [
-            asyncio.create_task(_run_bi()),
-            asyncio.create_task(_run_pos()),
-            asyncio.create_task(_run_ec()),
+            asyncio.create_task(_with_stagger(delay_by_sys.get("bi", 0.0), _run_bi)),
+            asyncio.create_task(_with_stagger(delay_by_sys.get("pos", 0.0), _run_pos)),
+            asyncio.create_task(_with_stagger(delay_by_sys.get("ec", 0.0), _run_ec)),
         ]
         try:
             await asyncio.gather(*sys_tasks)

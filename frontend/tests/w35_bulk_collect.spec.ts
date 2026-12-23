@@ -555,6 +555,25 @@ describe('W35 BulkCollectView 一键批量采集', () => {
       await wrapper.find('[data-testid="bulk-history-item-0"]').trigger('click');
       await flushPromises();
       expect(wrapper.find('[data-testid="bulk-job-duration"]').text()).toBe('总耗时 02:48');
+
+      // W35.6：重跑失败项时后端返回累计 total_duration_ms（120s 上轮 + 5s 本轮 = 125s），前端应从 02:05 继续递增而不归零
+      const retriedRunningJob = makeJob({
+        job_id: 'bc_timer_done',
+        status: 'running',
+        started_at: new Date(baseNow.getTime() - 4_000).toISOString(),
+        finished_at: null,
+        total_duration_ms: 125_000,
+        summary: { total: 20, success: 18, failed: 0, pending: 2 },
+      });
+      vi.mocked(bulkApi.retryBulkCollectJob).mockResolvedValue(retriedRunningJob);
+      vi.mocked(bulkApi.fetchBulkCollectJob).mockResolvedValue(retriedRunningJob);
+      await wrapper.find('[data-testid="bulk-retry-all-btn"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-testid="bulk-job-duration"]').text()).toBe('已用 02:05');
+      await vi.advanceTimersByTimeAsync(1000);
+      await flushPromises();
+      expect(wrapper.find('[data-testid="bulk-job-duration"]').text()).toBe('已用 02:06');
+
       expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
       wrapper.unmount();
     } finally {

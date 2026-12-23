@@ -119,6 +119,7 @@ class BulkJob:
     started_at: str | None = None
     finished_at: str | None = None
     total_duration_ms: int = 0
+    prior_duration_ms: int = 0
     error: str | None = None
     reports: list[dict[str, Any]] = field(default_factory=list)
     summary: dict[str, int] = field(
@@ -129,11 +130,13 @@ class BulkJob:
     cancel_requested: bool = False
 
     def effective_duration_ms(self, *, now: datetime | None = None) -> int:
+        prior = max(0, int(self.prior_duration_ms or 0))
         if self.status in ("queued", "running"):
-            return compute_duration_ms(self.started_at, None, now=now) if self.started_at else 0
+            cur = compute_duration_ms(self.started_at, None, now=now) if self.started_at else 0
+            return prior + cur
         if self.total_duration_ms > 0:
             return int(self.total_duration_ms)
-        return compute_duration_ms(self.started_at or self.created_at, self.finished_at, now=now)
+        return prior + compute_duration_ms(self.started_at or self.created_at, self.finished_at, now=now)
 
     def to_dict(self) -> dict[str, Any]:
         success = int(self.summary.get("success", 0))
@@ -461,7 +464,8 @@ class BulkCollectorService:
         job.summary = _compute_summary(job.reports)
         job.status = "cancelled"
         job.finished_at = job.finished_at or now_iso
-        job.total_duration_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
+        round_ms = compute_duration_ms(job.started_at, job.finished_at) if job.started_at else 0
+        job.total_duration_ms = max(0, int(job.prior_duration_ms or 0)) + round_ms
         job.error = None
         try:
             write_manifest_atomic(
@@ -561,7 +565,8 @@ class BulkCollectorService:
             else:
                 job.status = "failed"
             job.finished_at = datetime.now(timezone.utc).isoformat()
-            job.total_duration_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
+            round_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
+            job.total_duration_ms = max(0, int(job.prior_duration_ms or 0)) + round_ms
             try:
                 write_manifest_atomic(
                     job.batch_dir,
@@ -589,7 +594,8 @@ class BulkCollectorService:
                     r["error"] = job.error
             job.summary = _compute_summary(job.reports)
             job.finished_at = datetime.now(timezone.utc).isoformat()
-            job.total_duration_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
+            round_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
+            job.total_duration_ms = max(0, int(job.prior_duration_ms or 0)) + round_ms
             try:
                 write_manifest_atomic(
                     job.batch_dir,
@@ -689,9 +695,13 @@ class BulkCollectorService:
                         "finished_at": None,
                     }
                 )
+        # 保留此前已累计的真实采集耗时，不将两次人工操作间的空闲等待计入总耗时
+        accumulated_ms = job.effective_duration_ms()
+        job.prior_duration_ms = accumulated_ms
         job.status = "queued"
+        job.started_at = None
         job.finished_at = None
-        job.total_duration_ms = 0
+        job.total_duration_ms = accumulated_ms
         job.error = None
         job.cancel_requested = False
         job.summary = _compute_summary(job.reports)
@@ -704,6 +714,7 @@ class BulkCollectorService:
                 area_code=job.area_code,
                 download_dir=job.download_dir,
                 items=job.reports,
+                extra=self._manifest_extra(job),
             ),
         )
         self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys)

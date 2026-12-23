@@ -42,6 +42,7 @@ const deletingJobId = ref('');
 const errorMsg = ref('');
 const successMsg = ref('');
 const nowTickMs = ref(Date.now());
+const activeJobSyncedAtMs = ref(Date.now());
 let pollTimer: number | null = null;
 let elapsedTimer: number | null = null;
 
@@ -178,12 +179,19 @@ function formatClockDuration(ms: number | null | undefined): string {
   return hours > 0 ? `${pad(hours)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
-function jobTotalDurationMs(job: BulkCollectJob | null | undefined, nowMs = nowTickMs.value): number {
+function jobTotalDurationMs(
+  job: BulkCollectJob | null | undefined,
+  nowMs = nowTickMs.value,
+  isActive = false,
+): number {
   if (!job) {
     return 0;
   }
   const reported = Math.max(0, Number(job.total_duration_ms || 0));
   if (isJobRunning(job)) {
+    if (isActive && reported > 0) {
+      return reported + Math.max(0, nowMs - activeJobSyncedAtMs.value);
+    }
     if (job.started_at) {
       const startMs = Date.parse(job.started_at);
       if (!Number.isNaN(startMs)) {
@@ -205,7 +213,17 @@ function jobTotalDurationMs(job: BulkCollectJob | null | undefined, nowMs = nowT
   return 0;
 }
 
-const activeJobElapsedMs = computed(() => jobTotalDurationMs(activeJob.value, nowTickMs.value));
+const activeJobElapsedMs = computed(() => jobTotalDurationMs(activeJob.value, nowTickMs.value, true));
+
+watch(
+  activeJob,
+  () => {
+    const now = Date.now();
+    activeJobSyncedAtMs.value = now;
+    nowTickMs.value = now;
+  },
+  { flush: 'sync' },
+);
 
 function syncElapsedTimer(running: boolean): void {
   if (running) {
