@@ -49,7 +49,10 @@
 
 ## 二、验收与双轨靶场纪律
 
-1. **一卡一验、全绿入库**：每张卡完成代码后必须跑通全量 `pytest tests/ -q --tb=short`（及前端接入后 `vue-tsc --noEmit && vite build`）全绿零回归方可进入提交确认流程。
+1. **分层验收、全绿入库（W35.2）**：
+   - **小热修 / 单点补丁（如 `Wxx.x`）默认门禁**：本卡专项测试 + 关联模块测试 + `tests/test_w14_redteam_sealing.py`（红队 R1–R10） + 代码卫生检查（`BOM=0`、`CRLF=0`、`NO_NL=0`、`git diff --check`、`APP_VERSION` 未递增、受保护文件零改动）；前端有改动时追加 `vue-tsc --noEmit` 与对应 vitest；完成后汇报实测结果待用户确认 commit。
+   - **完整功能卡封卡 / 发版前门禁**：全量 SQLite `NO_PROXY=127.0.0.1,localhost .venv/Scripts/python.exe -m pytest tests/ -n auto -q --tb=short`（`pytest-xdist` 为**开发机测试依赖**，不进生产 `requirements.txt`；开发机安装：`.venv/Scripts/python.exe -m pip install pytest-xdist==3.9.0`；并发下用例须保证隔离性，固定端口改用独立端口、临时目录用 `tmp_path`） + PG16 全量 `pytest tests_pg/ -q --tb=short`（PG 保持**单进程**，严格 `24` 表） + 前端 `vue-tsc --noEmit`、`vitest run`、`vite build` 全绿 + 双 Compose `config --quiet` 为 0；
+   - 任一门槛未全绿零回归不得进入提交确认流程。
 2. **双轨靶场机制**：
    - **自动化机检轨**：内置高仿真靶场（`range/`，覆盖登录滑块、非标下拉、Excel 上传、L3 不可逆提交与回执）承担全部离线 pytest 与端到端探针回归，确保 100% 离线可复现；
    - **人工实弹演示轨**：自家标书智能体（`BidGuard-Agent`）后台及后续真实客户业务网站通过 `Domain Allowlist` 白名单接入，承担实机演示与盲测验真。
