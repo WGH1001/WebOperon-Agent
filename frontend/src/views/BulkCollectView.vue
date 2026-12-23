@@ -2,13 +2,16 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import {
+  cancelBulkCollectJob,
   createBulkCollectJob,
+  deleteBulkCollectJob,
   downloadBulkCollectArchive,
   downloadBulkCollectFile,
   fetchBulkCollectCatalog,
   fetchBulkCollectCredentialOptions,
   fetchBulkCollectJob,
   fetchBulkCollectJobs,
+  retryBulkCollectJob,
 } from '../api/bulk_collect';
 import { ApiError } from '../api/client';
 import TopNavShell from '../components/TopNavShell.vue';
@@ -17,6 +20,7 @@ import type {
   BulkCollectCatalog,
   BulkCollectItem,
   BulkCollectJob,
+  BulkCollectRetryMode,
   CredentialOption,
 } from '../types/api';
 
@@ -28,7 +32,13 @@ const credentialOptions = ref<CredentialOption[]>([]);
 const jobs = ref<BulkCollectJob[]>([]);
 const activeJob = ref<BulkCollectJob | null>(null);
 const loading = ref(false);
+const cancelling = ref(false);
+const retrying = ref(false);
 const downloading = ref(false);
+const detailsCollapsed = ref(false);
+const deleteConfirmJob = ref<BulkCollectJob | null>(null);
+const deleteFilesChecked = ref(false);
+const deletingJobId = ref('');
 const errorMsg = ref('');
 const successMsg = ref('');
 let pollTimer: number | null = null;
@@ -42,11 +52,29 @@ const form = reactive({
   ecCred: '',
 });
 
-const TERMINAL_JOB = new Set(['completed', 'partial_failed', 'failed']);
+const TERMINAL_JOB = new Set(['completed', 'partial_failed', 'failed', 'cancelled']);
 
-const isRunning = computed(() => {
-  const st = activeJob.value?.status || '';
+function isJobRunning(job: BulkCollectJob | null | undefined): boolean {
+  const st = job?.status || '';
   return st === 'queued' || st === 'running';
+}
+
+const isRunning = computed(() => isJobRunning(activeJob.value));
+
+const isTerminal = computed(() => {
+  const st = activeJob.value?.status || '';
+  return TERMINAL_JOB.has(st);
+});
+
+const hasRetryableItems = computed(() => {
+  const job = activeJob.value;
+  if (!job || !TERMINAL_JOB.has(job.status)) {
+    return false;
+  }
+  if (job.summary.failed > 0 || (job.summary.cancelled ?? 0) > 0) {
+    return true;
+  }
+  return job.reports.some((r) => r.status === 'failed' || r.status === 'cancelled');
 });
 
 const progressPercent = computed(() => {
@@ -54,7 +82,7 @@ const progressPercent = computed(() => {
   if (!job || !job.total) {
     return 0;
   }
-  const done = job.summary.success + job.summary.failed;
+  const done = job.summary.success + job.summary.failed + (job.summary.cancelled ?? 0);
   return Math.min(100, Math.round((done / job.total) * 100));
 });
 
@@ -73,10 +101,25 @@ function itemStatusLabel(status: string): string {
       return '已完成';
     case 'failed':
       return '失败';
+    case 'cancelled':
+      return '已中断';
     case 'running':
       return '采集中';
     default:
       return '等待中';
+  }
+}
+
+function itemStatusBadgeClass(status: string): string {
+  switch (status) {
+    case 'success':
+      return 'badge-ok';
+    case 'failed':
+      return 'badge-danger';
+    case 'cancelled':
+      return 'badge-warn';
+    default:
+      return 'badge-sky';
   }
 }
 
@@ -88,6 +131,8 @@ function jobStatusLabel(status: string): string {
       return '部分成功';
     case 'failed':
       return '采集失败';
+    case 'cancelled':
+      return '已中断';
     case 'running':
       return '采集中';
     default:
@@ -246,6 +291,98 @@ function selectHistoryJob(job: BulkCollectJob): void {
   stopPolling();
   if (!TERMINAL_JOB.has(job.status)) {
     schedulePoll(job.job_id);
+  }
+}
+
+function toggleDetails(): void {
+  detailsCollapsed.value = !detailsCollapsed.value;
+}
+
+async function handleCancelJob(): Promise<void> {
+  const job = activeJob.value;
+  if (!job || !isJobRunning(job) || cancelling.value) {
+    return;
+  }
+  cancelling.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const updated = await cancelBulkCollectJob(job.job_id);
+    activeJob.value = updated;
+    stopPolling();
+    successMsg.value = `已中断采集作业 ${updated.job_id}，已成功文件已保留`;
+    await refreshJobs();
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '中断采集作业失败';
+  } finally {
+    cancelling.value = false;
+  }
+}
+
+async function handleRetryJob(mode: BulkCollectRetryMode): Promise<void> {
+  const job = activeJob.value;
+  if (!job || isJobRunning(job) || retrying.value) {
+    return;
+  }
+  retrying.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const nextJob = await retryBulkCollectJob(job.job_id, mode);
+    activeJob.value = nextJob;
+    successMsg.value =
+      mode === 'failed_only'
+        ? `已启动仅重试失败项（作业 ${nextJob.job_id}）`
+        : `已启动重新全量采集（新作业 ${nextJob.job_id}）`;
+    if (!TERMINAL_JOB.has(nextJob.status)) {
+      schedulePoll(nextJob.job_id);
+    }
+    await refreshJobs();
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '重采启动失败';
+  } finally {
+    retrying.value = false;
+  }
+}
+
+function requestDeleteJob(job: BulkCollectJob): void {
+  if (isJobRunning(job)) {
+    return;
+  }
+  deleteConfirmJob.value = job;
+  deleteFilesChecked.value = false;
+  errorMsg.value = '';
+}
+
+function cancelDeleteJob(): void {
+  deleteConfirmJob.value = null;
+  deleteFilesChecked.value = false;
+}
+
+async function confirmDeleteJob(): Promise<void> {
+  const target = deleteConfirmJob.value;
+  if (!target || deletingJobId.value) {
+    return;
+  }
+  deletingJobId.value = target.job_id;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const res = await deleteBulkCollectJob(target.job_id, deleteFilesChecked.value);
+    jobs.value = jobs.value.filter((j) => j.job_id !== target.job_id);
+    if (activeJob.value?.job_id === target.job_id) {
+      stopPolling();
+      activeJob.value = null;
+    }
+    deleteConfirmJob.value = null;
+    deleteFilesChecked.value = false;
+    successMsg.value = res.files_deleted
+      ? `已删除采集记录 ${target.job_id} 及磁盘文件`
+      : `已删除采集记录 ${target.job_id}`;
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '删除采集记录失败';
+  } finally {
+    deletingJobId.value = '';
   }
 }
 
@@ -427,6 +564,36 @@ onBeforeUnmount(() => {
           <div class="progress-actions">
             <span class="badge badge-sky" data-testid="bulk-job-status">{{ jobStatusLabel(activeJob.status) }}</span>
             <button
+              v-if="isRunning"
+              type="button"
+              class="btn btn-danger btn-sm"
+              :disabled="cancelling"
+              data-testid="bulk-cancel-btn"
+              @click="handleCancelJob"
+            >
+              {{ cancelling ? '正在中断…' : '中断采集' }}
+            </button>
+            <button
+              v-if="hasRetryableItems"
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="retrying"
+              data-testid="bulk-retry-failed-btn"
+              @click="handleRetryJob('failed_only')"
+            >
+              {{ retrying ? '正在重采…' : '仅重试失败项' }}
+            </button>
+            <button
+              v-if="isTerminal"
+              type="button"
+              class="btn btn-sm"
+              :disabled="retrying"
+              data-testid="bulk-retry-all-btn"
+              @click="handleRetryJob('all')"
+            >
+              重新全量采集
+            </button>
+            <button
               type="button"
               class="btn btn-success"
               :disabled="!activeJob.archive_ready || downloading"
@@ -434,6 +601,14 @@ onBeforeUnmount(() => {
               @click="downloadArchive"
             >
               {{ downloading ? '正在打包…' : '一键下载 ZIP' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-testid="bulk-toggle-details-btn"
+              @click="toggleDetails"
+            >
+              {{ detailsCollapsed ? '展开详情' : '收起详情' }}
             </button>
           </div>
         </div>
@@ -448,7 +623,7 @@ onBeforeUnmount(() => {
           </div>
           <span class="progress-text" data-testid="bulk-progress-summary">
             已完成 {{ activeJob.summary.success }} / {{ activeJob.summary.total }}，失败
-            {{ activeJob.summary.failed }}，待处理 {{ activeJob.summary.pending }}（{{ progressPercent }}%）
+            {{ activeJob.summary.failed }}<template v-if="activeJob.summary.cancelled">，已中断 {{ activeJob.summary.cancelled }}</template>，待处理 {{ activeJob.summary.pending }}（{{ progressPercent }}%）
           </span>
         </div>
 
@@ -456,7 +631,7 @@ onBeforeUnmount(() => {
           <span>{{ activeJob.error }}</span>
         </div>
 
-        <table class="report-table" data-testid="bulk-report-table">
+        <table v-if="!detailsCollapsed" class="report-table" data-testid="bulk-report-table">
           <thead>
             <tr>
               <th>报表</th>
@@ -487,7 +662,7 @@ onBeforeUnmount(() => {
               <td>
                 <span
                   class="badge"
-                  :class="item.status === 'success' ? 'badge-ok' : item.status === 'failed' ? 'badge-danger' : 'badge-sky'"
+                  :class="itemStatusBadgeClass(item.status)"
                   :data-testid="`bulk-report-status-${item.report_key}`"
                 >
                   {{ itemStatusLabel(item.status) }}
@@ -520,6 +695,43 @@ onBeforeUnmount(() => {
 
       <section class="panel-card" data-testid="bulk-history-panel">
         <h2 class="panel-title">最近采集记录</h2>
+        <div
+          v-if="deleteConfirmJob"
+          class="delete-confirm-bar"
+          data-testid="bulk-delete-confirm-box"
+        >
+          <div class="delete-confirm-text">
+            <strong>确认删除采集记录 {{ deleteConfirmJob.job_id }}？</strong>
+            <span class="field-hint">（{{ deleteConfirmJob.target_month }} · {{ deleteConfirmJob.area_code }}）</span>
+          </div>
+          <label class="delete-files-option">
+            <input
+              v-model="deleteFilesChecked"
+              type="checkbox"
+              data-testid="bulk-delete-files-checkbox"
+            />
+            同时删除磁盘已采集文件
+          </label>
+          <div class="delete-confirm-actions">
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              :disabled="Boolean(deletingJobId)"
+              data-testid="bulk-delete-confirm-btn"
+              @click="confirmDeleteJob"
+            >
+              {{ deletingJobId ? '删除中…' : '确认删除' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-testid="bulk-delete-cancel-btn"
+              @click="cancelDeleteJob"
+            >
+              取消
+            </button>
+          </div>
+        </div>
         <p v-if="!jobs.length" class="field-hint">暂无采集记录</p>
         <ul v-else class="job-list">
           <li v-for="(job, idx) in jobs" :key="job.job_id" class="job-item">
@@ -534,6 +746,16 @@ onBeforeUnmount(() => {
                 {{ jobStatusLabel(job.status) }} ｜ 成功 {{ job.summary.success }} / {{ job.summary.total }} ｜
                 {{ formatTime(job.created_at) }}
               </span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-sm job-delete-btn"
+              :disabled="isJobRunning(job) || deletingJobId === job.job_id"
+              :title="isJobRunning(job) ? '运行中的采集作业不可删除，请先中断' : '删除该采集记录'"
+              :data-testid="`bulk-delete-job-${job.job_id}`"
+              @click="requestDeleteJob(job)"
+            >
+              删除
             </button>
           </li>
         </ul>
@@ -574,6 +796,7 @@ onBeforeUnmount(() => {
   display: flex;
   gap: 8px;
   align-items: center;
+  flex-wrap: wrap;
 }
 
 .progress-bar-wrap {
@@ -636,6 +859,11 @@ onBeforeUnmount(() => {
   color: #b91c1c;
 }
 
+.badge-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
 .job-list {
   list-style: none;
   padding: 0;
@@ -645,8 +873,15 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
+.job-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .job-link {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   justify-content: space-between;
   gap: 10px;
@@ -656,6 +891,44 @@ onBeforeUnmount(() => {
   background: transparent;
   cursor: pointer;
   text-align: left;
+}
+
+.job-delete-btn {
+  flex-shrink: 0;
+}
+
+.delete-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.06);
+  font-size: 12px;
+}
+
+.delete-confirm-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.delete-files-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.delete-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .job-meta {

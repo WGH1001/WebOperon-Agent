@@ -1064,4 +1064,25 @@
 - **远程 browser-farm 连接（`core/direct_collector.py`）**：
   - `_launch_browser(playwright, settings)`：`settings.browser_ws_endpoint.strip()` 非空时 `await playwright.chromium.connect(ws_endpoint)`；否则本地 `playwright.chromium.launch(headless, args, [executable_path])`，显式路径缺失时用 `resolve_chromium_executable` 兜底；
   - 远程连接由 `run_collect_batch` 现有 `finally` 中的 `browser.close()` 安全关闭（仅断 WS，不终止容器进程）。
-- **验收状态（W35.1 已落盘待入库）**：`tests/test_w35_deterministic_bulk_collect.py` `8 passed`（6.10s）；SQLite 全量 `328 passed`；PG16 `43 passed, 0 skipped`（24 表）；前端 `40 files / 157 passed`、`vue-tsc` 0；双 Compose config 0；`BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = 0。
+- **验收状态（W35.1 已入库 `bb526d3`）**：`tests/test_w35_deterministic_bulk_collect.py` `8 passed`（6.10s）；SQLite 全量 `328 passed`；PG16 `43 passed, 0 skipped`（24 表）；前端 `40 files / 157 passed`、`vue-tsc` 0；双 Compose config 0；`BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = 0。
+
+## 72. W35.3 批量直采实机修复与作业中断/重采/收起/删除增强
+
+> 保持 `APP_VERSION = "1.0.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；新增 3 个批量直采作业控制 REST 接口并修复直采内核 4 处实机缺陷。
+
+- **直采内核修复与增量重试支持（`core/direct_collector.py`）**：
+  - `_normalize_spec_result(raw_result)`：在 `_run_spec()` 中兼容单值 `bytes`（自动视作 `(bytes, None)`）与 `(bytes, note)` 二元组，保持 `fetch_bi_finereport_http()` / `fetch_pos_export_http()` 既有 `-> bytes` 签名；
+  - `_login_ec()`：修正按钮坐标计算笔误 `r.width*h` → `r.width*r.height`；
+  - `_login_bi()` / `_login_pos()` / `_login_ec()`：移除固定长等待，改为轮询目标令牌/Cookie（默认 `timeout_sec=35.0`、`poll_interval_sec=0.5`，拿到即返回；超时异常经 `_sanitize_url_for_error()` 与 `_safe_page_diag()` 附带剥离查询参数后的 URL 与页面标题，严禁输出账密或 Cookie）；`_login_bi()` 兼容已登录跳入 `/decision` 无需重复填表；
+  - `_apply_finebi_region_filter()`：展开弹层后轮询等待目标选项渲染（默认最长 `4.0s`），未直接命中且存在搜索 `<input>` 时清空并输入目标区域名过滤后再勾选，失败时收起并最多重试展开 `1` 次；
+  - `run_collect_batch()`：向后兼容新增可选参数 `only_report_keys: Sequence[str] | None = None` 与 `initial_items: Sequence[Mapping[str, Any]] | None = None`，支持 `failed_only` 增量重跑（无待采项的系统直接跳过登录），并在 `CancelledError` 时先取消并收口子任务上下文后再执行 `browser.close()`；`build_manifest()` 支持 `cancelled` 项统计（仅 `cancelled > 0` 时在 `summary` 输出 `cancelled` 键，保持原有 4 键兼容）。
+- **后端新增作业控制端点（`backend/bulk_collector.py`，均强制租户与归属隔离）**：
+  - `POST /api/v1/bulk-collect/jobs/{job_id}/cancel`（`PERM_TASK_CANCEL`）：中断 `queued / running` 作业（终态返回 `409`），取消后台 `asyncio.Task` 释放浏览器连接，未完成项置为 `cancelled`，保留已成功文件并更新 `manifest.json`，返回作业快照（含 `cancelled_count`）；
+  - `POST /api/v1/bulk-collect/jobs/{job_id}/retry`（`PERM_TASK_CREATE`）：请求体 `{mode: "failed_only" | "all"}`（默认 `"failed_only"`，运行中返回 `409`）；仅从内存 `BulkJob.credential_ids` 读取原 `credential_id` 引用并重新校验 Vault 授权（不落盘明文）；`failed_only` 复用原 `batch_dir` 保留成功文件仅重跑 `failed / cancelled` 项并合并更新 `manifest.json`（无可重试项返回 `409`）；`all` 按原参数新建一笔全量作业；
+  - `DELETE /api/v1/bulk-collect/jobs/{job_id}`（`PERM_TASK_CANCEL`，可选 query `delete_files: bool = False`）：运行中返回 `409`；删除内存作业记录，`delete_files=True` 时经 `resolve_downloads_root` + `ensure_no_symlink_escape` 路径安全校验后清理 `batch_dir`，返回 `{deleted: true, job_id, files_deleted}`。
+- **前端契约与体验增强（`frontend/src/`）**：
+  - `types/api.ts`、`api/bulk_collect.ts`：新增 `cancelled` 状态、`cancelBulkCollectJob` / `retryBulkCollectJob` / `deleteBulkCollectJob` 与 422 数组 `detail` 格式化；
+  - `views/BulkCollectView.vue`：进度面板右上角「收起详情 / 展开详情」仅折叠 20 行明细表、运行中显示「中断采集」、终态按需显示「仅重试失败项」与「重新全量采集」、`cancelled -> 已中断`、历史记录每行右侧「删除」（运行中禁用，带二次确认与可选清理磁盘文件）；
+  - `components/AllowlistManagementPanel.vue`：网址检测增加「检测中...」状态、结果条回显规则编号/检测网址/本地时间（`HH:mm:ss`）、修改规则或网址输入自动清空旧结果；
+  - `api/analytics.ts`：`requestAnalyticsJson` 解析 FastAPI 422 数组 `detail` 为可读字段提示。
+- **验收状态（W35.3 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（11/11）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `21 passed`（23.53s）；前端 `vue-tsc` 0、`vitest run` `40 files / 159 passed`（10.62s，含 `w35_bulk_collect.spec.ts` 6/6 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.46s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。

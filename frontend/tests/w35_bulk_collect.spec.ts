@@ -1,11 +1,13 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as analyticsApi from '../src/api/analytics';
 import * as bulkApi from '../src/api/bulk_collect';
+import AllowlistManagementPanel from '../src/components/AllowlistManagementPanel.vue';
 import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
 import BulkCollectView from '../src/views/BulkCollectView.vue';
-import type { BulkCollectCatalog, BulkCollectJob } from '../src/types/api';
+import type { AllowlistProfile, BulkCollectCatalog, BulkCollectJob } from '../src/types/api';
 
 vi.mock('../src/api/bulk_collect', () => ({
   fetchBulkCollectCatalog: vi.fn(),
@@ -13,6 +15,9 @@ vi.mock('../src/api/bulk_collect', () => ({
   fetchBulkCollectJobs: vi.fn(),
   createBulkCollectJob: vi.fn(),
   fetchBulkCollectJob: vi.fn(),
+  cancelBulkCollectJob: vi.fn(),
+  retryBulkCollectJob: vi.fn(),
+  deleteBulkCollectJob: vi.fn(),
   downloadBulkCollectArchive: vi.fn(),
   downloadBulkCollectFile: vi.fn(),
   fetchBulkCollectManifest: vi.fn(),
@@ -262,5 +267,183 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     expect(text).not.toMatch(BANNED_TERM_RE);
     expect(text).toContain('一键批量采集本月数据');
     wrapper.unmount();
+  });
+
+  it('W35.3 supports collapsing/expanding details, cancelling running job, retrying failed/all, and deleting history records', async () => {
+    vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+    vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+
+    const runningJob = makeJob({
+      job_id: 'bc_running_1',
+      status: 'running',
+      summary: { total: 20, success: 1, failed: 0, pending: 19 },
+      archive_ready: true,
+    });
+    const cancelledJob = makeJob({
+      job_id: 'bc_running_1',
+      status: 'cancelled',
+      summary: { total: 20, success: 1, failed: 0, pending: 0, cancelled: 19 },
+      reports: [
+        makeJob().reports[0],
+        {
+          ...makeJob().reports[1],
+          status: 'cancelled',
+          error: '已由用户中断',
+        },
+      ],
+      archive_ready: true,
+    });
+    const retriedAllJob = makeJob({
+      job_id: 'bc_retry_all_2',
+      status: 'completed',
+      summary: { total: 20, success: 20, failed: 0, pending: 0 },
+      reports: [makeJob().reports[0]],
+    });
+
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [runningJob] });
+    vi.mocked(bulkApi.createBulkCollectJob).mockResolvedValue(runningJob);
+    vi.mocked(bulkApi.cancelBulkCollectJob).mockResolvedValue(cancelledJob);
+    vi.mocked(bulkApi.retryBulkCollectJob)
+      .mockResolvedValueOnce(cancelledJob)
+      .mockResolvedValueOnce(retriedAllJob);
+    vi.mocked(bulkApi.deleteBulkCollectJob).mockResolvedValue({
+      deleted: true,
+      job_id: 'bc_running_1',
+      files_deleted: true,
+    });
+
+    const wrapper = await mountView();
+    // 历史列表中运行中的作业删除按钮禁用
+    expect(wrapper.find('[data-testid="bulk-delete-job-bc_running_1"]').attributes('disabled')).toBeDefined();
+
+    await wrapper.find('[data-testid="bulk-start-btn"]').trigger('click');
+    await flushPromises();
+
+    // 收起详情仅折叠下方 20 行明细表，保留进度条与操作按钮
+    expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="bulk-toggle-details-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-progress-bar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="bulk-cancel-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="bulk-toggle-details-btn"]').text()).toBe('展开详情');
+    await wrapper.find('[data-testid="bulk-toggle-details-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(true);
+
+    // 运行中显示中断按钮、不显示重采按钮
+    expect(wrapper.find('[data-testid="bulk-cancel-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="bulk-retry-failed-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-retry-all-btn"]').exists()).toBe(false);
+
+    // 点击中断采集
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [cancelledJob] });
+    await wrapper.find('[data-testid="bulk-cancel-btn"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.cancelBulkCollectJob).toHaveBeenCalledWith('bc_running_1');
+    expect(wrapper.find('[data-testid="bulk-job-status"]').text()).toBe('已中断');
+    expect(wrapper.find('[data-testid="bulk-report-status-ec_task_store_current"]').text()).toBe('已中断');
+    expect(wrapper.find('[data-testid="bulk-progress-summary"]').text()).toContain('已中断 19');
+
+    // 终态且有中断/失败项时同时显示「仅重试失败项」与「重新全量采集」
+    expect(wrapper.find('[data-testid="bulk-retry-failed-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="bulk-retry-all-btn"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="bulk-retry-failed-btn"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.retryBulkCollectJob).toHaveBeenCalledWith('bc_running_1', 'failed_only');
+
+    await wrapper.find('[data-testid="bulk-retry-all-btn"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.retryBulkCollectJob).toHaveBeenCalledWith('bc_running_1', 'all');
+    expect(wrapper.find('[data-testid="bulk-job-status"]').text()).toBe('全部完成');
+    expect(wrapper.find('[data-testid="bulk-retry-failed-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-retry-all-btn"]').exists()).toBe(true);
+
+    // 删除历史记录（带二次确认与可选清理磁盘文件）
+    const delBtn = wrapper.find('[data-testid="bulk-delete-job-bc_running_1"]');
+    expect(delBtn.attributes('disabled')).toBeUndefined();
+    await delBtn.trigger('click');
+    expect(wrapper.find('[data-testid="bulk-delete-confirm-box"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+    await wrapper.find('[data-testid="bulk-delete-files-checkbox"]').setValue(true);
+    await wrapper.find('[data-testid="bulk-delete-confirm-btn"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.deleteBulkCollectJob).toHaveBeenCalledWith('bc_running_1', true);
+    expect(wrapper.find('[data-testid="bulk-delete-job-bc_running_1"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('W35.3 AllowlistManagementPanel shows checking state, echoes rule/url/time, clears stale result, and analytics parses 422 array detail', async () => {
+    seedAuth('ADMIN');
+    const profile: AllowlistProfile = {
+      profile_id: 'site_eeka_all',
+      name: 'EEKA 业务站点',
+      track: 'live_demo',
+      enabled: true,
+      authorization_id: 'AUTH-EEKA',
+      valid_until: '2099-01-01T00:00:00Z',
+      path_prefixes: ['/'],
+      source: 'tenant',
+      editable: true,
+      tenant_id: 'tenant_a',
+      allowed_hosts: [{ pattern: 'fbi.eeka.com', ports: [], allow_any_port: true, schemes: ['https'] }],
+      auth_redirect_hosts: [],
+    };
+    vi.spyOn(analyticsApi, 'fetchAllowlistProfiles').mockResolvedValue([profile]);
+    let resolveCheck!: (v: analyticsApi.AllowlistCheckResult) => void;
+    const pendingCheck = new Promise<analyticsApi.AllowlistCheckResult>((resolve) => {
+      resolveCheck = resolve;
+    });
+    vi.spyOn(analyticsApi, 'checkAllowlistUrl').mockReturnValue(pendingCheck);
+
+    const panel = mount(AllowlistManagementPanel);
+    await flushPromises();
+    await panel.find('[data-testid="allowlist-test-url-input"]').setValue('https://fbi.eeka.com:47797/webroot/decision');
+    await panel.find('[data-testid="allowlist-test-btn"]').trigger('click');
+
+    // 请求中显示「检测中...」且禁用按钮
+    const btn = panel.find('[data-testid="allowlist-test-btn"]');
+    expect(btn.text()).toBe('检测中...');
+    expect(btn.attributes('disabled')).toBeDefined();
+
+    resolveCheck({
+      allowed: true,
+      profile_id: 'site_eeka_all',
+      matched_scope: 'primary',
+      reason: 'matched',
+    });
+    await flushPromises();
+    const resBox = panel.find('[data-testid="allowlist-test-result"]');
+    expect(resBox.exists()).toBe(true);
+    expect(resBox.text()).toContain('site_eeka_all');
+    expect(resBox.text()).toContain('https://fbi.eeka.com:47797/webroot/decision');
+    expect(resBox.text()).toMatch(/\d{2}:\d{2}:\d{2}/);
+    expect(panel.text()).not.toMatch(BANNED_TERM_RE);
+
+    // 修改输入自动清空旧结果
+    await panel.find('[data-testid="allowlist-test-url-input"]').setValue('https://other.example.com/');
+    await flushPromises();
+    expect(panel.find('[data-testid="allowlist-test-result"]').exists()).toBe(false);
+    panel.unmount();
+    vi.restoreAllMocks();
+
+    // analytics.ts 解析 FastAPI 422 数组 detail 为可读字段提示
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          detail: [
+            { loc: ['body', 'profile_id'], msg: 'String should match pattern', type: 'string_pattern_mismatch' },
+            { loc: ['body', 'valid_days'], msg: 'Input should be <= 365', type: 'less_than_equal' },
+          ],
+        }),
+        { status: 422, headers: { 'Content-Type': 'application/json' } },
+      ),
+    ) as unknown as typeof fetch;
+    try {
+      await expect(analyticsApi.fetchAllowlistProfiles()).rejects.toThrow(
+        'profile_id: String should match pattern；valid_days: Input should be <= 365',
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

@@ -23,7 +23,13 @@ from core.direct_collector import (
     BEIJING_TZ,
     CATALOG_BY_KEY,
     REPORT_CATALOG,
+    _apply_finebi_region_filter,
     _launch_browser,
+    _login_bi,
+    _login_ec,
+    _login_pos,
+    _normalize_spec_result,
+    _UrlGuard,
     build_manifest,
     build_output_filename,
     build_pos_request_json,
@@ -35,7 +41,6 @@ from core.direct_collector import (
     resolve_collection_period,
     write_manifest_atomic,
 )
-from core.domain_allowlist import DomainAllowlistGuard
 from core.domain_allowlist import DomainAllowlistGuard
 from core.safety_gate import ApprovalAuthority
 from core.settings import AppSettings
@@ -760,3 +765,653 @@ def test_w35_08_launch_browser_remote_ws_and_local_launch_fallback(
         assert launch_kwargs["executable_path"] == "/opt/chromium/chrome"
 
     asyncio.run(_run())
+
+
+def test_w35_09_unpack_compat_ec_js_fix_and_polling_logins() -> None:
+    """W35.3 · 验证单值 bytes/二元组兼容、EC 登录 JS 修正与三系统轮询登录及脱敏诊断。"""
+    # 1. _normalize_spec_result 兼容单值 bytes 与 (bytes, note) 二元组
+    assert _normalize_spec_result(b"PK\x03\x04abc") == (b"PK\x03\x04abc", None)
+    assert _normalize_spec_result((b"PK\x03\x04abc", "fallback note")) == (b"PK\x03\x04abc", "fallback note")
+    assert _normalize_spec_result((bytearray(b"abc"), None)) == (b"abc", None)
+    with pytest.raises(ValueError):
+        _normalize_spec_result("not-bytes")
+
+    class _NoopGuard:
+        def check(self, url: str, *, context: str = "api_call") -> None:
+            return None
+
+    class _FakeNavCtx:
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+    class _FakeLocator:
+        def __init__(self, on_click: Any = None, texts: list[str] | None = None) -> None:
+            self._on_click = on_click
+            self._texts = texts or []
+            self.first = self
+            self.last = self
+
+        async def click(self, **_k: Any) -> None:
+            if self._on_click:
+                self._on_click()
+
+        async def all_inner_texts(self) -> list[str]:
+            return list(self._texts)
+
+    # 2. BI：已登录直接跳入 /decision 时无需重复填表；延迟下发令牌时轮询成功；超时附脱敏 URL/标题不泄密
+    async def _run() -> None:
+        # 2a. BI 已登录直接进 /decision
+        filled: list[str] = []
+
+        class _BiAlreadyLoggedPage:
+            url = "https://fbi.eeka.com:47797/webroot/decision#/directory"
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def query_selector(self, _sel: str) -> Any:
+                return None
+
+            async def fill(self, sel: str, _v: str) -> None:
+                filled.append(sel)
+
+            async def title(self) -> str:
+                return "帆软决策系统"
+
+        class _BiAlreadyLoggedCtx:
+            def __init__(self) -> None:
+                self.closed = False
+
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return _BiAlreadyLoggedPage()
+
+            async def cookies(self) -> list[dict[str, str]]:
+                return [{"name": "fine_auth_token", "value": "tok-already"}]
+
+            async def close(self) -> None:
+                self.closed = True
+
+        class _BiAlreadyLoggedBrowser:
+            async def new_context(self, **_k: Any) -> Any:
+                return _BiAlreadyLoggedCtx()
+
+        ctx_bi, cks, tok = await _login_bi(
+            _BiAlreadyLoggedBrowser(),
+            username="bi_u",
+            password="bi_secret_password_99",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            blocked_out=[],
+            timeout_sec=1.0,
+            poll_interval_sec=0.05,
+        )
+        assert tok == "tok-already" and cks["fine_auth_token"] == "tok-already"
+        assert filled == []
+        assert ctx_bi.closed is False
+
+        # 2b. BI 登录后延迟 3 次探测拿到 token；超时场景脱敏诊断无账密/query
+        poll_count = {"bi": 0}
+
+        class _BiPollPage:
+            url = "https://fbi.eeka.com:47797/webroot/decision/login?token=LEAK_QUERY&user=bi_u"
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def query_selector(self, sel: str) -> Any:
+                return object() if sel == "#username" else None
+
+            async def fill(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            def expect_navigation(self, **_k: Any) -> Any:
+                return _FakeNavCtx()
+
+            async def click(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def title(self) -> str:
+                return "BI 登录页 bi_secret_password_99"
+
+        class _BiPollCtx:
+            def __init__(self, succeed_after: int | None) -> None:
+                self.succeed_after = succeed_after
+                self.closed = False
+
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return _BiPollPage()
+
+            async def cookies(self) -> list[dict[str, str]]:
+                poll_count["bi"] += 1
+                if self.succeed_after is not None and poll_count["bi"] >= self.succeed_after:
+                    return [{"name": "fine_auth_token", "value": "tok-delayed"}]
+                return []
+
+            async def close(self) -> None:
+                self.closed = True
+
+        class _BiPollBrowser:
+            def __init__(self, succeed_after: int | None) -> None:
+                self.ctx = _BiPollCtx(succeed_after)
+
+            async def new_context(self, **_k: Any) -> Any:
+                return self.ctx
+
+        _ctx2, _cks2, tok2 = await _login_bi(
+            _BiPollBrowser(succeed_after=4),
+            username="bi_u",
+            password="bi_secret_password_99",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            blocked_out=[],
+            timeout_sec=1.5,
+            poll_interval_sec=0.05,
+        )
+        assert tok2 == "tok-delayed"
+
+        timeout_browser = _BiPollBrowser(succeed_after=None)
+        with pytest.raises(ValueError) as bi_exc:
+            await _login_bi(
+                timeout_browser,
+                username="bi_u",
+                password="bi_secret_password_99",
+                url_guard=_NoopGuard(),  # type: ignore[arg-type]
+                blocked_out=[],
+                timeout_sec=0.2,
+                poll_interval_sec=0.05,
+            )
+        msg = str(bi_exc.value)
+        assert "url=https://fbi.eeka.com:47797/webroot/decision/login" in msg
+        assert "LEAK_QUERY" not in msg
+        assert "bi_secret_password_99" not in msg
+        assert timeout_browser.ctx.closed is True
+
+        # 3. EC：验证 JS 无 `r.width*h` 笔误（改用 `r.width*r.height`），轮询等待 localStorage 令牌
+        ec_scripts: list[str] = []
+        ec_polls = {"n": 0}
+
+        class _EcMouse:
+            async def click(self, *_a: Any) -> None:
+                return None
+
+        class _EcPage:
+            url = "https://ec-console.eeka.com/login?secret=EC_QUERY_SECRET"
+            mouse = _EcMouse()
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def wait_for_selector(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def fill(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def evaluate(self, script: str, *_a: Any) -> Any:
+                ec_scripts.append(script)
+                if "querySelectorAll" in script:
+                    assert "r.width*r.height" in script
+                    assert "r.width*h" not in script
+                    return [{"x": 100, "y": 200, "w": 4000}]
+                ec_polls["n"] += 1
+                if ec_polls["n"] >= 3:
+                    return {"UVYC3FE78": "ec-tok-ok"}
+                return {}
+
+            async def title(self) -> str:
+                return "EC 控制台"
+
+        class _EcCtx:
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return _EcPage()
+
+            async def cookies(self) -> list[dict[str, str]]:
+                return [{"name": "sid", "value": "c1", "domain": ".eeka.com"}]
+
+            async def close(self) -> None:
+                return None
+
+        class _EcBrowser:
+            async def new_context(self, **_k: Any) -> Any:
+                return _EcCtx()
+
+        _ec_ctx, ec_cks, ec_tok = await _login_ec(
+            _EcBrowser(),
+            username="ec_u",
+            password="ec_secret_password_88",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            timeout_sec=1.5,
+            poll_interval_sec=0.05,
+        )
+        assert ec_tok == "ec-tok-ok"
+        assert ec_cks["sid"] == "c1"
+        assert ec_polls["n"] >= 3
+
+        # 4. POS：轮询处理门店区域弹窗并等待离开登录页拿到 Cookie；超时脱敏不泄密
+        pos_state = {"step": 0, "saved": False}
+
+        class _PosPage:
+            url = "https://pos.eeka.info:2022/Login/Index?pwd=POS_QUERY_LEAK"
+
+            async def goto(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def wait_for_selector(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def fill(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            def get_by_text(self, text: str, **_k: Any) -> Any:
+                def _on_click() -> None:
+                    if text == "保存":
+                        pos_state["saved"] = True
+                        self.url = "https://pos.eeka.info:2022/Home/Index?pwd=POS_QUERY_LEAK"
+
+                return _FakeLocator(on_click=_on_click)
+
+            def locator(self, sel: str) -> Any:
+                if sel == "dd":
+                    return _FakeLocator(texts=["请选择", "东北区域"])
+                return _FakeLocator()
+
+            async def wait_for_timeout(self, _ms: int) -> None:
+                return None
+
+            async def evaluate(self, _script: str) -> str:
+                pos_state["step"] += 1
+                if not pos_state["saved"] and pos_state["step"] == 2:
+                    return "请选择门店区域"
+                return "POS 首页"
+
+            async def title(self) -> str:
+                return "POS 系统"
+
+        class _PosCtx:
+            def __init__(self, page: Any, allow_cookie: bool) -> None:
+                self.page = page
+                self.allow_cookie = allow_cookie
+                self.closed = False
+
+            async def route(self, *_a: Any, **_k: Any) -> None:
+                return None
+
+            async def new_page(self) -> Any:
+                return self.page
+
+            async def cookies(self) -> list[dict[str, str]]:
+                if self.allow_cookie and pos_state["saved"]:
+                    return [{"name": "ASP.NET_SessionId", "value": "pos-cookie-1"}]
+                return []
+
+            async def close(self) -> None:
+                self.closed = True
+
+        class _PosBrowser:
+            def __init__(self, allow_cookie: bool) -> None:
+                self.page = _PosPage()
+                self.ctx = _PosCtx(self.page, allow_cookie)
+
+            async def new_context(self, **_k: Any) -> Any:
+                return self.ctx
+
+        _pos_ctx, pos_cks = await _login_pos(
+            _PosBrowser(allow_cookie=True),
+            username="pos_u",
+            password="pos_secret_password_77",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            region_name="东北区域",
+            timeout_sec=1.5,
+            poll_interval_sec=0.05,
+        )
+        assert pos_cks["ASP.NET_SessionId"] == "pos-cookie-1"
+
+        pos_state["step"] = 0
+        pos_state["saved"] = False
+        timeout_pos = _PosBrowser(allow_cookie=False)
+        with pytest.raises(ValueError) as pos_exc:
+            await _login_pos(
+                timeout_pos,
+                username="pos_u",
+                password="pos_secret_password_77",
+                url_guard=_NoopGuard(),  # type: ignore[arg-type]
+                region_name="东北区域",
+                timeout_sec=0.2,
+                poll_interval_sec=0.05,
+            )
+        pmsg = str(pos_exc.value)
+        assert "url=https://pos.eeka.info:2022/Home/Index" in pmsg
+        assert "POS_QUERY_LEAK" not in pmsg
+        assert "pos_secret_password_77" not in pmsg
+        assert timeout_pos.ctx.closed is True
+
+    asyncio.run(_run())
+
+
+def test_w35_10_finebi_region_filter_polling_search_and_retry() -> None:
+    """W35.3 · FineBI 区域下拉筛选：延迟渲染轮询、搜索框过滤与最多 1 次重试展开。"""
+
+    class _FakeMouse:
+        def __init__(self, owner: Any) -> None:
+            self.owner = owner
+
+        async def click(self, x: float, y: float) -> None:
+            self.owner.clicks.append((x, y))
+            if (x, y) == (10.0, 20.0):
+                self.owner.open_count += 1
+
+    class _FakeKeyboard:
+        def __init__(self, owner: Any) -> None:
+            self.owner = owner
+
+        async def press(self, key: str) -> None:
+            self.owner.keys.append(key)
+
+        async def type(self, text: str) -> None:
+            self.owner.typed.append(text)
+
+    class _FakeFineBiPage:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.clicks: list[tuple[float, float]] = []
+            self.keys: list[str] = []
+            self.typed: list[str] = []
+            self.open_count = 0
+            self.option_checks = 0
+            self.mouse = _FakeMouse(self)
+            self.keyboard = _FakeKeyboard(self)
+
+        async def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+        async def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "select-trigger" in script:
+                return {"x": 10.0, "y": 20.0}
+            if "return Boolean(fn())" in script:
+                return True
+            if "'清空'" in script:
+                return False
+            if "querySelectorAll('input')" in script:
+                if self.mode == "search":
+                    return {"x": 50.0, "y": 60.0}
+                return None
+            if "'确定'" in script:
+                return {"x": 90.0, "y": 100.0}
+            if arg == "东北区域":
+                self.option_checks += 1
+                if self.mode == "delayed" and self.option_checks >= 3:
+                    return {"x": 30.0, "y": 40.0}
+                if self.mode == "search" and "东北区域" in self.typed:
+                    return {"x": 30.0, "y": 40.0}
+                if self.mode == "retry_open" and self.open_count >= 2:
+                    return {"x": 30.0, "y": 40.0}
+                return None
+            return None
+
+    async def _run() -> None:
+        p1 = _FakeFineBiPage("delayed")
+        err1 = await _apply_finebi_region_filter(
+            p1, "主维护区域", "东北区域", option_wait_sec=0.5, poll_interval_sec=0.05, settle_ms=0
+        )
+        assert err1 is None
+        assert p1.open_count == 1 and p1.option_checks >= 3
+
+        p2 = _FakeFineBiPage("search")
+        err2 = await _apply_finebi_region_filter(
+            p2, "主维护区域", "东北区域", option_wait_sec=0.15, poll_interval_sec=0.05, settle_ms=0
+        )
+        assert err2 is None
+        assert "东北区域" in p2.typed
+
+        p3 = _FakeFineBiPage("retry_open")
+        err3 = await _apply_finebi_region_filter(
+            p3, "主维护区域", "东北区域", option_wait_sec=0.12, poll_interval_sec=0.05, max_open_retries=1, settle_ms=0
+        )
+        assert err3 is None
+        assert p3.open_count == 2 and "Escape" in p3.keys
+
+        p4 = _FakeFineBiPage("never")
+        err4 = await _apply_finebi_region_filter(
+            p4, "主维护区域", "东北区域", option_wait_sec=0.12, poll_interval_sec=0.05, max_open_retries=1, settle_ms=0
+        )
+        assert err4 == "筛选下拉中未找到选项「东北区域」"
+        assert p4.open_count == 2
+
+    asyncio.run(_run())
+
+
+def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> None:
+    """W35.3 · 后端中断、仅重试失败项、全量重采、删除记录/文件及租户与状态隔离校验。"""
+    app = _build_app(tmp_path)
+    ctx = app.state.backend_ctx
+    users_a = _seed_tenant(ctx, "tenant_a")
+    users_b = _seed_tenant(ctx, "tenant_b")
+    _, adm_a_pw = users_a["adm"]
+    _, usr_a_pw = users_a["usr"]
+    _, adm_b_pw = users_b["adm"]
+
+    xlsx = _xlsx_bytes(4)
+    state: dict[str, Any] = {
+        "call_count": 0,
+        "cleanup_count": 0,
+        "started_evt": None,
+        "seen_only_keys": [],
+        "block_first": True,
+    }
+
+    async def _controllable_runner(**kwargs: Any) -> dict[str, Any]:
+        state["call_count"] += 1
+        call_no = state["call_count"]
+        only_keys = kwargs.get("only_report_keys")
+        state["seen_only_keys"].append(list(only_keys) if only_keys is not None else None)
+        batch_dir: Path = kwargs["batch_dir"]
+        progress_cb = kwargs.get("progress_cb")
+        manifest0 = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
+        items = manifest0["reports"]
+        try:
+            if call_no == 1 and state["block_first"]:
+                # 首项先落盘成功，随后阻塞等待被中断
+                fname0 = build_output_filename(REPORT_CATALOG[0], kwargs["target_month"], kwargs["area_code"])
+                (batch_dir / fname0).write_bytes(xlsx)
+                items[0].update(
+                    {
+                        "status": "success",
+                        "filename": fname0,
+                        "size_bytes": len(xlsx),
+                        "sha256": "first-ok",
+                        "row_count": 4,
+                        "attempts": 1,
+                        "duration_ms": 10,
+                    }
+                )
+                if progress_cb:
+                    progress_cb(dict(items[0]))
+                if state["started_evt"] is not None:
+                    state["started_evt"].set()
+                await asyncio.sleep(30.0)
+            else:
+                target_set = set(only_keys) if only_keys is not None else {it["report_key"] for it in items}
+                for it in items:
+                    if it["report_key"] not in target_set:
+                        continue
+                    spec = CATALOG_BY_KEY[it["report_key"]]
+                    fname = build_output_filename(spec, kwargs["target_month"], kwargs["area_code"])
+                    (batch_dir / fname).write_bytes(xlsx)
+                    it.update(
+                        {
+                            "status": "success",
+                            "filename": fname,
+                            "size_bytes": len(xlsx),
+                            "sha256": f"sha-{call_no}",
+                            "row_count": 4,
+                            "attempts": 1,
+                            "duration_ms": 8,
+                        }
+                    )
+                    if progress_cb:
+                        progress_cb(dict(it))
+            manifest = build_manifest(
+                job_id=kwargs["job_id"],
+                tenant_id=kwargs["tenant_id"],
+                target_month=kwargs["target_month"],
+                area_code=kwargs["area_code"],
+                download_dir=kwargs["download_dir"],
+                items=items,
+            )
+            write_manifest_atomic(batch_dir, manifest)
+            return manifest
+        finally:
+            state["cleanup_count"] += 1
+
+    ctx.bulk_collector.runner = _controllable_runner
+
+    with TestClient(app) as client:
+        adm_a_hdr = _hdr(_login(client, "tenant_a", "adm", adm_a_pw))
+        usr_a_hdr = _hdr(_login(client, "tenant_a", "usr", usr_a_pw))
+        adm_b_hdr = _hdr(_login(client, "tenant_b", "adm", adm_b_pw))
+        for cid in ("cred_bi", "cred_pos", "cred_ec"):
+            _create_credential(client, adm_a_hdr, adm_a_pw, cid, "u_a", "PassW353!Aa")
+
+        payload = {
+            "target_month": "2025-12",
+            "area_code": "QY1201",
+            "subdir": "",
+            "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+        }
+        created = client.post("/api/v1/bulk-collect/jobs", json=payload, headers=usr_a_hdr)
+        assert created.status_code == 201, created.text
+        job_id = created.json()["job_id"]
+
+        # 等待首项成功进入运行中阻塞态
+        for _ in range(100):
+            cur = client.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_a_hdr).json()
+            if cur["status"] == "running" and cur["summary"]["success"] == 1:
+                break
+            time.sleep(0.03)
+        assert cur["status"] == "running"
+
+        # 运行中禁止删除（409）与禁止重试（409）
+        assert client.delete(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_a_hdr).status_code == 409
+        assert (
+            client.post(
+                f"/api/v1/bulk-collect/jobs/{job_id}/retry",
+                json={"mode": "failed_only"},
+                headers=usr_a_hdr,
+            ).status_code
+            == 409
+        )
+        # 跨租户不可中断/重试/删除
+        assert client.post(f"/api/v1/bulk-collect/jobs/{job_id}/cancel", headers=adm_b_hdr).status_code == 404
+        assert client.delete(f"/api/v1/bulk-collect/jobs/{job_id}", headers=adm_b_hdr).status_code == 404
+
+        # 中断运行中的作业
+        cancel_resp = client.post(f"/api/v1/bulk-collect/jobs/{job_id}/cancel", headers=usr_a_hdr)
+        assert cancel_resp.status_code == 200, cancel_resp.text
+        cancelled = cancel_resp.json()
+        assert cancelled["status"] == "cancelled"
+        assert cancelled["summary"]["success"] == 1
+        assert cancelled["summary"]["cancelled"] == 19
+        assert cancelled["summary"]["pending"] == 0
+        assert cancelled["archive_ready"] is True
+        assert state["cleanup_count"] == 1
+        # 磁盘 manifest 已同步为 cancelled 且首项成功文件保留
+        man_after_cancel = client.get(f"/api/v1/bulk-collect/jobs/{job_id}/manifest", headers=usr_a_hdr).json()
+        assert man_after_cancel["status"] == "cancelled"
+        assert man_after_cancel["summary"]["success"] == 1
+        assert man_after_cancel["summary"]["cancelled"] == 19
+        batch_dir = ctx.bulk_collector._jobs[job_id].batch_dir
+        first_file = batch_dir / build_output_filename(REPORT_CATALOG[0], "2025-12", "QY1201")
+        assert first_file.is_file()
+        # 再次中断已终态作业返回 409
+        assert client.post(f"/api/v1/bulk-collect/jobs/{job_id}/cancel", headers=usr_a_hdr).status_code == 409
+
+        # 仅重试失败/中断项：复用原 job_id 与 batch_dir，仅重跑 19 项并合并 manifest
+        retry_failed_resp = client.post(
+            f"/api/v1/bulk-collect/jobs/{job_id}/retry",
+            json={"mode": "failed_only"},
+            headers=usr_a_hdr,
+        )
+        assert retry_failed_resp.status_code == 200, retry_failed_resp.text
+        assert retry_failed_resp.json()["job_id"] == job_id
+        for _ in range(100):
+            done = client.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_a_hdr).json()
+            if done["status"] in ("completed", "partial_failed", "failed", "cancelled"):
+                break
+            time.sleep(0.03)
+        assert done["status"] == "completed", done
+        assert done["summary"]["success"] == 20
+        assert done["reports"][0]["sha256"] == "first-ok"
+        assert done["reports"][1]["sha256"] == "sha-2"
+        assert len(state["seen_only_keys"][1]) == 19
+        assert "bi_4204_current" not in state["seen_only_keys"][1]
+        # 全部完成后再调 failed_only 返回 409
+        assert (
+            client.post(
+                f"/api/v1/bulk-collect/jobs/{job_id}/retry",
+                json={"mode": "failed_only"},
+                headers=usr_a_hdr,
+            ).status_code
+            == 409
+        )
+
+        # 重新全量采集：按原参数新建一笔作业
+        retry_all_resp = client.post(
+            f"/api/v1/bulk-collect/jobs/{job_id}/retry",
+            json={"mode": "all"},
+            headers=usr_a_hdr,
+        )
+        assert retry_all_resp.status_code == 200, retry_all_resp.text
+        job2_id = retry_all_resp.json()["job_id"]
+        assert job2_id != job_id
+        for _ in range(100):
+            done2 = client.get(f"/api/v1/bulk-collect/jobs/{job2_id}", headers=usr_a_hdr).json()
+            if done2["status"] in ("completed", "partial_failed", "failed", "cancelled"):
+                break
+            time.sleep(0.03)
+        assert done2["status"] == "completed"
+        assert state["seen_only_keys"][2] is None
+        batch_dir_2 = ctx.bulk_collector._jobs[job2_id].batch_dir
+        assert batch_dir_2.is_dir()
+
+        # 仅删除记录（默认 delete_files=False）：记录移除、磁盘文件保留
+        del1 = client.delete(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_a_hdr)
+        assert del1.status_code == 200, del1.text
+        assert del1.json() == {"deleted": True, "job_id": job_id, "files_deleted": False}
+        assert client.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_a_hdr).status_code == 404
+        assert batch_dir.is_dir() and first_file.is_file()
+
+        # 删除记录并清理文件（delete_files=True）：记录与 batch_dir 均删除
+        del2 = client.delete(f"/api/v1/bulk-collect/jobs/{job2_id}?delete_files=true", headers=usr_a_hdr)
+        assert del2.status_code == 200, del2.text
+        assert del2.json() == {"deleted": True, "job_id": job2_id, "files_deleted": True}
+        assert client.get(f"/api/v1/bulk-collect/jobs/{job2_id}", headers=usr_a_hdr).status_code == 404
+        assert not batch_dir_2.exists()
+
+        # 同租户非本人 USER 不可删除/操作 ADMIN 的作业（403）
+        adm_job = client.post("/api/v1/bulk-collect/jobs", json=payload, headers=adm_a_hdr)
+        assert adm_job.status_code == 201, adm_job.text
+        adm_jid = adm_job.json()["job_id"]
+        for _ in range(100):
+            st = client.get(f"/api/v1/bulk-collect/jobs/{adm_jid}", headers=adm_a_hdr).json()
+            if st["status"] in ("completed", "partial_failed", "failed", "cancelled"):
+                break
+            time.sleep(0.03)
+        assert client.delete(f"/api/v1/bulk-collect/jobs/{adm_jid}", headers=usr_a_hdr).status_code == 403
+        assert (
+            client.post(
+                f"/api/v1/bulk-collect/jobs/{adm_jid}/retry",
+                json={"mode": "all"},
+                headers=usr_a_hdr,
+            ).status_code
+            == 403
+        )

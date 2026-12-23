@@ -28,7 +28,7 @@ import re
 import struct
 import time
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import zipfile
 from zoneinfo import ZoneInfo
 
@@ -754,7 +754,16 @@ def build_manifest(
 ) -> dict[str, Any]:
     success = sum(1 for it in items if it.get("status") == "success")
     failed = sum(1 for it in items if it.get("status") == "failed")
-    pending = len(items) - success - failed
+    cancelled = sum(1 for it in items if it.get("status") == "cancelled")
+    pending = sum(1 for it in items if it.get("status") not in ("success", "failed", "cancelled"))
+    summary: dict[str, int] = {
+        "total": len(items),
+        "success": success,
+        "failed": failed,
+        "pending": pending,
+    }
+    if cancelled > 0:
+        summary["cancelled"] = cancelled
     manifest: dict[str, Any] = {
         "schema_version": "w35.manifest.v1",
         "job_id": job_id,
@@ -763,12 +772,7 @@ def build_manifest(
         "area_code": area_code,
         "download_dir": download_dir,
         "generated_at": utc_now_iso(),
-        "summary": {
-            "total": len(items),
-            "success": success,
-            "failed": failed,
-            "pending": pending,
-        },
+        "summary": summary,
         "reports": [dict(it) for it in items],
         "files": [dict(it) for it in items if it.get("status") == "success"],
     }
@@ -803,6 +807,41 @@ def _scrub_secrets(text: str, secrets: Iterable[str]) -> str:
     if len(out) > 1200:
         out = out[:1200] + "…"
     return out
+
+
+def _sanitize_url_for_error(url: str, secrets: Iterable[str] = ()) -> str:
+    """脱敏页面 URL 供超时诊断使用：仅保留 scheme://host/path，剥离查询参数与凭据。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return "(empty)"
+    try:
+        parts = urlsplit(raw)
+        if parts.scheme and parts.netloc:
+            host = parts.hostname or ""
+            port = f":{parts.port}" if parts.port is not None else ""
+            cleaned = f"{parts.scheme}://{host}{port}{parts.path}"
+        else:
+            cleaned = raw.split("?", 1)[0].split("#", 1)[0]
+    except Exception:
+        cleaned = raw.split("?", 1)[0].split("#", 1)[0]
+    return _scrub_secrets(cleaned, secrets)
+
+
+async def _safe_page_diag(page: Any, secrets: Iterable[str] = ()) -> str:
+    """采集脱敏后的当前 URL 与页面标题用于登录超时诊断，严禁输出账密或 Cookie。"""
+    try:
+        cur_url = _sanitize_url_for_error(getattr(page, "url", "") or "", secrets)
+    except Exception:
+        cur_url = "(unknown)"
+    title = ""
+    try:
+        title_fn = getattr(page, "title", None)
+        if callable(title_fn):
+            title = str(await title_fn() or "")
+    except Exception:
+        title = ""
+    clean_title = _scrub_secrets(title.strip()[:120], secrets)
+    return f"url={cur_url}, title={clean_title!r}"
 
 
 class _UrlGuard:
@@ -1277,6 +1316,8 @@ async def _login_bi(
     password: str,
     url_guard: _UrlGuard,
     blocked_out: list[str],
+    timeout_sec: float = 35.0,
+    poll_interval_sec: float = 0.5,
 ) -> tuple[Any, dict[str, str], str]:
     context = await browser.new_context(
         ignore_https_errors=True,
@@ -1286,24 +1327,80 @@ async def _login_bi(
     )
     await _BrowserGuard.install(context, url_guard)
     page = await context.new_page()
+    poll_step = max(0.05, float(poll_interval_sec))
+    max_wait = max(0.2, float(timeout_sec))
+
+    async def _extract_bi_session() -> tuple[dict[str, str], str]:
+        cookies_list = await context.cookies()
+        cookies = {c["name"]: c["value"] for c in cookies_list if c.get("name") and c.get("value")}
+        return cookies, cookies.get("fine_auth_token", "")
+
+    def _is_decision_logged_in(cur_url: str, token: str) -> bool:
+        if not token:
+            return False
+        low = cur_url.lower()
+        return "/decision" in low and "login" not in low
+
     try:
         await page.goto(
             f"{BI_BASE}/webroot/decision#/directory?activeTab=dec-tabs-homepage",
             wait_until="domcontentloaded",
             timeout=60000,
         )
-        await page.wait_for_selector("#username", timeout=25000)
+        # 兼容已登录直接跳入 /decision 的场景：轮询等待登录表单出现或已持有会话令牌
+        login_form_found = False
+        form_deadline = time.monotonic() + min(25.0, max_wait)
+        while True:
+            cookies, token = await _extract_bi_session()
+            cur_url = str(getattr(page, "url", "") or "")
+            if _is_decision_logged_in(cur_url, token):
+                return context, cookies, token
+            has_username = False
+            try:
+                query_fn = getattr(page, "query_selector", None)
+                if callable(query_fn):
+                    has_username = (await query_fn("#username")) is not None
+                else:
+                    await page.wait_for_selector("#username", timeout=int(poll_step * 1000))
+                    has_username = True
+            except Exception:
+                has_username = False
+            if has_username:
+                login_form_found = True
+                break
+            if time.monotonic() >= form_deadline:
+                break
+            await asyncio.sleep(poll_step)
+
+        if not login_form_found:
+            cookies, token = await _extract_bi_session()
+            if token:
+                return context, cookies, token
+            diag = await _safe_page_diag(page, (username, password))
+            raise ValueError(f"BI 登录页面未就绪且未获取到会话令牌 ({diag})")
+
         await page.fill("#username", username)
         await page.fill("#password", password)
-        async with page.expect_navigation(wait_until="domcontentloaded", timeout=45000):
-            await page.click('input[type="submit"], button[type="submit"], .btn-submit, #loginBtn')
-        await page.wait_for_timeout(8000)
-        cookies_list = await context.cookies()
-        cookies = {c["name"]: c["value"] for c in cookies_list if c.get("name") and c.get("value")}
-        token = cookies.get("fine_auth_token", "")
-        if not token:
-            raise ValueError("BI 登录后未获取到会话令牌")
-        return context, cookies, token
+        clicked = False
+        try:
+            async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+                await page.click('input[type="submit"], button[type="submit"], .btn-submit, #loginBtn')
+                clicked = True
+        except Exception:
+            if not clicked:
+                raise
+
+        deadline = time.monotonic() + max_wait
+        while True:
+            cookies, token = await _extract_bi_session()
+            if token:
+                return context, cookies, token
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(poll_step)
+
+        diag = await _safe_page_diag(page, (username, password))
+        raise ValueError(f"BI 登录后未获取到会话令牌 ({diag})")
     except Exception:
         await context.close()
         raise
@@ -1316,6 +1413,8 @@ async def _login_pos(
     password: str,
     url_guard: _UrlGuard,
     region_name: str,
+    timeout_sec: float = 35.0,
+    poll_interval_sec: float = 0.5,
 ) -> tuple[Any, dict[str, str]]:
     context = await browser.new_context(
         ignore_https_errors=True,
@@ -1325,33 +1424,59 @@ async def _login_pos(
     )
     await _BrowserGuard.install(context, url_guard)
     page = await context.new_page()
+    poll_step = max(0.05, float(poll_interval_sec))
+    max_wait = max(0.2, float(timeout_sec))
     try:
         await page.goto(f"{POS_BASE}/Login/Index", wait_until="domcontentloaded", timeout=60000)
         await page.wait_for_selector("#username", timeout=20000)
         await page.fill("#username", username)
         await page.fill("#password", password)
         await page.get_by_text("登 录", exact=False).last.click(timeout=8000)
-        await page.wait_for_timeout(3500)
-        txt = await page.evaluate("() => document.body.innerText.replace(/\\s+/g,' ').slice(0,600)")
-        if "门店区域" in str(txt):
-            await page.locator(".layui-form-select").first.click()
-            await page.wait_for_timeout(800)
-            dds = await page.locator("dd").all_inner_texts()
-            labels = [d.strip() for d in dds if d.strip()]
-            pick = region_name if any(region_name == x for x in labels) else None
-            if not pick:
-                cands = [x for x in labels if "请选择" not in x]
-                pick = cands[0] if cands else None
-            if pick:
-                await page.get_by_text(pick, exact=True).last.click()
-                await page.wait_for_timeout(500)
-                await page.get_by_text("保存", exact=True).first.click()
-                await page.wait_for_timeout(5000)
-        await page.wait_for_timeout(1500)
-        cookies = {c["name"]: c["value"] for c in await context.cookies() if c.get("name")}
-        if not cookies:
-            raise ValueError("POS 登录后未获取到会话 Cookie")
-        return context, cookies
+
+        region_handled = False
+        deadline = time.monotonic() + max_wait
+        while True:
+            txt = ""
+            try:
+                raw_txt = await page.evaluate(
+                    "() => (document.body && document.body.innerText || '').replace(/\\s+/g,' ').slice(0,600)"
+                )
+                txt = str(raw_txt or "")
+            except Exception:
+                txt = ""
+
+            if "门店区域" in txt and not region_handled:
+                await page.locator(".layui-form-select").first.click()
+                await page.wait_for_timeout(800)
+                dds = await page.locator("dd").all_inner_texts()
+                labels = [d.strip() for d in dds if d.strip()]
+                pick = region_name if any(region_name == x for x in labels) else None
+                if not pick:
+                    cands = [x for x in labels if "请选择" not in x]
+                    pick = cands[0] if cands else None
+                if pick:
+                    await page.get_by_text(pick, exact=True).last.click()
+                    await page.wait_for_timeout(500)
+                    await page.get_by_text("保存", exact=True).first.click()
+                region_handled = True
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(poll_step)
+                continue
+
+            cookies_list = await context.cookies()
+            cookies = {c["name"]: c["value"] for c in cookies_list if c.get("name") and c.get("value")}
+            cur_url = str(getattr(page, "url", "") or "")
+            on_login_page = "/login" in cur_url.lower()
+            if cookies and "门店区域" not in txt and not on_login_page:
+                return context, cookies
+
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(poll_step)
+
+        diag = await _safe_page_diag(page, (username, password))
+        raise ValueError(f"POS 登录后未获取到会话 Cookie ({diag})")
     except Exception:
         await context.close()
         raise
@@ -1363,6 +1488,8 @@ async def _login_ec(
     username: str,
     password: str,
     url_guard: _UrlGuard,
+    timeout_sec: float = 35.0,
+    poll_interval_sec: float = 0.5,
 ) -> tuple[Any, dict[str, str], str]:
     context = await browser.new_context(
         ignore_https_errors=True,
@@ -1372,6 +1499,8 @@ async def _login_ec(
     )
     await _BrowserGuard.install(context, url_guard)
     page = await context.new_page()
+    poll_step = max(0.05, float(poll_interval_sec))
+    max_wait = max(0.2, float(timeout_sec))
     try:
         await page.goto(f"{EC_CONSOLE_BASE}/workplace", wait_until="domcontentloaded", timeout=90000)
         await page.wait_for_selector('input[placeholder*="登录名"]', timeout=45000)
@@ -1380,35 +1509,45 @@ async def _login_ec(
         pt = await page.evaluate(
             """() => { const cands=[]; for (const el of document.querySelectorAll('button,[role=button],a,span,div')) {
                 const t=(el.textContent||'').trim(); if (t==='登录') { const r=el.getBoundingClientRect(); const cs=getComputedStyle(el);
-                if (r.width>0 && r.height>0 && cs.visibility!=='hidden' && cs.display!=='none') cands.push({x:r.x+r.width/2,y:r.y+r.height/2,w:r.width*h});
+                if (r.width>0 && r.height>0 && cs.visibility!=='hidden' && cs.display!=='none') cands.push({x:r.x+r.width/2,y:r.y+r.height/2,w:r.width*r.height});
             } } cands.sort((a,b)=>b.w-a.w); return cands; }"""
         )
         if not pt:
             await page.get_by_text("登录", exact=True).last.click(timeout=8000)
         else:
             await page.mouse.click(pt[0]["x"], pt[0]["y"])
-        await page.wait_for_timeout(12000)
-        cookies = {
-            c["name"]: c["value"]
-            for c in await context.cookies()
-            if c.get("name") and "eeka" in str(c.get("domain", ""))
-        }
-        ls = await page.evaluate("() => Object.fromEntries(Object.entries(localStorage))")
-        token = ""
-        if isinstance(ls, dict):
-            if isinstance(ls.get("UVYC3FE78"), str):
-                token = ls["UVYC3FE78"]
-            else:
-                for _k, v in ls.items():
-                    if isinstance(v, str) and re.match(
-                        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
-                        v,
-                    ):
-                        token = v
-                        break
-        if not token:
-            raise ValueError("EC 登录后未获取到访问令牌")
-        return context, cookies, token
+
+        deadline = time.monotonic() + max_wait
+        while True:
+            token = ""
+            try:
+                ls = await page.evaluate("() => Object.fromEntries(Object.entries(localStorage))")
+            except Exception:
+                ls = None
+            if isinstance(ls, dict):
+                if isinstance(ls.get("UVYC3FE78"), str) and ls["UVYC3FE78"].strip():
+                    token = ls["UVYC3FE78"].strip()
+                else:
+                    for _k, v in ls.items():
+                        if isinstance(v, str) and re.match(
+                            r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                            v,
+                        ):
+                            token = v
+                            break
+            if token:
+                cookies = {
+                    c["name"]: c["value"]
+                    for c in await context.cookies()
+                    if c.get("name") and "eeka" in str(c.get("domain", ""))
+                }
+                return context, cookies, token
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(poll_step)
+
+        diag = await _safe_page_diag(page, (username, password))
+        raise ValueError(f"EC 登录后未获取到访问令牌 ({diag})")
     except Exception:
         await context.close()
         raise
@@ -1486,35 +1625,44 @@ async def _set_finebi_dates(page: Any, start: date, end: date) -> None:
         await page.wait_for_timeout(500)
 
 
-async def _apply_finebi_region_filter(page: Any, label: str, region: str) -> str | None:
-    """在 FineBI 仪表板按筛选字段标签选择目标区域并确认；返回错误说明或 None。"""
-    trigger = await page.evaluate(
-        """(label) => {
-            for (const el of document.querySelectorAll('*')) {
-                if (el.children.length > 1) continue;
-                if ((el.textContent || '').trim() !== label) continue;
-                const r0 = el.getBoundingClientRect();
-                if (r0.width <= 0 || r0.height <= 0 || r0.y > 330) continue;
-                const widget = el.closest('.bi-fit-widget') || el.closest('.bi-combo') || el.parentElement;
-                if (!widget) continue;
-                const trig = widget.querySelector('[class*="select-trigger"]') ||
-                             widget.querySelector('.bi-multi-select-trigger') ||
-                             widget.querySelector('[class*="trigger"]');
-                if (trig) {
-                    const r = trig.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+async def _apply_finebi_region_filter(
+    page: Any,
+    label: str,
+    region: str,
+    *,
+    option_wait_sec: float = 4.0,
+    poll_interval_sec: float = 0.25,
+    max_open_retries: int = 1,
+    settle_ms: int = 2500,
+) -> str | None:
+    """在 FineBI 仪表板按筛选字段标签选择目标区域并确认；支持轮询等待选项渲染、搜索过滤与最多 1 次重试展开。"""
+    poll_step = max(0.05, float(poll_interval_sec))
+    opt_timeout = max(0.2, float(option_wait_sec))
+
+    async def _find_trigger() -> dict[str, Any] | None:
+        return await page.evaluate(
+            """(label) => {
+                for (const el of document.querySelectorAll('*')) {
+                    if (el.children.length > 1) continue;
+                    if ((el.textContent || '').trim() !== label) continue;
+                    const r0 = el.getBoundingClientRect();
+                    if (r0.width <= 0 || r0.height <= 0 || r0.y > 330) continue;
+                    const widget = el.closest('.bi-fit-widget') || el.closest('.bi-combo') || el.parentElement;
+                    if (!widget) continue;
+                    const trig = widget.querySelector('[class*="select-trigger"]') ||
+                                 widget.querySelector('.bi-multi-select-trigger') ||
+                                 widget.querySelector('[class*="trigger"]');
+                    if (trig) {
+                        const r = trig.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+                    }
+                    const wr = widget.getBoundingClientRect();
+                    if (wr.width > 0 && wr.height > 0) return { x: wr.x + wr.width / 2, y: wr.y + wr.height * 0.68 };
                 }
-                const wr = widget.getBoundingClientRect();
-                if (wr.width > 0 && wr.height > 0) return { x: wr.x + wr.width / 2, y: wr.y + wr.height * 0.68 };
-            }
-            return null;
-        }""",
-        label,
-    )
-    if not trigger:
-        return f"未找到筛选控件「{label}」"
-    await page.mouse.click(float(trigger["x"]), float(trigger["y"]))
-    await page.wait_for_timeout(1200)
+                return null;
+            }""",
+            label,
+        )
 
     popup_js = r"""() => {
         const pops = Array.from(document.querySelectorAll('[class*="popup-view"], [class*="control-widget-popup"]'));
@@ -1528,35 +1676,17 @@ async def _apply_finebi_region_filter(page: Any, label: str, region: str) -> str
         return best ? best.el : null;
     }"""
 
-    # 清空已有选择（多选下拉）；清空后弹层会自动收起，需要再次展开
-    cleared = await page.evaluate(
-        """() => {
-            const pops = Array.from(document.querySelectorAll('[class*="popup-view"], [class*="control-widget-popup"]'));
-            for (const p of pops) {
-                const r = p.getBoundingClientRect();
-                const cs = getComputedStyle(p);
-                if (r.width <= 10 || r.height <= 10 || cs.display === 'none' || cs.visibility === 'hidden') continue;
-                for (const el of p.querySelectorAll('*')) {
-                    if (el.children.length > 0) continue;
-                    if ((el.textContent || '').trim() !== '清空') continue;
-                    const er = el.getBoundingClientRect();
-                    if (er.width <= 0 || er.height <= 0) continue;
-                    const btn = el.closest('[class*="button"]') || el;
-                    btn.click();
-                    return true;
-                }
-            }
-            return false;
-        }"""
-    )
-    if cleared:
-        await page.wait_for_timeout(900)
-        popup_open = await page.evaluate(
-            f"""() => {{ const fn = {popup_js}; return Boolean(fn()); }}"""
-        )
-        if not popup_open:
-            await page.mouse.click(float(trigger["x"]), float(trigger["y"]))
-            await page.wait_for_timeout(1300)
+    async def _wait_popup_open(wait_sec: float) -> bool:
+        deadline = time.monotonic() + max(0.1, wait_sec)
+        while True:
+            opened = bool(
+                await page.evaluate(f"""() => {{ const fn = {popup_js}; return Boolean(fn()); }}""")
+            )
+            if opened:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(poll_step)
 
     async def _click_popup_option() -> bool:
         pt = await page.evaluate(
@@ -1586,15 +1716,23 @@ async def _apply_finebi_region_filter(page: Any, label: str, region: str) -> str
         await page.mouse.click(float(pt["x"]), float(pt["y"]))
         return True
 
-    clicked = await _click_popup_option()
-    if not clicked:
-        # 通过弹层内搜索框过滤选项后再点击
-        search_pt = await page.evaluate(
+    async def _poll_click_option(wait_sec: float) -> bool:
+        deadline = time.monotonic() + max(0.1, wait_sec)
+        while True:
+            if await _click_popup_option():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(poll_step)
+
+    async def _find_search_input() -> dict[str, Any] | None:
+        return await page.evaluate(
             """() => {
                 const pops = Array.from(document.querySelectorAll('[class*="popup-view"], [class*="control-widget-popup"]'));
                 for (const p of pops) {
                     const pr = p.getBoundingClientRect();
-                    if (pr.width <= 10 || pr.height <= 10) continue;
+                    const pcs = getComputedStyle(p);
+                    if (pr.width <= 10 || pr.height <= 10 || pcs.display === 'none' || pcs.visibility === 'hidden') continue;
                     for (const inp of p.querySelectorAll('input')) {
                         const r = inp.getBoundingClientRect();
                         const cs = getComputedStyle(inp);
@@ -1606,14 +1744,76 @@ async def _apply_finebi_region_filter(page: Any, label: str, region: str) -> str
                 return null;
             }"""
         )
-        if search_pt:
-            await page.mouse.click(float(search_pt["x"]), float(search_pt["y"]))
-            await page.keyboard.type(region)
-            await page.wait_for_timeout(800)
-            clicked = await _click_popup_option()
+
+    trigger = await _find_trigger()
+    if not trigger:
+        return f"未找到筛选控件「{label}」"
+
+    clicked = False
+    cleared_once = False
+    for attempt in range(max(0, int(max_open_retries)) + 1):
+        if attempt > 0:
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            await asyncio.sleep(poll_step)
+            retry_trigger = await _find_trigger()
+            if retry_trigger:
+                trigger = retry_trigger
+
+        await page.mouse.click(float(trigger["x"]), float(trigger["y"]))
+        await _wait_popup_open(min(2.0, opt_timeout))
+
+        # 清空已有选择（多选下拉）；清空后弹层可能自动收起，需要再次展开
+        if not cleared_once:
+            cleared = await page.evaluate(
+                """() => {
+                    const pops = Array.from(document.querySelectorAll('[class*="popup-view"], [class*="control-widget-popup"]'));
+                    for (const p of pops) {
+                        const r = p.getBoundingClientRect();
+                        const cs = getComputedStyle(p);
+                        if (r.width <= 10 || r.height <= 10 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                        for (const el of p.querySelectorAll('*')) {
+                            if (el.children.length > 0) continue;
+                            if ((el.textContent || '').trim() !== '清空') continue;
+                            const er = el.getBoundingClientRect();
+                            if (er.width <= 0 || er.height <= 0) continue;
+                            const btn = el.closest('[class*="button"]') || el;
+                            btn.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+            if cleared:
+                cleared_once = True
+                await asyncio.sleep(min(0.6, opt_timeout))
+                if not await _wait_popup_open(min(1.0, opt_timeout)):
+                    await page.mouse.click(float(trigger["x"]), float(trigger["y"]))
+                    await _wait_popup_open(min(2.0, opt_timeout))
+
+        # 展开弹层后轮询等待目标选项渲染（默认最长 4s）
+        clicked = await _poll_click_option(opt_timeout)
+        if not clicked:
+            # 未直接命中且存在搜索 <input> 时输入目标区域名过滤后再轮询勾选
+            search_pt = await _find_search_input()
+            if search_pt:
+                await page.mouse.click(float(search_pt["x"]), float(search_pt["y"]))
+                try:
+                    await page.keyboard.press("Control+A")
+                    await page.keyboard.press("Backspace")
+                except Exception:
+                    pass
+                await page.keyboard.type(region)
+                clicked = await _poll_click_option(opt_timeout)
+        if clicked:
+            break
+
     if not clicked:
         return f"筛选下拉中未找到选项「{region}」"
-    await page.wait_for_timeout(500)
+    await page.wait_for_timeout(min(500, settle_ms))
     confirm_pt = await page.evaluate(
         """() => {
             const pops = Array.from(document.querySelectorAll('[class*="popup-view"], [class*="control-widget-popup"]'));
@@ -1634,7 +1834,8 @@ async def _apply_finebi_region_filter(page: Any, label: str, region: str) -> str
     )
     if confirm_pt:
         await page.mouse.click(float(confirm_pt["x"]), float(confirm_pt["y"]))
-    await page.wait_for_timeout(2500)
+    if settle_ms > 0:
+        await page.wait_for_timeout(settle_ms)
     return None
 
 
@@ -1705,6 +1906,17 @@ async def _collect_finebi_dashboard(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_spec_result(raw_result: Any) -> tuple[bytes, str | None]:
+    """兼容单值 bytes（如 FineReport/POS HTTP 导出）与 (bytes, note) 二元组返回。"""
+    if isinstance(raw_result, (bytes, bytearray, memoryview)):
+        return bytes(raw_result), None
+    if isinstance(raw_result, tuple) and len(raw_result) == 2:
+        data_part, note_part = raw_result
+        if isinstance(data_part, (bytes, bytearray, memoryview)):
+            return bytes(data_part), (str(note_part) if note_part is not None else None)
+    raise ValueError(f"采集器返回格式异常: {type(raw_result).__name__}")
+
+
 async def run_collect_batch(
     *,
     settings: AppSettings,
@@ -1724,12 +1936,31 @@ async def run_collect_batch(
     ec_poll_interval_sec: float = 4.0,
     ec_poll_timeout_sec: float = 150.0,
     now: datetime | None = None,
+    only_report_keys: Sequence[str] | None = None,
+    initial_items: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """执行一次完整的 20 份标准表直采并返回 manifest。"""
+    """执行一次 20 份标准表直采（或按 only_report_keys 增量重试）并返回 manifest。"""
     if max_attempts < 1:
         max_attempts = 1
     period = resolve_collection_period(target_month, now=now)
-    items: list[dict[str, Any]] = [new_item_state(spec, period.target_month, area_code) for spec in REPORT_CATALOG]
+    target_keys: set[str] = (
+        {str(k) for k in only_report_keys if str(k) in CATALOG_BY_KEY}
+        if only_report_keys is not None
+        else {spec.report_key for spec in REPORT_CATALOG}
+    )
+    prev_by_key: dict[str, Mapping[str, Any]] = {}
+    if initial_items:
+        for it in initial_items:
+            rk = str(it.get("report_key") or "")
+            if rk:
+                prev_by_key[rk] = it
+
+    items: list[dict[str, Any]] = []
+    for spec in REPORT_CATALOG:
+        if spec.report_key not in target_keys and spec.report_key in prev_by_key:
+            items.append(dict(prev_by_key[spec.report_key]))
+        else:
+            items.append(new_item_state(spec, period.target_month, area_code))
     item_index = {it["report_key"]: idx for idx, it in enumerate(items)}
     state_lock = asyncio.Lock()
     secrets_in_memory: list[str] = []
@@ -1757,7 +1988,10 @@ async def run_collect_batch(
         except Exception as exc:
             _LOGGER.warning("写入采集清单失败: %s", type(exc).__name__)
 
-    async def _run_spec(spec: ReportSpec, executor_fn: Callable[[], Awaitable[tuple[bytes, str | None]]]) -> None:
+    async def _run_spec(
+        spec: ReportSpec,
+        executor_fn: Callable[[], Awaitable[bytes | tuple[bytes, str | None]]],
+    ) -> None:
         idx = item_index[spec.report_key]
         t0 = time.monotonic()
         last_err = ""
@@ -1769,7 +2003,7 @@ async def run_collect_batch(
                 items[idx]["error"] = None
             await _emit(idx)
             try:
-                data, note = await executor_fn()
+                data, note = _normalize_spec_result(await executor_fn())
                 rows = inspect_table_bytes(data, spec.ext)
                 if rows <= 0:
                     raise ValueError("导出结果为空表（0 行）")
@@ -1810,7 +2044,8 @@ async def run_collect_batch(
         await _emit(idx)
 
     async def _fail_system(system: str, message: str, keys: Sequence[str] | None = None) -> None:
-        targets = [s for s in REPORT_CATALOG if s.system == system and (keys is None or s.report_key in keys)]
+        key_filter = set(keys) if keys is not None else target_keys
+        targets = [s for s in REPORT_CATALOG if s.system == system and s.report_key in key_filter]
         for spec in targets:
             idx = item_index[spec.report_key]
             async with state_lock:
@@ -1826,6 +2061,11 @@ async def run_collect_batch(
                 )
             await _emit(idx)
 
+    if not target_keys:
+        manifest = _snapshot_manifest(extra={"finished_at": utc_now_iso()})
+        write_manifest_atomic(batch_dir, manifest)
+        return manifest
+
     # 凭据绑定校验（不落盘、不入日志）
     cred_for_system: dict[str, str] = {}
     for sys_key, cred_slot in CREDENTIAL_SYSTEM_MAP.items():
@@ -1836,10 +2076,10 @@ async def run_collect_batch(
     ec_cred = cred_for_system["ec"]
     missing_msg = "缺少系统托管账号绑定"
 
-    fr_specs = [s for s in REPORT_CATALOG if s.system == "bi_finereport"]
-    finebi_specs = [s for s in REPORT_CATALOG if s.system == "bi_finebi"]
-    pos_specs = [s for s in REPORT_CATALOG if s.system == "pos"]
-    ec_specs = [s for s in REPORT_CATALOG if s.system == "ec"]
+    fr_specs = [s for s in REPORT_CATALOG if s.system == "bi_finereport" and s.report_key in target_keys]
+    finebi_specs = [s for s in REPORT_CATALOG if s.system == "bi_finebi" and s.report_key in target_keys]
+    pos_specs = [s for s in REPORT_CATALOG if s.system == "pos" and s.report_key in target_keys]
+    ec_specs = [s for s in REPORT_CATALOG if s.system == "ec" and s.report_key in target_keys]
 
     try:
         from playwright.async_api import async_playwright
@@ -1865,6 +2105,8 @@ async def run_collect_batch(
             return manifest
 
         async def _run_bi() -> None:
+            if not fr_specs and not finebi_specs:
+                return
             if not bi_cred:
                 await _fail_system("bi_finereport", missing_msg)
                 await _fail_system("bi_finebi", missing_msg)
@@ -1898,25 +2140,26 @@ async def run_collect_batch(
 
             try:
                 # FineReport：纯 HTTP 并发直采
-                sem = asyncio.Semaphore(max(1, min(4, len(fr_specs))))
+                if fr_specs:
+                    sem = asyncio.Semaphore(max(1, min(4, len(fr_specs))))
 
-                async with httpx.AsyncClient(verify=False, cookies=cookies, timeout=180.0) as http_cli:
-                    async def _run_fr(spec: ReportSpec) -> None:
-                        async with sem:
-                            await _run_spec(
-                                spec,
-                                lambda sp=spec: fetch_bi_finereport_http(
-                                    sp,
-                                    period,
-                                    area_code=area_code,
-                                    cookies=cookies,
-                                    auth_token=token,
-                                    url_guard=url_guard,
-                                    client=http_cli,
-                                ),
-                            )
+                    async with httpx.AsyncClient(verify=False, cookies=cookies, timeout=180.0) as http_cli:
+                        async def _run_fr(spec: ReportSpec) -> None:
+                            async with sem:
+                                await _run_spec(
+                                    spec,
+                                    lambda sp=spec: fetch_bi_finereport_http(
+                                        sp,
+                                        period,
+                                        area_code=area_code,
+                                        cookies=cookies,
+                                        auth_token=token,
+                                        url_guard=url_guard,
+                                        client=http_cli,
+                                    ),
+                                )
 
-                    await asyncio.gather(*(_run_fr(s) for s in fr_specs))
+                        await asyncio.gather(*(_run_fr(s) for s in fr_specs))
 
                 # FineBI：同一已登录会话内串行确定性操作（避免互相抢占仪表板状态）
                 for spec in finebi_specs:
@@ -1937,6 +2180,8 @@ async def run_collect_batch(
                     pass
 
         async def _run_pos() -> None:
+            if not pos_specs:
+                return
             if not pos_cred:
                 await _fail_system("pos", missing_msg)
                 return
@@ -1985,6 +2230,8 @@ async def run_collect_batch(
                     pass
 
         async def _run_ec() -> None:
+            if not ec_specs:
+                return
             if not ec_cred:
                 await _fail_system("ec", missing_msg)
                 return
@@ -2039,8 +2286,19 @@ async def run_collect_batch(
                 except Exception:
                     pass
 
+        sys_tasks = [
+            asyncio.create_task(_run_bi()),
+            asyncio.create_task(_run_pos()),
+            asyncio.create_task(_run_ec()),
+        ]
         try:
-            await asyncio.gather(_run_bi(), _run_pos(), _run_ec())
+            await asyncio.gather(*sys_tasks)
+        except asyncio.CancelledError:
+            for t in sys_tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*sys_tasks, return_exceptions=True)
+            raise
         finally:
             try:
                 await browser.close()

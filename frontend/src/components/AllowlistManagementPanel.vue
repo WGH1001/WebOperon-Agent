@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   checkAllowlistUrl,
   createTenantAllowlistProfile,
@@ -65,7 +65,24 @@ const toggleHint = computed(() =>
 
 const testProfileId = ref('');
 const testUrl = ref('');
-const testResult = ref<{ allowed: boolean; matched_scope: string; reason: string } | null>(null);
+const testChecking = ref(false);
+const testResult = ref<{
+  allowed: boolean;
+  matched_scope: string;
+  reason: string;
+  profile_id: string;
+  url: string;
+  checked_at: string;
+} | null>(null);
+
+watch([testProfileId, testUrl], () => {
+  testResult.value = null;
+});
+
+function formatLocalClock(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
 
 const builtinProfiles = computed(() =>
   profiles.value.filter((p) => p.source !== 'tenant'),
@@ -311,15 +328,31 @@ async function confirmToggle(): Promise<void> {
 }
 
 async function runCheck(): Promise<void> {
-  if (!testProfileId.value || !testUrl.value.trim()) {
+  if (testChecking.value) {
+    return;
+  }
+  const profileId = testProfileId.value;
+  const url = testUrl.value.trim();
+  if (!profileId || !url) {
     errorMsg.value = '检测网址前请先选择规则并输入完整网址';
     return;
   }
   errorMsg.value = '';
+  testChecking.value = true;
   try {
-    testResult.value = await checkAllowlistUrl(testProfileId.value, testUrl.value.trim());
+    const res = await checkAllowlistUrl(profileId, url);
+    testResult.value = {
+      allowed: res.allowed,
+      matched_scope: res.matched_scope,
+      reason: res.reason,
+      profile_id: res.profile_id || profileId,
+      url,
+      checked_at: formatLocalClock(new Date()),
+    };
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '检测网址失败';
+  } finally {
+    testChecking.value = false;
   }
 }
 
@@ -642,7 +675,15 @@ onMounted(() => {
           <input id="allowlist-test-url" v-model="testUrl" class="input-control mono" placeholder="http://192.168.0.110:8000/login" data-testid="allowlist-test-url-input" />
         </div>
         <div class="test-btn-col">
-          <button type="button" class="btn btn-primary" data-testid="allowlist-test-btn" @click="runCheck">检测网址</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="testChecking"
+            data-testid="allowlist-test-btn"
+            @click="runCheck"
+          >
+            {{ testChecking ? '检测中...' : '检测网址' }}
+          </button>
         </div>
       </div>
       <div
@@ -652,7 +693,7 @@ onMounted(() => {
         data-testid="allowlist-test-result"
         :title="`allowed=${testResult.allowed} · matched_scope=${testResult.matched_scope}`"
       >
-        {{ testResult.allowed ? '允许访问' : '已拦截' }} · 匹配范围：{{ testResult.matched_scope }} · {{ testResult.reason }}
+        {{ testResult.allowed ? '允许访问' : '已拦截' }} · 规则：{{ testResult.profile_id }} · 网址：{{ testResult.url }} · 匹配范围：{{ testResult.matched_scope }} · {{ testResult.reason }} · 检测时间：{{ testResult.checked_at }}
       </div>
     </div>
   </section>

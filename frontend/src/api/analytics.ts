@@ -113,6 +113,49 @@ export function formatIntegerPercent(part: number, total: number): string {
   return `${whole}.${rem}%`;
 }
 
+function formatFastApiErrorDetail(rawDetail: unknown, fallback: string): string {
+  if (typeof rawDetail === 'string' && rawDetail.trim()) {
+    return rawDetail;
+  }
+  if (Array.isArray(rawDetail) && rawDetail.length > 0) {
+    const parts = rawDetail
+      .map((item) => {
+        if (typeof item === 'string') {
+          return item.trim();
+        }
+        if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          const msg = typeof rec.msg === 'string' ? rec.msg.trim() : '';
+          const locRaw = Array.isArray(rec.loc) ? rec.loc : [];
+          const locClean =
+            locRaw.length > 1 && ['body', 'query', 'path'].includes(String(locRaw[0]))
+              ? locRaw.slice(1)
+              : locRaw;
+          const field = locClean.map((seg) => String(seg)).join('.');
+          if (field && msg) {
+            return `${field}: ${msg}`;
+          }
+          return msg || field;
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) {
+      return parts.join('；');
+    }
+  }
+  if (rawDetail && typeof rawDetail === 'object') {
+    const rec = rawDetail as Record<string, unknown>;
+    if (typeof rec.detail === 'string' && rec.detail.trim()) {
+      return rec.detail;
+    }
+    if (typeof rec.message === 'string' && rec.message.trim()) {
+      return rec.message;
+    }
+  }
+  return fallback;
+}
+
 async function requestAnalyticsJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const auth = useAuthStore();
   const headers = new Headers(init.headers);
@@ -145,7 +188,7 @@ async function requestAnalyticsJson<T>(path: string, init: RequestInit = {}): Pr
 
   if (!resp.ok) {
     const errorCode = typeof parsed.error_code === 'string' ? parsed.error_code : '';
-    const detail = typeof parsed.detail === 'string' ? parsed.detail : `请求失败 (${resp.status})`;
+    const detail = formatFastApiErrorDetail(parsed.detail, `请求失败 (${resp.status})`);
     throw new ApiError(resp.status, detail, errorCode, parsed);
   }
   return parsed as T;

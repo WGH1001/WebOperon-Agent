@@ -3,9 +3,45 @@ import { ApiError } from './client';
 import type {
   BulkCollectCatalog,
   BulkCollectCreatePayload,
+  BulkCollectDeleteResult,
   BulkCollectJob,
+  BulkCollectRetryMode,
   CredentialOption,
 } from '../types/api';
+
+function formatDetailError(rawDetail: unknown, fallback: string): string {
+  if (typeof rawDetail === 'string' && rawDetail.trim()) {
+    return rawDetail;
+  }
+  if (Array.isArray(rawDetail) && rawDetail.length > 0) {
+    const parts = rawDetail
+      .map((item) => {
+        if (typeof item === 'string') {
+          return item.trim();
+        }
+        if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          const msg = typeof rec.msg === 'string' ? rec.msg.trim() : '';
+          const locRaw = Array.isArray(rec.loc) ? rec.loc : [];
+          const locClean =
+            locRaw.length > 1 && ['body', 'query', 'path'].includes(String(locRaw[0]))
+              ? locRaw.slice(1)
+              : locRaw;
+          const field = locClean.map((seg) => String(seg)).join('.');
+          if (field && msg) {
+            return `${field}: ${msg}`;
+          }
+          return msg || field;
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) {
+      return parts.join('；');
+    }
+  }
+  return fallback;
+}
 
 async function requestAuthedJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const auth = useAuthStore();
@@ -31,10 +67,7 @@ async function requestAuthedJson<T>(path: string, init: RequestInit = {}): Promi
   }
   if (!resp.ok) {
     const errorCode = typeof parsed.error_code === 'string' ? parsed.error_code : '';
-    const detail =
-      typeof parsed.detail === 'string'
-        ? parsed.detail
-        : errorCode || `请求失败 (${resp.status})`;
+    const detail = formatDetailError(parsed.detail, errorCode || `请求失败 (${resp.status})`);
     throw new ApiError(resp.status, detail, errorCode, parsed);
   }
   return parsed as T;
@@ -90,6 +123,37 @@ export function fetchBulkCollectJobs(limit = 20): Promise<{ jobs: BulkCollectJob
 
 export function fetchBulkCollectJob(jobId: string): Promise<BulkCollectJob> {
   return requestAuthedJson<BulkCollectJob>(`/api/v1/bulk-collect/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export function cancelBulkCollectJob(jobId: string): Promise<BulkCollectJob> {
+  return requestAuthedJson<BulkCollectJob>(
+    `/api/v1/bulk-collect/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' },
+  );
+}
+
+export function retryBulkCollectJob(
+  jobId: string,
+  mode: BulkCollectRetryMode = 'failed_only',
+): Promise<BulkCollectJob> {
+  return requestAuthedJson<BulkCollectJob>(
+    `/api/v1/bulk-collect/jobs/${encodeURIComponent(jobId)}/retry`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    },
+  );
+}
+
+export function deleteBulkCollectJob(
+  jobId: string,
+  deleteFiles = false,
+): Promise<BulkCollectDeleteResult> {
+  const qs = deleteFiles ? '?delete_files=true' : '';
+  return requestAuthedJson<BulkCollectDeleteResult>(
+    `/api/v1/bulk-collect/jobs/${encodeURIComponent(jobId)}${qs}`,
+    { method: 'DELETE' },
+  );
 }
 
 export function fetchBulkCollectManifest(jobId: string): Promise<Record<string, unknown>> {

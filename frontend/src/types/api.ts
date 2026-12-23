@@ -1088,7 +1088,7 @@ export interface BulkCollectItem {
   size_bytes: number;
   sha256: string | null;
   row_count: number | null;
-  status: 'pending' | 'running' | 'success' | 'failed';
+  status: 'pending' | 'running' | 'success' | 'failed' | 'cancelled';
   attempts: number;
   duration_ms: number;
   error: string | null;
@@ -1103,6 +1103,7 @@ export interface BulkCollectSummary {
   success: number;
   failed: number;
   pending: number;
+  cancelled?: number;
 }
 
 export interface BulkCollectJob {
@@ -1113,7 +1114,7 @@ export interface BulkCollectJob {
   area_code: string;
   subdir: string;
   download_dir: string;
-  status: 'queued' | 'running' | 'completed' | 'partial_failed' | 'failed';
+  status: 'queued' | 'running' | 'completed' | 'partial_failed' | 'failed' | 'cancelled';
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -1123,9 +1124,18 @@ export interface BulkCollectJob {
   total: number;
   success_count: number;
   failed_count: number;
+  cancelled_count?: number;
   archive_ready: boolean;
   manifest_url: string;
   archive_url: string;
+}
+
+export type BulkCollectRetryMode = 'failed_only' | 'all';
+
+export interface BulkCollectDeleteResult {
+  deleted: boolean;
+  job_id: string;
+  files_deleted: boolean;
 }
 
 export interface BulkCollectCreatePayload {

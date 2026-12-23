@@ -12,22 +12,28 @@ import os
 import re
 from pathlib import Path
 import secrets
+import shutil
 import tempfile
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 from urllib.parse import quote
 import zipfile
 
-from fastapi import Body, Depends, HTTPException, Request, status
+from fastapi import Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.rbac import (
+    PERM_TASK_CANCEL,
     PERM_TASK_CREATE,
     PERM_TASK_READ,
     assert_permission,
     authenticate_bearer_request,
 )
-from core.browser_pool import ensure_no_symlink_escape, validate_download_subdir
+from core.browser_pool import (
+    ensure_no_symlink_escape,
+    resolve_downloads_root,
+    validate_download_subdir,
+)
 from core.credential_vault import CredentialVault, is_vault_role_allowed
 from core.direct_collector import (
     BEIJING_TZ,
@@ -63,6 +69,28 @@ class BulkCollectCreateRequest(BaseModel):
     credentials: BulkCredentialsPayload
 
 
+class BulkCollectRetryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["failed_only", "all"] = "failed_only"
+
+
+def _compute_summary(reports: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    success = sum(1 for r in reports if r.get("status") == "success")
+    failed = sum(1 for r in reports if r.get("status") == "failed")
+    cancelled = sum(1 for r in reports if r.get("status") == "cancelled")
+    pending = sum(1 for r in reports if r.get("status") not in ("success", "failed", "cancelled"))
+    out: dict[str, int] = {
+        "total": len(reports),
+        "success": success,
+        "failed": failed,
+        "pending": pending,
+    }
+    if cancelled > 0:
+        out["cancelled"] = cancelled
+    return out
+
+
 def _default_target_month() -> str:
     return datetime.now(BEIJING_TZ).strftime("%Y-%m")
 
@@ -94,6 +122,9 @@ class BulkJob:
     summary: dict[str, int] = field(
         default_factory=lambda: {"total": len(REPORT_CATALOG), "success": 0, "failed": 0, "pending": len(REPORT_CATALOG)}
     )
+    # 仅内存保留原作业所用 credential_id 引用用于重试，严禁序列化或落盘明文
+    credential_ids: dict[str, str] = field(default_factory=dict, repr=False)
+    cancel_requested: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         success = int(self.summary.get("success", 0))
@@ -116,6 +147,7 @@ class BulkJob:
             "total": total,
             "success_count": success,
             "failed_count": int(self.summary.get("failed", 0)),
+            "cancelled_count": int(self.summary.get("cancelled", 0)),
             "archive_ready": success > 0,
             "manifest_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/manifest",
             "archive_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/archive.zip",
@@ -221,6 +253,11 @@ class BulkCollectorService:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
 
         reports = [new_item_state(spec, period.target_month, area_code) for spec in REPORT_CATALOG]
+        cred_ids = {
+            "bi": payload.credentials.bi.strip(),
+            "pos": payload.credentials.pos.strip(),
+            "ec": payload.credentials.ec.strip(),
+        }
         job = BulkJob(
             job_id=job_id,
             tenant_id=user.tenant_id,
@@ -234,6 +271,7 @@ class BulkCollectorService:
             status="queued",
             created_at=now.isoformat(),
             reports=reports,
+            credential_ids=cred_ids,
         )
         initial_manifest = build_manifest(
             job_id=job_id,
@@ -248,60 +286,145 @@ class BulkCollectorService:
         self._trim_jobs()
         return job
 
-    def start_job(self, job_id: str, credential_ids: Mapping[str, str]) -> None:
+    def start_job(
+        self,
+        job_id: str,
+        credential_ids: Mapping[str, str],
+        *,
+        only_report_keys: Sequence[str] | None = None,
+    ) -> None:
         job = self._jobs[job_id]
+        if credential_ids:
+            job.credential_ids = {str(k): str(v).strip() for k, v in credential_ids.items()}
         loop = asyncio.get_running_loop()
-        task = loop.create_task(self._run_job(job, credential_ids))
+        task = loop.create_task(
+            self._run_job(job, dict(credential_ids), only_report_keys=only_report_keys)
+        )
         self._tasks[job_id] = task
-        task.add_done_callback(lambda _t: self._tasks.pop(job_id, None))
 
-    async def _run_job(self, job: BulkJob, credential_ids: Mapping[str, str]) -> None:
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            if self._tasks.get(job_id) is done_task:
+                self._tasks.pop(job_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    def _mark_job_cancelled(self, job: BulkJob) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for r in job.reports:
+            if r.get("status") not in ("success", "failed", "cancelled"):
+                r["status"] = "cancelled"
+                if not r.get("error"):
+                    r["error"] = "已由用户中断"
+                r["finished_at"] = now_iso
+        job.summary = _compute_summary(job.reports)
+        job.status = "cancelled"
+        job.finished_at = job.finished_at or now_iso
+        job.error = None
+        try:
+            write_manifest_atomic(
+                job.batch_dir,
+                build_manifest(
+                    job_id=job.job_id,
+                    tenant_id=job.tenant_id,
+                    target_month=job.target_month,
+                    area_code=job.area_code,
+                    download_dir=job.download_dir,
+                    items=job.reports,
+                    extra={"status": "cancelled", "finished_at": job.finished_at},
+                ),
+            )
+        except Exception:
+            pass
+
+    async def _run_job(
+        self,
+        job: BulkJob,
+        credential_ids: Mapping[str, str],
+        *,
+        only_report_keys: Sequence[str] | None = None,
+    ) -> None:
+        if job.cancel_requested:
+            self._mark_job_cancelled(job)
+            return
         job.status = "running"
         job.started_at = datetime.now(timezone.utc).isoformat()
         index = {r["report_key"]: i for i, r in enumerate(job.reports)}
+        retry_set = set(only_report_keys) if only_report_keys is not None else None
+        preserved_success = (
+            {
+                str(r["report_key"]): dict(r)
+                for r in job.reports
+                if r.get("status") == "success" and (retry_set is None or r.get("report_key") not in retry_set)
+            }
+            if retry_set is not None
+            else {}
+        )
 
         def _progress(updated: Mapping[str, Any]) -> None:
+            if job.cancel_requested or job.status == "cancelled":
+                return
             key = str(updated.get("report_key") or "")
             if key in index:
+                if retry_set is not None and key not in retry_set and key in preserved_success:
+                    return
                 job.reports[index[key]].update(dict(updated))
-            job.summary = {
-                "total": len(job.reports),
-                "success": sum(1 for r in job.reports if r.get("status") == "success"),
-                "failed": sum(1 for r in job.reports if r.get("status") == "failed"),
-                "pending": sum(1 for r in job.reports if r.get("status") in ("pending", "running")),
-            }
+            job.summary = _compute_summary(job.reports)
 
         try:
             tenant_guard = self._resolve_allowlist_guard(job.tenant_id)
-            manifest = await self.runner(
-                settings=self.settings,
-                vault=self.vault,
-                allowlist_guard=tenant_guard,
-                tenant_id=job.tenant_id,
-                actor_role=job.actor_role,
-                job_id=job.job_id,
-                target_month=job.target_month,
-                area_code=job.area_code,
-                credentials=dict(credential_ids),
-                batch_dir=job.batch_dir,
-                download_dir=job.download_dir,
-                progress_cb=_progress,
-            )
+            runner_kwargs: dict[str, Any] = {
+                "settings": self.settings,
+                "vault": self.vault,
+                "allowlist_guard": tenant_guard,
+                "tenant_id": job.tenant_id,
+                "actor_role": job.actor_role,
+                "job_id": job.job_id,
+                "target_month": job.target_month,
+                "area_code": job.area_code,
+                "credentials": dict(credential_ids),
+                "batch_dir": job.batch_dir,
+                "download_dir": job.download_dir,
+                "progress_cb": _progress,
+            }
+            if retry_set is not None:
+                runner_kwargs["only_report_keys"] = list(only_report_keys or ())
+                runner_kwargs["initial_items"] = [dict(r) for r in job.reports]
+            manifest = await self.runner(**runner_kwargs)
+            if job.cancel_requested:
+                self._mark_job_cancelled(job)
+                return
             if isinstance(manifest, Mapping):
                 final_reports = manifest.get("reports")
                 if isinstance(final_reports, list) and len(final_reports) == len(job.reports):
-                    job.reports = [dict(r) for r in final_reports]
-                job.summary = {
-                    "total": len(job.reports),
-                    "success": sum(1 for r in job.reports if r.get("status") == "success"),
-                    "failed": sum(1 for r in job.reports if r.get("status") == "failed"),
-                    "pending": sum(1 for r in job.reports if r.get("status") not in ("success", "failed")),
-                }
+                    merged_reports: list[dict[str, Any]] = []
+                    for rec in final_reports:
+                        rk = str(rec.get("report_key") or "")
+                        if retry_set is not None and rk not in retry_set and rk in preserved_success:
+                            merged_reports.append(dict(preserved_success[rk]))
+                        else:
+                            merged_reports.append(dict(rec))
+                    job.reports = merged_reports
+                elif isinstance(final_reports, list) and final_reports:
+                    for rec in final_reports:
+                        rk = str(rec.get("report_key") or "")
+                        if rk in index and (retry_set is None or rk in retry_set):
+                            job.reports[index[rk]].update(dict(rec))
+                job.summary = _compute_summary(job.reports)
                 manifest_path = job.batch_dir / "manifest.json"
-                if not manifest_path.exists():
-                    write_manifest_atomic(job.batch_dir, manifest)
+                if retry_set is not None or not manifest_path.exists():
+                    write_manifest_atomic(
+                        job.batch_dir,
+                        build_manifest(
+                            job_id=job.job_id,
+                            tenant_id=job.tenant_id,
+                            target_month=job.target_month,
+                            area_code=job.area_code,
+                            download_dir=job.download_dir,
+                            items=job.reports,
+                            extra={"finished_at": datetime.now(timezone.utc).isoformat()},
+                        ),
+                    )
             success = job.summary.get("success", 0)
-            failed = job.summary.get("failed", 0)
             if success == len(job.reports):
                 job.status = "completed"
             elif success > 0:
@@ -309,19 +432,17 @@ class BulkCollectorService:
             else:
                 job.status = "failed"
             job.finished_at = datetime.now(timezone.utc).isoformat()
+        except asyncio.CancelledError:
+            self._mark_job_cancelled(job)
+            raise
         except Exception as exc:
             job.status = "failed"
             job.error = f"批量采集执行异常: {type(exc).__name__}"
             for r in job.reports:
-                if r.get("status") not in ("success", "failed"):
+                if r.get("status") not in ("success", "failed", "cancelled"):
                     r["status"] = "failed"
                     r["error"] = job.error
-            job.summary = {
-                "total": len(job.reports),
-                "success": sum(1 for r in job.reports if r.get("status") == "success"),
-                "failed": sum(1 for r in job.reports if r.get("status") == "failed"),
-                "pending": 0,
-            }
+            job.summary = _compute_summary(job.reports)
             job.finished_at = datetime.now(timezone.utc).isoformat()
             try:
                 write_manifest_atomic(
@@ -340,6 +461,145 @@ class BulkCollectorService:
                 pass
             _LOGGER.warning("批量采集作业 %s 异常终止: %s", job.job_id, type(exc).__name__)
 
+    async def cancel_job(self, job_id: str, *, tenant_id: str, user_id: str, role: str) -> BulkJob:
+        job = self.get_job(job_id, tenant_id=tenant_id, user_id=user_id, role=role)
+        if job.status not in ("queued", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="仅排队中或采集中的作业可中断",
+            )
+        job.cancel_requested = True
+        task = self._tasks.get(job.job_id)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("等待中断批量采集作业 %s 收尾超时", job.job_id)
+        self._mark_job_cancelled(job)
+        return job
+
+    def retry_job(
+        self,
+        job_id: str,
+        *,
+        user: Any,
+        mode: Literal["failed_only", "all"] = "failed_only",
+    ) -> BulkJob:
+        job = self.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
+        if job.status in ("queued", "running") or job.job_id in self._tasks:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="采集作业正在运行中，请先中断后再重采",
+            )
+        bi_id = str(job.credential_ids.get("bi") or "").strip()
+        pos_id = str(job.credential_ids.get("pos") or "").strip()
+        ec_id = str(job.credential_ids.get("ec") or "").strip()
+        if not (bi_id and pos_id and ec_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="原作业缺少托管账号引用，请重新创建采集作业",
+            )
+        self._validate_credential(bi_id, user.tenant_id, user.role)
+        self._validate_credential(pos_id, user.tenant_id, user.role)
+        self._validate_credential(ec_id, user.tenant_id, user.role)
+
+        if mode == "all":
+            new_payload = BulkCollectCreateRequest(
+                target_month=job.target_month,
+                area_code=job.area_code,
+                subdir=job.subdir,
+                credentials=BulkCredentialsPayload(bi=bi_id, pos=pos_id, ec=ec_id),
+            )
+            new_job = self.create_job(user=user, payload=new_payload)
+            self.start_job(new_job.job_id, new_job.credential_ids)
+            return new_job
+
+        retry_keys = [
+            str(r["report_key"])
+            for r in job.reports
+            if r.get("status") in ("failed", "cancelled")
+        ]
+        if not retry_keys:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="当前作业没有失败或已中断的报表可重试",
+            )
+        retry_set = set(retry_keys)
+        for r in job.reports:
+            if r.get("report_key") in retry_set:
+                r.update(
+                    {
+                        "filename": None,
+                        "size_bytes": 0,
+                        "sha256": None,
+                        "row_count": None,
+                        "status": "pending",
+                        "attempts": 0,
+                        "duration_ms": 0,
+                        "error": None,
+                        "note": None,
+                        "started_at": None,
+                        "finished_at": None,
+                    }
+                )
+        job.status = "queued"
+        job.finished_at = None
+        job.error = None
+        job.cancel_requested = False
+        job.summary = _compute_summary(job.reports)
+        write_manifest_atomic(
+            job.batch_dir,
+            build_manifest(
+                job_id=job.job_id,
+                tenant_id=job.tenant_id,
+                target_month=job.target_month,
+                area_code=job.area_code,
+                download_dir=job.download_dir,
+                items=job.reports,
+            ),
+        )
+        self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys)
+        return job
+
+    def delete_job(
+        self,
+        job_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        role: str,
+        delete_files: bool = False,
+    ) -> dict[str, Any]:
+        job = self.get_job(job_id, tenant_id=tenant_id, user_id=user_id, role=role)
+        if job.status in ("queued", "running") or job.job_id in self._tasks:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="采集作业仍在运行中，无法删除，请先中断",
+            )
+        files_deleted = False
+        if delete_files:
+            root = Path(os.path.abspath(str(resolve_downloads_root(self.settings))))
+            tenant_dir = root / job.tenant_id
+            ensure_no_symlink_escape(root, tenant_dir)
+            resolved_batch = ensure_no_symlink_escape(tenant_dir, job.batch_dir)
+            tenant_resolved = tenant_dir.resolve()
+            root_resolved = root.resolve()
+            if (
+                resolved_batch == tenant_resolved
+                or resolved_batch == root_resolved
+                or tenant_resolved not in resolved_batch.parents
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="采集目录路径安全校验未通过，拒绝删除文件",
+                )
+            if resolved_batch.exists() and resolved_batch.is_dir():
+                shutil.rmtree(resolved_batch)
+                files_deleted = True
+        self._jobs.pop(job.job_id, None)
+        return {"deleted": True, "job_id": job.job_id, "files_deleted": files_deleted}
+
     def _trim_jobs(self) -> None:
         if len(self._jobs) <= self.max_jobs:
             return
@@ -347,7 +607,7 @@ class BulkCollectorService:
             if len(self._jobs) <= self.max_jobs:
                 break
             job = self._jobs[jid]
-            if job.status in ("completed", "partial_failed", "failed"):
+            if job.status in ("completed", "partial_failed", "failed", "cancelled"):
                 self._jobs.pop(jid, None)
 
     # ------------------------------------------------------------------
@@ -488,6 +748,48 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         assert_permission(user, PERM_TASK_READ)
         job = service.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
         return job.to_dict()
+
+    @app.post("/api/v1/bulk-collect/jobs/{job_id}/cancel")
+    async def cancel_bulk_collect_job(
+        job_id: str,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CANCEL)
+        job = await service.cancel_job(
+            job_id,
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            role=user.role,
+        )
+        return job.to_dict()
+
+    @app.post("/api/v1/bulk-collect/jobs/{job_id}/retry")
+    async def retry_bulk_collect_job(
+        job_id: str,
+        request: Request,
+        payload: BulkCollectRetryRequest = Body(default_factory=BulkCollectRetryRequest),
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CREATE)
+        job = service.retry_job(job_id, user=user, mode=payload.mode)
+        return job.to_dict()
+
+    @app.delete("/api/v1/bulk-collect/jobs/{job_id}")
+    def delete_bulk_collect_job(
+        job_id: str,
+        request: Request,
+        delete_files: bool = Query(default=False),
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CANCEL)
+        return service.delete_job(
+            job_id,
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            role=user.role,
+            delete_files=delete_files,
+        )
 
     @app.get("/api/v1/bulk-collect/jobs/{job_id}/manifest")
     def get_bulk_collect_manifest(
