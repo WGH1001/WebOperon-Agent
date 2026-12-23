@@ -137,15 +137,30 @@ class BulkCollectorService:
         state_store: Any,
         runner: RunnerFn | None = None,
         max_jobs: int = 200,
+        allowlist_guard_resolver: Callable[[str], Any] | None = None,
     ) -> None:
         self.settings = settings
         self.vault = vault
         self.allowlist_guard = allowlist_guard
+        self.allowlist_guard_resolver = allowlist_guard_resolver
         self.state_store = state_store
         self.runner: RunnerFn = runner or run_collect_batch
         self.max_jobs = max_jobs
         self._jobs: dict[str, BulkJob] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _resolve_allowlist_guard(self, tenant_id: str) -> Any:
+        """优先按租户动态构建白名单守卫（含租户「安全与记录」自定义网站规则），失败时回退静态守卫。"""
+        resolver = self.allowlist_guard_resolver
+        if resolver is not None:
+            try:
+                guard = resolver(tenant_id)
+            except Exception:
+                _LOGGER.warning("按租户解析域名白名单失败，回退静态白名单守卫")
+                guard = None
+            if guard is not None:
+                return guard
+        return self.allowlist_guard
 
     # ------------------------------------------------------------------
     # 校验与创建
@@ -257,10 +272,11 @@ class BulkCollectorService:
             }
 
         try:
+            tenant_guard = self._resolve_allowlist_guard(job.tenant_id)
             manifest = await self.runner(
                 settings=self.settings,
                 vault=self.vault,
-                allowlist_guard=self.allowlist_guard,
+                allowlist_guard=tenant_guard,
                 tenant_id=job.tenant_id,
                 actor_role=job.actor_role,
                 job_id=job.job_id,
@@ -393,6 +409,9 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         vault=ctx.vault,
         allowlist_guard=ctx.browser_pool.allowlist_guard,
         state_store=ctx.state_store,
+        allowlist_guard_resolver=lambda tid: ctx.task_manager.build_tenant_allowlist_guard(
+            tid, include_disabled=True
+        ),
     )
     ctx.bulk_collector = service
 

@@ -1051,3 +1051,17 @@
   - 新增 `/collect` 路由与「⑦ 一键采集」导航；表单支持目标月份（默认当月）、区域编码（默认 `QY1201`）、保存子目录、BI/POS/EC 托管账号选择（按名称关键词自动匹配）；
   - 1.5 秒轮询展示进度条、成功/失败/待处理计数、20 张表逐行状态/行数/大小/耗时/失败原因或回退说明、单表下载与一键 ZIP 下载、最近采集记录列表。
 - **验收状态（W35 已落盘待入库）**：`tests/test_w35_deterministic_bulk_collect.py` `6 passed`（4.58s）；`frontend/tests/w35_bulk_collect.spec.ts` `4 passed`；SQLite 全量 `326 passed, 0 failed, 0 skipped`（461.96s）；PG16 `43 passed, 0 failed, 0 skipped`（126.17s，严格保持 `24` 表）；前端 `vue-tsc --noEmit` 0、`vitest run` `40 files / 157 passed`、`vite build` 通过；双 Compose `config --quiet` = 0；`BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = 0；真机复验 4105/2106/2101 店铺/4404/4104 东北过滤导出成功。
+
+## 71. W35.1 批量直采租户白名单注入与远程浏览器连接修复（实机联调热修）
+
+> 保持 `APP_VERSION = "1.0.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；仅修正 `W35` 批量直采运行时装配。
+
+- **按租户动态解析白名单（`backend/bulk_collector.py`）**：
+  - `BulkCollectorService.__init__` 新增可选参数 `allowlist_guard_resolver: Callable[[str], Any] | None = None`（静态 `allowlist_guard` 保留并作为回退，兼容既有单测）；
+  - `_resolve_allowlist_guard(tenant_id)`：优先调用解析回调，异常或空值回退静态守卫；
+  - `_run_job()` 在启动 `runner` 前调用该方法，以 `job.tenant_id` 构建的 `DomainAllowlistGuard`（内置模板 + 租户 `state_store` 自定义网站规则）传入 `allowlist_guard`；
+  - `register_bulk_collect_routes(app, ctx)` 默认绑定 `lambda tid: ctx.task_manager.build_tenant_allowlist_guard(tid, include_disabled=True)`，确保 UI「安全与记录」新建的规则（如 `site_eeka_all`）与托管账号可直接通过白名单与 Vault 校核。
+- **远程 browser-farm 连接（`core/direct_collector.py`）**：
+  - `_launch_browser(playwright, settings)`：`settings.browser_ws_endpoint.strip()` 非空时 `await playwright.chromium.connect(ws_endpoint)`；否则本地 `playwright.chromium.launch(headless, args, [executable_path])`，显式路径缺失时用 `resolve_chromium_executable` 兜底；
+  - 远程连接由 `run_collect_batch` 现有 `finally` 中的 `browser.close()` 安全关闭（仅断 WS，不终止容器进程）。
+- **验收状态（W35.1 已落盘待入库）**：`tests/test_w35_deterministic_bulk_collect.py` `8 passed`（6.10s）；SQLite 全量 `328 passed`；PG16 `43 passed, 0 skipped`（24 表）；前端 `40 files / 157 passed`、`vue-tsc` 0；双 Compose config 0；`BOM=0 CRLF=0 NO_NL=0`、`git diff --check` = 0。

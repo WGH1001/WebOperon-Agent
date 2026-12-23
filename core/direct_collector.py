@@ -36,6 +36,7 @@ import httpx
 
 from core.browser_pool import (
     ensure_no_symlink_escape,
+    resolve_chromium_executable,
     resolve_downloads_root,
     validate_download_subdir,
 )
@@ -1243,10 +1244,29 @@ async def _resolve_login_secrets(
 
 
 async def _launch_browser(playwright: Any, settings: AppSettings) -> Any:
+    """启动或连接浏览器：配置 browser_ws_endpoint 时连接远程 browser-farm，否则本地启动。
+
+    远程连接由调用方 finally 中的 ``browser.close()`` 安全关闭（仅断开 WS 连接，
+    不终止 browser-farm 容器进程）；本地启动支持 ``resolve_chromium_executable`` 兜底。
+    """
+    ws_endpoint = str(getattr(settings, "browser_ws_endpoint", "") or "").strip()
+    if ws_endpoint:
+        return await playwright.chromium.connect(ws_endpoint)
     args = ["--ignore-certificate-errors", "--disable-dev-shm-usage"]
     kwargs: dict[str, Any] = {"headless": bool(settings.browser_headless), "args": args}
-    if settings.browser_executable_path:
-        kwargs["executable_path"] = settings.browser_executable_path
+    explicit_exe = str(getattr(settings, "browser_executable_path", "") or "").strip()
+    if explicit_exe:
+        kwargs["executable_path"] = explicit_exe
+    else:
+        default_exe = ""
+        try:
+            default_exe = str(playwright.chromium.executable_path or "")
+        except Exception:
+            default_exe = ""
+        if not default_exe or not Path(default_exe).is_file():
+            fallback = resolve_chromium_executable("")
+            if fallback:
+                kwargs["executable_path"] = fallback
     return await playwright.chromium.launch(**kwargs)
 
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import asyncio
 import io
 import json
 from pathlib import Path
 import secrets
 import time
+from types import SimpleNamespace
 from typing import Any
 import zipfile
 
@@ -21,6 +23,7 @@ from core.direct_collector import (
     BEIJING_TZ,
     CATALOG_BY_KEY,
     REPORT_CATALOG,
+    _launch_browser,
     build_manifest,
     build_output_filename,
     build_pos_request_json,
@@ -32,6 +35,8 @@ from core.direct_collector import (
     resolve_collection_period,
     write_manifest_atomic,
 )
+from core.domain_allowlist import DomainAllowlistGuard
+from core.domain_allowlist import DomainAllowlistGuard
 from core.safety_gate import ApprovalAuthority
 from core.settings import AppSettings
 
@@ -158,6 +163,7 @@ def _create_credential(
     credential_id: str,
     username: str,
     password: str,
+    profile_id: str = "builtin_range",
 ) -> None:
     resp = client.post(
         "/api/v1/tenant/vault/credentials",
@@ -165,7 +171,7 @@ def _create_credential(
             "current_password": admin_pw,
             "credential_id": credential_id,
             "display_name": f"采集账号-{credential_id}",
-            "allowlist_profile_id": "builtin_range",
+            "allowlist_profile_id": profile_id,
             "login_url_pattern": "/",
             "username": username,
             "password": password,
@@ -569,3 +575,188 @@ def test_w35_06_api_validation_tenant_isolation_and_security(tmp_path: Path) -> 
         assert client.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=adm_b_hdr).status_code == 404
         assert client.get(f"/api/v1/bulk-collect/jobs/{job_id}/manifest", headers=adm_b_hdr).status_code == 404
         assert client.get(f"/api/v1/bulk-collect/jobs/{job_id}/archive.zip", headers=adm_b_hdr).status_code == 404
+
+
+def test_w35_07_custom_tenant_allowlist_guard_and_vault_in_bulk_collect(tmp_path: Path) -> None:
+    """W35.1 · 租户自定义白名单写入 state_store 后，批量直采作业按租户动态放行且 Vault 解密成功。"""
+    app = _build_app(tmp_path)
+    ctx = app.state.backend_ctx
+    seeded = _seed_tenant(ctx, "tenant_a")
+    _, adm_pw = seeded["adm"]
+    _, usr_pw = seeded["usr"]
+
+    # 静态守卫仅含内置模板；自定义规则须由按租户解析器注入
+    assert ctx.bulk_collector.allowlist_guard_resolver is not None
+    assert "site_eeka_all" not in {p.profile_id for p in ctx.browser_pool.allowlist_guard.list_profiles()}
+
+    seen: dict[str, Any] = {}
+    xlsx = _xlsx_bytes(4)
+
+    async def _custom_runner(**kwargs: Any) -> dict[str, Any]:
+        guard = kwargs["allowlist_guard"]
+        assert isinstance(guard, DomainAllowlistGuard)
+        seen["profiles"] = sorted(p.profile_id for p in guard.list_profiles())
+        assert {p.profile_id for p in guard.list_profiles()} >= {"site_eeka_all"}
+        targets = {
+            "bi": "https://fbi.eeka.com:47797/webroot/decision",
+            "pos": "https://pos.eeka.info:2022/Login/Index",
+            "ec": "https://ec-console.eeka.com/workplace",
+        }
+        for url in targets.values():
+            guard.assert_allowed(url, profile_id="site_eeka_all", context="navigation")
+        vault = kwargs["vault"]
+        resolved: dict[str, str] = {}
+        for slot, url in targets.items():
+            for field_name in ("username", "password"):
+                value, _meta = vault.resolve_secret_for_injection(
+                    kwargs["credentials"][slot],
+                    field_name=field_name,
+                    target_url=url,
+                    actor_role=kwargs["actor_role"],
+                    task_id=kwargs["job_id"],
+                    allowlist_guard=guard,
+                )
+                resolved[f"{slot}.{field_name}"] = value
+        seen["resolved"] = resolved
+
+        batch_dir: Path = kwargs["batch_dir"]
+        manifest0 = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
+        items = manifest0["reports"]
+        for it in items:
+            fname = f"{it['report_key']}_2025-12.xlsx"
+            (batch_dir / fname).write_bytes(xlsx)
+            it.update(
+                {
+                    "status": "success",
+                    "filename": fname,
+                    "size_bytes": len(xlsx),
+                    "sha256": "abc",
+                    "row_count": 4,
+                    "attempts": 1,
+                    "duration_ms": 5,
+                }
+            )
+            if kwargs.get("progress_cb"):
+                kwargs["progress_cb"](dict(it))
+        manifest = build_manifest(
+            job_id=kwargs["job_id"],
+            tenant_id=kwargs["tenant_id"],
+            target_month=kwargs["target_month"],
+            area_code=kwargs["area_code"],
+            download_dir=kwargs["download_dir"],
+            items=items,
+        )
+        write_manifest_atomic(batch_dir, manifest)
+        return manifest
+
+    ctx.bulk_collector.runner = _custom_runner
+
+    with TestClient(app) as client:
+        adm_hdr = _hdr(_login(client, "tenant_a", "adm", adm_pw))
+        usr_hdr = _hdr(_login(client, "tenant_a", "usr", usr_pw))
+        prof_resp = client.post(
+            "/api/v1/tenant/allowlist/profiles",
+            json={
+                "current_password": adm_pw,
+                "profile_id": "site_eeka_all",
+                "name": "EEKA 业务站点",
+                "track": "live_demo",
+                "valid_days": 30,
+                "grantee_role": "USER",
+                "allowed_hosts": [
+                    {"pattern": "fbi.eeka.com", "ports": [], "allow_any_port": True, "schemes": ["https"]},
+                    {"pattern": "pos.eeka.info", "ports": [], "allow_any_port": True, "schemes": ["https"]},
+                    {"pattern": "ec-console.eeka.com", "ports": [], "allow_any_port": True, "schemes": ["https"]},
+                    {"pattern": "ec-api-b.eeka.com", "ports": [], "allow_any_port": True, "schemes": ["https"]},
+                ],
+                "auth_redirect_hosts": [],
+                "path_prefixes": ["/"],
+            },
+            headers=adm_hdr,
+        )
+        assert prof_resp.status_code == 201, prof_resp.text
+
+        secret_user = "CUSTOM-PROFILE-USER-77"
+        secret_pass = "CUSTOM-PROFILE-PASS-88"
+        for cid in ("cred_bi", "cred_pos", "cred_ec"):
+            _create_credential(
+                client, adm_hdr, adm_pw, cid, secret_user, secret_pass, profile_id="site_eeka_all"
+            )
+
+        create_resp = client.post(
+            "/api/v1/bulk-collect/jobs",
+            json={
+                "target_month": "2025-12",
+                "area_code": "QY1201",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+            },
+            headers=usr_hdr,
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        job_id = create_resp.json()["job_id"]
+        final: dict[str, Any] = {}
+        for _ in range(150):
+            resp = client.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_hdr)
+            assert resp.status_code == 200, resp.text
+            final = resp.json()
+            if final["status"] in ("completed", "partial_failed", "failed"):
+                break
+            time.sleep(0.05)
+        assert final["status"] == "completed", final
+        assert final["summary"]["success"] == 20
+        assert secret_user not in json.dumps(final, ensure_ascii=False)
+        assert secret_pass not in json.dumps(final, ensure_ascii=False)
+
+    assert "site_eeka_all" in seen["profiles"]
+    assert seen["resolved"]["bi.username"] == secret_user
+    assert seen["resolved"]["bi.password"] == secret_pass
+    assert seen["resolved"]["pos.username"] == secret_user
+    assert seen["resolved"]["ec.password"] == secret_pass
+
+
+def test_w35_08_launch_browser_remote_ws_and_local_launch_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W35.1 · 配置 browser_ws_endpoint 时连接远程 browser-farm，否则回落本地启动。"""
+
+    class _FakeChromium:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, Any]] = []
+            self.executable_path = ""
+
+        async def connect(self, ws_endpoint: str) -> Any:
+            self.calls.append(("connect", ws_endpoint))
+            return SimpleNamespace(kind="remote", endpoint=ws_endpoint)
+
+        async def launch(self, **kwargs: Any) -> Any:
+            self.calls.append(("launch", kwargs))
+            return SimpleNamespace(kind="local", kwargs=kwargs)
+
+    class _FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = _FakeChromium()
+
+    monkeypatch.setattr(
+        "core.direct_collector.resolve_chromium_executable",
+        lambda *_a, **_k: "/opt/chromium/chrome",
+    )
+
+    async def _run() -> None:
+        remote_pw = _FakePlaywright()
+        remote_settings = _settings(tmp_path, BROWSER_WS_ENDPOINT="ws://browser-farm:3001")
+        remote = await _launch_browser(remote_pw, remote_settings)
+        assert remote.kind == "remote"
+        assert remote_pw.chromium.calls == [("connect", "ws://browser-farm:3001")]
+
+        local_pw = _FakePlaywright()
+        local_settings = _settings(tmp_path)
+        local = await _launch_browser(local_pw, local_settings)
+        assert local.kind == "local"
+        assert len(local_pw.chromium.calls) == 1
+        method, launch_kwargs = local_pw.chromium.calls[0]
+        assert method == "launch"
+        assert launch_kwargs["headless"] is True
+        assert launch_kwargs["executable_path"] == "/opt/chromium/chrome"
+
+    asyncio.run(_run())
