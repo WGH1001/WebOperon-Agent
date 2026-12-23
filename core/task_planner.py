@@ -70,7 +70,12 @@ from core.privacy_sanitizer import sanitize_text
 from core.safety_gate import SafetyGateBlockedError, _DEFAULT_LOGIN_URL_PATTERNS, match_trusted_login_url
 from core.settings import TierMode
 from core.som_vision import SoMVisionRenderer
-from core.tier_controller import TierBudgetSpec, TierCircuitBreaker, TierPolicyStore
+from core.tier_controller import (
+    TierBudgetSpec,
+    TierCircuitBreaker,
+    TierPolicyStore,
+    apply_tier_budget_overrides,
+)
 
 _COST_QUANT = Decimal("0.0001")
 _CENT = Decimal("0.01")
@@ -1450,33 +1455,7 @@ class AgentOrchestrator:
     ) -> TierBudgetSpec:
         base = self.tier_policy_store.get_spec(state.tier)
         ov = self._get_runtime_budget_overrides(state, explicit=budget_overrides)
-        eff_steps = (
-            int(ov["default_max_steps"])
-            if ov.get("default_max_steps") is not None
-            else base.max_steps
-        )
-        eff_vis = (
-            int(ov["default_max_vision_calls"])
-            if ov.get("default_max_vision_calls") is not None
-            else base.max_vision_calls
-        )
-        eff_tokens = (
-            int(ov["default_max_total_tokens"])
-            if ov.get("default_max_total_tokens") is not None
-            else base.max_total_tokens
-        )
-        eff_cost = (
-            _quant_cost(Decimal(str(ov["default_max_cost_rmb"])))
-            if ov.get("default_max_cost_rmb") is not None
-            else base.max_cost_rmb
-        )
-        return replace(
-            base,
-            max_steps=eff_steps,
-            max_vision_calls=eff_vis,
-            max_total_tokens=eff_tokens,
-            max_cost_rmb=eff_cost,
-        )
+        return apply_tier_budget_overrides(base, ov)
 
     def _collect_forbidden_secrets(
         self,
@@ -2028,7 +2007,10 @@ class AgentOrchestrator:
                 "page_alerts": [scrub(a) for a in pending_heal.page_alerts],
                 "mismatched_fields": list(pending_heal.mismatched_fields),
             }
-            parts.append(f"上步确定性校验/执行报错反馈（请据此自我修正）：\n{json.dumps(heal_obj, ensure_ascii=False)}")
+            parts.append(
+                f"上步确定性校验/执行报错反馈（请据此自我修正）：\n{json.dumps(heal_obj, ensure_ascii=False)}\n"
+                "提示：若遇到 switch_tab 报 Invalid tab_index，说明帆软是在页面内标签切换而非浏览器新窗口，直接点击页面内标签即可。"
+            )
 
         user_text = "\n\n".join(parts)
         ref_blocks: list[dict[str, Any]] = []
@@ -3352,6 +3334,11 @@ class AgentOrchestrator:
                         recent_urls=(*state.recent_urls, exec_res.url_after)[-6:],
                     )
                     scrubbed_err = scrub_step_text(exec_res.error_message or "动作执行失败")
+                    if "Invalid tab_index" in scrubbed_err:
+                        scrubbed_err = (
+                            f"{scrubbed_err}（提示：若遇到 switch_tab 报 Invalid tab_index，"
+                            "说明帆软是在页面内标签切换而非浏览器新窗口，直接点击页面内标签即可）"
+                        )
                     hf = HealFeedback(
                         round_no=breaker.consecutive_heals + 1,
                         error_source="ACTION_FAILED",

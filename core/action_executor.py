@@ -38,6 +38,7 @@ from core.executor_models import (
 )
 
 _EXPORT_HINT_RE = re.compile(r"(?:导出|下载|export|download|excel|csv|xlsx|另存为|报表导出)", re.IGNORECASE)
+_NON_MODAL_OVERLAY_RE = re.compile(r"(?:tooltip|bi-tip|popover|tip)", re.IGNORECASE)
 from core.perception_models import AXNode, AXSnapshot, VisionFrame
 from core.safety_gate import (
     ApprovalAuthority,
@@ -687,6 +688,45 @@ class ActionExecutor:
                 now=now,
             )
 
+    @staticmethod
+    async def _click_with_overlay_fallback(
+        page: Any,
+        el: Any,
+        *,
+        timeout_ms: int,
+    ) -> None:
+        eff_timeout = max(1000, int(timeout_ms))
+        try:
+            await el.click(timeout=eff_timeout)
+            return
+        except Exception as exc:
+            err_msg = str(exc or "")
+            if "intercepts pointer events" not in err_msg.lower():
+                raise
+            mouse = getattr(page, "mouse", None)
+            move_fn = getattr(mouse, "move", None) if mouse is not None else None
+            if callable(move_fn):
+                with suppress(Exception):
+                    await move_fn(1, 1)
+            await asyncio.sleep(0.2)
+            retry_timeout = min(eff_timeout, 2500)
+            try:
+                await el.click(timeout=retry_timeout)
+                return
+            except Exception as retry_exc:
+                retry_msg = str(retry_exc or "")
+                if (
+                    "intercepts pointer events" in retry_msg.lower()
+                    and _NON_MODAL_OVERLAY_RE.search(retry_msg)
+                ):
+                    eval_fn = getattr(el, "evaluate", None)
+                    if callable(eval_fn):
+                        await eval_fn(
+                            "e => { e.scrollIntoView({block:'center', inline:'center'}); e.click(); }"
+                        )
+                        return
+                raise
+
     async def _perform_playwright_action(
         self,
         session: BrowserSession,
@@ -758,7 +798,11 @@ class ActionExecutor:
 
         if action.action == "click":
             url_before = str(getattr(session.page, "url", "") or "")
-            await el.click(timeout=max(1000, int(action.wait_timeout_ms)))
+            await self._click_with_overlay_fallback(
+                session.page,
+                el,
+                timeout_ms=max(1000, int(action.wait_timeout_ms)),
+            )
             await self._settle_page(
                 session.page,
                 url_before=url_before,
@@ -836,7 +880,11 @@ class ActionExecutor:
                 except Exception:
                     await el.select_option(value=choice)
             else:
-                await el.click(timeout=max(1000, int(action.wait_timeout_ms)))
+                await self._click_with_overlay_fallback(
+                    session.page,
+                    el,
+                    timeout_ms=max(1000, int(action.wait_timeout_ms)),
+                )
                 await asyncio.sleep(0.05)
                 picked = await frame.evaluate(_SELECT_CUSTOM_OPTION_JS, choice)
                 if not picked:

@@ -53,6 +53,7 @@ from core.browser_pool import (
     validate_download_subdir,
 )
 from core.credential_vault import AuthorizationSpec, CredentialVault
+from core.tier_controller import UNLIMITED_BUDGET_MAX_CONSECUTIVE_HEALS
 from core.domain_allowlist import (
     AllowlistProfile,
     DomainAllowlistGuard,
@@ -1699,8 +1700,9 @@ class BackendTaskManager:
         user_role: str,
         base_budget_ov: dict[str, Any],
     ) -> dict[str, Any]:
-        """W34 · 在不突破租户正数硬上限的前提下，为本次任务跳过步数与看图次数上限。"""
+        """W34 / W34.1 · 在不突破租户正数硬上限的前提下跳过步数与看图上限，并放宽连续自愈阈值至 8。"""
         merged = dict(base_budget_ov)
+        merged["default_max_consecutive_heals"] = UNLIMITED_BUDGET_MAX_CONSECUTIVE_HEALS
         if user_role == "ADMIN":
             merged["default_max_steps"] = 0
             merged["default_max_vision_calls"] = 0

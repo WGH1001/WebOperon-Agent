@@ -2,7 +2,7 @@
 """W06 · 三档降级策略加载器与单任务硬熔断器（独立单任务账本，禁写死阈值）。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -17,6 +17,7 @@ from core.settings import TierMode
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_TIER_BUDGETS_YAML = _PROJECT_ROOT / "config" / "tier_budgets.yaml"
 _COST_QUANT = Decimal("0.0001")
+UNLIMITED_BUDGET_MAX_CONSECUTIVE_HEALS = 8
 
 
 def _quant_cost(val: Decimal) -> Decimal:
@@ -104,6 +105,50 @@ class TierPolicyStore:
         if tier not in self._specs:
             raise KeyError(f"Unknown tier mode: {tier!r}")
         return self._specs[tier]
+
+
+def apply_tier_budget_overrides(
+    base: TierBudgetSpec,
+    overrides: Mapping[str, Any] | None = None,
+) -> TierBudgetSpec:
+    """将运行期预算覆盖项应用至 TierBudgetSpec（保留正数连续自愈上限护栏）。"""
+    if not overrides:
+        return base
+    eff_steps = (
+        int(overrides["default_max_steps"])
+        if overrides.get("default_max_steps") is not None
+        else base.max_steps
+    )
+    eff_vis = (
+        int(overrides["default_max_vision_calls"])
+        if overrides.get("default_max_vision_calls") is not None
+        else base.max_vision_calls
+    )
+    eff_tokens = (
+        int(overrides["default_max_total_tokens"])
+        if overrides.get("default_max_total_tokens") is not None
+        else base.max_total_tokens
+    )
+    eff_cost = (
+        _quant_cost(Decimal(str(overrides["default_max_cost_rmb"])))
+        if overrides.get("default_max_cost_rmb") is not None
+        else base.max_cost_rmb
+    )
+    eff_heals = (
+        int(overrides["default_max_consecutive_heals"])
+        if overrides.get("default_max_consecutive_heals") is not None
+        else base.max_consecutive_heals
+    )
+    if eff_heals <= 0:
+        raise ValueError("default_max_consecutive_heals must be > 0")
+    return replace(
+        base,
+        max_steps=eff_steps,
+        max_vision_calls=eff_vis,
+        max_total_tokens=eff_tokens,
+        max_cost_rmb=eff_cost,
+        max_consecutive_heals=eff_heals,
+    )
 
 
 class TierCircuitBreaker:
