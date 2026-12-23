@@ -1104,4 +1104,19 @@
 - **前端恢复进度与中文下载文件名（`frontend/src/views/BulkCollectView.vue`、`frontend/src/api/bulk_collect.ts`）**：
   - `BulkCollectView.vue` `loadInitial()` 在加载历史后若未选中 `activeJob`：优先自动选中运行中/排队中作业、默认展开进度并恢复 1.5s 轮询；否则自动展示最近一笔历史作业摘要；
   - `bulk_collect.ts` `fetchAuthedBlob()` 优先解码 RFC 5987 `filename*=UTF-8''...` 保留中文下载文件名。
-- **验收状态（W35.4 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（13/13）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `23 passed`（30.88s）；前端 `vue-tsc` 0、`vitest run` `40 files / 160 passed`（10.73s，含 `w35_bulk_collect.spec.ts` 7/7 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.81s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+- **验收状态（W35.4 已入库 `22c892b`）**：`tests/test_w35_deterministic_bulk_collect.py`（13/13）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `23 passed`（30.88s）；前端 `vue-tsc` 0、`vitest run` `40 files / 160 passed`（10.73s，含 `w35_bulk_collect.spec.ts` 7/7 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.81s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+
+## 74. W35.5 批量直采总耗时统计、FineBI 分组并发提速与区域展示优化
+
+> 保持 `APP_VERSION = "1.0.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；新增批次级 `total_duration_ms` 契约字段并优化 FineBI 采集并发与等待机制。
+
+- **作业级总耗时契约（`core/direct_collector.py`, `backend/bulk_collector.py`, `frontend/src/types/api.ts`）**：
+  - `BulkJob.to_dict()`（所有 `/api/v1/bulk-collect/jobs*` 与 `/api/v1/bulk-collect/latest` 响应）与磁盘 `manifest.json` 新增 `total_duration_ms: int`；
+  - 运行中按 `started_at` 至当前 UTC 动态返回已用毫秒数；终态持久化真实总耗时，容器重启经 `reload_from_disk()` 自动恢复（历史旧清单自动由 `started_at -> finished_at` 回推）。
+- **FineBI 智能等待与分组并发（`core/direct_collector.py`）**：
+  - `_collect_finebi_dashboard()` 引入 `_wait_finebi_controls_ready()` 与 `_wait_finebi_network_quiet()`，将原 4 段固定盲等（14s/6s/4s/12s）替换为控件就绪轮询（上限 15s）与短时网络静默稳定等待；
+  - 新增 `group_specs_by_entry_id()` 与 `run_finebi_grouped_specs(..., max_concurrency=2)`：FineBI 按 `entry_id` 分组后 2 路并发（同 `entry_id` 如 `4105`/`2101` 保持组内严格串行），并与 FineReport HTTP 4 路并发并行启动。
+- **前端展示优化（`frontend/src/views/BulkCollectView.vue`）**：
+  - 采集进度头部实时展示 `已用 MM:SS`（运行中 1s 跳动）或 `总耗时 MM:SS`（终态），「最近采集记录」每行同步展示总耗时；
+  - 采集区域输入框明确标注「采集区域（当前仅支持东北区域 QY1201，留空默认东北区域；汇总对标表自动采集全区域）」并提供预设项提示。
+- **验收状态（W35.5 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（15/15）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `25 passed`（31.33s）；前端 `vue-tsc` 0、`vitest run` `40 files / 161 passed`（11.34s，含 `w35_bulk_collect.spec.ts` 8/8 与 `w18` 禁用词 0 命中）、`vite build` 通过（2.94s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。

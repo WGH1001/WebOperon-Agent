@@ -1118,6 +1118,7 @@ export interface BulkCollectJob {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  total_duration_ms?: number;
   error: string | null;
   summary: BulkCollectSummary;
   reports: BulkCollectItem[];

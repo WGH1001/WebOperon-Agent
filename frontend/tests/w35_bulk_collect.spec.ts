@@ -505,4 +505,60 @@ describe('W35 BulkCollectView 一键批量采集', () => {
       vi.useRealTimers();
     }
   });
+
+  it('W35.5 renders live elapsed timer, fixed total duration in header & history, and clear area guidance', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = new Date('2026-12-23T08:05:00Z');
+      vi.setSystemTime(baseNow);
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+
+      const runningJob = makeJob({
+        job_id: 'bc_timer_run',
+        status: 'running',
+        started_at: new Date(baseNow.getTime() - 84_000).toISOString(),
+        finished_at: null,
+        total_duration_ms: 84_000,
+        summary: { total: 20, success: 3, failed: 0, pending: 17 },
+      });
+      const doneJob = makeJob({
+        job_id: 'bc_timer_done',
+        status: 'completed',
+        started_at: '2026-12-23T07:00:00Z',
+        finished_at: '2026-12-23T07:02:48Z',
+        total_duration_ms: 168_000,
+        summary: { total: 20, success: 20, failed: 0, pending: 0 },
+      });
+
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [doneJob, runningJob] });
+      vi.mocked(bulkApi.fetchBulkCollectJob).mockResolvedValue(runningJob);
+
+      const wrapper = await mountView();
+      // 区域编码标签与提示清晰说明仅支持东北区域 QY1201
+      expect(wrapper.find('label[for="bulk-area"]').text()).toContain(
+        '采集区域（当前仅支持东北区域 QY1201，留空默认东北区域；汇总对标表自动采集全区域）',
+      );
+      expect(wrapper.find('[data-testid="bulk-area-hint"]').text()).toContain('QY1201');
+      expect(wrapper.find('#bulk-area-presets option[value="QY1201"]').exists()).toBe(true);
+
+      // 运行中头部显示动态已用耗时并随 1s 定时器递增
+      expect(wrapper.find('[data-testid="bulk-job-duration"]').text()).toBe('已用 01:24');
+      await vi.advanceTimersByTimeAsync(1000);
+      await flushPromises();
+      expect(wrapper.find('[data-testid="bulk-job-duration"]').text()).toBe('已用 01:25');
+
+      // 历史列表每行也展示总耗时
+      expect(wrapper.find('[data-testid="bulk-history-meta-0"]').text()).toContain('总耗时 02:48');
+
+      // 切换到已完成历史作业后头部固定展示总耗时
+      await wrapper.find('[data-testid="bulk-history-item-0"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-testid="bulk-job-duration"]').text()).toBe('总耗时 02:48');
+      expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

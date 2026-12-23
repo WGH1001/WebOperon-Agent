@@ -721,6 +721,37 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def compute_duration_ms(
+    started_at: str | None,
+    finished_at: str | None = None,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """根据 ISO 时间戳计算耗时（毫秒），无法解析时返回 0。"""
+    raw_start = str(started_at or "").strip()
+    if not raw_start:
+        return 0
+    try:
+        start_dt = datetime.fromisoformat(raw_start.replace("Z", "+00:00"))
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return 0
+    raw_end = str(finished_at or "").strip()
+    if raw_end:
+        try:
+            end_dt = datetime.fromisoformat(raw_end.replace("Z", "+00:00"))
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            end_dt = now or datetime.now(timezone.utc)
+    else:
+        end_dt = now or datetime.now(timezone.utc)
+    if end_dt.tzinfo is None:
+        end_dt = end_dt.replace(tzinfo=timezone.utc)
+    return max(0, int((end_dt - start_dt).total_seconds() * 1000))
+
+
 def new_item_state(spec: ReportSpec, target_month: str, area_code: str) -> dict[str, Any]:
     eff_area = spec.effective_area(area_code)
     return {
@@ -1999,6 +2030,130 @@ async def _apply_finebi_region_filter(
     return None
 
 
+async def _wait_finebi_controls_ready(
+    page: Any,
+    *,
+    target_texts: Sequence[str],
+    check_dates: bool = True,
+    max_wait_ms: int = 15000,
+    poll_ms: int = 300,
+    settle_ms: int = 800,
+) -> bool:
+    """轮询等待 FineBI 目标控件（页签/筛选标签/导出按钮或日期框）渲染完成，就绪后短暂稳定即返回。"""
+    if max_wait_ms <= 0:
+        return True
+    labels = [str(t).strip() for t in target_texts if str(t or "").strip()]
+    deadline = time.monotonic() + (max_wait_ms / 1000.0)
+    poll_sec = max(0.05, poll_ms / 1000.0)
+    ready = False
+    while True:
+        try:
+            found = bool(
+                await page.evaluate(
+                    """([labels, checkDates]) => {
+                        const dateRe = /^\\d{4}-\\d{2}-\\d{2}$/;
+                        let dateHits = 0;
+                        if (checkDates) {
+                            for (const inp of document.querySelectorAll('input')) {
+                                const v = (inp.value || '').trim();
+                                if (!dateRe.test(v)) continue;
+                                const r = inp.getBoundingClientRect();
+                                const cs = getComputedStyle(inp);
+                                if (r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && r.y <= 320) {
+                                    dateHits += 1;
+                                    if (dateHits >= 2) return true;
+                                }
+                            }
+                        }
+                        const labelSet = new Set(labels);
+                        for (const el of document.querySelectorAll('*')) {
+                            if (el.children.length > 0) continue;
+                            const t = (el.textContent || '').trim();
+                            if (!t) continue;
+                            const isLabel = labelSet.has(t);
+                            const isDate = checkDates && dateRe.test(t);
+                            if (!isLabel && !isDate) continue;
+                            const r = el.getBoundingClientRect();
+                            const cs = getComputedStyle(el);
+                            if (r.width <= 0 || r.height <= 0 || cs.visibility === 'hidden' || cs.display === 'none') continue;
+                            if (isLabel) return true;
+                            if (isDate && r.y <= 320) {
+                                dateHits += 1;
+                                if (dateHits >= 2) return true;
+                            }
+                        }
+                        return false;
+                    }""",
+                    [labels, bool(check_dates)],
+                )
+            )
+        except Exception:
+            found = False
+        if found:
+            ready = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(poll_sec)
+    eff_settle = min(max(0, settle_ms), max_wait_ms)
+    if eff_settle > 0:
+        await page.wait_for_timeout(eff_settle)
+    return ready
+
+
+async def _wait_finebi_network_quiet(
+    page: Any,
+    *,
+    max_wait_ms: int = 3500,
+    settle_ms: int = 800,
+) -> None:
+    """短暂等待 FineBI 异步查询网络静默与渲染稳定，超时不报错。"""
+    if max_wait_ms <= 0:
+        return
+    wait_state = getattr(page, "wait_for_load_state", None)
+    if callable(wait_state):
+        try:
+            await wait_state("networkidle", timeout=max_wait_ms)
+        except Exception:
+            pass
+    eff_settle = min(max(0, settle_ms), max_wait_ms)
+    if eff_settle > 0:
+        await page.wait_for_timeout(eff_settle)
+
+
+def group_specs_by_entry_id(specs: Sequence[ReportSpec]) -> list[tuple[str, list[ReportSpec]]]:
+    """按 FineBI entry_id 分组（保留原始顺序），同组内表串行、不同组可并发。"""
+    groups: dict[str, list[ReportSpec]] = {}
+    order: list[str] = []
+    for spec in specs:
+        key = spec.entry_id or spec.report_key
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(spec)
+    return [(k, groups[k]) for k in order]
+
+
+async def run_finebi_grouped_specs(
+    specs: Sequence[ReportSpec],
+    run_one: Callable[[ReportSpec], Awaitable[None]],
+    *,
+    max_concurrency: int = 2,
+) -> None:
+    """FineBI 分组并发编排：同 entry_id 组内串行防会话冲突，不同 entry_id 间受信号量限制并发。"""
+    groups = group_specs_by_entry_id(specs)
+    if not groups:
+        return
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+    async def _run_group(group_specs: Sequence[ReportSpec]) -> None:
+        async with sem:
+            for spec in group_specs:
+                await run_one(spec)
+
+    await asyncio.gather(*(_run_group(group_specs) for _key, group_specs in groups))
+
+
 async def _collect_finebi_dashboard(
     context: Any,
     spec: ReportSpec,
@@ -2006,10 +2161,10 @@ async def _collect_finebi_dashboard(
     *,
     area_code: str,
     wait_secs: float,
-    init_wait_ms: int = 14000,
+    init_wait_ms: int = 15000,
     tab_wait_ms: int = 6000,
-    post_filter_wait_ms: int = 4000,
-    query_wait_ms: int = 12000,
+    post_filter_wait_ms: int = 3500,
+    query_wait_ms: int = 6000,
     date_settle_ms: int = 500,
 ) -> tuple[bytes, str | None]:
     page = await context.new_page()
@@ -2022,15 +2177,34 @@ async def _collect_finebi_dashboard(
             wait_until="domcontentloaded",
             timeout=60000,
         )
-        if init_wait_ms > 0:
-            await page.wait_for_timeout(init_wait_ms)
+        # 控件就绪轮询（上限 init_wait_ms，就绪后短暂稳定即继续，不再盲等）
+        init_targets = [t for t in (spec.tab, "导出", "查询") if t]
+        await _wait_finebi_controls_ready(
+            page,
+            target_texts=init_targets,
+            check_dates=True,
+            max_wait_ms=init_wait_ms,
+            settle_ms=1000,
+        )
         # 必须先切目标页签并等待该页签控件渲染完成后再改日期，避免切页签重置日期筛选栏
         if spec.tab:
             ok = await _click_leaf_text(page, spec.tab, prefer="last_y")
             if not ok:
                 raise ValueError(f"未找到页签「{spec.tab}」")
             if tab_wait_ms > 0:
-                await page.wait_for_timeout(tab_wait_ms)
+                tab_targets = [t for t in (spec.filter_label, "查询", "导出") if t]
+                await _wait_finebi_controls_ready(
+                    page,
+                    target_texts=tab_targets,
+                    check_dates=True,
+                    max_wait_ms=tab_wait_ms,
+                    settle_ms=600,
+                )
+                await _wait_finebi_network_quiet(
+                    page,
+                    max_wait_ms=min(2500, tab_wait_ms),
+                    settle_ms=500,
+                )
         start, end = period.window_for(spec)
         await _set_finebi_dates(page, start, end, period=spec.period, settle_ms=date_settle_ms)
         if spec.needs_region_filter and spec.filter_label:
@@ -2038,10 +2212,25 @@ async def _collect_finebi_dashboard(
             if err:
                 raise ValueError(err)
             if post_filter_wait_ms > 0:
-                await page.wait_for_timeout(post_filter_wait_ms)
+                await _wait_finebi_network_quiet(
+                    page,
+                    max_wait_ms=post_filter_wait_ms,
+                    settle_ms=700,
+                )
         if await _click_leaf_text(page, "查询", prefer="first", max_y=400):
             if query_wait_ms > 0:
-                await page.wait_for_timeout(query_wait_ms)
+                await _wait_finebi_network_quiet(
+                    page,
+                    max_wait_ms=query_wait_ms,
+                    settle_ms=800,
+                )
+                await _wait_finebi_controls_ready(
+                    page,
+                    target_texts=("导出",),
+                    check_dates=False,
+                    max_wait_ms=min(4000, query_wait_ms),
+                    settle_ms=400,
+                )
         if not await _click_leaf_text(page, "导出", prefer="first_y"):
             raise ValueError("未找到导出按钮")
         await page.wait_for_timeout(min(900, max(50, date_settle_ms * 2)))
@@ -2050,7 +2239,7 @@ async def _collect_finebi_dashboard(
                 raise ValueError("未找到导出 Excel 菜单项")
         deadline = time.monotonic() + max(10.0, wait_secs)
         while time.monotonic() < deadline and not downloads:
-            await page.wait_for_timeout(1000)
+            await page.wait_for_timeout(500)
         if not downloads:
             raise ValueError("等待导出文件下载超时")
         download = downloads[0]
@@ -2112,6 +2301,8 @@ async def run_collect_batch(
     """执行一次 20 份标准表直采（或按 only_report_keys 增量重试）并返回 manifest。"""
     if max_attempts < 1:
         max_attempts = 1
+    batch_started_at = utc_now_iso()
+    batch_t0 = time.monotonic()
     period = resolve_collection_period(target_month, now=now)
     target_keys: set[str] = (
         {str(k) for k in only_report_keys if str(k) in CATALOG_BY_KEY}
@@ -2309,10 +2500,11 @@ async def run_collect_batch(
                 return
 
             try:
-                # FineReport：纯 HTTP 并发直采
-                if fr_specs:
+                # FineReport 纯 HTTP 并发与 FineBI 按 entry_id 分组 2 路并发并行启动
+                async def _run_all_fr() -> None:
+                    if not fr_specs:
+                        return
                     sem = asyncio.Semaphore(max(1, min(4, len(fr_specs))))
-
                     async with httpx.AsyncClient(verify=False, cookies=cookies, timeout=180.0) as http_cli:
                         async def _run_fr(spec: ReportSpec) -> None:
                             async with sem:
@@ -2331,18 +2523,36 @@ async def run_collect_batch(
 
                         await asyncio.gather(*(_run_fr(s) for s in fr_specs))
 
-                # FineBI：同一已登录会话内串行确定性操作（避免互相抢占仪表板状态）
-                for spec in finebi_specs:
-                    await _run_spec(
-                        spec,
-                        lambda sp=spec: _collect_finebi_dashboard(
-                            context,
+                async def _run_all_finebi() -> None:
+                    if not finebi_specs:
+                        return
+                    await run_finebi_grouped_specs(
+                        finebi_specs,
+                        lambda sp: _run_spec(
                             sp,
-                            period,
-                            area_code=area_code,
-                            wait_secs=finebi_wait_secs,
+                            lambda s=sp: _collect_finebi_dashboard(
+                                context,
+                                s,
+                                period,
+                                area_code=area_code,
+                                wait_secs=finebi_wait_secs,
+                            ),
                         ),
+                        max_concurrency=2,
                     )
+
+                bi_subtasks = [
+                    asyncio.create_task(_run_all_fr()),
+                    asyncio.create_task(_run_all_finebi()),
+                ]
+                try:
+                    await asyncio.gather(*bi_subtasks)
+                except asyncio.CancelledError:
+                    for t in bi_subtasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*bi_subtasks, return_exceptions=True)
+                    raise
             finally:
                 try:
                     await context.close()
@@ -2475,6 +2685,12 @@ async def run_collect_batch(
             except Exception:
                 pass
 
-    manifest = _snapshot_manifest(extra={"finished_at": utc_now_iso()})
+    manifest = _snapshot_manifest(
+        extra={
+            "started_at": batch_started_at,
+            "finished_at": utc_now_iso(),
+            "total_duration_ms": int((time.monotonic() - batch_t0) * 1000),
+        }
+    )
     write_manifest_atomic(batch_dir, manifest)
     return manifest

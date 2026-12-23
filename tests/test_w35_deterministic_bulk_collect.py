@@ -33,15 +33,19 @@ from core.direct_collector import (
     _normalize_spec_result,
     _set_finebi_dates,
     _UrlGuard,
+    _wait_finebi_controls_ready,
     build_manifest,
     build_output_filename,
     build_pos_request_json,
+    compute_duration_ms,
     count_biff_rows,
     count_xlsx_rows,
+    group_specs_by_entry_id,
     inspect_table_bytes,
     new_item_state,
     resolve_batch_dir,
     resolve_collection_period,
+    run_finebi_grouped_specs,
     write_manifest_atomic,
 )
 from core.domain_allowlist import DomainAllowlistGuard
@@ -1943,3 +1947,199 @@ def test_w35_13_disk_manifest_reload_and_latest_api_tenant_isolation(tmp_path: P
         assert latest_b.json()["job_id"] == job_ids["b_dec_ok"]
         assert latest_b.json()["tenant_id"] == "tenant_b"
         assert client2.get("/api/v1/bulk-collect/latest", headers=adm_c_hdr2).status_code == 404
+
+
+def test_w35_14_total_duration_ms_calculation_and_disk_reload(tmp_path: Path) -> None:
+    """W35.5 · total_duration_ms 纯函数计算、运行中动态耗时、落盘与重启重载恢复（含旧清单回推）。"""
+    assert compute_duration_ms("2026-12-23T08:00:00Z", "2026-12-23T08:02:48Z") == 168_000
+    assert compute_duration_ms("2026-12-23T08:00:00+00:00", None, now=datetime(2026, 12, 23, 8, 1, 24, tzinfo=timezone.utc)) == 84_000
+    assert compute_duration_ms(None, "2026-12-23T08:02:48Z") == 0
+    assert compute_duration_ms("bad-ts", "2026-12-23T08:02:48Z") == 0
+
+    app1 = _build_app(tmp_path)
+    ctx1 = app1.state.backend_ctx
+    seeded = _seed_tenant(ctx1, "tenant_a")
+    _, adm_pw = seeded["adm"]
+    _, usr_pw = seeded["usr"]
+    xlsx = _xlsx_bytes(3)
+
+    async def _timed_runner(**kwargs: Any) -> dict[str, Any]:
+        await asyncio.sleep(0.12)
+        batch_dir: Path = kwargs["batch_dir"]
+        manifest0 = json.loads((batch_dir / "manifest.json").read_text(encoding="utf-8"))
+        items = manifest0["reports"]
+        for it in items:
+            spec = CATALOG_BY_KEY[it["report_key"]]
+            fname = build_output_filename(spec, kwargs["target_month"], kwargs["area_code"])
+            (batch_dir / fname).write_bytes(xlsx)
+            it.update(
+                {
+                    "status": "success",
+                    "filename": fname,
+                    "size_bytes": len(xlsx),
+                    "sha256": "dur-sha",
+                    "row_count": 3,
+                    "attempts": 1,
+                    "duration_ms": 10,
+                }
+            )
+        manifest = build_manifest(
+            job_id=kwargs["job_id"],
+            tenant_id=kwargs["tenant_id"],
+            target_month=kwargs["target_month"],
+            area_code=kwargs["area_code"],
+            download_dir=kwargs["download_dir"],
+            items=items,
+        )
+        write_manifest_atomic(batch_dir, manifest)
+        return manifest
+
+    ctx1.bulk_collector.runner = _timed_runner
+
+    with TestClient(app1) as client1:
+        adm_hdr = _hdr(_login(client1, "tenant_a", "adm", adm_pw))
+        usr_hdr = _hdr(_login(client1, "tenant_a", "usr", usr_pw))
+        for cid in ("cred_bi", "cred_pos", "cred_ec"):
+            _create_credential(client1, adm_hdr, adm_pw, cid, "u_dur", "PassDur1!")
+
+        create_resp = client1.post(
+            "/api/v1/bulk-collect/jobs",
+            json={
+                "target_month": "2025-12",
+                "area_code": "QY1201",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+            },
+            headers=usr_hdr,
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        job_id = create_resp.json()["job_id"]
+
+        seen_running_dur = None
+        final: dict[str, Any] = {}
+        for _ in range(100):
+            cur = client1.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_hdr).json()
+            if cur["status"] == "running" and seen_running_dur is None:
+                seen_running_dur = cur["total_duration_ms"]
+            if cur["status"] in ("completed", "partial_failed", "failed", "cancelled"):
+                final = cur
+                break
+            time.sleep(0.02)
+        assert final["status"] == "completed"
+        assert isinstance(final["total_duration_ms"], int)
+        assert final["total_duration_ms"] >= 100
+        if seen_running_dur is not None:
+            assert isinstance(seen_running_dur, int) and seen_running_dur >= 0
+
+        man = client1.get(f"/api/v1/bulk-collect/jobs/{job_id}/manifest", headers=usr_hdr).json()
+        assert man["total_duration_ms"] == final["total_duration_ms"]
+
+    # 同时放一份无显式 total_duration_ms 的历史旧清单，验证重启回推 started_at -> finished_at
+    legacy_dir = tmp_path / "data" / "downloads" / "tenant_a" / "bc_legacy_dur_01"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    write_manifest_atomic(
+        legacy_dir,
+        build_manifest(
+            job_id="bc_legacy_dur_01",
+            tenant_id="tenant_a",
+            target_month="2025-11",
+            area_code="QY1201",
+            download_dir="downloads/tenant_a/bc_legacy_dur_01",
+            items=[{**new_item_state(REPORT_CATALOG[0], "2025-11", "QY1201"), "status": "success"}],
+            extra={
+                "status": "completed",
+                "created_at": "2026-12-20T01:00:00+00:00",
+                "started_at": "2026-12-20T01:00:05+00:00",
+                "finished_at": "2026-12-20T01:02:53+00:00",
+            },
+        ),
+    )
+
+    # 重启恢复：新老清单均恢复真实 total_duration_ms
+    app2 = _build_app(tmp_path)
+    with TestClient(app2) as client2:
+        adm_hdr2 = _hdr(_login(client2, "tenant_a", "adm", adm_pw))
+        reloaded = client2.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=adm_hdr2).json()
+        assert reloaded["total_duration_ms"] == final["total_duration_ms"]
+        reloaded_legacy = client2.get("/api/v1/bulk-collect/jobs/bc_legacy_dur_01", headers=adm_hdr2).json()
+        assert reloaded_legacy["total_duration_ms"] == 168_000
+
+
+def test_w35_15_finebi_grouped_concurrency_and_smart_wait() -> None:
+    """W35.5 · FineBI 同 entry_id 组内严格串行、不同 entry_id 支持 2 路并发及控件就绪早停。"""
+    finebi_specs = [s for s in REPORT_CATALOG if s.system == "bi_finebi"]
+    groups = group_specs_by_entry_id(finebi_specs)
+    assert len(groups) == 6
+    by_entry = {entry_id: [s.report_key for s in gs] for entry_id, gs in groups}
+    assert by_entry[CATALOG_BY_KEY["bi_4105_current"].entry_id] == ["bi_4105_current", "bi_4105_prior"]
+    assert by_entry[CATALOG_BY_KEY["bi_2101_area_current"].entry_id] == [
+        "bi_2101_area_current",
+        "bi_2101_store_current",
+    ]
+
+    async def _run() -> None:
+        in_flight = 0
+        max_in_flight = 0
+        active_entries: set[str] = set()
+        same_entry_overlap = False
+        order_by_entry: dict[str, list[str]] = {}
+
+        async def _run_one(spec: Any) -> None:
+            nonlocal in_flight, max_in_flight, same_entry_overlap
+            if spec.entry_id in active_entries:
+                same_entry_overlap = True
+            active_entries.add(spec.entry_id)
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            order_by_entry.setdefault(spec.entry_id, []).append(f"start:{spec.report_key}")
+            try:
+                await asyncio.sleep(0.04)
+            finally:
+                order_by_entry[spec.entry_id].append(f"end:{spec.report_key}")
+                in_flight -= 1
+                active_entries.discard(spec.entry_id)
+
+        await run_finebi_grouped_specs(finebi_specs, _run_one, max_concurrency=2)
+        assert max_in_flight == 2
+        assert same_entry_overlap is False
+        assert order_by_entry[CATALOG_BY_KEY["bi_4105_current"].entry_id] == [
+            "start:bi_4105_current",
+            "end:bi_4105_current",
+            "start:bi_4105_prior",
+            "end:bi_4105_prior",
+        ]
+        assert order_by_entry[CATALOG_BY_KEY["bi_2101_area_current"].entry_id] == [
+            "start:bi_2101_area_current",
+            "end:bi_2101_area_current",
+            "start:bi_2101_store_current",
+            "end:bi_2101_store_current",
+        ]
+
+        # 控件就绪轮询：第 2 次探测即就绪应立刻返回，远快于 15s 上限
+        polls = {"n": 0}
+        settle_waits: list[int] = []
+
+        class _SmartPage:
+            async def evaluate(self, _script: str, _arg: Any = None) -> bool:
+                polls["n"] += 1
+                return polls["n"] >= 2
+
+            async def wait_for_timeout(self, ms: int) -> None:
+                settle_waits.append(ms)
+
+        t0 = time.monotonic()
+        ready = await _wait_finebi_controls_ready(
+            _SmartPage(),
+            target_texts=("导出",),
+            check_dates=True,
+            max_wait_ms=15000,
+            poll_ms=50,
+            settle_ms=10,
+        )
+        elapsed = time.monotonic() - t0
+        assert ready is True
+        assert polls["n"] == 2
+        assert settle_waits == [10]
+        assert elapsed < 1.0
+
+    asyncio.run(_run())

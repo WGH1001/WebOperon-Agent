@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   cancelBulkCollectJob,
@@ -41,7 +41,9 @@ const deleteFilesChecked = ref(false);
 const deletingJobId = ref('');
 const errorMsg = ref('');
 const successMsg = ref('');
+const nowTickMs = ref(Date.now());
 let pollTimer: number | null = null;
+let elapsedTimer: number | null = null;
 
 const form = reactive({
   targetMonth: '',
@@ -166,6 +168,63 @@ function formatDuration(ms: number | null | undefined): string {
   return value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${value} ms`;
 }
 
+function formatClockDuration(ms: number | null | undefined): string {
+  const safeMs = Math.max(0, Number(ms || 0));
+  const totalSec = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hours > 0 ? `${pad(hours)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function jobTotalDurationMs(job: BulkCollectJob | null | undefined, nowMs = nowTickMs.value): number {
+  if (!job) {
+    return 0;
+  }
+  const reported = Math.max(0, Number(job.total_duration_ms || 0));
+  if (isJobRunning(job)) {
+    if (job.started_at) {
+      const startMs = Date.parse(job.started_at);
+      if (!Number.isNaN(startMs)) {
+        return Math.max(reported, Math.max(0, nowMs - startMs));
+      }
+    }
+    return reported;
+  }
+  if (reported > 0) {
+    return reported;
+  }
+  if (job.started_at && job.finished_at) {
+    const s = Date.parse(job.started_at);
+    const e = Date.parse(job.finished_at);
+    if (!Number.isNaN(s) && !Number.isNaN(e)) {
+      return Math.max(0, e - s);
+    }
+  }
+  return 0;
+}
+
+const activeJobElapsedMs = computed(() => jobTotalDurationMs(activeJob.value, nowTickMs.value));
+
+function syncElapsedTimer(running: boolean): void {
+  if (running) {
+    nowTickMs.value = Date.now();
+    if (elapsedTimer === null) {
+      elapsedTimer = window.setInterval(() => {
+        nowTickMs.value = Date.now();
+      }, 1000);
+    }
+  } else if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+}
+
+watch(isRunning, (running) => {
+  syncElapsedTimer(running);
+}, { immediate: true });
+
 function formatTime(raw: string | null | undefined): string {
   if (!raw) {
     return '-';
@@ -194,6 +253,13 @@ function stopPolling(): void {
   if (pollTimer !== null) {
     window.clearTimeout(pollTimer);
     pollTimer = null;
+  }
+}
+
+function stopElapsedTimer(): void {
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = null;
   }
 }
 
@@ -444,6 +510,7 @@ async function downloadSingle(item: BulkCollectItem): Promise<void> {
 
 function handleLogout(): void {
   stopPolling();
+  stopElapsedTimer();
   auth.logout();
   void router.push('/login');
 }
@@ -454,6 +521,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopPolling();
+  stopElapsedTimer();
 });
 </script>
 
@@ -496,15 +564,24 @@ onBeforeUnmount(() => {
             />
           </div>
           <div class="field-row">
-            <label class="field-label" for="bulk-area">区域编码（默认东北区域 QY1201）</label>
+            <label class="field-label" for="bulk-area">
+              采集区域（当前仅支持东北区域 QY1201，留空默认东北区域；汇总对标表自动采集全区域）
+            </label>
             <input
               id="bulk-area"
               v-model="form.areaCode"
               type="text"
+              list="bulk-area-presets"
               class="input-control"
-              placeholder="QY1201"
+              placeholder="QY1201（东北区域）"
               data-testid="bulk-area-input"
             />
+            <datalist id="bulk-area-presets">
+              <option value="QY1201">东北区域（QY1201）</option>
+            </datalist>
+            <span class="field-hint" data-testid="bulk-area-hint">
+              默认东北区域 QY1201，留空仍按东北区域采集；全国/全区域汇总表不受此限制
+            </span>
           </div>
           <div class="field-row">
             <label class="field-label" for="bulk-subdir">保存子目录（可选，相对下载根目录）</label>
@@ -573,6 +650,9 @@ onBeforeUnmount(() => {
           </div>
           <div class="progress-actions">
             <span class="badge badge-sky" data-testid="bulk-job-status">{{ jobStatusLabel(activeJob.status) }}</span>
+            <span class="badge badge-time" data-testid="bulk-job-duration">
+              {{ isRunning ? `已用 ${formatClockDuration(activeJobElapsedMs)}` : `总耗时 ${formatClockDuration(activeJobElapsedMs)}` }}
+            </span>
             <button
               v-if="isRunning"
               type="button"
@@ -752,9 +832,10 @@ onBeforeUnmount(() => {
               @click="selectHistoryJob(job)"
             >
               <span>{{ job.target_month }} · {{ job.area_code }}</span>
-              <span class="job-meta">
+              <span class="job-meta" :data-testid="`bulk-history-meta-${idx}`">
                 {{ jobStatusLabel(job.status) }} ｜ 成功 {{ job.summary.success }} / {{ job.summary.total }} ｜
-                {{ formatTime(job.created_at) }}
+                {{ isJobRunning(job) ? `已用 ${formatClockDuration(jobTotalDurationMs(job))}` : `总耗时 ${formatClockDuration(jobTotalDurationMs(job))}` }}
+                ｜ {{ formatTime(job.created_at) }}
               </span>
             </button>
             <button
@@ -872,6 +953,12 @@ onBeforeUnmount(() => {
 .badge-warn {
   background: rgba(245, 158, 11, 0.16);
   color: #b45309;
+}
+
+.badge-time {
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--text-primary, #1e293b);
+  font-variant-numeric: tabular-nums;
 }
 
 .job-list {
