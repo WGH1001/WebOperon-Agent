@@ -145,6 +145,13 @@ class AppSettings(BaseModel):
     # W24 · 自由访问模式内网/回环开关（代码/开发默认 True，生产模板默认收紧为 0）
     free_browse_allow_private_ip: bool = Field(default=True)
 
+    # W35.9 · 批量直采弱网适配开关与超时参数（默认保持现有高速并发模式不变）
+    bulk_collect_serial_systems: bool = Field(default=False)
+    bulk_collect_finebi_concurrency: int = Field(default=3, ge=1, le=6)
+    bulk_collect_page_timeout_ms: int = Field(default=60000, ge=5000, le=600000)
+    bulk_collect_login_timeout_sec: float = Field(default=35.0, ge=5.0, le=600.0)
+    bulk_collect_login_max_attempts: int = Field(default=3, ge=1, le=10)
+
     @model_validator(mode="after")
     def _validate_demo_login(self) -> "AppSettings":
         if self.demo_login_enabled:
@@ -287,6 +294,11 @@ class AppSettings(BaseModel):
             login_agreement_required=_parse_bool(src.get("LOGIN_AGREEMENT_REQUIRED"), False),
             traffic_log_max_rows=int((src.get("TRAFFIC_LOG_MAX_ROWS") or "50000").strip()),
             free_browse_allow_private_ip=_parse_bool(src.get("FREE_BROWSE_ALLOW_PRIVATE_IP"), True),
+            bulk_collect_serial_systems=_parse_bool(src.get("BULK_COLLECT_SERIAL_SYSTEMS"), False),
+            bulk_collect_finebi_concurrency=int((src.get("BULK_COLLECT_FINEBI_CONCURRENCY") or "3").strip()),
+            bulk_collect_page_timeout_ms=int((src.get("BULK_COLLECT_PAGE_TIMEOUT_MS") or "60000").strip()),
+            bulk_collect_login_timeout_sec=float((src.get("BULK_COLLECT_LOGIN_TIMEOUT_SEC") or "35").strip()),
+            bulk_collect_login_max_attempts=int((src.get("BULK_COLLECT_LOGIN_MAX_ATTEMPTS") or "3").strip()),
         )
 
     @staticmethod

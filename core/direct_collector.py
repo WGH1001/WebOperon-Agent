@@ -1429,12 +1429,16 @@ async def _login_bi(
     max_login_attempts: int = 3,
     submit_stabilize_sec: float = 0.8,
     retry_backoff_sec: float = 2.0,
+    page_timeout_ms: int = 60000,
 ) -> tuple[Any, dict[str, str], str]:
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
     max_attempts = max(1, int(max_login_attempts))
     stabilize_sec = max(0.0, float(submit_stabilize_sec))
     backoff_sec = min(max(0.0, float(retry_backoff_sec)), max(0.05, max_wait))
+    eff_page_ms = max(1000, int(page_timeout_ms))
+    submit_wait_ms = 5000 if eff_page_ms <= 60000 else eff_page_ms
+    nav_wait_ms = max(30000, eff_page_ms // 2)
     last_exc: Exception | None = None
 
     for attempt in range(1, max_attempts + 1):
@@ -1462,11 +1466,12 @@ async def _login_bi(
             await page.goto(
                 f"{BI_BASE}/webroot/decision#/directory?activeTab=dec-tabs-homepage",
                 wait_until="domcontentloaded",
-                timeout=60000,
+                timeout=eff_page_ms,
             )
             # 兼容已登录直接跳入 /decision 的场景：轮询等待登录表单出现或已持有会话令牌
             login_form_found = False
-            form_deadline = time.monotonic() + min(25.0, max_wait)
+            form_wait = min(max(25.0, max_wait * 0.6), max_wait)
+            form_deadline = time.monotonic() + form_wait
             while True:
                 cookies, token = await _extract_bi_session()
                 cur_url = str(getattr(page, "url", "") or "")
@@ -1500,7 +1505,7 @@ async def _login_bi(
             try:
                 wait_fn = getattr(page, "wait_for_selector", None)
                 if callable(wait_fn):
-                    await wait_fn(_BI_SUBMIT_SELECTOR, state="visible", timeout=5000)
+                    await wait_fn(_BI_SUBMIT_SELECTOR, state="visible", timeout=submit_wait_ms)
             except Exception:
                 pass
             if stabilize_sec > 0:
@@ -1510,7 +1515,7 @@ async def _login_bi(
             await page.fill("#password", password)
             clicked = False
             try:
-                async with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+                async with page.expect_navigation(wait_until="domcontentloaded", timeout=nav_wait_ms):
                     await page.click(_BI_SUBMIT_SELECTOR)
                     clicked = True
             except Exception:
@@ -1560,11 +1565,14 @@ async def _login_pos(
     poll_interval_sec: float = 0.5,
     max_login_attempts: int = 3,
     retry_backoff_sec: float = 2.0,
+    page_timeout_ms: int = 60000,
 ) -> tuple[Any, dict[str, str]]:
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
     max_attempts = max(1, int(max_login_attempts))
     backoff_sec = min(max(0.0, float(retry_backoff_sec)), max(0.05, max_wait))
+    eff_page_ms = max(1000, int(page_timeout_ms))
+    selector_wait_ms = 20000 if eff_page_ms <= 60000 else eff_page_ms
     last_exc: Exception | None = None
 
     for attempt in range(1, max_attempts + 1):
@@ -1577,8 +1585,8 @@ async def _login_pos(
         await _BrowserGuard.install(context, url_guard)
         page = await context.new_page()
         try:
-            await page.goto(f"{POS_BASE}/Login/Index", wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_selector("#username", timeout=20000)
+            await page.goto(f"{POS_BASE}/Login/Index", wait_until="domcontentloaded", timeout=eff_page_ms)
+            await page.wait_for_selector("#username", timeout=selector_wait_ms)
             await page.fill("#username", username)
             await page.fill("#password", password)
             await page.get_by_text("登 录", exact=False).last.click(timeout=8000)
@@ -1655,6 +1663,7 @@ async def _login_ec(
     submit_stabilize_sec: float = 0.6,
     reclick_after_sec: float = 5.0,
     retry_backoff_sec: float = 2.0,
+    page_timeout_ms: int = 60000,
 ) -> tuple[Any, dict[str, str], str]:
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
@@ -1662,6 +1671,9 @@ async def _login_ec(
     stabilize_sec = max(0.0, float(submit_stabilize_sec))
     reclick_wait = max(0.05, float(reclick_after_sec))
     backoff_sec = min(max(0.0, float(retry_backoff_sec)), max(0.05, max_wait))
+    eff_page_ms = max(1000, int(page_timeout_ms))
+    ec_goto_ms = max(90000, eff_page_ms)
+    ec_selector_ms = 45000 if eff_page_ms <= 60000 else eff_page_ms
     last_exc: Exception | None = None
 
     for attempt in range(1, max_attempts + 1):
@@ -1674,8 +1686,8 @@ async def _login_ec(
         await _BrowserGuard.install(context, url_guard)
         page = await context.new_page()
         try:
-            await page.goto(f"{EC_CONSOLE_BASE}/workplace", wait_until="domcontentloaded", timeout=90000)
-            await page.wait_for_selector('input[placeholder*="登录名"]', timeout=45000)
+            await page.goto(f"{EC_CONSOLE_BASE}/workplace", wait_until="domcontentloaded", timeout=ec_goto_ms)
+            await page.wait_for_selector('input[placeholder*="登录名"]', timeout=ec_selector_ms)
             await page.fill('input[placeholder*="登录名"]', username)
             await page.fill('input[type="password"]', password)
             if stabilize_sec > 0:
@@ -2439,24 +2451,31 @@ async def _collect_finebi_dashboard(
     post_filter_wait_ms: int = 3500,
     query_wait_ms: int = 6000,
     date_settle_ms: int = 500,
+    page_timeout_ms: int = 60000,
 ) -> tuple[bytes, str | None]:
     page = await context.new_page()
     downloads: list[Any] = []
     page.on("download", lambda d: downloads.append(d))
     note: str | None = None
+    eff_page_ms = max(1000, int(page_timeout_ms))
+    eff_init_wait_ms = (
+        max(init_wait_ms, min(eff_page_ms, 60000))
+        if init_wait_ms > 0 and eff_page_ms > 60000
+        else init_wait_ms
+    )
     try:
         await page.goto(
             f"{BI_BASE}/webroot/decision/v10/entry/access/{spec.entry_id}",
             wait_until="domcontentloaded",
-            timeout=60000,
+            timeout=eff_page_ms,
         )
-        # 控件就绪轮询（上限 init_wait_ms，就绪后短暂稳定即继续，不再盲等）
+        # 控件就绪轮询（上限 eff_init_wait_ms，就绪后短暂稳定即继续，不再盲等）
         init_targets = [t for t in (spec.tab, "导出", "查询") if t]
         await _wait_finebi_controls_ready(
             page,
             target_texts=init_targets,
             check_dates=True,
-            max_wait_ms=init_wait_ms,
+            max_wait_ms=eff_init_wait_ms,
             settle_ms=1000,
         )
         # 必须先切目标页签并等待该页签控件渲染完成后再改日期，避免切页签重置日期筛选栏
@@ -2563,6 +2582,55 @@ def _normalize_spec_result(raw_result: Any) -> tuple[bytes, str | None]:
     raise ValueError(f"采集器返回格式异常: {type(raw_result).__name__}")
 
 
+DEFAULT_PAGE_TIMEOUT_MS = 60000
+DEFAULT_LOGIN_TIMEOUT_SEC = 35.0
+DEFAULT_LOGIN_MAX_ATTEMPTS = 3
+
+
+def resolve_bulk_collect_runtime_options(
+    settings: AppSettings | None,
+    *,
+    serial_systems: bool | None = None,
+    finebi_max_concurrency: int | None = None,
+    page_timeout_ms: int | None = None,
+    login_timeout_sec: float | None = None,
+    login_max_attempts: int | None = None,
+) -> dict[str, Any]:
+    """解析批量直采运行时参数：显式传参优先，否则回落到 AppSettings 环境变量值与高速默认值。"""
+    eff_serial = (
+        bool(serial_systems)
+        if serial_systems is not None
+        else bool(getattr(settings, "bulk_collect_serial_systems", False))
+    )
+    eff_finebi = (
+        max(1, int(finebi_max_concurrency))
+        if finebi_max_concurrency is not None
+        else max(1, int(getattr(settings, "bulk_collect_finebi_concurrency", DEFAULT_FINEBI_MAX_CONCURRENCY)))
+    )
+    eff_page_ms = (
+        max(1000, int(page_timeout_ms))
+        if page_timeout_ms is not None
+        else max(1000, int(getattr(settings, "bulk_collect_page_timeout_ms", DEFAULT_PAGE_TIMEOUT_MS)))
+    )
+    eff_login_sec = (
+        max(0.2, float(login_timeout_sec))
+        if login_timeout_sec is not None
+        else max(0.2, float(getattr(settings, "bulk_collect_login_timeout_sec", DEFAULT_LOGIN_TIMEOUT_SEC)))
+    )
+    eff_login_attempts = (
+        max(1, int(login_max_attempts))
+        if login_max_attempts is not None
+        else max(1, int(getattr(settings, "bulk_collect_login_max_attempts", DEFAULT_LOGIN_MAX_ATTEMPTS)))
+    )
+    return {
+        "serial_systems": eff_serial,
+        "finebi_max_concurrency": eff_finebi,
+        "page_timeout_ms": eff_page_ms,
+        "login_timeout_sec": eff_login_sec,
+        "login_max_attempts": eff_login_attempts,
+    }
+
+
 async def run_collect_batch(
     *,
     settings: AppSettings,
@@ -2579,7 +2647,11 @@ async def run_collect_batch(
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     max_attempts: int = 2,
     finebi_wait_secs: float = 120.0,
-    finebi_max_concurrency: int = DEFAULT_FINEBI_MAX_CONCURRENCY,
+    finebi_max_concurrency: int | None = None,
+    serial_systems: bool | None = None,
+    page_timeout_ms: int | None = None,
+    login_timeout_sec: float | None = None,
+    login_max_attempts: int | None = None,
     login_stagger_sec: float = 1.5,
     ec_poll_interval_sec: float = 4.0,
     ec_poll_timeout_sec: float = 150.0,
@@ -2587,9 +2659,22 @@ async def run_collect_batch(
     only_report_keys: Sequence[str] | None = None,
     initial_items: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """执行一次 20 份标准表直采（或按 only_report_keys 增量重试）并返回 manifest。"""
+    """执行一次 24 份标准表直采（或按 only_report_keys 增量重试）并返回 manifest。"""
     if max_attempts < 1:
         max_attempts = 1
+    runtime_opts = resolve_bulk_collect_runtime_options(
+        settings,
+        serial_systems=serial_systems,
+        finebi_max_concurrency=finebi_max_concurrency,
+        page_timeout_ms=page_timeout_ms,
+        login_timeout_sec=login_timeout_sec,
+        login_max_attempts=login_max_attempts,
+    )
+    eff_serial_systems: bool = runtime_opts["serial_systems"]
+    eff_finebi_concurrency: int = runtime_opts["finebi_max_concurrency"]
+    eff_page_timeout_ms: int = runtime_opts["page_timeout_ms"]
+    eff_login_timeout_sec: float = runtime_opts["login_timeout_sec"]
+    eff_login_max_attempts: int = runtime_opts["login_max_attempts"]
     batch_started_at = utc_now_iso()
     batch_t0 = time.monotonic()
     period = resolve_collection_period(target_month, now=now)
@@ -2782,6 +2867,9 @@ async def run_collect_batch(
                     password=password,
                     url_guard=url_guard,
                     blocked_out=[],
+                    timeout_sec=eff_login_timeout_sec,
+                    max_login_attempts=eff_login_max_attempts,
+                    page_timeout_ms=eff_page_timeout_ms,
                 )
             except Exception as exc:
                 await _fail_system("bi_finereport", f"BI 登录失败: {type(exc).__name__}: {exc}")
@@ -2789,7 +2877,7 @@ async def run_collect_batch(
                 return
 
             try:
-                # FineReport 纯 HTTP 并发与 FineBI 按 entry_id 分组 2 路并发并行启动
+                # FineReport 纯 HTTP 并发与 FineBI 按 entry_id 分组并发（弱网串行模式下依次执行）
                 async def _run_all_fr() -> None:
                     if not fr_specs:
                         return
@@ -2825,23 +2913,28 @@ async def run_collect_batch(
                                 period,
                                 area_code=area_code,
                                 wait_secs=finebi_wait_secs,
+                                page_timeout_ms=eff_page_timeout_ms,
                             ),
                         ),
-                        max_concurrency=finebi_max_concurrency,
+                        max_concurrency=eff_finebi_concurrency,
                     )
 
-                bi_subtasks = [
-                    asyncio.create_task(_run_all_fr()),
-                    asyncio.create_task(_run_all_finebi()),
-                ]
-                try:
-                    await asyncio.gather(*bi_subtasks)
-                except asyncio.CancelledError:
-                    for t in bi_subtasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*bi_subtasks, return_exceptions=True)
-                    raise
+                if eff_serial_systems:
+                    await _run_all_fr()
+                    await _run_all_finebi()
+                else:
+                    bi_subtasks = [
+                        asyncio.create_task(_run_all_fr()),
+                        asyncio.create_task(_run_all_finebi()),
+                    ]
+                    try:
+                        await asyncio.gather(*bi_subtasks)
+                    except asyncio.CancelledError:
+                        for t in bi_subtasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*bi_subtasks, return_exceptions=True)
+                        raise
             finally:
                 try:
                     await context.close()
@@ -2874,6 +2967,9 @@ async def run_collect_batch(
                     password=password,
                     url_guard=url_guard,
                     region_name=DEFAULT_REGION_NAME,
+                    timeout_sec=eff_login_timeout_sec,
+                    max_login_attempts=eff_login_max_attempts,
+                    page_timeout_ms=eff_page_timeout_ms,
                 )
             except Exception as exc:
                 await _fail_system("pos", f"POS 登录失败: {type(exc).__name__}: {exc}")
@@ -2923,6 +3019,9 @@ async def run_collect_batch(
                     username=username,
                     password=password,
                     url_guard=url_guard,
+                    timeout_sec=eff_login_timeout_sec,
+                    max_login_attempts=eff_login_max_attempts,
+                    page_timeout_ms=eff_page_timeout_ms,
                 )
             except Exception as exc:
                 await _fail_system("ec", f"EC 登录失败: {type(exc).__name__}: {exc}")
@@ -2955,41 +3054,52 @@ async def run_collect_batch(
                 except Exception:
                     pass
 
-        stagger = max(0.0, float(login_stagger_sec))
-        active_order = [
-            name
-            for name, has_work in (
-                ("bi", bool(fr_specs or finebi_specs)),
-                ("pos", bool(pos_specs)),
-                ("ec", bool(ec_specs)),
-            )
-            if has_work
-        ]
-        delay_by_sys = {name: idx * stagger for idx, name in enumerate(active_order)}
-
-        async def _with_stagger(delay_sec: float, coro_fn: Callable[[], Awaitable[None]]) -> None:
-            if delay_sec > 0:
-                await asyncio.sleep(delay_sec)
-            await coro_fn()
-
-        sys_tasks = [
-            asyncio.create_task(_with_stagger(delay_by_sys.get("bi", 0.0), _run_bi)),
-            asyncio.create_task(_with_stagger(delay_by_sys.get("pos", 0.0), _run_pos)),
-            asyncio.create_task(_with_stagger(delay_by_sys.get("ec", 0.0), _run_ec)),
-        ]
-        try:
-            await asyncio.gather(*sys_tasks)
-        except asyncio.CancelledError:
-            for t in sys_tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*sys_tasks, return_exceptions=True)
-            raise
-        finally:
+        if eff_serial_systems:
             try:
-                await browser.close()
-            except Exception:
-                pass
+                await _run_bi()
+                await _run_pos()
+                await _run_ec()
+            finally:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+        else:
+            stagger = max(0.0, float(login_stagger_sec))
+            active_order = [
+                name
+                for name, has_work in (
+                    ("bi", bool(fr_specs or finebi_specs)),
+                    ("pos", bool(pos_specs)),
+                    ("ec", bool(ec_specs)),
+                )
+                if has_work
+            ]
+            delay_by_sys = {name: idx * stagger for idx, name in enumerate(active_order)}
+
+            async def _with_stagger(delay_sec: float, coro_fn: Callable[[], Awaitable[None]]) -> None:
+                if delay_sec > 0:
+                    await asyncio.sleep(delay_sec)
+                await coro_fn()
+
+            sys_tasks = [
+                asyncio.create_task(_with_stagger(delay_by_sys.get("bi", 0.0), _run_bi)),
+                asyncio.create_task(_with_stagger(delay_by_sys.get("pos", 0.0), _run_pos)),
+                asyncio.create_task(_with_stagger(delay_by_sys.get("ec", 0.0), _run_ec)),
+            ]
+            try:
+                await asyncio.gather(*sys_tasks)
+            except asyncio.CancelledError:
+                for t in sys_tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*sys_tasks, return_exceptions=True)
+                raise
+            finally:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
     manifest = _snapshot_manifest(
         extra={

@@ -1161,4 +1161,18 @@
 - **前端运行中历史同步与默认登录账号（`frontend/src/views/BulkCollectView.vue`, `frontend/src/views/LoginView.vue`）**：
   - `BulkCollectView.vue` `pollJob()` 收到最新 `job` 后调用 `syncJobIntoHistory(job)` 原地更新 `jobs` 列表中的 `status`/`summary`/`total_duration_ms`/`finished_at`（缺失则插入队首），确保下方「最近采集记录」进度与上方实时一致；
   - `LoginView.vue` 默认预填账号由 `op1` 改为 `admin1`（保留 `op1`/`admin1` 双快捷登录卡片）。
-- **验收状态（W35.8 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（19/19）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `29 passed`（43.00s）；前端 `vue-tsc` 0、`vitest run` `40 files / 163 passed`（12.00s，含 `w35_bulk_collect.spec.ts` 10/10 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.32s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+- **验收状态（W35.8 已入库 `1c922dd`，`v1.1.0` 已入库 `e83c6f4`）**：`tests/test_w35_deterministic_bulk_collect.py`（19/19）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `29 passed`（43.00s）；前端 `vue-tsc` 0、`vitest run` `40 files / 163 passed`（12.00s，含 `w35_bulk_collect.spec.ts` 10/10 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.32s）；24 份实机采集 24/24 成功（3m52s）。
+
+## 78. W35.9 批量直采弱网适配环境变量与串行调度
+
+> 保持 `APP_VERSION = "1.1.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；不改 REST 路径与响应体结构，默认行为与原高速并发模式 100% 一致。
+
+- **5 项环境变量可控参数（`core/settings.py`, `docker-compose.prod.yml`, `deploy/.env.docker.example`）**：
+  - `BULK_COLLECT_SERIAL_SYSTEMS`（`bulk_collect_serial_systems`，默认 `0`/`False`；设 `1` 时 BI → POS → EC 顺序串行执行，且 BI 内先 FineReport 后 FineBI）；
+  - `BULK_COLLECT_FINEBI_CONCURRENCY`（`bulk_collect_finebi_concurrency`，默认 `3`；弱网可设为 `1`）；
+  - `BULK_COLLECT_PAGE_TIMEOUT_MS`（`bulk_collect_page_timeout_ms`，默认 `60000`；弱网可设为 `300000`，覆盖 FineBI / POS / EC 的 `page.goto` 与 `wait_for_selector` 及导航等待）；
+  - `BULK_COLLECT_LOGIN_TIMEOUT_SEC`（`bulk_collect_login_timeout_sec`，默认 `35`；弱网可设为 `180`）；
+  - `BULK_COLLECT_LOGIN_MAX_ATTEMPTS`（`bulk_collect_login_max_attempts`，默认 `3`；弱网可设为 `5`）。
+- **直采调度接入（`core/direct_collector.py`）**：
+  - 新增 `resolve_bulk_collect_runtime_options(settings, ...)` 解析有效运行时配置；`run_collect_batch()` 透传超时与重试参数至 `_login_bi()`/`_login_pos()`/`_login_ec()`/`_collect_finebi_dashboard()`，并按 `serial_systems` 决定三系统串行或错峰并发。
+- **验收状态（W35.9 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（21/21）+ `tests/test_w33_version_and_bind_mount_deploy.py`（4/4）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `35 passed`（31.83s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.0"`。

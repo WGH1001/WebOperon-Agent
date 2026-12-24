@@ -48,7 +48,9 @@ from core.direct_collector import (
     inspect_table_bytes,
     new_item_state,
     resolve_batch_dir,
+    resolve_bulk_collect_runtime_options,
     resolve_collection_period,
+    run_collect_batch,
     run_finebi_grouped_specs,
     write_manifest_atomic,
 )
@@ -2909,3 +2911,370 @@ def test_w35_19_catalog_24_params_4406_4407_and_2106_prior_window() -> None:
         build_output_filename(s2106_pri, "2026-12", "QY1201")
         == "2106_商品及会员自由查询_同期_2026-12_QY1201.xlsx"
     )
+
+
+def test_w35_20_weak_network_env_settings_and_compose_passthrough() -> None:
+    """W35.9 · 验证 5 项弱网环境变量默认值、覆盖解析与生产部署模板透传。"""
+    # 1. 默认保持现有高速并发模式不变
+    default_settings = AppSettings.from_env({})
+    assert default_settings.bulk_collect_serial_systems is False
+    assert default_settings.bulk_collect_finebi_concurrency == 3
+    assert default_settings.bulk_collect_page_timeout_ms == 60000
+    assert default_settings.bulk_collect_login_timeout_sec == 35.0
+    assert default_settings.bulk_collect_login_max_attempts == 3
+    assert resolve_bulk_collect_runtime_options(default_settings) == {
+        "serial_systems": False,
+        "finebi_max_concurrency": 3,
+        "page_timeout_ms": 60000,
+        "login_timeout_sec": 35.0,
+        "login_max_attempts": 3,
+    }
+
+    # 2. 弱网环境变量覆盖
+    weak_settings = AppSettings.from_env(
+        {
+            "BULK_COLLECT_SERIAL_SYSTEMS": "1",
+            "BULK_COLLECT_FINEBI_CONCURRENCY": "1",
+            "BULK_COLLECT_PAGE_TIMEOUT_MS": "300000",
+            "BULK_COLLECT_LOGIN_TIMEOUT_SEC": "180",
+            "BULK_COLLECT_LOGIN_MAX_ATTEMPTS": "5",
+        }
+    )
+    assert weak_settings.bulk_collect_serial_systems is True
+    assert weak_settings.bulk_collect_finebi_concurrency == 1
+    assert weak_settings.bulk_collect_page_timeout_ms == 300000
+    assert weak_settings.bulk_collect_login_timeout_sec == 180.0
+    assert weak_settings.bulk_collect_login_max_attempts == 5
+    assert resolve_bulk_collect_runtime_options(weak_settings) == {
+        "serial_systems": True,
+        "finebi_max_concurrency": 1,
+        "page_timeout_ms": 300000,
+        "login_timeout_sec": 180.0,
+        "login_max_attempts": 5,
+    }
+
+    # 3. 生产 Compose 与 .env.docker.example 均透传 5 项环境变量且默认值保持高速模式
+    repo_root = Path(__file__).resolve().parents[1]
+    prod_compose = (repo_root / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    env_example = (repo_root / "deploy" / ".env.docker.example").read_text(encoding="utf-8")
+    for env_key, default_val in (
+        ("BULK_COLLECT_SERIAL_SYSTEMS", "0"),
+        ("BULK_COLLECT_FINEBI_CONCURRENCY", "3"),
+        ("BULK_COLLECT_PAGE_TIMEOUT_MS", "60000"),
+        ("BULK_COLLECT_LOGIN_TIMEOUT_SEC", "35"),
+        ("BULK_COLLECT_LOGIN_MAX_ATTEMPTS", "3"),
+    ):
+        assert f"{env_key}: ${{{env_key}:-{default_val}}}" in prod_compose
+        assert f"{env_key}={default_val}" in env_example
+
+
+def test_w35_21_serial_systems_and_weak_network_timeouts_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W35.9 · 验证弱网串行调度（BI→POS→EC 零重叠）、FineBI 单路并发与超时/重试参数透传。"""
+    import core.direct_collector as dc
+
+    # 1. 验证 _login_pos / _login_ec / _login_bi 将 page_timeout_ms 透传到 goto 与 wait_for_selector
+    recorded_timeouts: list[tuple[str, str, int]] = []
+
+    class _NoopGuard:
+        def check(self, _url: str, *, context: str = "api_call") -> None:
+            return None
+
+    class _TimeoutProbePage:
+        def __init__(self, sys_tag: str, *, ec_token: bool = False) -> None:
+            self.sys_tag = sys_tag
+            self.url = (
+                "https://pos.eeka.info:2022/Home/Index"
+                if sys_tag == "pos"
+                else ("https://bi.eeka.info:8080/webroot/decision#/directory" if sys_tag == "bi" else "https://ec.eeka.info")
+            )
+            self._ec_token = ec_token
+
+        async def goto(self, _url: str, *, wait_until: str = "domcontentloaded", timeout: int = 0) -> None:
+            recorded_timeouts.append((self.sys_tag, "goto", timeout))
+
+        async def wait_for_selector(self, _sel: str, **kwargs: Any) -> None:
+            recorded_timeouts.append((self.sys_tag, "wait_for_selector", int(kwargs.get("timeout", 0))))
+
+        async def query_selector(self, _sel: str) -> Any:
+            return object()
+
+        async def fill(self, _sel: str, _val: str) -> None:
+            return None
+
+        async def click(self, _sel: str) -> None:
+            return None
+
+        def expect_navigation(self, **kwargs: Any) -> Any:
+            recorded_timeouts.append((self.sys_tag, "expect_navigation", int(kwargs.get("timeout", 0))))
+
+            class _Cm:
+                async def __aenter__(self) -> None:
+                    return None
+
+                async def __aexit__(self, *_a: Any) -> bool:
+                    return False
+
+            return _Cm()
+
+        def get_by_text(self, _text: str, **_kw: Any) -> Any:
+            class _Loc:
+                last = None
+                first = None
+
+                async def click(self, **_k: Any) -> None:
+                    return None
+
+            loc = _Loc()
+            loc.last = loc
+            loc.first = loc
+            return loc
+
+        async def evaluate(self, script: str, *_a: Any) -> Any:
+            if self.sys_tag == "ec":
+                if "localStorage" in script:
+                    return {"UVYC3FE78": "tok-ec-weak-1"} if self._ec_token else {}
+                return [{"x": 10, "y": 10, "w": 100}]
+            return ""
+
+        class mouse:
+            @staticmethod
+            async def click(_x: float, _y: float) -> None:
+                return None
+
+    class _TimeoutProbeContext:
+        def __init__(self, sys_tag: str) -> None:
+            self.sys_tag = sys_tag
+            self.closed = False
+
+        async def route(self, _pat: str, _handler: Any) -> None:
+            return None
+
+        async def new_page(self) -> Any:
+            return _TimeoutProbePage(self.sys_tag, ec_token=(self.sys_tag == "ec"))
+
+        async def cookies(self) -> list[dict[str, str]]:
+            if self.sys_tag == "bi":
+                return [{"name": "fine_auth_token", "value": "bi-tok-weak", "domain": "bi.eeka.info"}]
+            if self.sys_tag == "pos":
+                return [{"name": "ASP.NET_SessionId", "value": "pos-ck-weak", "domain": "pos.eeka.info"}]
+            return [{"name": "ec_ck", "value": "1", "domain": "eeka.info"}]
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _TimeoutProbeBrowser:
+        def __init__(self, sys_tag: str) -> None:
+            self.sys_tag = sys_tag
+
+        async def new_context(self, **_kw: Any) -> Any:
+            return _TimeoutProbeContext(self.sys_tag)
+
+    async def _check_timeouts() -> None:
+        ctx_pos, _ = await _login_pos(
+            _TimeoutProbeBrowser("pos"),
+            username="u",
+            password="p",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            region_name="东北区域",
+            timeout_sec=1.0,
+            poll_interval_sec=0.05,
+            page_timeout_ms=300000,
+        )
+        await ctx_pos.close()
+        ctx_ec, _, _ = await _login_ec(
+            _TimeoutProbeBrowser("ec"),
+            username="u",
+            password="p",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            timeout_sec=1.0,
+            poll_interval_sec=0.05,
+            submit_stabilize_sec=0.0,
+            page_timeout_ms=300000,
+        )
+        await ctx_ec.close()
+        ctx_bi, _, _ = await _login_bi(
+            _TimeoutProbeBrowser("bi"),
+            username="u",
+            password="p",
+            url_guard=_NoopGuard(),  # type: ignore[arg-type]
+            blocked_out=[],
+            timeout_sec=1.0,
+            poll_interval_sec=0.05,
+            submit_stabilize_sec=0.0,
+            page_timeout_ms=300000,
+        )
+        await ctx_bi.close()
+
+    asyncio.run(_check_timeouts())
+    assert ("pos", "goto", 300000) in recorded_timeouts
+    assert ("pos", "wait_for_selector", 300000) in recorded_timeouts
+    assert ("ec", "goto", 300000) in recorded_timeouts
+    assert ("ec", "wait_for_selector", 300000) in recorded_timeouts
+    assert ("bi", "goto", 300000) in recorded_timeouts
+
+    # 2. 验证 run_collect_batch 在 BULK_COLLECT_SERIAL_SYSTEMS=1 下严格按 BI→POS→EC 串行执行，且透传其余 4 项弱网参数
+    xlsx = _xlsx_bytes(3)
+    timeline: list[tuple[str, str]] = []
+    in_flight_systems = 0
+    max_concurrent_systems = 0
+    captured_login_kwargs: dict[str, dict[str, Any]] = {}
+    captured_finebi_concurrency: list[int] = []
+    captured_finebi_page_timeouts: list[int] = []
+
+    class _FakeBrowser:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _FakeCtx:
+        async def close(self) -> None:
+            return None
+
+    class _FakePwCm:
+        async def __aenter__(self) -> Any:
+            return SimpleNamespace()
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+    fake_browser = _FakeBrowser()
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: _FakePwCm())
+
+    async def _fake_launch(_pw: Any, _settings: Any) -> Any:
+        return fake_browser
+
+    async def _fake_resolve_secrets(*_a: Any, **_kw: Any) -> tuple[str, str]:
+        return "user_x", "PassSecret1!"
+
+    async def _fake_login_bi(_browser: Any, **kwargs: Any) -> tuple[Any, dict[str, str], str]:
+        nonlocal in_flight_systems, max_concurrent_systems
+        in_flight_systems += 1
+        max_concurrent_systems = max(max_concurrent_systems, in_flight_systems)
+        timeline.append(("bi", "start"))
+        captured_login_kwargs["bi"] = dict(kwargs)
+        await asyncio.sleep(0.04)
+        return _FakeCtx(), {"fine_auth_token": "tok"}, "tok"
+
+    async def _fake_login_pos(_browser: Any, **kwargs: Any) -> tuple[Any, dict[str, str]]:
+        nonlocal in_flight_systems, max_concurrent_systems
+        in_flight_systems += 1
+        max_concurrent_systems = max(max_concurrent_systems, in_flight_systems)
+        timeline.append(("pos", "start"))
+        captured_login_kwargs["pos"] = dict(kwargs)
+        await asyncio.sleep(0.04)
+        return _FakeCtx(), {"ASP.NET_SessionId": "ck"}
+
+    async def _fake_login_ec(_browser: Any, **kwargs: Any) -> tuple[Any, dict[str, str], str]:
+        nonlocal in_flight_systems, max_concurrent_systems
+        in_flight_systems += 1
+        max_concurrent_systems = max(max_concurrent_systems, in_flight_systems)
+        timeline.append(("ec", "start"))
+        captured_login_kwargs["ec"] = dict(kwargs)
+        await asyncio.sleep(0.04)
+        return _FakeCtx(), {"ec": "1"}, "ec-tok"
+
+    async def _fake_fetch_fr(*_a: Any, **_kw: Any) -> bytes:
+        await asyncio.sleep(0.02)
+        return xlsx
+
+    orig_run_finebi_grouped = dc.run_finebi_grouped_specs
+
+    async def _spy_run_finebi_grouped(specs: Any, run_one: Any, *, max_concurrency: int = 3) -> None:
+        nonlocal in_flight_systems
+        captured_finebi_concurrency.append(max_concurrency)
+        try:
+            await orig_run_finebi_grouped(specs, run_one, max_concurrency=max_concurrency)
+        finally:
+            timeline.append(("bi", "end"))
+            in_flight_systems -= 1
+
+    async def _fake_collect_finebi(_ctx: Any, _spec: Any, _period: Any, **kwargs: Any) -> tuple[bytes, str | None]:
+        captured_finebi_page_timeouts.append(int(kwargs.get("page_timeout_ms", 0)))
+        await asyncio.sleep(0.02)
+        return xlsx, None
+
+    async def _fake_fetch_pos(*_a: Any, **_kw: Any) -> bytes:
+        nonlocal in_flight_systems
+        await asyncio.sleep(0.02)
+        timeline.append(("pos", "end"))
+        in_flight_systems -= 1
+        return xlsx
+
+    async def _fake_fetch_ec(*_a: Any, **_kw: Any) -> tuple[bytes, str | None]:
+        nonlocal in_flight_systems
+        await asyncio.sleep(0.02)
+        timeline.append(("ec", "end"))
+        in_flight_systems -= 1
+        return xlsx, None
+
+    monkeypatch.setattr(dc, "_launch_browser", _fake_launch)
+    monkeypatch.setattr(dc, "_resolve_login_secrets", _fake_resolve_secrets)
+    monkeypatch.setattr(dc, "_login_bi", _fake_login_bi)
+    monkeypatch.setattr(dc, "_login_pos", _fake_login_pos)
+    monkeypatch.setattr(dc, "_login_ec", _fake_login_ec)
+    monkeypatch.setattr(dc, "fetch_bi_finereport_http", _fake_fetch_fr)
+    monkeypatch.setattr(dc, "run_finebi_grouped_specs", _spy_run_finebi_grouped)
+    monkeypatch.setattr(dc, "_collect_finebi_dashboard", _fake_collect_finebi)
+    monkeypatch.setattr(dc, "fetch_pos_export_http", _fake_fetch_pos)
+    monkeypatch.setattr(dc, "fetch_ec_report_http", _fake_fetch_ec)
+
+    class _FakeVault:
+        def get_credential_summary(self, _cid: str) -> Any:
+            return SimpleNamespace(allowlist_profile_id="prof_1")
+
+    class _FakeAllowlist:
+        def assert_allowed(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    weak_settings = AppSettings.from_env(
+        {
+            "BULK_COLLECT_SERIAL_SYSTEMS": "1",
+            "BULK_COLLECT_FINEBI_CONCURRENCY": "1",
+            "BULK_COLLECT_PAGE_TIMEOUT_MS": "300000",
+            "BULK_COLLECT_LOGIN_TIMEOUT_SEC": "180",
+            "BULK_COLLECT_LOGIN_MAX_ATTEMPTS": "5",
+        }
+    )
+    batch_dir = tmp_path / "downloads" / "tenant_a" / "bc_serial"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    # 选取每个系统各 1 张代表表验证全链路串行与参数透传
+    pick_keys = ["bi_4204_current", "bi_4105_current", "pos_recharge_current", "ec_moment_current"]
+    manifest = asyncio.run(
+        run_collect_batch(
+            settings=weak_settings,
+            vault=_FakeVault(),  # type: ignore[arg-type]
+            allowlist_guard=_FakeAllowlist(),  # type: ignore[arg-type]
+            tenant_id="tenant_a",
+            actor_role="ADMIN",
+            job_id="bc_serial",
+            target_month="2025-12",
+            area_code="QY1201",
+            credentials={"bi": "c_bi", "pos": "c_pos", "ec": "c_ec"},
+            batch_dir=batch_dir,
+            download_dir="downloads/tenant_a/bc_serial",
+            only_report_keys=pick_keys,
+            login_stagger_sec=0.0,
+        )
+    )
+    assert manifest["summary"]["success"] == 4
+    assert fake_browser.closed is True
+    assert max_concurrent_systems == 1
+    assert timeline == [
+        ("bi", "start"),
+        ("bi", "end"),
+        ("pos", "start"),
+        ("pos", "end"),
+        ("ec", "start"),
+        ("ec", "end"),
+    ]
+    assert captured_finebi_concurrency == [1]
+    assert captured_finebi_page_timeouts == [300000]
+    for sys_name in ("bi", "pos", "ec"):
+        assert captured_login_kwargs[sys_name]["timeout_sec"] == 180.0
+        assert captured_login_kwargs[sys_name]["max_login_attempts"] == 5
+        assert captured_login_kwargs[sys_name]["page_timeout_ms"] == 300000
