@@ -1133,4 +1133,18 @@
 - **重试累计总耗时语义（`backend/bulk_collector.py`, `frontend/src/views/BulkCollectView.vue`）**：
   - `BulkJob` 新增内存字段 `prior_duration_ms: int = 0`；`retry_job(mode="failed_only")` 保存上一轮 `effective_duration_ms()`，运行中与终态均按 `prior_duration_ms + 本轮耗时` 返回并持久化 `total_duration_ms`（不归零、不计人工空闲等待）；
   - `BulkCollectView.vue` 锚定同步时刻平滑递增后端返回的累计 `total_duration_ms`。
-- **验收状态（W35.6 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（17/17）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `27 passed`（41.79s）；前端 `vue-tsc` 0、`vitest run` `40 files / 161 passed`（13.07s，含 `w35_bulk_collect.spec.ts` 8/8 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.36s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+- **验收状态（W35.6 已入库 `fef7f73`）**：`tests/test_w35_deterministic_bulk_collect.py`（17/17）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `27 passed`（41.79s）；前端 `vue-tsc` 0、`vitest run` `40 files / 161 passed`（13.07s，含 `w35_bulk_collect.spec.ts` 8/8 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.36s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+
+## 76. W35.7 批量直采 2106 清筛选、4115 区域过滤、4113 同期、中文 ZIP 与选中高亮封口
+
+> 保持 `APP_VERSION = "1.0.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；标准报表清单由 `20` 份扩充至 `21` 份。
+
+- **标准表清单与 FineBI 默认筛选清理（`core/direct_collector.py`）**：
+  - `ReportSpec` 新增 `clear_filter_labels: tuple[str, ...] = ()`；`bi_2106_current` 配置 `("商品品牌", "商品二级")`，由 `_clear_finebi_filter()` 在区域筛选后、点击「查询」前依次清空并校验控件变为「无限制」；
+  - `bi_4115_current` 改为 `area_policy="region"`、`filter_label="主维护区域"`、`needs_region_filter=True`（保持 `tab="区域积分消化"` 与 `date_mode="natural_month"`）；
+  - `REPORT_CATALOG` 新增 `bi_4113_prior`（`4113-加企微及绑定商城-会员明细-同期`，`bi_finereport`、`period="prior"`、`area_policy="region"`，复用 `4113` `entry_id`），`GET /api/v1/bulk-collect/catalog` 返回 `total: 21`。
+- **外层 ZIP 可读中文命名（`backend/bulk_collector.py`）**：
+  - `GET /api/v1/bulk-collect/jobs/{job_id}/archive.zip` 通过 `build_archive_filename(job)` 输出 `零售经营数据采集_{target_month}_{area_code}_{时间戳}_{短ID}.zip`（RFC 5987 UTF-8 响应头）。
+- **前端选中高亮与批次区分（`frontend/src/views/BulkCollectView.vue`）**：
+  - 「最近采集记录」对当前查看批次（`job.job_id === activeJob?.job_id`）应用 `.job-link-active` 高亮与「当前查看」徽章，左侧展示 `{target_month} · 东北区域({area_code})` + 子目录（若有）+ 短编号（`#<6位>`）。
+- **验收状态（W35.7 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（18/18）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `28 passed`（47.24s）；前端 `vue-tsc` 0、`vitest run` `40 files / 162 passed`（13.89s，含 `w35_bulk_collect.spec.ts` 9/9 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.82s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。

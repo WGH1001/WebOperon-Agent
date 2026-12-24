@@ -42,7 +42,7 @@ function seedAuth(role: 'USER' | 'ADMIN' = 'USER') {
 const CATALOG: BulkCollectCatalog = {
   target_month_default: '2026-12',
   area_code_default: 'QY1201',
-  total: 20,
+  total: 21,
   systems: [
     { key: 'bi_finereport', label: 'BI 普通报表' },
     { key: 'bi_finebi', label: 'BI 仪表板' },
@@ -222,7 +222,7 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     await flushPromises();
     expect(bulkApi.downloadBulkCollectArchive).toHaveBeenCalledWith(
       'bc_20261223_abc123',
-      'bc_20261223_abc123.zip',
+      '零售经营数据采集_2026-12_QY1201_20261223_abc123.zip',
     );
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalled();
@@ -579,5 +579,60 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('W35.7 highlights active history item with 当前查看 badge and differentiates same-month batches', async () => {
+    vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+    vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+
+    const jobA = makeJob({
+      job_id: 'bc_20261224101000_b64b01',
+      target_month: '2026-12',
+      area_code: 'QY1201',
+      subdir: 'eeka_retail/2026-12',
+      status: 'completed',
+      summary: { total: 21, success: 21, failed: 0, pending: 0 },
+      total: 21,
+    });
+    const jobB = makeJob({
+      job_id: 'bc_20261224090000_99ff02',
+      target_month: '2026-12',
+      area_code: 'QY1201',
+      subdir: '',
+      status: 'partial_failed',
+      summary: { total: 21, success: 19, failed: 2, pending: 0 },
+      total: 21,
+    });
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [jobA, jobB] });
+
+    const wrapper = await mountView();
+    // 目录徽章动态展示 21 份
+    expect(wrapper.find('[data-testid="bulk-catalog-badge"]').text()).toContain('21 份');
+
+    // 默认自动选中首条 jobA：具备高亮样式与「当前查看」徽章，左侧展示东北区域、子目录与短编号
+    const item0 = wrapper.find('[data-testid="bulk-history-item-0"]');
+    const item1 = wrapper.find('[data-testid="bulk-history-item-1"]');
+    expect(item0.classes()).toContain('job-link-active');
+    expect(item1.classes()).not.toContain('job-link-active');
+    expect(wrapper.find('[data-testid="bulk-history-active-badge-0"]').text()).toBe('当前查看');
+    expect(wrapper.find('[data-testid="bulk-history-active-badge-1"]').exists()).toBe(false);
+
+    const title0 = wrapper.find('[data-testid="bulk-history-title-0"]').text();
+    const title1 = wrapper.find('[data-testid="bulk-history-title-1"]').text();
+    expect(title0).toContain('2026-12 · 东北区域(QY1201)');
+    expect(title0).toContain('eeka_retail/2026-12');
+    expect(title0).toContain('#b64b01');
+    expect(title1).toContain('2026-12 · 东北区域(QY1201)');
+    expect(title1).toContain('#99ff02');
+
+    // 点击第二条后高亮与「当前查看」切换至 jobB
+    await item1.trigger('click');
+    await flushPromises();
+    expect(item0.classes()).not.toContain('job-link-active');
+    expect(item1.classes()).toContain('job-link-active');
+    expect(wrapper.find('[data-testid="bulk-history-active-badge-0"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-history-active-badge-1"]').text()).toBe('当前查看');
+    expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+    wrapper.unmount();
   });
 });

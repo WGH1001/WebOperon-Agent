@@ -18,6 +18,7 @@ import pytest
 
 from backend.app import create_backend_app
 from backend.auth_store import AuthStore
+from backend.bulk_collector import build_archive_filename
 from core.credential_vault import CredentialVault
 from core.direct_collector import (
     BEIJING_TZ,
@@ -25,8 +26,10 @@ from core.direct_collector import (
     DEFAULT_FINEBI_MAX_CONCURRENCY,
     REPORT_CATALOG,
     _apply_finebi_region_filter,
+    _clear_finebi_filter,
     _collect_finebi_dashboard,
     _ec_filter_params,
+    _fr_params_for,
     _launch_browser,
     _login_bi,
     _login_ec,
@@ -202,9 +205,9 @@ def _create_credential(
 
 
 def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
-    assert len(REPORT_CATALOG) == 20
+    assert len(REPORT_CATALOG) == 21
     keys = [s.report_key for s in REPORT_CATALOG]
-    assert len(set(keys)) == 20
+    assert len(set(keys)) == 21
     assert set(keys) == {
         "bi_4204_current",
         "bi_4203_current",
@@ -213,6 +216,7 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         "bi_4112_current",
         "bi_4112_prior",
         "bi_4113_current",
+        "bi_4113_prior",
         "bi_4411_current",
         "bi_4105_current",
         "bi_4105_prior",
@@ -228,16 +232,17 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         "ec_task_store_current",
     }
     systems = [s.system for s in REPORT_CATALOG]
-    assert systems.count("bi_finereport") == 8
+    assert systems.count("bi_finereport") == 9
     assert systems.count("bi_finebi") == 8
     assert systems.count("pos") == 1
     assert systems.count("ec") == 3
 
-    # 区域口径锁定：东北过滤 / 全区域
+    # 区域口径锁定：东北过滤 / 全区域（W35.7 新增 bi_4113_prior，4115 改为东北区域过滤）
     region_keys = {s.report_key for s in REPORT_CATALOG if s.area_policy == "region"}
     assert region_keys == {
         "bi_4204_current",
         "bi_4113_current",
+        "bi_4113_prior",
         "bi_4411_current",
         "bi_4105_current",
         "bi_4105_prior",
@@ -245,6 +250,7 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         "bi_2101_store_current",
         "bi_2106_current",
         "bi_4104_current",
+        "bi_4115_current",
         "pos_recharge_current",
     }
     # 4105 当期与同期统一主维护店铺 Tab + 东北区域过滤
@@ -255,21 +261,35 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         assert spec.needs_region_filter is True
         assert spec.filter_label == "主维护区域"
         assert spec.effective_area("QY1201") == "QY1201"
+    # 2106 清空默认勾选的商品品牌与商品二级
+    s2106 = CATALOG_BY_KEY["bi_2106_current"]
+    assert s2106.filter_label == "销售区域"
+    assert s2106.needs_region_filter is True
+    assert s2106.clear_filter_labels == ("商品品牌", "商品二级")
     # 4104 仅保留东北过滤 1 份，不再重复全区域
     assert [s.report_key for s in REPORT_CATALOG if "4104" in s.report_key] == ["bi_4104_current"]
     assert CATALOG_BY_KEY["bi_4104_current"].area_policy == "region"
-    # 4115 自然月整月 + 区域积分消化 Tab + 全区域
+    # 4115 自然月整月 + 区域积分消化 Tab + 主维护区域过滤（W35.7）
     s4115 = CATALOG_BY_KEY["bi_4115_current"]
     assert s4115.tab == "区域积分消化"
     assert s4115.date_mode == "natural_month"
-    assert s4115.area_policy == "all"
+    assert s4115.area_policy == "region"
+    assert s4115.needs_region_filter is True
+    assert s4115.filter_label == "主维护区域"
+    # 4113 当期与同期复用同一 entry_id，均走东北过滤
+    s4113_cur = CATALOG_BY_KEY["bi_4113_current"]
+    s4113_pri = CATALOG_BY_KEY["bi_4113_prior"]
+    assert s4113_pri.system == "bi_finereport"
+    assert s4113_pri.period == "prior"
+    assert s4113_pri.area_policy == "region"
+    assert s4113_pri.entry_id == s4113_cur.entry_id
     # 4302 双期且需要 P_DATE_RANGE
     assert CATALOG_BY_KEY["bi_4302_current"].requires_p_date_range is True
     assert CATALOG_BY_KEY["bi_4302_prior"].requires_p_date_range is True
     # 4411 走 v10 新引擎
     assert CATALOG_BY_KEY["bi_4411_current"].engine == "v10"
-    # 4302/4112 同期成对存在
-    for base in ("4302", "4112"):
+    # 4302/4112/4113 同期成对存在
+    for base in ("4302", "4112", "4113"):
         assert f"bi_{base}_current" in CATALOG_BY_KEY
         assert f"bi_{base}_prior" in CATALOG_BY_KEY
 
@@ -382,8 +402,8 @@ def test_w35_04_manifest_and_filename_and_row_counters(tmp_path: Path) -> None:
         download_dir=rel,
         items=items,
     )
-    assert manifest["summary"] == {"total": 20, "success": 1, "failed": 1, "pending": 18}
-    assert len(manifest["reports"]) == 20
+    assert manifest["summary"] == {"total": 21, "success": 1, "failed": 1, "pending": 19}
+    assert len(manifest["reports"]) == 21
     assert len(manifest["files"]) == 1
     for required in ("report_key", "system", "period", "area_code", "filename", "size_bytes", "sha256", "row_count", "status"):
         assert required in manifest["reports"][0]
@@ -491,8 +511,8 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         cat_resp = client.get("/api/v1/bulk-collect/catalog", headers=usr_hdr)
         assert cat_resp.status_code == 200, cat_resp.text
         cat = cat_resp.json()
-        assert cat["total"] == 20
-        assert len(cat["reports"]) == 20
+        assert cat["total"] == 21
+        assert len(cat["reports"]) == 21
         assert cat["area_code_default"] == "QY1201"
 
         payload = {
@@ -508,8 +528,8 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert job_id.startswith("bc_")
         assert created["download_dir"] == f"downloads/tenant_a/{job_id}"
         assert created["target_month"] == "2025-12"
-        assert created["total"] == 20
-        assert len(created["reports"]) == 20
+        assert created["total"] == 21
+        assert len(created["reports"]) == 21
         # 创建回执严禁泄露账号密码
         assert secret_user not in create_resp.text and secret_pass not in create_resp.text
 
@@ -525,9 +545,9 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert final["status"] == "partial_failed"
         assert final["summary"]["success"] == 1
         assert final["summary"]["failed"] == 1
-        assert final["summary"]["total"] == 20
+        assert final["summary"]["total"] == 21
         assert final["archive_ready"] is True
-        assert len(final["reports"]) == 20
+        assert len(final["reports"]) == 21
         assert final["reports"][0]["row_count"] == 3
         assert secret_user not in json.dumps(final, ensure_ascii=False)
         assert secret_pass not in json.dumps(final, ensure_ascii=False)
@@ -538,7 +558,7 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert man_resp.status_code == 200, man_resp.text
         manifest = man_resp.json()
         assert manifest["schema_version"] == "w35.manifest.v1"
-        assert len(manifest["reports"]) == 20
+        assert len(manifest["reports"]) == 21
         assert manifest["reports"][0]["report_key"] == "bi_4204_current"
         assert manifest["summary"]["success"] == 1
 
@@ -751,7 +771,7 @@ def test_w35_07_custom_tenant_allowlist_guard_and_vault_in_bulk_collect(tmp_path
                 break
             time.sleep(0.05)
         assert final["status"] == "completed", final
-        assert final["summary"]["success"] == 20
+        assert final["summary"]["success"] == 21
         assert secret_user not in json.dumps(final, ensure_ascii=False)
         assert secret_pass not in json.dumps(final, ensure_ascii=False)
 
@@ -1362,7 +1382,7 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
         cancelled = cancel_resp.json()
         assert cancelled["status"] == "cancelled"
         assert cancelled["summary"]["success"] == 1
-        assert cancelled["summary"]["cancelled"] == 19
+        assert cancelled["summary"]["cancelled"] == 20
         assert cancelled["summary"]["pending"] == 0
         assert cancelled["archive_ready"] is True
         assert state["cleanup_count"] == 1
@@ -1370,14 +1390,14 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
         man_after_cancel = client.get(f"/api/v1/bulk-collect/jobs/{job_id}/manifest", headers=usr_a_hdr).json()
         assert man_after_cancel["status"] == "cancelled"
         assert man_after_cancel["summary"]["success"] == 1
-        assert man_after_cancel["summary"]["cancelled"] == 19
+        assert man_after_cancel["summary"]["cancelled"] == 20
         batch_dir = ctx.bulk_collector._jobs[job_id].batch_dir
         first_file = batch_dir / build_output_filename(REPORT_CATALOG[0], "2025-12", "QY1201")
         assert first_file.is_file()
         # 再次中断已终态作业返回 409
         assert client.post(f"/api/v1/bulk-collect/jobs/{job_id}/cancel", headers=usr_a_hdr).status_code == 409
 
-        # 仅重试失败/中断项：复用原 job_id 与 batch_dir，仅重跑 19 项并合并 manifest
+        # 仅重试失败/中断项：复用原 job_id 与 batch_dir，仅重跑 20 项并合并 manifest
         retry_failed_resp = client.post(
             f"/api/v1/bulk-collect/jobs/{job_id}/retry",
             json={"mode": "failed_only"},
@@ -1391,10 +1411,10 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
                 break
             time.sleep(0.03)
         assert done["status"] == "completed", done
-        assert done["summary"]["success"] == 20
+        assert done["summary"]["success"] == 21
         assert done["reports"][0]["sha256"] == "first-ok"
         assert done["reports"][1]["sha256"] == "sha-2"
-        assert len(state["seen_only_keys"][1]) == 19
+        assert len(state["seen_only_keys"][1]) == 20
         assert "bi_4204_current" not in state["seen_only_keys"][1]
         # 全部完成后再调 failed_only 返回 409
         assert (
@@ -2605,3 +2625,218 @@ def test_w35_17_finebi_default_concurrency_3_and_failed_only_cumulative_duration
         adm_hdr2 = _hdr(_login(client2, "tenant_a", "adm", adm_pw))
         reloaded = client2.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=adm_hdr2).json()
         assert reloaded["total_duration_ms"] == dur_total
+
+
+def test_w35_18_finebi_clear_filters_2106_4113_prior_and_chinese_zip_name(tmp_path: Path) -> None:
+    """W35.7 · 2106 清空默认筛选（商品品牌/商品二级）、4113 同期参数与中文 ZIP 响应头。"""
+    from urllib.parse import unquote
+
+    # 1. 4113 同期 FineReport 参数校验（去年同月同日 + 东北区域）
+    period = resolve_collection_period("2026-12", now=datetime(2026, 12, 23, 10, 0, tzinfo=BEIJING_TZ))
+    params_4113_prior = _fr_params_for(CATALOG_BY_KEY["bi_4113_prior"], period, "QY1201")
+    assert params_4113_prior["P_START_DATE"] == "2025-12-01"
+    assert params_4113_prior["P_END_DATE"] == "2025-12-22"
+    assert params_4113_prior["P_AREA_CODE"] == "QY1201"
+    assert (
+        build_output_filename(CATALOG_BY_KEY["bi_4113_prior"], "2026-12", "QY1201")
+        == "4113_加企微及绑定商城_会员明细_同期_2026-12_QY1201.xlsx"
+    )
+    assert (
+        build_output_filename(CATALOG_BY_KEY["bi_4115_current"], "2026-12", "QY1201")
+        == "4115_区域积分消化_2026-12_QY1201.xlsx"
+    )
+
+    # 2. _clear_finebi_filter 与 _collect_finebi_dashboard(bi_2106_current) 顺序校验
+    order_log: list[str] = []
+    xlsx = _xlsx_bytes(4)
+
+    class _FakeDl:
+        async def save_as(self, dst: str) -> None:
+            Path(dst).write_bytes(xlsx)
+
+    class _ClearMouse:
+        def __init__(self, p: Any) -> None:
+            self._p = p
+
+        async def click(self, x: float, y: float) -> None:
+            key = (int(x), int(y))
+            if key == (100, 100):
+                self._p.open_widget = "销售区域"
+                self._p.popup_open = True
+                order_log.append("open:销售区域")
+            elif key == (105, 150):
+                self._p.region_picked = True
+                order_log.append("pick:东北区域")
+            elif key == (200, 100):
+                self._p.open_widget = "商品品牌"
+                self._p.popup_open = True
+                order_log.append("open:商品品牌")
+            elif key == (300, 100):
+                self._p.open_widget = "商品二级"
+                self._p.popup_open = True
+                order_log.append("open:商品二级")
+            elif key == (999, 999):
+                # 确定按钮
+                if self._p.open_widget in ("商品品牌", "商品二级") and self._p.pending_clear:
+                    self._p.widget_text[self._p.open_widget] = "无限制"
+                    self._p.pending_clear = False
+                    order_log.append(f"confirm_clear:{self._p.open_widget}")
+                self._p.popup_open = False
+            elif key == (400, 100):
+                order_log.append("click:查询")
+            elif key == (500, 50):
+                order_log.append("click:导出")
+            elif key == (510, 80):
+                order_log.append("click:导出Excel")
+                for cb in self._p.dl_cbs:
+                    cb(_FakeDl())
+
+    class _ClearKeyboard:
+        async def press(self, _k: str) -> None:
+            return None
+
+        async def type(self, _t: str) -> None:
+            return None
+
+    class _Page2106:
+        def __init__(self, *, fail_brand: bool = False) -> None:
+            self.widget_text = {"销售区域": "无限制", "商品品牌": "K", "商品二级": "成衣"}
+            self.open_widget = ""
+            self.popup_open = False
+            self.pending_clear = False
+            self.region_picked = False
+            self.fail_brand = fail_brand
+            self.dl_cbs: list[Any] = []
+            self.mouse = _ClearMouse(self)
+            self.keyboard = _ClearKeyboard()
+
+        def on(self, ev: str, cb: Any) -> None:
+            if ev == "download":
+                self.dl_cbs.append(cb)
+
+        async def goto(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        async def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+        async def evaluate(self, script: str, arg: Any = None) -> Any:
+            if "dateRe" in script:
+                return [
+                    {"t": "2026-12-01", "x": 10, "y": 50, "isInput": False},
+                    {"t": "2026-12-22", "x": 50, "y": 50, "isInput": False},
+                ]
+            if "select-trigger" in script and isinstance(arg, str):
+                coords = {"销售区域": (100, 100), "商品品牌": (200, 100), "商品二级": (300, 100)}
+                if arg in coords:
+                    x, y = coords[arg]
+                    return {"x": x, "y": y, "text": self.widget_text[arg]}
+                return None
+            if "r.width >= 100 && r.height >= 80" in script or "return Boolean(fn())" in script:
+                return self.popup_open
+            if "'清空'" in script:
+                if self.open_widget == "销售区域":
+                    return False
+                if self.open_widget == "商品品牌" and self.fail_brand:
+                    return True
+                if self.open_widget in ("商品品牌", "商品二级"):
+                    self.pending_clear = True
+                    order_log.append(f"clear:{self.open_widget}")
+                    return True
+                return False
+            if "'确定'" in script:
+                return {"x": 999, "y": 999} if self.popup_open else None
+            if arg == "东北区域":
+                return {"x": 105, "y": 150}
+            if isinstance(arg, list) and arg:
+                txt = arg[0]
+                if txt == "查询":
+                    return {"x": 400, "y": 100}
+                if txt == "导出":
+                    return {"x": 500, "y": 50}
+                if txt == "导出Excel":
+                    return {"x": 510, "y": 80}
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class _Ctx2106:
+        def __init__(self, page: Any) -> None:
+            self.page = page
+
+        async def new_page(self) -> Any:
+            return self.page
+
+    async def _run() -> None:
+        p_ok = _Page2106()
+        raw, _note = await _collect_finebi_dashboard(
+            _Ctx2106(p_ok),
+            CATALOG_BY_KEY["bi_2106_current"],
+            period,
+            area_code="QY1201",
+            wait_secs=1.0,
+            init_wait_ms=0,
+            tab_wait_ms=0,
+            post_filter_wait_ms=0,
+            query_wait_ms=0,
+            date_settle_ms=0,
+        )
+        assert raw == xlsx
+        assert p_ok.widget_text["商品品牌"] == "无限制"
+        assert p_ok.widget_text["商品二级"] == "无限制"
+        assert order_log.index("pick:东北区域") < order_log.index("clear:商品品牌")
+        assert order_log.index("confirm_clear:商品品牌") < order_log.index("clear:商品二级")
+        assert order_log.index("confirm_clear:商品二级") < order_log.index("click:查询")
+
+        # 已是无限制时直接跳过
+        assert await _clear_finebi_filter(p_ok, "商品品牌", wait_sec=0.2, poll_interval_sec=0.05, settle_ms=0) is None
+
+        # 清空未变为无限制时返回明确错误
+        p_fail = _Page2106(fail_brand=True)
+        err = await _clear_finebi_filter(
+            p_fail, "商品品牌", wait_sec=0.15, poll_interval_sec=0.05, max_retries=0, settle_ms=0
+        )
+        assert err == "清空筛选控件「商品品牌」后未变为无限制"
+
+    asyncio.run(_run())
+
+    # 3. 外层 ZIP 中文名与 RFC 5987 响应头校验
+    app = _build_app(tmp_path)
+    ctx = app.state.backend_ctx
+    seeded = _seed_tenant(ctx, "tenant_a")
+    _, adm_pw = seeded["adm"]
+    _, usr_pw = seeded["usr"]
+    ctx.bulk_collector.runner = _fake_runner_factory({"calls": 0})
+    with TestClient(app) as client:
+        adm_hdr = _hdr(_login(client, "tenant_a", "adm", adm_pw))
+        usr_hdr = _hdr(_login(client, "tenant_a", "usr", usr_pw))
+        for cid in ("cred_bi", "cred_pos", "cred_ec"):
+            _create_credential(client, adm_hdr, adm_pw, cid, "uz", "PassZip1!")
+        cr = client.post(
+            "/api/v1/bulk-collect/jobs",
+            json={
+                "target_month": "2025-12",
+                "area_code": "QY1201",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+            },
+            headers=usr_hdr,
+        )
+        assert cr.status_code == 201
+        job_id = cr.json()["job_id"]
+        for _ in range(100):
+            st = client.get(f"/api/v1/bulk-collect/jobs/{job_id}", headers=usr_hdr).json()
+            if st["status"] in ("completed", "partial_failed", "failed", "cancelled"):
+                break
+            time.sleep(0.02)
+        zip_resp = client.get(f"/api/v1/bulk-collect/jobs/{job_id}/archive.zip", headers=usr_hdr)
+        assert zip_resp.status_code == 200
+        cd = zip_resp.headers["content-disposition"]
+        assert "filename*=UTF-8''" in cd
+        encoded_name = cd.split("filename*=UTF-8''", 1)[1].split(";", 1)[0]
+        decoded_name = unquote(encoded_name)
+        expected_zip = build_archive_filename(ctx.bulk_collector._jobs[job_id])
+        assert decoded_name == expected_zip
+        assert decoded_name.startswith("零售经营数据采集_2025-12_QY1201_")
+        assert decoded_name.endswith(".zip")

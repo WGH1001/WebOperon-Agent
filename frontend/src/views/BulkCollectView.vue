@@ -491,6 +491,31 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function formatAreaBadge(areaCode: string | null | undefined): string {
+  const clean = String(areaCode || 'QY1201').trim() || 'QY1201';
+  if (clean === 'QY1201') {
+    return `东北区域(${clean})`;
+  }
+  return clean;
+}
+
+function shortJobId(jobId: string): string {
+  const parts = String(jobId || '').split('_');
+  const tail = parts[parts.length - 1] || jobId;
+  return `#${tail.slice(-6)}`;
+}
+
+function isActiveHistoryJob(job: BulkCollectJob): boolean {
+  return activeJob.value?.job_id === job.job_id;
+}
+
+function buildArchiveFallbackName(job: BulkCollectJob): string {
+  const m = /^bc_(\d{8,14})_([A-Za-z0-9]+)$/.exec(job.job_id);
+  const tsPart = m?.[1] || job.target_month.replace(/-/g, '');
+  const shortPart = m?.[2]?.slice(-6) || job.job_id.slice(-6);
+  return `零售经营数据采集_${job.target_month}_${job.area_code || 'QY1201'}_${tsPart}_${shortPart}.zip`;
+}
+
 async function downloadArchive(): Promise<void> {
   const job = activeJob.value;
   if (!job || !job.archive_ready || downloading.value) {
@@ -499,7 +524,10 @@ async function downloadArchive(): Promise<void> {
   downloading.value = true;
   errorMsg.value = '';
   try {
-    const { blob, filename } = await downloadBulkCollectArchive(job.job_id, `${job.job_id}.zip`);
+    const { blob, filename } = await downloadBulkCollectArchive(
+      job.job_id,
+      buildArchiveFallbackName(job),
+    );
     triggerBrowserDownload(blob, filename);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '下载压缩包失败';
@@ -552,11 +580,11 @@ onBeforeUnmount(() => {
           <h1 class="view-title">一键批量采集本月数据</h1>
           <p class="view-subtitle">
             零模型调用，按北京时间自动计算目标月份日期区间，一次性采集 BI / POS / EC 三个系统共
-            {{ catalog?.total ?? 20 }} 份标准报表并生成数据清单
+            {{ catalog?.total ?? 21 }} 份标准报表并生成数据清单
           </p>
         </div>
         <span class="badge badge-sky" data-testid="bulk-catalog-badge">
-          标准报表 {{ catalog?.total ?? 20 }} 份
+          标准报表 {{ catalog?.total ?? 21 }} 份
         </span>
       </div>
 
@@ -846,10 +874,23 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="job-link"
+              :class="{ 'job-link-active': isActiveHistoryJob(job) }"
+              :aria-current="isActiveHistoryJob(job) ? 'true' : undefined"
               :data-testid="`bulk-history-item-${idx}`"
               @click="selectHistoryJob(job)"
             >
-              <span>{{ job.target_month }} · {{ job.area_code }}</span>
+              <span class="job-primary" :data-testid="`bulk-history-title-${idx}`">
+                <strong>{{ job.target_month }} · {{ formatAreaBadge(job.area_code) }}</strong>
+                <span v-if="job.subdir" class="job-subdir">{{ job.subdir }}</span>
+                <span class="job-short-id">{{ shortJobId(job.job_id) }}</span>
+                <span
+                  v-if="isActiveHistoryJob(job)"
+                  class="badge badge-current"
+                  :data-testid="`bulk-history-active-badge-${idx}`"
+                >
+                  当前查看
+                </span>
+              </span>
               <span class="job-meta" :data-testid="`bulk-history-meta-${idx}`">
                 {{ jobStatusLabel(job.status) }} ｜ 成功 {{ job.summary.success }} / {{ job.summary.total }} ｜
                 {{ isJobRunning(job) ? `已用 ${formatClockDuration(jobTotalDurationMs(job))}` : `总耗时 ${formatClockDuration(jobTotalDurationMs(job))}` }}
@@ -999,6 +1040,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 10px;
   padding: 8px 10px;
   border: 1px solid rgba(148, 163, 184, 0.3);
@@ -1006,6 +1048,42 @@ onBeforeUnmount(() => {
   background: transparent;
   cursor: pointer;
   text-align: left;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.job-link-active {
+  border-color: var(--accent, #2563eb);
+  border-left: 4px solid var(--accent, #2563eb);
+  background: rgba(37, 99, 235, 0.08);
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.14);
+}
+
+.job-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.job-subdir {
+  font-size: 11px;
+  color: var(--text-muted, #64748b);
+  background: rgba(148, 163, 184, 0.14);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.job-short-id {
+  font-family: monospace;
+  font-size: 11px;
+  color: var(--text-muted, #64748b);
+}
+
+.badge-current {
+  background: rgba(37, 99, 235, 0.16);
+  color: var(--accent, #1d4ed8);
+  font-size: 11px;
+  padding: 1px 6px;
 }
 
 .job-delete-btn {

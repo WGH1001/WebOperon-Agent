@@ -128,6 +128,7 @@ class ReportSpec:
     tab: str = ""
     filter_label: str = ""
     needs_region_filter: bool = False
+    clear_filter_labels: tuple[str, ...] = ()
     date_mode: str = "range"  # range | natural_month
     requires_p_date_range: bool = False
     ec_uuid: str = ""
@@ -207,6 +208,15 @@ REPORT_CATALOG: tuple[ReportSpec, ...] = (
         entry_id="dca8f5dc-0484-4cb1-802d-113be8668491",
     ),
     ReportSpec(
+        report_key="bi_4113_prior",
+        name="4113-加企微及绑定商城-会员明细-同期",
+        system="bi_finereport",
+        period="prior",
+        area_policy="region",
+        file_stem="4113_加企微及绑定商城_会员明细_同期",
+        entry_id="dca8f5dc-0484-4cb1-802d-113be8668491",
+    ),
+    ReportSpec(
         report_key="bi_4411_current",
         name="4411-券使用-核销门店及券类别",
         system="bi_finereport",
@@ -283,6 +293,7 @@ REPORT_CATALOG: tuple[ReportSpec, ...] = (
         entry_id="d5a755ec-f582-4d57-848f-e5f9bead2fce",
         filter_label="销售区域",
         needs_region_filter=True,
+        clear_filter_labels=("商品品牌", "商品二级"),
     ),
     ReportSpec(
         report_key="bi_4104_current",
@@ -300,10 +311,12 @@ REPORT_CATALOG: tuple[ReportSpec, ...] = (
         name="4115-区域积分消化",
         system="bi_finebi",
         period="current",
-        area_policy="all",
+        area_policy="region",
         file_stem="4115_区域积分消化",
         entry_id="a0943cb6-5782-43ac-9a21-5cdc533b8445",
         tab="区域积分消化",
+        filter_label="主维护区域",
+        needs_region_filter=True,
         date_mode="natural_month",
     ),
     ReportSpec(
@@ -2092,6 +2105,150 @@ async def _apply_finebi_region_filter(
     return None
 
 
+async def _clear_finebi_filter(
+    page: Any,
+    label: str,
+    *,
+    wait_sec: float = 3.0,
+    poll_interval_sec: float = 0.2,
+    max_retries: int = 1,
+    settle_ms: int = 600,
+) -> str | None:
+    """清空 FineBI 指定下拉筛选控件的默认勾选（如 2106 的「商品品牌」「商品二级」），并校验变为「无限制」。"""
+    poll_step = max(0.05, float(poll_interval_sec))
+    timeout = max(0.2, float(wait_sec))
+
+    async def _read_filter_widget() -> dict[str, Any] | None:
+        return await page.evaluate(
+            """(label) => {
+                for (const el of document.querySelectorAll('*')) {
+                    if (el.children.length > 1) continue;
+                    if ((el.textContent || '').trim() !== label) continue;
+                    const r0 = el.getBoundingClientRect();
+                    if (r0.width <= 0 || r0.height <= 0 || r0.y > 330) continue;
+                    const widget = el.closest('.bi-fit-widget') || el.closest('.bi-combo') || el.parentElement;
+                    if (!widget) continue;
+                    const trig = widget.querySelector('[class*="select-trigger"]') ||
+                                 widget.querySelector('.bi-multi-select-trigger') ||
+                                 widget.querySelector('[class*="trigger"]');
+                    const text = (trig ? (trig.textContent || '') : (widget.textContent || '')).replace(/\\s+/g, ' ').trim();
+                    const box = trig || widget;
+                    const r = box.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                        const cy = trig ? (r.y + r.height / 2) : (r.y + r.height * 0.68);
+                        return { x: r.x + r.width / 2, y: cy, text };
+                    }
+                }
+                return null;
+            }""",
+            label,
+        )
+
+    popup_open_js = """() => {
+        const pops = Array.from(document.querySelectorAll('[class*="popup-view"], [class*="control-widget-popup"]'));
+        for (const p of pops) {
+            const r = p.getBoundingClientRect();
+            const cs = getComputedStyle(p);
+            if (r.width >= 100 && r.height >= 80 && cs.display !== 'none' && cs.visibility !== 'hidden') {
+                return true;
+            }
+        }
+        return false;
+    }"""
+
+    async def _wait_popup_open(sec: float) -> bool:
+        deadline = time.monotonic() + max(0.1, sec)
+        while True:
+            if bool(await page.evaluate(popup_open_js)):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(poll_step)
+
+    widget = await _read_filter_widget()
+    if not widget:
+        return f"未找到筛选控件「{label}」"
+    if "无限制" in str(widget.get("text") or ""):
+        return None
+
+    for attempt in range(max(0, int(max_retries)) + 1):
+        if attempt > 0:
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            await asyncio.sleep(poll_step)
+            refreshed = await _read_filter_widget()
+            if refreshed:
+                widget = refreshed
+                if "无限制" in str(widget.get("text") or ""):
+                    return None
+
+        await page.mouse.click(float(widget["x"]), float(widget["y"]))
+        await _wait_popup_open(min(2.0, timeout))
+
+        cleared = bool(
+            await page.evaluate(
+                """() => {
+                    const pops = Array.from(document.querySelectorAll('[class*="popup-view"], [class*="control-widget-popup"]'));
+                    for (const p of pops) {
+                        const r = p.getBoundingClientRect();
+                        const cs = getComputedStyle(p);
+                        if (r.width <= 10 || r.height <= 10 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                        for (const el of p.querySelectorAll('*')) {
+                            if (el.children.length > 0) continue;
+                            if ((el.textContent || '').trim() !== '清空') continue;
+                            const er = el.getBoundingClientRect();
+                            if (er.width <= 0 || er.height <= 0) continue;
+                            const btn = el.closest('[class*="button"]') || el;
+                            btn.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+        )
+        if cleared and settle_ms > 0:
+            await page.wait_for_timeout(min(300, settle_ms))
+
+        # 若清空后弹窗仍然开启，点击「确定」提交空筛选
+        if bool(await page.evaluate(popup_open_js)):
+            confirm_pt = await page.evaluate(
+                """() => {
+                    const pops = Array.from(document.querySelectorAll('[class*="popup-view"], [class*="control-widget-popup"]'));
+                    for (const p of pops) {
+                        const pr = p.getBoundingClientRect();
+                        const pcs = getComputedStyle(p);
+                        if (pr.width <= 10 || pr.height <= 10 || pcs.display === 'none' || pcs.visibility === 'hidden') continue;
+                        for (const el of p.querySelectorAll('*')) {
+                            if (el.children.length > 0) continue;
+                            if ((el.textContent || '').trim() !== '确定') continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) continue;
+                            return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+                        }
+                    }
+                    return null;
+                }"""
+            )
+            if confirm_pt:
+                await page.mouse.click(float(confirm_pt["x"]), float(confirm_pt["y"]))
+
+        verify_deadline = time.monotonic() + min(2.0, timeout)
+        while True:
+            after = await _read_filter_widget()
+            if after and "无限制" in str(after.get("text") or ""):
+                if settle_ms > 0:
+                    await page.wait_for_timeout(min(400, settle_ms))
+                return None
+            if time.monotonic() >= verify_deadline:
+                break
+            await asyncio.sleep(poll_step)
+
+    return f"清空筛选控件「{label}」后未变为无限制"
+
+
 async def _wait_finebi_controls_ready(
     page: Any,
     *,
@@ -2281,6 +2438,20 @@ async def _collect_finebi_dashboard(
                     page,
                     max_wait_ms=post_filter_wait_ms,
                     settle_ms=700,
+                )
+        for clear_label in spec.clear_filter_labels:
+            err = await _clear_finebi_filter(
+                page,
+                clear_label,
+                settle_ms=min(600, max(0, post_filter_wait_ms)),
+            )
+            if err:
+                raise ValueError(err)
+            if post_filter_wait_ms > 0:
+                await _wait_finebi_network_quiet(
+                    page,
+                    max_wait_ms=min(2000, post_filter_wait_ms),
+                    settle_ms=400,
                 )
         if await _click_leaf_text(page, "查询", prefer="first", max_y=400):
             if query_wait_ms > 0:

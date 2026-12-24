@@ -103,6 +103,31 @@ def _attachment_disposition(filename: str) -> str:
     return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 
 
+def build_archive_filename(job: "BulkJob") -> str:
+    """生成可读中文 ZIP 压缩包文件名，含目标月份、区域、时间戳与作业短编号。"""
+    m = re.match(r"^bc_(\d{8,14})_([A-Za-z0-9]+)$", str(job.job_id or ""))
+    if m:
+        ts_part = m.group(1)
+        short_id = m.group(2)[-6:]
+    else:
+        ts_part = ""
+        if job.created_at:
+            try:
+                dt = datetime.fromisoformat(str(job.created_at).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ts_part = dt.astimezone(BEIJING_TZ).strftime("%Y%m%d%H%M%S")
+            except Exception:
+                ts_part = ""
+        if not ts_part:
+            ts_part = datetime.now(BEIJING_TZ).strftime("%Y%m%d%H%M%S")
+        tail = str(job.job_id or "").rsplit("_", 1)[-1]
+        short_id = re.sub(r"[^A-Za-z0-9]", "", tail)[-6:] or "batch"
+    area = str(job.area_code or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
+    month = str(job.target_month or "").strip() or _default_target_month()
+    return f"零售经营数据采集_{month}_{area}_{ts_part}_{short_id}.zip"
+
+
 @dataclass
 class BulkJob:
     job_id: str
@@ -1065,7 +1090,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
             finally:
                 spool.close()
 
-        zip_name = f"{job.job_id}_{job.target_month}.zip"
+        zip_name = build_archive_filename(job)
         return StreamingResponse(
             _iter_zip(),
             media_type="application/zip",
