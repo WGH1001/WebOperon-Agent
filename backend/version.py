@@ -5,4 +5,4 @@
 仅当明确要求打包部署包/发版时，才按 AGENTS.md 发版清单同步递增。
 """
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
