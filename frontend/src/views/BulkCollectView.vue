@@ -288,12 +288,35 @@ function schedulePoll(jobId: string): void {
   }, 1500);
 }
 
+function syncJobIntoHistory(job: BulkCollectJob): void {
+  const idx = jobs.value.findIndex((item) => item.job_id === job.job_id);
+  if (idx >= 0) {
+    jobs.value[idx] = {
+      ...jobs.value[idx],
+      status: job.status,
+      summary: { ...job.summary },
+      total: job.total,
+      success_count: job.success_count,
+      failed_count: job.failed_count,
+      cancelled_count: job.cancelled_count,
+      total_duration_ms: job.total_duration_ms,
+      started_at: job.started_at,
+      finished_at: job.finished_at,
+      archive_ready: job.archive_ready,
+      reports: job.reports,
+    };
+  } else {
+    jobs.value = [job, ...jobs.value];
+  }
+}
+
 async function pollJob(jobId: string): Promise<void> {
   try {
     const job = await fetchBulkCollectJob(jobId);
     if (activeJob.value?.job_id === jobId) {
       activeJob.value = job;
     }
+    syncJobIntoHistory(job);
     if (TERMINAL_JOB.has(job.status)) {
       stopPolling();
       void refreshJobs();
@@ -580,11 +603,11 @@ onBeforeUnmount(() => {
           <h1 class="view-title">一键批量采集本月数据</h1>
           <p class="view-subtitle">
             零模型调用，按北京时间自动计算目标月份日期区间，一次性采集 BI / POS / EC 三个系统共
-            {{ catalog?.total ?? 21 }} 份标准报表并生成数据清单
+            {{ catalog?.total ?? 24 }} 份标准报表并生成数据清单
           </p>
         </div>
         <span class="badge badge-sky" data-testid="bulk-catalog-badge">
-          标准报表 {{ catalog?.total ?? 21 }} 份
+          标准报表 {{ catalog?.total ?? 24 }} 份
         </span>
       </div>
 

@@ -13,7 +13,7 @@ const router = useRouter();
 
 const tenantId = ref('tenant_a');
 const showTenantField = ref(false);
-const username = ref('op1');
+const username = ref('admin1');
 const password = ref('');
 const errorMsg = ref('');
 

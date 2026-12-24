@@ -205,9 +205,9 @@ def _create_credential(
 
 
 def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
-    assert len(REPORT_CATALOG) == 21
+    assert len(REPORT_CATALOG) == 24
     keys = [s.report_key for s in REPORT_CATALOG]
-    assert len(set(keys)) == 21
+    assert len(set(keys)) == 24
     assert set(keys) == {
         "bi_4204_current",
         "bi_4203_current",
@@ -218,12 +218,15 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         "bi_4113_current",
         "bi_4113_prior",
         "bi_4411_current",
+        "bi_4406_current",
+        "bi_4407_current",
         "bi_4105_current",
         "bi_4105_prior",
         "bi_4404_current",
         "bi_2101_area_current",
         "bi_2101_store_current",
         "bi_2106_current",
+        "bi_2106_prior",
         "bi_4104_current",
         "bi_4115_current",
         "pos_recharge_current",
@@ -232,23 +235,26 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         "ec_task_store_current",
     }
     systems = [s.system for s in REPORT_CATALOG]
-    assert systems.count("bi_finereport") == 9
-    assert systems.count("bi_finebi") == 8
+    assert systems.count("bi_finereport") == 11
+    assert systems.count("bi_finebi") == 9
     assert systems.count("pos") == 1
     assert systems.count("ec") == 3
 
-    # 区域口径锁定：东北过滤 / 全区域（W35.7 新增 bi_4113_prior，4115 改为东北区域过滤）
+    # 区域口径锁定：东北过滤 / 全区域（W35.8 新增 bi_4406_current / bi_4407_current / bi_2106_prior，锁定 24 份）
     region_keys = {s.report_key for s in REPORT_CATALOG if s.area_policy == "region"}
     assert region_keys == {
         "bi_4204_current",
         "bi_4113_current",
         "bi_4113_prior",
         "bi_4411_current",
+        "bi_4406_current",
+        "bi_4407_current",
         "bi_4105_current",
         "bi_4105_prior",
         "bi_4404_current",
         "bi_2101_store_current",
         "bi_2106_current",
+        "bi_2106_prior",
         "bi_4104_current",
         "bi_4115_current",
         "pos_recharge_current",
@@ -261,11 +267,26 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         assert spec.needs_region_filter is True
         assert spec.filter_label == "主维护区域"
         assert spec.effective_area("QY1201") == "QY1201"
-    # 2106 清空默认勾选的商品品牌与商品二级
+    # 2106 当期与同期均复用同一 entry_id、销售区域过滤并清空商品品牌/商品二级
     s2106 = CATALOG_BY_KEY["bi_2106_current"]
+    s2106_pri = CATALOG_BY_KEY["bi_2106_prior"]
     assert s2106.filter_label == "销售区域"
     assert s2106.needs_region_filter is True
     assert s2106.clear_filter_labels == ("商品品牌", "商品二级")
+    assert s2106_pri.system == "bi_finebi"
+    assert s2106_pri.period == "prior"
+    assert s2106_pri.area_policy == "region"
+    assert s2106_pri.entry_id == s2106.entry_id
+    assert s2106_pri.filter_label == "销售区域"
+    assert s2106_pri.needs_region_filter is True
+    assert s2106_pri.clear_filter_labels == ("商品品牌", "商品二级")
+    # 4406 / 4407 礼品核销 legacy FineReport + 东北区域过滤
+    s4406 = CATALOG_BY_KEY["bi_4406_current"]
+    s4407 = CATALOG_BY_KEY["bi_4407_current"]
+    assert (s4406.system, s4406.engine, s4406.period, s4406.area_policy) == ("bi_finereport", "legacy", "current", "region")
+    assert s4406.entry_id == "26016b2e-4e6b-4553-947b-ff8c1f43dd14"
+    assert (s4407.system, s4407.engine, s4407.period, s4407.area_policy) == ("bi_finereport", "legacy", "current", "region")
+    assert s4407.entry_id == "6c83ebc3-352b-4ad6-97a5-fb37a8962522"
     # 4104 仅保留东北过滤 1 份，不再重复全区域
     assert [s.report_key for s in REPORT_CATALOG if "4104" in s.report_key] == ["bi_4104_current"]
     assert CATALOG_BY_KEY["bi_4104_current"].area_policy == "region"
@@ -402,8 +423,8 @@ def test_w35_04_manifest_and_filename_and_row_counters(tmp_path: Path) -> None:
         download_dir=rel,
         items=items,
     )
-    assert manifest["summary"] == {"total": 21, "success": 1, "failed": 1, "pending": 19}
-    assert len(manifest["reports"]) == 21
+    assert manifest["summary"] == {"total": 24, "success": 1, "failed": 1, "pending": 22}
+    assert len(manifest["reports"]) == 24
     assert len(manifest["files"]) == 1
     for required in ("report_key", "system", "period", "area_code", "filename", "size_bytes", "sha256", "row_count", "status"):
         assert required in manifest["reports"][0]
@@ -511,8 +532,8 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         cat_resp = client.get("/api/v1/bulk-collect/catalog", headers=usr_hdr)
         assert cat_resp.status_code == 200, cat_resp.text
         cat = cat_resp.json()
-        assert cat["total"] == 21
-        assert len(cat["reports"]) == 21
+        assert cat["total"] == 24
+        assert len(cat["reports"]) == 24
         assert cat["area_code_default"] == "QY1201"
 
         payload = {
@@ -528,8 +549,8 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert job_id.startswith("bc_")
         assert created["download_dir"] == f"downloads/tenant_a/{job_id}"
         assert created["target_month"] == "2025-12"
-        assert created["total"] == 21
-        assert len(created["reports"]) == 21
+        assert created["total"] == 24
+        assert len(created["reports"]) == 24
         # 创建回执严禁泄露账号密码
         assert secret_user not in create_resp.text and secret_pass not in create_resp.text
 
@@ -545,9 +566,9 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert final["status"] == "partial_failed"
         assert final["summary"]["success"] == 1
         assert final["summary"]["failed"] == 1
-        assert final["summary"]["total"] == 21
+        assert final["summary"]["total"] == 24
         assert final["archive_ready"] is True
-        assert len(final["reports"]) == 21
+        assert len(final["reports"]) == 24
         assert final["reports"][0]["row_count"] == 3
         assert secret_user not in json.dumps(final, ensure_ascii=False)
         assert secret_pass not in json.dumps(final, ensure_ascii=False)
@@ -558,7 +579,7 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert man_resp.status_code == 200, man_resp.text
         manifest = man_resp.json()
         assert manifest["schema_version"] == "w35.manifest.v1"
-        assert len(manifest["reports"]) == 21
+        assert len(manifest["reports"]) == 24
         assert manifest["reports"][0]["report_key"] == "bi_4204_current"
         assert manifest["summary"]["success"] == 1
 
@@ -771,7 +792,7 @@ def test_w35_07_custom_tenant_allowlist_guard_and_vault_in_bulk_collect(tmp_path
                 break
             time.sleep(0.05)
         assert final["status"] == "completed", final
-        assert final["summary"]["success"] == 21
+        assert final["summary"]["success"] == 24
         assert secret_user not in json.dumps(final, ensure_ascii=False)
         assert secret_pass not in json.dumps(final, ensure_ascii=False)
 
@@ -1382,7 +1403,7 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
         cancelled = cancel_resp.json()
         assert cancelled["status"] == "cancelled"
         assert cancelled["summary"]["success"] == 1
-        assert cancelled["summary"]["cancelled"] == 20
+        assert cancelled["summary"]["cancelled"] == 23
         assert cancelled["summary"]["pending"] == 0
         assert cancelled["archive_ready"] is True
         assert state["cleanup_count"] == 1
@@ -1390,14 +1411,14 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
         man_after_cancel = client.get(f"/api/v1/bulk-collect/jobs/{job_id}/manifest", headers=usr_a_hdr).json()
         assert man_after_cancel["status"] == "cancelled"
         assert man_after_cancel["summary"]["success"] == 1
-        assert man_after_cancel["summary"]["cancelled"] == 20
+        assert man_after_cancel["summary"]["cancelled"] == 23
         batch_dir = ctx.bulk_collector._jobs[job_id].batch_dir
         first_file = batch_dir / build_output_filename(REPORT_CATALOG[0], "2025-12", "QY1201")
         assert first_file.is_file()
         # 再次中断已终态作业返回 409
         assert client.post(f"/api/v1/bulk-collect/jobs/{job_id}/cancel", headers=usr_a_hdr).status_code == 409
 
-        # 仅重试失败/中断项：复用原 job_id 与 batch_dir，仅重跑 20 项并合并 manifest
+        # 仅重试失败/中断项：复用原 job_id 与 batch_dir，仅重跑 23 项并合并 manifest
         retry_failed_resp = client.post(
             f"/api/v1/bulk-collect/jobs/{job_id}/retry",
             json={"mode": "failed_only"},
@@ -1411,10 +1432,10 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
                 break
             time.sleep(0.03)
         assert done["status"] == "completed", done
-        assert done["summary"]["success"] == 21
+        assert done["summary"]["success"] == 24
         assert done["reports"][0]["sha256"] == "first-ok"
         assert done["reports"][1]["sha256"] == "sha-2"
-        assert len(state["seen_only_keys"][1]) == 20
+        assert len(state["seen_only_keys"][1]) == 23
         assert "bi_4204_current" not in state["seen_only_keys"][1]
         # 全部完成后再调 failed_only 返回 409
         assert (
@@ -2096,6 +2117,10 @@ def test_w35_15_finebi_grouped_concurrency_and_smart_wait() -> None:
     assert by_entry[CATALOG_BY_KEY["bi_2101_area_current"].entry_id] == [
         "bi_2101_area_current",
         "bi_2101_store_current",
+    ]
+    assert by_entry[CATALOG_BY_KEY["bi_2106_current"].entry_id] == [
+        "bi_2106_current",
+        "bi_2106_prior",
     ]
 
     async def _run() -> None:
@@ -2840,3 +2865,47 @@ def test_w35_18_finebi_clear_filters_2106_4113_prior_and_chinese_zip_name(tmp_pa
         assert decoded_name == expected_zip
         assert decoded_name.startswith("零售经营数据采集_2025-12_QY1201_")
         assert decoded_name.endswith(".zip")
+
+
+def test_w35_19_catalog_24_params_4406_4407_and_2106_prior_window() -> None:
+    """W35.8 · 验证 4406/4407 FineReport 参数、文件名及 2106 同期窗口与同 entry_id 组内串行。"""
+    period = resolve_collection_period("2026-12", now=datetime(2026, 12, 23, 10, 0, tzinfo=BEIJING_TZ))
+
+    # 4406-礼品核销-门店
+    p4406 = _fr_params_for(CATALOG_BY_KEY["bi_4406_current"], period, "QY1201")
+    assert p4406 == {
+        "P_START_DATE": "2026-12-01",
+        "P_END_DATE": "2026-12-22",
+        "P_AREA_CODE": "QY1201",
+        "P_SHOP_NO": "",
+        "P_CHANNEL_CODE": "10",
+        "P_TELEPHONE": "",
+        "P_SKC": "",
+    }
+    assert (
+        build_output_filename(CATALOG_BY_KEY["bi_4406_current"], "2026-12", "QY1201")
+        == "4406_礼品核销_门店_2026-12_QY1201.xlsx"
+    )
+
+    # 4407-礼品核销-明细
+    p4407 = _fr_params_for(CATALOG_BY_KEY["bi_4407_current"], period, "QY1201")
+    assert p4407 == {
+        "P_START_DATE": "2026-12-01",
+        "P_END_DATE": "2026-12-22",
+        "P_AREA_CODE": "QY1201",
+        "P_SHOP_NO": "",
+        "P_CHANNEL_CODE": "10",
+        "P_TELEPHONE": "",
+    }
+    assert (
+        build_output_filename(CATALOG_BY_KEY["bi_4407_current"], "2026-12", "QY1201")
+        == "4407_礼品核销_明细_2026-12_QY1201.xlsx"
+    )
+
+    # 2106 同期：日期取去年同期同区间，文件名与 2106 当期区分，同 entry_id 组内串行
+    s2106_pri = CATALOG_BY_KEY["bi_2106_prior"]
+    assert period.window_for(s2106_pri) == (date(2025, 12, 1), date(2025, 12, 22))
+    assert (
+        build_output_filename(s2106_pri, "2026-12", "QY1201")
+        == "2106_商品及会员自由查询_同期_2026-12_QY1201.xlsx"
+    )

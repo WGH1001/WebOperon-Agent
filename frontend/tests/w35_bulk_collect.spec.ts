@@ -7,6 +7,7 @@ import AllowlistManagementPanel from '../src/components/AllowlistManagementPanel
 import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
 import BulkCollectView from '../src/views/BulkCollectView.vue';
+import LoginView from '../src/views/LoginView.vue';
 import type { AllowlistProfile, BulkCollectCatalog, BulkCollectJob } from '../src/types/api';
 
 vi.mock('../src/api/bulk_collect', () => ({
@@ -42,7 +43,7 @@ function seedAuth(role: 'USER' | 'ADMIN' = 'USER') {
 const CATALOG: BulkCollectCatalog = {
   target_month_default: '2026-12',
   area_code_default: 'QY1201',
-  total: 21,
+  total: 24,
   systems: [
     { key: 'bi_finereport', label: 'BI 普通报表' },
     { key: 'bi_finebi', label: 'BI 仪表板' },
@@ -606,8 +607,8 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [jobA, jobB] });
 
     const wrapper = await mountView();
-    // 目录徽章动态展示 21 份
-    expect(wrapper.find('[data-testid="bulk-catalog-badge"]').text()).toContain('21 份');
+    // 目录徽章动态展示 24 份
+    expect(wrapper.find('[data-testid="bulk-catalog-badge"]').text()).toContain('24 份');
 
     // 默认自动选中首条 jobA：具备高亮样式与「当前查看」徽章，左侧展示东北区域、子目录与短编号
     const item0 = wrapper.find('[data-testid="bulk-history-item-0"]');
@@ -634,5 +635,70 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     expect(wrapper.find('[data-testid="bulk-history-active-badge-1"]').text()).toBe('当前查看');
     expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
     wrapper.unmount();
+  });
+
+  it('W35.8 syncs pollJob live progress into history list and defaults LoginView username to admin1', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+
+      const initialRunning = makeJob({
+        job_id: 'bc_20261224113000_sync01',
+        status: 'running',
+        total: 24,
+        summary: { total: 24, success: 2, failed: 0, pending: 22 },
+        total_duration_ms: 10_000,
+      });
+      const updatedRunning = makeJob({
+        job_id: 'bc_20261224113000_sync01',
+        status: 'running',
+        total: 24,
+        summary: { total: 24, success: 15, failed: 0, pending: 9 },
+        total_duration_ms: 42_000,
+      });
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [initialRunning] });
+      vi.mocked(bulkApi.fetchBulkCollectJob).mockResolvedValue(updatedRunning);
+
+      const wrapper = await mountView();
+      expect(wrapper.find('[data-testid="bulk-history-meta-0"]').text()).toContain('成功 2 / 24');
+
+      // 轮询触发后，下方历史列表同步原地刷新为「成功 15 / 24」，与上方进度条一致
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushPromises();
+      expect(wrapper.find('[data-testid="bulk-progress-summary"]').text()).toContain('已完成 15 / 24');
+      expect(wrapper.find('[data-testid="bulk-history-meta-0"]').text()).toContain('成功 15 / 24');
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // LoginView 默认预填账号改为 admin1，且保留双快捷登录卡片能力
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          demo_login_enabled: true,
+          tenant_id: 'tenant_a',
+          accounts: [
+            { username: 'op1', role: 'USER', label: '普通用户' },
+            { username: 'admin1', role: 'ADMIN', label: '管理员' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    ) as unknown as typeof fetch;
+    try {
+      await router.push('/login');
+      await router.isReady();
+      const loginWrap = mount(LoginView, { global: { plugins: [router] } });
+      await flushPromises();
+      expect((loginWrap.find('[data-testid="login-username-input"]').element as HTMLInputElement).value).toBe('admin1');
+      expect(loginWrap.find('[data-testid="demo-login-op1"]').exists()).toBe(true);
+      expect(loginWrap.find('[data-testid="demo-login-admin1"]').exists()).toBe(true);
+      loginWrap.unmount();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

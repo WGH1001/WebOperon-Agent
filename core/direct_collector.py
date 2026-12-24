@@ -227,6 +227,26 @@ REPORT_CATALOG: tuple[ReportSpec, ...] = (
         engine="v10",
     ),
     ReportSpec(
+        report_key="bi_4406_current",
+        name="4406-礼品核销-门店",
+        system="bi_finereport",
+        period="current",
+        area_policy="region",
+        file_stem="4406_礼品核销_门店",
+        entry_id="26016b2e-4e6b-4553-947b-ff8c1f43dd14",
+        engine="legacy",
+    ),
+    ReportSpec(
+        report_key="bi_4407_current",
+        name="4407-礼品核销-明细",
+        system="bi_finereport",
+        period="current",
+        area_policy="region",
+        file_stem="4407_礼品核销_明细",
+        entry_id="6c83ebc3-352b-4ad6-97a5-fb37a8962522",
+        engine="legacy",
+    ),
+    ReportSpec(
         report_key="bi_4105_current",
         name="4105-新开发及消费-主维护店铺-当期",
         system="bi_finebi",
@@ -290,6 +310,18 @@ REPORT_CATALOG: tuple[ReportSpec, ...] = (
         period="current",
         area_policy="region",
         file_stem="2106_商品及会员自由查询",
+        entry_id="d5a755ec-f582-4d57-848f-e5f9bead2fce",
+        filter_label="销售区域",
+        needs_region_filter=True,
+        clear_filter_labels=("商品品牌", "商品二级"),
+    ),
+    ReportSpec(
+        report_key="bi_2106_prior",
+        name="2106-商品及会员自由查询-同期",
+        system="bi_finebi",
+        period="prior",
+        area_policy="region",
+        file_stem="2106_商品及会员自由查询_同期",
         entry_id="d5a755ec-f582-4d57-848f-e5f9bead2fce",
         filter_label="销售区域",
         needs_region_filter=True,
@@ -988,6 +1020,25 @@ def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -
             "P_SHOP_NO": "",
             "P_ISSUE_SCENE": "",
             "P_COUPON_CATEGORY_ID": "",
+        }
+    if spec.entry_id == "26016b2e-4e6b-4553-947b-ff8c1f43dd14":
+        return {
+            "P_START_DATE": s,
+            "P_END_DATE": e,
+            "P_AREA_CODE": eff_area,
+            "P_SHOP_NO": "",
+            "P_CHANNEL_CODE": "10",
+            "P_TELEPHONE": "",
+            "P_SKC": "",
+        }
+    if spec.entry_id == "6c83ebc3-352b-4ad6-97a5-fb37a8962522":
+        return {
+            "P_START_DATE": s,
+            "P_END_DATE": e,
+            "P_AREA_CODE": eff_area,
+            "P_SHOP_NO": "",
+            "P_CHANNEL_CODE": "10",
+            "P_TELEPHONE": "",
         }
     raise ValueError(f"未登记的 FineReport 入口: {spec.entry_id}")
 

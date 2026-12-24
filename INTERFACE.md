@@ -1147,4 +1147,18 @@
   - `GET /api/v1/bulk-collect/jobs/{job_id}/archive.zip` 通过 `build_archive_filename(job)` 输出 `零售经营数据采集_{target_month}_{area_code}_{时间戳}_{短ID}.zip`（RFC 5987 UTF-8 响应头）。
 - **前端选中高亮与批次区分（`frontend/src/views/BulkCollectView.vue`）**：
   - 「最近采集记录」对当前查看批次（`job.job_id === activeJob?.job_id`）应用 `.job-link-active` 高亮与「当前查看」徽章，左侧展示 `{target_month} · 东北区域({area_code})` + 子目录（若有）+ 短编号（`#<6位>`）。
-- **验收状态（W35.7 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（18/18）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `28 passed`（47.24s）；前端 `vue-tsc` 0、`vitest run` `40 files / 162 passed`（13.89s，含 `w35_bulk_collect.spec.ts` 9/9 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.82s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+- **验收状态（W35.7 已入库 `2702abc`，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（18/18）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `28 passed`（47.24s）；前端 `vue-tsc` 0、`vitest run` `40 files / 162 passed`（13.89s，含 `w35_bulk_collect.spec.ts` 9/9 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.82s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。
+
+## 77. W35.8 批量直采 24 表封板、历史进度实时同步与默认管理员登录
+
+> 保持 `APP_VERSION = "1.0.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；标准报表清单由 `21` 份锁定为 `24` 份。
+
+- **标准表清单封板（`core/direct_collector.py`）**：
+  - `REPORT_CATALOG` 新增 3 份标准报表，`GET /api/v1/bulk-collect/catalog` 返回 `total: 24`（`bi_finereport` 11 / `bi_finebi` 9 [6 组 `entry_id`] / `pos` 1 / `ec` 3）：
+    - `bi_4406_current`（`4406-礼品核销-门店`，`file_stem="4406_礼品核销_门店"`，`legacy` FineReport，`entry_id="26016b2e-4e6b-4553-947b-ff8c1f43dd14"`，`__parameters__` 含 `P_START_DATE`/`P_END_DATE`/`P_AREA_CODE`/`P_SHOP_NO=""`/`P_CHANNEL_CODE="10"`/`P_TELEPHONE=""`/`P_SKC=""`）；
+    - `bi_4407_current`（`4407-礼品核销-明细`，`file_stem="4407_礼品核销_明细"`，`legacy` FineReport，`entry_id="6c83ebc3-352b-4ad6-97a5-fb37a8962522"`，`__parameters__` 含 `P_START_DATE`/`P_END_DATE`/`P_AREA_CODE`/`P_SHOP_NO=""`/`P_CHANNEL_CODE="10"`/`P_TELEPHONE=""`）；
+    - `bi_2106_prior`（`2106-商品及会员自由查询-同期`，`file_stem="2106_商品及会员自由查询_同期"`，`bi_finebi`，`period="prior"`，`area_policy="region"`，复用 `bi_2106_current` 同 `entry_id` 组内串行采集，同配 `filter_label="销售区域"` 与 `clear_filter_labels=("商品品牌", "商品二级")`）。
+- **前端运行中历史同步与默认登录账号（`frontend/src/views/BulkCollectView.vue`, `frontend/src/views/LoginView.vue`）**：
+  - `BulkCollectView.vue` `pollJob()` 收到最新 `job` 后调用 `syncJobIntoHistory(job)` 原地更新 `jobs` 列表中的 `status`/`summary`/`total_duration_ms`/`finished_at`（缺失则插入队首），确保下方「最近采集记录」进度与上方实时一致；
+  - `LoginView.vue` 默认预填账号由 `op1` 改为 `admin1`（保留 `op1`/`admin1` 双快捷登录卡片）。
+- **验收状态（W35.8 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（19/19）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `29 passed`（43.00s）；前端 `vue-tsc` 0、`vitest run` `40 files / 163 passed`（12.00s，含 `w35_bulk_collect.spec.ts` 10/10 与 `w18` 禁用词 0 命中）、`vite build` 通过（3.32s）；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.0.0"`。

@@ -234,7 +234,7 @@ describe('W29.8 · LiveCanvasPanel 实时指标聚合防抖去重与 LoginView �
     const firstLoginCall = fetchMock.mock.calls.filter(([u]) => u === '/api/v1/auth/login').at(-1);
     expect(JSON.parse(String((firstLoginCall?.[1] as RequestInit)?.body ?? '{}'))).toMatchObject({
       tenant_id: 'tenant_a',
-      username: 'op1',
+      username: 'admin1',
     });
 
     // 3) 展开输入 tenant_b，失焦触发 loadLoginOptions('tenant_b') 并提交透传 tenant_b

@@ -94,7 +94,7 @@ describe('W22 · 登录安全防护、自助改密、策略配置与接口流量
     const sentBody = JSON.parse(String((loginCall?.[1] as RequestInit)?.body ?? '{}'));
     expect(sentBody).toMatchObject({
       tenant_id: 'tenant_a',
-      username: 'op1',
+      username: 'admin1',
       captcha_id: 'cap_w22_1',
       captcha_code: 'AB12',
       agreement_accepted: true,
