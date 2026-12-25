@@ -37,7 +37,7 @@ def test_w33_01_version_single_source_and_health_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """backend/version.py 与 frontend/package.json、compose、install.sh、/health、/openapi.json 版本一致。"""
-    assert APP_VERSION == "1.1.0"
+    assert APP_VERSION == "1.1.1"
 
     pkg = json.loads((REPO_ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
     assert pkg["version"] == APP_VERSION
