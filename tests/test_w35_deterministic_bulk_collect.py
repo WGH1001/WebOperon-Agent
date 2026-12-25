@@ -135,9 +135,9 @@ def _settings(tmp_path: Path, **overrides: Any) -> AppSettings:
     return AppSettings.from_env(env)
 
 
-def _build_app(tmp_path: Path) -> Any:
+def _build_app(tmp_path: Path, **env_overrides: Any) -> Any:
     return create_backend_app(
-        settings=_settings(tmp_path),
+        settings=_settings(tmp_path, **env_overrides),
         jwt_secret=AuthStore.generate_jwt_secret(),
         approval_hmac_secret=ApprovalAuthority.generate_hmac_secret(),
         vault_master_key=CredentialVault.generate_master_key(),
@@ -2914,58 +2914,92 @@ def test_w35_19_catalog_24_params_4406_4407_and_2106_prior_window() -> None:
 
 
 def test_w35_20_weak_network_env_settings_and_compose_passthrough() -> None:
-    """W35.9 · 验证 5 项弱网环境变量默认值、覆盖解析与生产部署模板透传。"""
-    # 1. 默认保持现有高速并发模式不变
+    """W35.9 / W35.10 · 验证 103 稳定口径默认值、覆盖解析、只读 API Key 配置与全仓模板/Compose 透传。"""
+    # 1. 默认收敛为 103 生产实测稳定口径（串行=0、FineBI=3、页面超时=300000ms、登录超时=180s、重试=5次；只读 Key 默认关闭）
     default_settings = AppSettings.from_env({})
     assert default_settings.bulk_collect_serial_systems is False
     assert default_settings.bulk_collect_finebi_concurrency == 3
-    assert default_settings.bulk_collect_page_timeout_ms == 60000
-    assert default_settings.bulk_collect_login_timeout_sec == 35.0
-    assert default_settings.bulk_collect_login_max_attempts == 3
-    assert resolve_bulk_collect_runtime_options(default_settings) == {
+    assert default_settings.bulk_collect_page_timeout_ms == 300000
+    assert default_settings.bulk_collect_login_timeout_sec == 180.0
+    assert default_settings.bulk_collect_login_max_attempts == 5
+    assert default_settings.bulk_collect_read_api_key.get_secret_value() == ""
+    assert default_settings.bulk_collect_read_api_tenant_id == "tenant_a"
+    expected_defaults = {
         "serial_systems": False,
         "finebi_max_concurrency": 3,
-        "page_timeout_ms": 60000,
-        "login_timeout_sec": 35.0,
-        "login_max_attempts": 3,
-    }
-
-    # 2. 弱网环境变量覆盖
-    weak_settings = AppSettings.from_env(
-        {
-            "BULK_COLLECT_SERIAL_SYSTEMS": "1",
-            "BULK_COLLECT_FINEBI_CONCURRENCY": "1",
-            "BULK_COLLECT_PAGE_TIMEOUT_MS": "300000",
-            "BULK_COLLECT_LOGIN_TIMEOUT_SEC": "180",
-            "BULK_COLLECT_LOGIN_MAX_ATTEMPTS": "5",
-        }
-    )
-    assert weak_settings.bulk_collect_serial_systems is True
-    assert weak_settings.bulk_collect_finebi_concurrency == 1
-    assert weak_settings.bulk_collect_page_timeout_ms == 300000
-    assert weak_settings.bulk_collect_login_timeout_sec == 180.0
-    assert weak_settings.bulk_collect_login_max_attempts == 5
-    assert resolve_bulk_collect_runtime_options(weak_settings) == {
-        "serial_systems": True,
-        "finebi_max_concurrency": 1,
         "page_timeout_ms": 300000,
         "login_timeout_sec": 180.0,
         "login_max_attempts": 5,
     }
+    assert resolve_bulk_collect_runtime_options(default_settings) == expected_defaults
+    assert resolve_bulk_collect_runtime_options(None) == expected_defaults
 
-    # 3. 生产 Compose 与 .env.docker.example 均透传 5 项环境变量且默认值保持高速模式
+    # 2. 弱网与自定义环境变量覆盖 + SecretStr 防明文泄露
+    secret_key_val = "rk_live_secret_w35_10_no_echo_9988"
+    custom_settings = AppSettings.from_env(
+        {
+            "BULK_COLLECT_SERIAL_SYSTEMS": "1",
+            "BULK_COLLECT_FINEBI_CONCURRENCY": "1",
+            "BULK_COLLECT_PAGE_TIMEOUT_MS": "90000",
+            "BULK_COLLECT_LOGIN_TIMEOUT_SEC": "45",
+            "BULK_COLLECT_LOGIN_MAX_ATTEMPTS": "3",
+            "BULK_COLLECT_READ_API_KEY": f"  {secret_key_val}  ",
+            "BULK_COLLECT_READ_API_TENANT_ID": "tenant_b",
+        }
+    )
+    assert custom_settings.bulk_collect_serial_systems is True
+    assert custom_settings.bulk_collect_finebi_concurrency == 1
+    assert custom_settings.bulk_collect_page_timeout_ms == 90000
+    assert custom_settings.bulk_collect_login_timeout_sec == 45.0
+    assert custom_settings.bulk_collect_login_max_attempts == 3
+    assert custom_settings.bulk_collect_read_api_key.get_secret_value() == secret_key_val
+    assert custom_settings.bulk_collect_read_api_tenant_id == "tenant_b"
+    assert secret_key_val not in repr(custom_settings)
+    assert secret_key_val not in str(custom_settings)
+    assert resolve_bulk_collect_runtime_options(custom_settings) == {
+        "serial_systems": True,
+        "finebi_max_concurrency": 1,
+        "page_timeout_ms": 90000,
+        "login_timeout_sec": 45.0,
+        "login_max_attempts": 3,
+    }
+
+    # 3. 全仓 .env 模板与双 Compose 均透传 7 项变量且默认值对齐；所有 .env 模板严禁行尾 # 注释
     repo_root = Path(__file__).resolve().parents[1]
-    prod_compose = (repo_root / "docker-compose.prod.yml").read_text(encoding="utf-8")
-    env_example = (repo_root / "deploy" / ".env.docker.example").read_text(encoding="utf-8")
-    for env_key, default_val in (
+    env_files = (
+        repo_root / ".env.example",
+        repo_root / "deploy" / ".env.docker.example",
+        repo_root / "deploy" / ".env.docker.dev.example",
+    )
+    compose_files = (
+        repo_root / "docker-compose.yml",
+        repo_root / "docker-compose.prod.yml",
+    )
+    expected_env_pairs = (
         ("BULK_COLLECT_SERIAL_SYSTEMS", "0"),
         ("BULK_COLLECT_FINEBI_CONCURRENCY", "3"),
-        ("BULK_COLLECT_PAGE_TIMEOUT_MS", "60000"),
-        ("BULK_COLLECT_LOGIN_TIMEOUT_SEC", "35"),
-        ("BULK_COLLECT_LOGIN_MAX_ATTEMPTS", "3"),
-    ):
-        assert f"{env_key}: ${{{env_key}:-{default_val}}}" in prod_compose
-        assert f"{env_key}={default_val}" in env_example
+        ("BULK_COLLECT_PAGE_TIMEOUT_MS", "300000"),
+        ("BULK_COLLECT_LOGIN_TIMEOUT_SEC", "180"),
+        ("BULK_COLLECT_LOGIN_MAX_ATTEMPTS", "5"),
+        ("BULK_COLLECT_READ_API_KEY", ""),
+        ("BULK_COLLECT_READ_API_TENANT_ID", "tenant_a"),
+    )
+    for cf in compose_files:
+        content = cf.read_text(encoding="utf-8")
+        for env_key, default_val in expected_env_pairs:
+            assert f"{env_key}: ${{{env_key}:-{default_val}}}" in content, (cf.name, env_key)
+
+    for ef in env_files:
+        lines = ef.read_text(encoding="utf-8").splitlines()
+        kv_lines = {
+            ln.split("=", 1)[0]: ln
+            for ln in lines
+            if ln and not ln.lstrip().startswith("#") and "=" in ln
+        }
+        for env_key, default_val in expected_env_pairs:
+            assert env_key in kv_lines, (ef.as_posix(), env_key)
+            assert kv_lines[env_key] == f"{env_key}={default_val}", (ef.as_posix(), kv_lines[env_key])
+            assert "#" not in kv_lines[env_key], (ef.as_posix(), kv_lines[env_key])
 
 
 def test_w35_21_serial_systems_and_weak_network_timeouts_wiring(
@@ -3278,3 +3312,226 @@ def test_w35_21_serial_systems_and_weak_network_timeouts_wiring(
         assert captured_login_kwargs[sys_name]["timeout_sec"] == 180.0
         assert captured_login_kwargs[sys_name]["max_login_attempts"] == 5
         assert captured_login_kwargs[sys_name]["page_timeout_ms"] == 300000
+
+
+def test_w35_22_read_api_key_auth_least_privilege_and_security(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """W35.10 · 跨机只读 X-API-Key 鉴权：6 路由放行、错/空 Key 401、写接口与非白名单拒访、租户隔离与零明文回显。"""
+    api_key = f"w35_10_read_key_{secrets.token_hex(16)}"
+    wrong_key = f"w35_10_wrong_key_{secrets.token_hex(8)}"
+
+    # ---------- 场景 1：未配置（空值）时不放行任何 X-API-Key，Bearer 仍兼容 ----------
+    app_disabled = _build_app(tmp_path / "disabled", BULK_COLLECT_READ_API_KEY="")
+    ctx_dis = app_disabled.state.backend_ctx
+    seeded_dis = _seed_tenant(ctx_dis, "tenant_a")
+    _, adm_dis_pw = seeded_dis["adm"]
+    ctx_dis.bulk_collector.runner = _fake_runner_factory({"calls": 0})
+    with TestClient(app_disabled) as client_dis:
+        adm_dis_hdr = _hdr(_login(client_dis, "tenant_a", "adm", adm_dis_pw))
+        for cid in ("cred_bi", "cred_pos", "cred_ec"):
+            _create_credential(client_dis, adm_dis_hdr, adm_dis_pw, cid, "u_dis", "PassDis1!")
+        cr_dis = client_dis.post(
+            "/api/v1/bulk-collect/jobs",
+            json={
+                "target_month": "2025-12",
+                "area_code": "QY1201",
+                "subdir": "",
+                "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+            },
+            headers=adm_dis_hdr,
+        )
+        assert cr_dis.status_code == 201
+        dis_job_id = cr_dis.json()["job_id"]
+        for _ in range(100):
+            if client_dis.get(f"/api/v1/bulk-collect/jobs/{dis_job_id}", headers=adm_dis_hdr).json()["status"] in (
+                "completed",
+                "partial_failed",
+                "failed",
+            ):
+                break
+            time.sleep(0.02)
+
+        for hdrs in ({"X-API-Key": ""}, {"X-API-Key": api_key}, {}):
+            for path in (
+                "/api/v1/bulk-collect/latest",
+                "/api/v1/bulk-collect/jobs",
+                f"/api/v1/bulk-collect/jobs/{dis_job_id}",
+                f"/api/v1/bulk-collect/jobs/{dis_job_id}/manifest",
+                f"/api/v1/bulk-collect/jobs/{dis_job_id}/files/bi_4204_current",
+                f"/api/v1/bulk-collect/jobs/{dis_job_id}/archive.zip",
+            ):
+                r = client_dis.get(path, headers=hdrs)
+                assert r.status_code == 401, (path, hdrs, r.status_code, r.text)
+                assert api_key not in r.text
+
+    # ---------- 场景 2：开启登录图形验证码与协议弹窗 + 启用只读 API Key ----------
+    app = _build_app(
+        tmp_path / "enabled",
+        BULK_COLLECT_READ_API_KEY=api_key,
+        BULK_COLLECT_READ_API_TENANT_ID="tenant_a",
+        LOGIN_CAPTCHA_REQUIRED="1",
+        LOGIN_AGREEMENT_REQUIRED="1",
+    )
+    ctx = app.state.backend_ctx
+    users_a = _seed_tenant(ctx, "tenant_a")
+    users_b = _seed_tenant(ctx, "tenant_b")
+    adm_a_user, adm_a_pw = users_a["adm"]
+    usr_a_user, usr_a_pw = users_a["usr"]
+    adm_b_user, adm_b_pw = users_b["adm"]
+    ctx.bulk_collector.runner = _fake_runner_factory({"calls": 0})
+
+    # 直接签发 Bearer Token 用于种子作业（验证 X-API-Key 无需登录也不受图形验证码阻断）
+    adm_a_tok, _ = ctx.auth_store.issue_access_token(adm_a_user)
+    usr_a_tok, _ = ctx.auth_store.issue_access_token(usr_a_user)
+    adm_b_tok, _ = ctx.auth_store.issue_access_token(adm_b_user)
+    adm_a_hdr = _hdr(adm_a_tok)
+    usr_a_hdr = _hdr(usr_a_tok)
+    adm_b_hdr = _hdr(adm_b_tok)
+    key_hdr = {"X-API-Key": api_key}
+    bad_key_hdr = {"X-API-Key": wrong_key}
+
+    with caplog.at_level("DEBUG"), TestClient(app) as client:
+        # 确认交互登录确实受图形验证码/协议保护（凸显跨机只读 Key 价值）
+        direct_login = client.post(
+            "/api/v1/auth/login",
+            json={"tenant_id": "tenant_a", "username": "adm", "password": adm_a_pw},
+        )
+        assert direct_login.status_code == 400
+
+        for cid in ("cred_bi", "cred_pos", "cred_ec"):
+            _create_credential(client, adm_a_hdr, adm_a_pw, cid, "u_a", "PassA123!")
+        for cid in ("cred_bi_b", "cred_pos_b", "cred_ec_b"):
+            _create_credential(client, adm_b_hdr, adm_b_pw, cid, "u_b", "PassB123!")
+
+        payload_a = {
+            "target_month": "2025-12",
+            "area_code": "QY1201",
+            "subdir": "",
+            "credentials": {"bi": "cred_bi", "pos": "cred_pos", "ec": "cred_ec"},
+        }
+        payload_b = {
+            "target_month": "2025-12",
+            "area_code": "QY1201",
+            "subdir": "",
+            "credentials": {"bi": "cred_bi_b", "pos": "cred_pos_b", "ec": "cred_ec_b"},
+        }
+        job_a_usr = client.post("/api/v1/bulk-collect/jobs", json=payload_a, headers=usr_a_hdr).json()["job_id"]
+        job_a_adm = client.post("/api/v1/bulk-collect/jobs", json=payload_a, headers=adm_a_hdr).json()["job_id"]
+        job_b_adm = client.post("/api/v1/bulk-collect/jobs", json=payload_b, headers=adm_b_hdr).json()["job_id"]
+
+        for jid, hdr in ((job_a_usr, usr_a_hdr), (job_a_adm, adm_a_hdr), (job_b_adm, adm_b_hdr)):
+            for _ in range(100):
+                st = client.get(f"/api/v1/bulk-collect/jobs/{jid}", headers=hdr).json()["status"]
+                if st in ("completed", "partial_failed", "failed"):
+                    break
+                time.sleep(0.02)
+
+        # 1. 合法 X-API-Key 放行全部 6 个只读接口（同时可见本租户 USER 与 ADMIN 创建的作业）
+        r_latest = client.get("/api/v1/bulk-collect/latest", headers=key_hdr)
+        assert r_latest.status_code == 200, r_latest.text
+        assert r_latest.json()["tenant_id"] == "tenant_a"
+        assert r_latest.json()["job_id"] in {job_a_usr, job_a_adm}
+
+        r_jobs = client.get("/api/v1/bulk-collect/jobs", headers=key_hdr)
+        assert r_jobs.status_code == 200, r_jobs.text
+        listed_ids = {j["job_id"] for j in r_jobs.json()["jobs"]}
+        assert {job_a_usr, job_a_adm}.issubset(listed_ids)
+        assert job_b_adm not in listed_ids
+
+        for jid in (job_a_usr, job_a_adm):
+            r_detail = client.get(f"/api/v1/bulk-collect/jobs/{jid}", headers=key_hdr)
+            assert r_detail.status_code == 200, r_detail.text
+            assert r_detail.json()["job_id"] == jid
+
+            r_manifest = client.get(f"/api/v1/bulk-collect/jobs/{jid}/manifest", headers=key_hdr)
+            assert r_manifest.status_code == 200, r_manifest.text
+            assert r_manifest.json()["job_id"] == jid
+
+            r_file = client.get(f"/api/v1/bulk-collect/jobs/{jid}/files/bi_4204_current", headers=key_hdr)
+            assert r_file.status_code == 200, r_file.text
+            assert r_file.content[:4] == b"PK\x03\x04"
+
+            r_zip = client.get(f"/api/v1/bulk-collect/jobs/{jid}/archive.zip", headers=key_hdr)
+            assert r_zip.status_code == 200, r_zip.text
+            assert "manifest.json" in _extract_zip_names(r_zip.content)
+
+        # 2. 跨租户隔离：绑定 tenant_a 的 Key 不可读取 tenant_b 作业（404）
+        for path in (
+            f"/api/v1/bulk-collect/jobs/{job_b_adm}",
+            f"/api/v1/bulk-collect/jobs/{job_b_adm}/manifest",
+            f"/api/v1/bulk-collect/jobs/{job_b_adm}/files/bi_4204_current",
+            f"/api/v1/bulk-collect/jobs/{job_b_adm}/archive.zip",
+        ):
+            r_cross = client.get(path, headers=key_hdr)
+            assert r_cross.status_code == 404, (path, r_cross.status_code)
+
+        # 3. 错误 Key / 空 Key / 伪造 Bearer+合法 Key 均返回 401，且响应不回显任何 Key 明文
+        for bad_hdr in (
+            bad_key_hdr,
+            {"X-API-Key": ""},
+            {"X-API-Key": "   "},
+            {"X-API-Key": api_key[:-1]},
+            {"X-API-Key": f"{api_key}x"},
+            {"Authorization": "Bearer invalid.jwt.token", "X-API-Key": api_key},
+        ):
+            for path in (
+                "/api/v1/bulk-collect/latest",
+                "/api/v1/bulk-collect/jobs",
+                f"/api/v1/bulk-collect/jobs/{job_a_usr}",
+                f"/api/v1/bulk-collect/jobs/{job_a_usr}/manifest",
+                f"/api/v1/bulk-collect/jobs/{job_a_usr}/files/bi_4204_current",
+                f"/api/v1/bulk-collect/jobs/{job_a_usr}/archive.zip",
+            ):
+                r_err = client.get(path, headers=bad_hdr)
+                assert r_err.status_code == 401, (path, bad_hdr, r_err.status_code)
+                assert api_key not in r_err.text
+                assert wrong_key not in r_err.text
+
+        # 4. 最小权限边界：合法 X-API-Key 访问写接口及其他非白名单路由全部拒绝（401/403）
+        forbidden_calls = (
+            ("POST", "/api/v1/bulk-collect/jobs", {"json": payload_a}),
+            ("POST", f"/api/v1/bulk-collect/jobs/{job_a_usr}/cancel", {}),
+            ("POST", f"/api/v1/bulk-collect/jobs/{job_a_usr}/retry", {"json": {"mode": "failed_only"}}),
+            ("DELETE", f"/api/v1/bulk-collect/jobs/{job_a_usr}", {}),
+            ("GET", "/api/v1/bulk-collect/catalog", {}),
+            ("GET", "/api/v1/auth/me", {}),
+            ("GET", "/api/v1/tasks", {}),
+            ("GET", "/api/v1/system/status", {}),
+            ("GET", "/api/v1/tenant/users", {}),
+            ("GET", "/api/v1/audit/traffic-logs", {}),
+            ("GET", "/api/v1/vault/summary", {}),
+            ("GET", "/api/v1/tenant/model-config", {}),
+        )
+        for method, path, extra_kw in forbidden_calls:
+            r_deny = client.request(method, path, headers=key_hdr, **extra_kw)
+            assert r_deny.status_code in (401, 403), (method, path, r_deny.status_code, r_deny.text)
+            assert api_key not in r_deny.text
+
+        # 5. 原有 Bearer JWT 权限与归属隔离 100% 兼容
+        assert client.get(f"/api/v1/bulk-collect/jobs/{job_a_usr}", headers=usr_a_hdr).status_code == 200
+        assert client.get(f"/api/v1/bulk-collect/jobs/{job_a_adm}", headers=usr_a_hdr).status_code == 403
+        assert client.get(f"/api/v1/bulk-collect/jobs/{job_a_usr}", headers=adm_a_hdr).status_code == 200
+
+        # 6. 流量日志归属准确且日志/流量表零明文回显
+        tlogs = client.get("/api/v1/audit/traffic-logs?limit=200", headers=adm_a_hdr)
+        assert tlogs.status_code == 200, tlogs.text
+        tlogs_text = tlogs.text
+        assert api_key not in tlogs_text
+        assert wrong_key not in tlogs_text
+        api_key_rows = [
+            it for it in tlogs.json()["items"] if it.get("actor_role") == "API_KEY_READ"
+        ]
+        assert len(api_key_rows) >= 6
+        assert all(it["tenant_id"] == "tenant_a" for it in api_key_rows)
+
+        # 7. 验证绑定其他租户（tenant_b）的只读 Key 正确切换隔离域
+        ctx.settings = ctx.settings.model_copy(update={"bulk_collect_read_api_tenant_id": "tenant_b"})
+        r_b_latest = client.get("/api/v1/bulk-collect/latest", headers=key_hdr)
+        assert r_b_latest.status_code == 200, r_b_latest.text
+        assert r_b_latest.json()["job_id"] == job_b_adm
+        assert client.get(f"/api/v1/bulk-collect/jobs/{job_a_usr}", headers=key_hdr).status_code == 404
+
+    assert api_key not in caplog.text
+    assert wrong_key not in caplog.text

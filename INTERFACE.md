@@ -1175,4 +1175,27 @@
   - `BULK_COLLECT_LOGIN_MAX_ATTEMPTS`（`bulk_collect_login_max_attempts`，默认 `3`；弱网可设为 `5`）。
 - **直采调度接入（`core/direct_collector.py`）**：
   - 新增 `resolve_bulk_collect_runtime_options(settings, ...)` 解析有效运行时配置；`run_collect_batch()` 透传超时与重试参数至 `_login_bi()`/`_login_pos()`/`_login_ec()`/`_collect_finebi_dashboard()`，并按 `serial_systems` 决定三系统串行或错峰并发。
-- **验收状态（W35.9 已落盘待入库，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（21/21）+ `tests/test_w33_version_and_bind_mount_deploy.py`（4/4）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `35 passed`（31.83s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.0"`。
+- **验收状态（W35.9 已入库 `45913ac`，按 W35.2 分层门禁）**：`tests/test_w35_deterministic_bulk_collect.py`（21/21）+ `tests/test_w33_version_and_bind_mount_deploy.py`（4/4）+ `tests/test_w14_redteam_sealing.py`（10/10）共 `35 passed`（31.83s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.0"`。
+
+## 79. W35.10 批量直采默认参数收口与跨机只读 `X-API-Key` 鉴权
+
+> 保持 `APP_VERSION = "1.1.0"`、PG `24` 表、零新依赖；不触碰 W14 冻结安全模块；不改既有 Bearer JWT 响应体与路由路径，仅收口 W35.9 默认值并在 6 个只读批量直采接口上新增跨机 `X-API-Key` 鉴权。
+
+- **全仓默认值收口（`core/settings.py`, `core/direct_collector.py`, `.env.example`, `deploy/.env.docker.example`, `deploy/.env.docker.dev.example`, `docker-compose.yml`, `docker-compose.prod.yml`）**：
+  - `BULK_COLLECT_SERIAL_SYSTEMS`（`bulk_collect_serial_systems`，默认 `0`/`False`）；
+  - `BULK_COLLECT_FINEBI_CONCURRENCY`（`bulk_collect_finebi_concurrency`，默认 `3`）；
+  - `BULK_COLLECT_PAGE_TIMEOUT_MS`（`bulk_collect_page_timeout_ms` / `DEFAULT_PAGE_TIMEOUT_MS`，默认 `300000`）；
+  - `BULK_COLLECT_LOGIN_TIMEOUT_SEC`（`bulk_collect_login_timeout_sec` / `DEFAULT_LOGIN_TIMEOUT_SEC`，默认 `180` / `180.0`）；
+  - `BULK_COLLECT_LOGIN_MAX_ATTEMPTS`（`bulk_collect_login_max_attempts` / `DEFAULT_LOGIN_MAX_ATTEMPTS`，默认 `5`）；
+  - 三份 `.env` 模板的中文说明均单独成行写在变量上方，严禁行尾 `#` 注释。
+- **跨机只读 API Key 配置与最小权限边界（`core/settings.py`, `backend/bulk_collector.py`）**：
+  - `AppSettings` 新增 `bulk_collect_read_api_key: SecretStr`（`BULK_COLLECT_READ_API_KEY`，默认空串不启用，零明文回显）与 `bulk_collect_read_api_tenant_id: str`（`BULK_COLLECT_READ_API_TENANT_ID`，默认 `"tenant_a"`）；
+  - `backend/bulk_collector.py` 新增 `BulkCollectReadCaller` 与 `authenticate_bulk_collect_read_request`（`hmac.compare_digest` 恒定时间比对，同步写 `request.state.traffic_*`，`actor_role="API_KEY_READ"`），仅挂载在以下 6 个只读接口（保留原有 Bearer JWT 兼容；其他写接口及所有非白名单路由保持 `authenticate_bearer_request` 拒绝 `X-API-Key`）：
+    - `GET /api/v1/bulk-collect/latest`
+    - `GET /api/v1/bulk-collect/jobs`
+    - `GET /api/v1/bulk-collect/jobs/{job_id}`
+    - `GET /api/v1/bulk-collect/jobs/{job_id}/manifest`
+    - `GET /api/v1/bulk-collect/jobs/{job_id}/files/{report_key}`
+    - `GET /api/v1/bulk-collect/jobs/{job_id}/archive.zip`
+  - `BulkCollectorService.get_latest_job` / `list_jobs` / `get_job` 向后兼容新增可选参数 `allow_tenant_read: bool = False`，使租户级只读 Key 可读取所绑租户下的全部直采批次，同时保持跨租户 `404` 隔离与 Bearer `USER` 归属隔离不变。
+- **验收状态（W35.10 已落盘待入库，按 W35.2 分层门禁）**：`W35`（22/22）+ `W33`（4/4）+ `W22`（5/5）+ `W08`（14/14）+ `W14` 红队（10/10）共 `55 passed`（38.51s），`W01` 配置网关 `11 passed`（0.29s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.0"`。

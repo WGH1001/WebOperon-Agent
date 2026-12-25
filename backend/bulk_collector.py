@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import hmac
 import json
 import logging
 import mimetypes
@@ -18,9 +19,9 @@ from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 from urllib.parse import quote
 import zipfile
 
-from fastapi import Body, Depends, HTTPException, Query, Request, status
+from fastapi import Body, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from backend.rbac import (
     PERM_TASK_CANCEL,
@@ -51,6 +52,88 @@ from core.direct_collector import (
 
 _LOGGER = logging.getLogger(__name__)
 _JOB_ID_RE = ("bc_",)
+_READ_API_KEY_USER_ID = "apikey:bulk_collect_read"
+_READ_API_KEY_ROLE = "API_KEY_READ"
+
+
+@dataclass(frozen=True)
+class BulkCollectReadCaller:
+    """W35.10 · 批量直采 6 个只读接口的统一调用主体（兼容 Bearer JWT 与跨机只读 X-API-Key）。"""
+
+    tenant_id: str
+    user_id: str
+    role: str
+    auth_method: Literal["bearer", "api_key"]
+    can_view_tenant_jobs: bool
+
+
+def _resolve_configured_read_api_key(settings: Any) -> str:
+    raw = getattr(settings, "bulk_collect_read_api_key", "")
+    if isinstance(raw, SecretStr):
+        return raw.get_secret_value().strip()
+    if raw is None:
+        return ""
+    return str(raw).strip()
+
+
+def _resolve_configured_read_api_tenant_id(settings: Any) -> str:
+    raw = getattr(settings, "bulk_collect_read_api_tenant_id", "tenant_a")
+    clean = str(raw or "").strip()
+    return clean or "tenant_a"
+
+
+def authenticate_bulk_collect_read_request(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+) -> BulkCollectReadCaller:
+    """仅限批量直采 6 个只读路由：兼容 Bearer JWT 与跨机只读 X-API-Key（恒定时间比对，零明文回显）。"""
+    if authorization is not None and authorization.strip():
+        user = authenticate_bearer_request(request, authorization=authorization)
+        assert_permission(user, PERM_TASK_READ)
+        request.state.traffic_tenant_id = user.tenant_id
+        request.state.traffic_user_id = user.user_id
+        request.state.traffic_actor_role = user.role
+        return BulkCollectReadCaller(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            role=user.role,
+            auth_method="bearer",
+            can_view_tenant_jobs=(user.role == "ADMIN"),
+        )
+
+    if x_api_key is not None:
+        settings = request.app.state.backend_ctx.settings
+        configured_key = _resolve_configured_read_api_key(settings)
+        provided_key = x_api_key.strip()
+        if (
+            not configured_key
+            or not provided_key
+            or not hmac.compare_digest(
+                provided_key.encode("utf-8"),
+                configured_key.encode("utf-8"),
+            )
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="无效或未启用的只读 API Key",
+            )
+        tenant_id = _resolve_configured_read_api_tenant_id(settings)
+        request.state.traffic_tenant_id = tenant_id
+        request.state.traffic_user_id = _READ_API_KEY_USER_ID
+        request.state.traffic_actor_role = _READ_API_KEY_ROLE
+        return BulkCollectReadCaller(
+            tenant_id=tenant_id,
+            user_id=_READ_API_KEY_USER_ID,
+            role=_READ_API_KEY_ROLE,
+            auth_method="api_key",
+            can_view_tenant_jobs=True,
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="缺少 Bearer Token 或 X-API-Key",
+    )
 
 
 class BulkCredentialsPayload(BaseModel):
@@ -807,6 +890,7 @@ class BulkCollectorService:
         role: str,
         target_month: str | None = None,
         area_code: str | None = None,
+        allow_tenant_read: bool = False,
     ) -> BulkJob:
         month_filter = str(target_month or "").strip()
         area_filter = str(area_code or "").strip()
@@ -814,7 +898,7 @@ class BulkCollectorService:
         for job in self._jobs.values():
             if job.tenant_id != tenant_id:
                 continue
-            if role != "ADMIN" and job.owner_user_id != user_id:
+            if not allow_tenant_read and role != "ADMIN" and job.owner_user_id != user_id:
                 continue
             if job.status not in ("completed", "partial_failed"):
                 continue
@@ -837,22 +921,38 @@ class BulkCollectorService:
     # ------------------------------------------------------------------
     # 查询
     # ------------------------------------------------------------------
-    def list_jobs(self, *, tenant_id: str, user_id: str, role: str, limit: int = 20) -> list[dict[str, Any]]:
+    def list_jobs(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        role: str,
+        limit: int = 20,
+        allow_tenant_read: bool = False,
+    ) -> list[dict[str, Any]]:
         jobs = []
         for job in self._jobs.values():
             if job.tenant_id != tenant_id:
                 continue
-            if role != "ADMIN" and job.owner_user_id != user_id:
+            if not allow_tenant_read and role != "ADMIN" and job.owner_user_id != user_id:
                 continue
             jobs.append(job)
         jobs.sort(key=lambda j: j.created_at, reverse=True)
         return [j.to_dict() for j in jobs[: max(1, min(limit, 100))]]
 
-    def get_job(self, job_id: str, *, tenant_id: str, user_id: str, role: str) -> BulkJob:
+    def get_job(
+        self,
+        job_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        role: str,
+        allow_tenant_read: bool = False,
+    ) -> BulkJob:
         job = self._jobs.get(str(job_id or ""))
         if job is None or job.tenant_id != tenant_id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="采集作业不存在")
-        if role != "ADMIN" and job.owner_user_id != user_id:
+        if not allow_tenant_read and role != "ADMIN" and job.owner_user_id != user_id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="当前账号无权访问该采集作业")
         return job
 
@@ -953,15 +1053,15 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         request: Request,
         target_month: str | None = Query(default=None, max_length=7),
         area_code: str | None = Query(default=None, max_length=32),
-        user=Depends(authenticate_bearer_request),
+        caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
     ) -> dict[str, Any]:
-        assert_permission(user, PERM_TASK_READ)
         job = service.get_latest_job(
-            tenant_id=user.tenant_id,
-            user_id=user.user_id,
-            role=user.role,
+            tenant_id=caller.tenant_id,
+            user_id=caller.user_id,
+            role=caller.role,
             target_month=target_month,
             area_code=area_code,
+            allow_tenant_read=caller.can_view_tenant_jobs,
         )
         return job.to_dict()
 
@@ -969,14 +1069,14 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
     def list_bulk_collect_jobs(
         request: Request,
         limit: int = 20,
-        user=Depends(authenticate_bearer_request),
+        caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
     ) -> dict[str, Any]:
-        assert_permission(user, PERM_TASK_READ)
         items = service.list_jobs(
-            tenant_id=user.tenant_id,
-            user_id=user.user_id,
-            role=user.role,
+            tenant_id=caller.tenant_id,
+            user_id=caller.user_id,
+            role=caller.role,
             limit=limit,
+            allow_tenant_read=caller.can_view_tenant_jobs,
         )
         return {"jobs": items}
 
@@ -984,10 +1084,15 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
     def get_bulk_collect_job(
         job_id: str,
         request: Request,
-        user=Depends(authenticate_bearer_request),
+        caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
     ) -> dict[str, Any]:
-        assert_permission(user, PERM_TASK_READ)
-        job = service.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
+        job = service.get_job(
+            job_id,
+            tenant_id=caller.tenant_id,
+            user_id=caller.user_id,
+            role=caller.role,
+            allow_tenant_read=caller.can_view_tenant_jobs,
+        )
         return job.to_dict()
 
     @app.post("/api/v1/bulk-collect/jobs/{job_id}/cancel")
@@ -1036,20 +1141,30 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
     def get_bulk_collect_manifest(
         job_id: str,
         request: Request,
-        user=Depends(authenticate_bearer_request),
+        caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
     ) -> dict[str, Any]:
-        assert_permission(user, PERM_TASK_READ)
-        job = service.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
+        job = service.get_job(
+            job_id,
+            tenant_id=caller.tenant_id,
+            user_id=caller.user_id,
+            role=caller.role,
+            allow_tenant_read=caller.can_view_tenant_jobs,
+        )
         return service.read_manifest(job)
 
     @app.get("/api/v1/bulk-collect/jobs/{job_id}/archive.zip")
     def download_bulk_collect_archive(
         job_id: str,
         request: Request,
-        user=Depends(authenticate_bearer_request),
+        caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
     ) -> Any:
-        assert_permission(user, PERM_TASK_READ)
-        job = service.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
+        job = service.get_job(
+            job_id,
+            tenant_id=caller.tenant_id,
+            user_id=caller.user_id,
+            role=caller.role,
+            allow_tenant_read=caller.can_view_tenant_jobs,
+        )
         ready = [r for r in job.reports if r.get("status") == "success" and r.get("filename")]
         if not ready:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="当前采集作业尚无可下载文件")
@@ -1102,10 +1217,15 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         job_id: str,
         report_key: str,
         request: Request,
-        user=Depends(authenticate_bearer_request),
+        caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
     ) -> Any:
-        assert_permission(user, PERM_TASK_READ)
-        job = service.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
+        job = service.get_job(
+            job_id,
+            tenant_id=caller.tenant_id,
+            user_id=caller.user_id,
+            role=caller.role,
+            allow_tenant_read=caller.can_view_tenant_jobs,
+        )
         try:
             rec, abs_path = service.resolve_job_file(job, report_key)
         except FileNotFoundError:

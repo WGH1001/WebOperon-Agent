@@ -1416,6 +1416,10 @@ _EC_LOGIN_BTN_JS = """() => { const cands=[]; for (const el of document.querySel
     if (r.width>0 && r.height>0 && cs.visibility!=='hidden' && cs.display!=='none') cands.push({x:r.x+r.width/2,y:r.y+r.height/2,w:r.width*r.height});
 } } cands.sort((a,b)=>b.w-a.w); return cands; }"""
 
+DEFAULT_PAGE_TIMEOUT_MS = 300000
+DEFAULT_LOGIN_TIMEOUT_SEC = 180.0
+DEFAULT_LOGIN_MAX_ATTEMPTS = 5
+
 
 async def _login_bi(
     browser: Any,
@@ -1424,12 +1428,12 @@ async def _login_bi(
     password: str,
     url_guard: _UrlGuard,
     blocked_out: list[str],
-    timeout_sec: float = 35.0,
+    timeout_sec: float = DEFAULT_LOGIN_TIMEOUT_SEC,
     poll_interval_sec: float = 0.5,
-    max_login_attempts: int = 3,
+    max_login_attempts: int = DEFAULT_LOGIN_MAX_ATTEMPTS,
     submit_stabilize_sec: float = 0.8,
     retry_backoff_sec: float = 2.0,
-    page_timeout_ms: int = 60000,
+    page_timeout_ms: int = DEFAULT_PAGE_TIMEOUT_MS,
 ) -> tuple[Any, dict[str, str], str]:
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
@@ -1561,11 +1565,11 @@ async def _login_pos(
     password: str,
     url_guard: _UrlGuard,
     region_name: str,
-    timeout_sec: float = 35.0,
+    timeout_sec: float = DEFAULT_LOGIN_TIMEOUT_SEC,
     poll_interval_sec: float = 0.5,
-    max_login_attempts: int = 3,
+    max_login_attempts: int = DEFAULT_LOGIN_MAX_ATTEMPTS,
     retry_backoff_sec: float = 2.0,
-    page_timeout_ms: int = 60000,
+    page_timeout_ms: int = DEFAULT_PAGE_TIMEOUT_MS,
 ) -> tuple[Any, dict[str, str]]:
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
@@ -1657,13 +1661,13 @@ async def _login_ec(
     username: str,
     password: str,
     url_guard: _UrlGuard,
-    timeout_sec: float = 35.0,
+    timeout_sec: float = DEFAULT_LOGIN_TIMEOUT_SEC,
     poll_interval_sec: float = 0.5,
-    max_login_attempts: int = 3,
+    max_login_attempts: int = DEFAULT_LOGIN_MAX_ATTEMPTS,
     submit_stabilize_sec: float = 0.6,
     reclick_after_sec: float = 5.0,
     retry_backoff_sec: float = 2.0,
-    page_timeout_ms: int = 60000,
+    page_timeout_ms: int = DEFAULT_PAGE_TIMEOUT_MS,
 ) -> tuple[Any, dict[str, str], str]:
     poll_step = max(0.05, float(poll_interval_sec))
     max_wait = max(0.2, float(timeout_sec))
@@ -2451,7 +2455,7 @@ async def _collect_finebi_dashboard(
     post_filter_wait_ms: int = 3500,
     query_wait_ms: int = 6000,
     date_settle_ms: int = 500,
-    page_timeout_ms: int = 60000,
+    page_timeout_ms: int = DEFAULT_PAGE_TIMEOUT_MS,
 ) -> tuple[bytes, str | None]:
     page = await context.new_page()
     downloads: list[Any] = []
@@ -2582,11 +2586,6 @@ def _normalize_spec_result(raw_result: Any) -> tuple[bytes, str | None]:
     raise ValueError(f"采集器返回格式异常: {type(raw_result).__name__}")
 
 
-DEFAULT_PAGE_TIMEOUT_MS = 60000
-DEFAULT_LOGIN_TIMEOUT_SEC = 35.0
-DEFAULT_LOGIN_MAX_ATTEMPTS = 3
-
-
 def resolve_bulk_collect_runtime_options(
     settings: AppSettings | None,
     *,
@@ -2596,7 +2595,7 @@ def resolve_bulk_collect_runtime_options(
     login_timeout_sec: float | None = None,
     login_max_attempts: int | None = None,
 ) -> dict[str, Any]:
-    """解析批量直采运行时参数：显式传参优先，否则回落到 AppSettings 环境变量值与高速默认值。"""
+    """解析批量直采运行时参数：显式传参优先，否则回落到 AppSettings 环境变量值与默认口径。"""
     eff_serial = (
         bool(serial_systems)
         if serial_systems is not None
