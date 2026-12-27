@@ -11,7 +11,10 @@ import {
   fetchBulkCollectCredentialOptions,
   fetchBulkCollectJob,
   fetchBulkCollectJobs,
+  fetchBulkCollectSchedule,
   retryBulkCollectJob,
+  runBulkCollectScheduleNow,
+  updateBulkCollectSchedule,
 } from '../api/bulk_collect';
 import { ApiError } from '../api/client';
 import TopNavShell from '../components/TopNavShell.vue';
@@ -21,6 +24,7 @@ import type {
   BulkCollectItem,
   BulkCollectJob,
   BulkCollectRetryMode,
+  BulkCollectSchedule,
   CredentialOption,
 } from '../types/api';
 
@@ -54,6 +58,217 @@ const form = reactive({
   posCred: '',
   ecCred: '',
 });
+
+const scheduleInfo = ref<BulkCollectSchedule | null>(null);
+const scheduleSaving = ref(false);
+const scheduleRunningNow = ref(false);
+const scheduleErrorMsg = ref('');
+const scheduleSuccessMsg = ref('');
+const newScheduleTime = ref('');
+const scheduleForm = reactive({
+  enabled: false,
+  runTimes: ['09:30', '16:30'] as string[],
+  areaCode: 'QY1201',
+  biCred: '',
+  posCred: '',
+  ecCred: '',
+});
+
+const HHMM_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+function applySchedule(sched: BulkCollectSchedule): void {
+  scheduleInfo.value = sched;
+  scheduleForm.enabled = Boolean(sched.enabled);
+  scheduleForm.runTimes = sched.run_times?.length ? [...sched.run_times] : ['09:30', '16:30'];
+  scheduleForm.areaCode = sched.area_code || 'QY1201';
+  scheduleForm.biCred = sched.credentials?.bi || '';
+  scheduleForm.posCred = sched.credentials?.pos || '';
+  scheduleForm.ecCred = sched.credentials?.ec || '';
+}
+
+function scheduleStatusLabel(status: string | null | undefined): string {
+  switch (status) {
+    case 'triggered':
+      return '已触发采集中';
+    case 'completed':
+      return '全部完成';
+    case 'partial_failed':
+      return '部分成功';
+    case 'failed':
+      return '执行失败';
+    case 'cancelled':
+      return '已中断';
+    case 'skipped_running':
+      return '已有作业运行中（已跳过）';
+    default:
+      return '尚未触发';
+  }
+}
+
+function scheduleStatusBadgeClass(status: string | null | undefined): string {
+  switch (status) {
+    case 'completed':
+      return 'badge-ok';
+    case 'failed':
+      return 'badge-danger';
+    case 'partial_failed':
+    case 'skipped_running':
+    case 'cancelled':
+      return 'badge-warn';
+    case 'triggered':
+      return 'badge-sky';
+    default:
+      return 'badge-muted';
+  }
+}
+
+function formatBeijingDateTime(raw: string | null | undefined): string {
+  if (!raw) {
+    return '-';
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) {
+    return raw;
+  }
+  const bjMs = d.getTime() + 8 * 3600 * 1000;
+  const bj = new Date(bjMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}:${pad(bj.getUTCSeconds())}`;
+}
+
+function credentialDisplayName(credId: string): string {
+  const clean = String(credId || '').trim();
+  if (!clean) {
+    return '未绑定';
+  }
+  const found = credentialOptions.value.find((o) => o.credential_id === clean);
+  return found ? found.display_name : clean;
+}
+
+const scheduleCredentialsReady = computed(() =>
+  Boolean(scheduleForm.biCred.trim() && scheduleForm.posCred.trim() && scheduleForm.ecCred.trim()),
+);
+
+const savedScheduleCredentialsReady = computed(() => {
+  const creds = scheduleInfo.value?.credentials;
+  return Boolean(creds?.bi?.trim() && creds?.pos?.trim() && creds?.ec?.trim());
+});
+
+function addScheduleTime(): void {
+  scheduleErrorMsg.value = '';
+  const val = newScheduleTime.value.trim();
+  if (!HHMM_RE.test(val)) {
+    scheduleErrorMsg.value = '请输入 24 小时制时刻（格式 HH:MM，如 09:30）';
+    return;
+  }
+  if (scheduleForm.runTimes.includes(val)) {
+    scheduleErrorMsg.value = `时刻 ${val} 已存在`;
+    return;
+  }
+  if (scheduleForm.runTimes.length >= 4) {
+    scheduleErrorMsg.value = '每日最多配置 4 个执行时刻';
+    return;
+  }
+  scheduleForm.runTimes = [...scheduleForm.runTimes, val].sort();
+  newScheduleTime.value = '';
+}
+
+function removeScheduleTime(target: string): void {
+  if (scheduleForm.runTimes.length <= 1) {
+    scheduleErrorMsg.value = '至少需保留 1 个执行时刻';
+    return;
+  }
+  scheduleErrorMsg.value = '';
+  scheduleForm.runTimes = scheduleForm.runTimes.filter((t) => t !== target);
+}
+
+function copyCurrentFormToSchedule(): void {
+  scheduleErrorMsg.value = '';
+  scheduleSuccessMsg.value = '';
+  scheduleForm.areaCode = form.areaCode.trim() || catalog.value?.area_code_default || 'QY1201';
+  scheduleForm.biCred = form.biCred;
+  scheduleForm.posCred = form.posCred;
+  scheduleForm.ecCred = form.ecCred;
+  scheduleSuccessMsg.value = '已引用当前所选区域与 BI / POS / EC 托管账号，请点击「保存定时配置」生效';
+}
+
+async function refreshSchedule(): Promise<void> {
+  try {
+    const sched = await fetchBulkCollectSchedule();
+    if (sched && typeof sched === 'object') {
+      applySchedule(sched);
+    }
+  } catch {
+    // 定时配置读取失败不影响手动一键采集使用
+  }
+}
+
+async function saveSchedule(): Promise<void> {
+  if (!auth.isAdmin || scheduleSaving.value) {
+    return;
+  }
+  scheduleErrorMsg.value = '';
+  scheduleSuccessMsg.value = '';
+  if (!scheduleForm.runTimes.length) {
+    scheduleErrorMsg.value = '至少需保留 1 个执行时刻';
+    return;
+  }
+  if (scheduleForm.enabled && !scheduleCredentialsReady.value) {
+    scheduleErrorMsg.value = '启用定时采集前请先绑定 BI / POS / EC 三个托管账号';
+    return;
+  }
+  scheduleSaving.value = true;
+  try {
+    const saved = await updateBulkCollectSchedule({
+      enabled: scheduleForm.enabled,
+      run_times: [...scheduleForm.runTimes],
+      area_code: scheduleForm.areaCode.trim() || 'QY1201',
+      credentials: {
+        bi: scheduleForm.biCred.trim(),
+        pos: scheduleForm.posCred.trim(),
+        ec: scheduleForm.ecCred.trim(),
+      },
+      month_strategy: 'auto_t_minus_1',
+    });
+    applySchedule(saved);
+    scheduleSuccessMsg.value = saved.enabled
+      ? `已保存并启用定时自动采集（每日 ${saved.run_times.join('、')} 北京时间）`
+      : '已保存定时采集配置（当前已停用）';
+  } catch (err) {
+    scheduleErrorMsg.value = err instanceof ApiError ? err.message : '保存定时配置失败';
+  } finally {
+    scheduleSaving.value = false;
+  }
+}
+
+async function triggerScheduleRunNow(): Promise<void> {
+  if (!auth.isAdmin || scheduleRunningNow.value) {
+    return;
+  }
+  scheduleErrorMsg.value = '';
+  scheduleSuccessMsg.value = '';
+  scheduleRunningNow.value = true;
+  try {
+    const res = await runBulkCollectScheduleNow();
+    if (res.schedule) {
+      applySchedule(res.schedule);
+    }
+    if (res.job) {
+      activeJob.value = res.job;
+      detailsCollapsed.value = false;
+      syncJobIntoHistory(res.job);
+      if (!TERMINAL_JOB.has(res.job.status)) {
+        schedulePoll(res.job.job_id);
+      }
+    }
+    scheduleSuccessMsg.value = `已按跨月规则立即试跑 ${res.target_month} 批量采集（作业 ${res.job.job_id}）`;
+    await refreshJobs();
+  } catch (err) {
+    scheduleErrorMsg.value = err instanceof ApiError ? err.message : '立即试跑失败';
+  } finally {
+    scheduleRunningNow.value = false;
+  }
+}
 
 const TERMINAL_JOB = new Set(['completed', 'partial_failed', 'failed', 'cancelled']);
 
@@ -320,6 +535,7 @@ async function pollJob(jobId: string): Promise<void> {
     if (TERMINAL_JOB.has(job.status)) {
       stopPolling();
       void refreshJobs();
+      void refreshSchedule();
       return;
     }
     schedulePoll(jobId);
@@ -359,7 +575,7 @@ async function loadInitial(): Promise<void> {
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '加载采集配置失败';
   }
-  await refreshJobs();
+  await Promise.all([refreshJobs(), refreshSchedule()]);
   if (!activeJob.value && jobs.value.length > 0) {
     const running = jobs.value.find((j) => isJobRunning(j));
     if (running) {
@@ -395,7 +611,7 @@ async function submitJob(): Promise<void> {
     if (!TERMINAL_JOB.has(job.status)) {
       schedulePoll(job.job_id);
     }
-    await refreshJobs();
+    await Promise.all([refreshJobs(), refreshSchedule()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '启动批量采集失败';
   } finally {
@@ -428,7 +644,7 @@ async function handleCancelJob(): Promise<void> {
     activeJob.value = updated;
     stopPolling();
     successMsg.value = `已中断采集作业 ${updated.job_id}，已成功文件已保留`;
-    await refreshJobs();
+    await Promise.all([refreshJobs(), refreshSchedule()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '中断采集作业失败';
   } finally {
@@ -454,7 +670,7 @@ async function handleRetryJob(mode: BulkCollectRetryMode): Promise<void> {
     if (!TERMINAL_JOB.has(nextJob.status)) {
       schedulePoll(nextJob.job_id);
     }
-    await refreshJobs();
+    await Promise.all([refreshJobs(), refreshSchedule()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '重采启动失败';
   } finally {
@@ -704,6 +920,214 @@ onBeforeUnmount(() => {
           <span class="field-hint">
             账号密码由账号保险柜加密保管，采集过程仅在内存中解密使用，不落盘、不写日志
           </span>
+        </div>
+      </section>
+
+      <section class="panel-card schedule-card" data-testid="bulk-schedule-panel">
+        <div class="schedule-header">
+          <div class="schedule-title-wrap">
+            <h2 class="panel-title">定时自动采集</h2>
+            <span
+              class="badge"
+              :class="scheduleInfo?.enabled ? 'badge-ok' : 'badge-muted'"
+              data-testid="bulk-schedule-enabled-badge"
+            >
+              {{ scheduleInfo?.enabled ? '已启用' : '未启用' }}
+            </span>
+            <span class="schedule-rule-pill" data-testid="bulk-schedule-month-rule">
+              每月 1 号自动采上月月结，2 号起采当月 T-1
+            </span>
+          </div>
+          <div class="schedule-meta-summary">
+            <span class="field-hint" data-testid="bulk-schedule-next-run">
+              下次预计（北京时间）：<strong>{{ scheduleInfo?.enabled ? formatBeijingDateTime(scheduleInfo?.next_run_at) : '未启用' }}</strong>
+            </span>
+            <span class="field-hint" data-testid="bulk-schedule-last-run">
+              最近执行：
+              <span class="badge badge-inline" :class="scheduleStatusBadgeClass(scheduleInfo?.last_status)">
+                {{ scheduleStatusLabel(scheduleInfo?.last_status) }}
+              </span>
+              <template v-if="scheduleInfo?.last_triggered_at">
+                {{ formatBeijingDateTime(scheduleInfo.last_triggered_at) }}
+              </template>
+            </span>
+          </div>
+        </div>
+
+        <p v-if="scheduleInfo?.last_message" class="field-hint schedule-last-msg" data-testid="bulk-schedule-last-message">
+          最近回执：{{ scheduleInfo.last_message }}
+        </p>
+
+        <div v-if="scheduleErrorMsg" class="state-error schedule-feedback" data-testid="bulk-schedule-error">
+          <span>{{ scheduleErrorMsg }}</span>
+        </div>
+        <div v-if="scheduleSuccessMsg" class="state-ok schedule-feedback" data-testid="bulk-schedule-success">
+          <span>{{ scheduleSuccessMsg }}</span>
+        </div>
+
+        <template v-if="auth.isAdmin">
+          <div class="schedule-editor">
+            <div class="schedule-top-controls">
+              <label class="schedule-switch-label">
+                <input
+                  v-model="scheduleForm.enabled"
+                  type="checkbox"
+                  data-testid="bulk-schedule-enabled-toggle"
+                />
+                <span>启用每日定时自动采集（北京时间 UTC+8）</span>
+              </label>
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-testid="bulk-schedule-copy-current-btn"
+                @click="copyCurrentFormToSchedule"
+              >
+                一键引用当前已选账号与区域
+              </button>
+            </div>
+
+            <div class="schedule-times-row">
+              <span class="field-label schedule-inline-label">每日执行时刻（1–4 个）：</span>
+              <div class="time-chip-list" data-testid="bulk-schedule-time-list">
+                <span
+                  v-for="slot in scheduleForm.runTimes"
+                  :key="slot"
+                  class="time-chip"
+                  :data-testid="`bulk-schedule-time-chip-${slot}`"
+                >
+                  {{ slot }}
+                  <button
+                    type="button"
+                    class="time-chip-remove"
+                    :disabled="scheduleForm.runTimes.length <= 1"
+                    :title="scheduleForm.runTimes.length <= 1 ? '至少保留 1 个时刻' : `移除 ${slot}`"
+                    :data-testid="`bulk-schedule-remove-time-${slot}`"
+                    @click="removeScheduleTime(slot)"
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+              <div class="time-add-group">
+                <input
+                  v-model="newScheduleTime"
+                  type="text"
+                  maxlength="5"
+                  class="input-control time-input"
+                  placeholder="HH:MM"
+                  data-testid="bulk-schedule-new-time-input"
+                  @keyup.enter="addScheduleTime"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="scheduleForm.runTimes.length >= 4"
+                  data-testid="bulk-schedule-add-time-btn"
+                  @click="addScheduleTime"
+                >
+                  添加时刻
+                </button>
+              </div>
+            </div>
+
+            <div class="schedule-binding-grid">
+              <div class="field-row">
+                <label class="field-label" for="bulk-sched-area">定时区域编码</label>
+                <input
+                  id="bulk-sched-area"
+                  v-model="scheduleForm.areaCode"
+                  type="text"
+                  list="bulk-area-presets"
+                  class="input-control"
+                  placeholder="QY1201"
+                  data-testid="bulk-schedule-area-input"
+                />
+              </div>
+              <div class="field-row">
+                <label class="field-label" for="bulk-sched-bi">BI 托管账号</label>
+                <select
+                  id="bulk-sched-bi"
+                  v-model="scheduleForm.biCred"
+                  class="select-control"
+                  data-testid="bulk-schedule-cred-bi"
+                >
+                  <option value="">请选择</option>
+                  <option v-for="c in credentialOptions" :key="c.credential_id" :value="c.credential_id">
+                    {{ c.display_name }}（{{ c.credential_id }}）
+                  </option>
+                </select>
+              </div>
+              <div class="field-row">
+                <label class="field-label" for="bulk-sched-pos">POS 托管账号</label>
+                <select
+                  id="bulk-sched-pos"
+                  v-model="scheduleForm.posCred"
+                  class="select-control"
+                  data-testid="bulk-schedule-cred-pos"
+                >
+                  <option value="">请选择</option>
+                  <option v-for="c in credentialOptions" :key="c.credential_id" :value="c.credential_id">
+                    {{ c.display_name }}（{{ c.credential_id }}）
+                  </option>
+                </select>
+              </div>
+              <div class="field-row">
+                <label class="field-label" for="bulk-sched-ec">EC 托管账号</label>
+                <select
+                  id="bulk-sched-ec"
+                  v-model="scheduleForm.ecCred"
+                  class="select-control"
+                  data-testid="bulk-schedule-cred-ec"
+                >
+                  <option value="">请选择</option>
+                  <option v-for="c in credentialOptions" :key="c.credential_id" :value="c.credential_id">
+                    {{ c.display_name }}（{{ c.credential_id }}）
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <div class="action-row schedule-actions">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="scheduleSaving"
+                data-testid="bulk-schedule-save-btn"
+                @click="saveSchedule"
+              >
+                {{ scheduleSaving ? '正在保存…' : '保存定时配置' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="scheduleRunningNow || !savedScheduleCredentialsReady"
+                :title="!savedScheduleCredentialsReady ? '请先保存 BI / POS / EC 托管账号配置' : '按跨月规则立即试跑一次'"
+                data-testid="bulk-schedule-run-now-btn"
+                @click="triggerScheduleRunNow"
+              >
+                {{ scheduleRunningNow ? '正在启动试跑…' : '立即试跑一次' }}
+              </button>
+              <span class="field-hint">
+                同一时刻仅触发一次，若已有采集作业运行中将自动跳过防重入
+              </span>
+            </div>
+          </div>
+        </template>
+
+        <div v-else class="schedule-readonly" data-testid="bulk-schedule-readonly">
+          <div class="schedule-readonly-items">
+            <span>每日执行时刻：<strong>{{ (scheduleInfo?.run_times ?? ['09:30', '16:30']).join('、') }}</strong>（北京时间）</span>
+            <span>采集区域：<strong>{{ formatAreaBadge(scheduleInfo?.area_code || 'QY1201') }}</strong></span>
+            <span>
+              托管账号：
+              <strong>
+                BI {{ credentialDisplayName(scheduleInfo?.credentials?.bi || '') }} /
+                POS {{ credentialDisplayName(scheduleInfo?.credentials?.pos || '') }} /
+                EC {{ credentialDisplayName(scheduleInfo?.credentials?.ec || '') }}
+              </strong>
+            </span>
+          </div>
+          <span class="field-hint">定时自动采集配置仅管理员可修改或立即试跑</span>
         </div>
       </section>
 
@@ -1152,8 +1576,180 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 
+.schedule-card {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
+.schedule-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.schedule-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.schedule-title-wrap .panel-title {
+  margin: 0;
+}
+
+.schedule-rule-pill {
+  font-size: 12px;
+  color: var(--accent, #1d4ed8);
+  background: rgba(37, 99, 235, 0.08);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.schedule-meta-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.schedule-last-msg {
+  margin: 6px 0 0;
+}
+
+.schedule-feedback {
+  margin-top: 8px;
+}
+
+.schedule-editor {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.schedule-top-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.schedule-switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.schedule-times-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.schedule-inline-label {
+  margin: 0;
+}
+
+.time-chip-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.time-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--text-primary, #1e293b);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.time-chip-remove {
+  border: none;
+  background: transparent;
+  color: var(--text-muted, #64748b);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.time-chip-remove:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.time-add-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.time-input {
+  width: 82px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-binding-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.schedule-actions {
+  margin-top: 2px;
+}
+
+.schedule-readonly {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.schedule-readonly-items {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.badge-muted {
+  background: rgba(148, 163, 184, 0.2);
+  color: var(--text-muted, #475569);
+}
+
+.badge-inline {
+  font-size: 11px;
+  padding: 1px 6px;
+  vertical-align: middle;
+}
+
 @media (max-width: 900px) {
-  .form-grid {
+  .form-grid,
+  .schedule-binding-grid {
     grid-template-columns: 1fr;
   }
 }

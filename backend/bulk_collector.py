@@ -21,13 +21,14 @@ import zipfile
 
 from fastapi import Body, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from backend.rbac import (
     PERM_TASK_CANCEL,
     PERM_TASK_CREATE,
     PERM_TASK_READ,
     assert_permission,
+    assert_roles,
     authenticate_bearer_request,
 )
 from core.browser_pool import (
@@ -157,6 +158,194 @@ class BulkCollectRetryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["failed_only", "all"] = "failed_only"
+
+
+DEFAULT_SCHEDULE_RUN_TIMES: tuple[str, ...] = ("09:30", "16:30")
+ScheduleMonthStrategy = Literal["auto_t_minus_1"]
+_SCHEDULE_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_SCHEDULE_AREA_RE = re.compile(r"^[A-Za-z0-9_-]{2,32}$")
+_SCHEDULE_TENANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _to_beijing_dt(now: datetime | None = None) -> datetime:
+    if now is None:
+        return datetime.now(BEIJING_TZ)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=BEIJING_TZ)
+    return now.astimezone(BEIJING_TZ)
+
+
+def resolve_scheduled_target_month(
+    now: datetime | None = None,
+    *,
+    strategy: ScheduleMonthStrategy = "auto_t_minus_1",
+) -> str:
+    """W35.11 · 按北京时间推导定时采集目标月份：每月 1 号推上月（完整月结），2 号至月底推当月（月初至昨日 T-1）。"""
+    if strategy != "auto_t_minus_1":
+        raise ValueError(f"不支持的定时月份策略: {strategy!r}")
+    now_bj = _to_beijing_dt(now)
+    if now_bj.day == 1:
+        if now_bj.month == 1:
+            return f"{now_bj.year - 1:04d}-12"
+        return f"{now_bj.year:04d}-{now_bj.month - 1:02d}"
+    return f"{now_bj.year:04d}-{now_bj.month:02d}"
+
+
+def normalize_schedule_run_times(raw_times: Sequence[str]) -> list[str]:
+    """校验并去重排序每日北京时间执行时刻（限制 1-4 个，严格 HH:MM 24 小时制）。"""
+    if not isinstance(raw_times, (list, tuple)):
+        raise ValueError("执行时刻必须为字符串列表")
+    cleaned: list[str] = []
+    for item in raw_times:
+        if not isinstance(item, str):
+            raise ValueError(f"执行时刻格式非法: {item!r}，须为 HH:MM 字符串")
+        val = item.strip()
+        if not _SCHEDULE_HHMM_RE.match(val):
+            raise ValueError(f"执行时刻 {item!r} 格式非法，须为 24 小时制 HH:MM（如 09:30）")
+        cleaned.append(val)
+    deduped = sorted(set(cleaned))
+    if not deduped:
+        raise ValueError("至少需要配置 1 个执行时刻")
+    if len(deduped) > 4:
+        raise ValueError("每日最多配置 4 个执行时刻")
+    return deduped
+
+
+def compute_next_run_at(
+    run_times: Sequence[str],
+    *,
+    enabled: bool,
+    last_slot_key: str | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """计算下一次预计触发的北京时间 ISO-8601 字符串；未启用时返回 None。"""
+    if not enabled or not run_times:
+        return None
+    normalized = normalize_schedule_run_times(list(run_times))
+    now_bj = _to_beijing_dt(now)
+    minute_floor = now_bj.replace(second=0, microsecond=0)
+    today_str = now_bj.strftime("%Y-%m-%d")
+    for hhmm in normalized:
+        hh, mm = (int(part) for part in hhmm.split(":", 1))
+        cand = minute_floor.replace(hour=hh, minute=mm)
+        slot_key = f"{today_str} {hhmm}"
+        if slot_key == last_slot_key:
+            continue
+        if cand >= minute_floor:
+            return cand.isoformat()
+    tomorrow = (minute_floor + timedelta(days=1)).replace(second=0, microsecond=0)
+    first_hh, first_mm = (int(part) for part in normalized[0].split(":", 1))
+    return tomorrow.replace(hour=first_hh, minute=first_mm).isoformat()
+
+
+class BulkScheduleCredentialsPayload(BaseModel):
+    """定时配置中的托管账号 ID 引用（严禁存明文密码；停用态允许留空，启用态强制三项非空）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bi: str = Field(default="", max_length=128)
+    pos: str = Field(default="", max_length=128)
+    ec: str = Field(default="", max_length=128)
+
+
+class BulkCollectScheduleUpdateRequest(BaseModel):
+    """W35.11 · 租户级定时自动采集配置请求模型（extra='forbid'）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    run_times: list[str] = Field(default_factory=lambda: list(DEFAULT_SCHEDULE_RUN_TIMES))
+    area_code: str = Field(default=DEFAULT_AREA_CODE, max_length=32)
+    credentials: BulkScheduleCredentialsPayload = Field(default_factory=BulkScheduleCredentialsPayload)
+    month_strategy: ScheduleMonthStrategy = "auto_t_minus_1"
+
+    @field_validator("run_times")
+    @classmethod
+    def _validate_run_times(cls, value: list[str]) -> list[str]:
+        return normalize_schedule_run_times(value)
+
+    @field_validator("area_code")
+    @classmethod
+    def _validate_area_code(cls, value: str) -> str:
+        clean = str(value or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
+        if not _SCHEDULE_AREA_RE.match(clean):
+            raise ValueError("区域编码仅允许字母、数字、下划线与连字符（2-32 位）")
+        return clean
+
+    @model_validator(mode="after")
+    def _validate_enabled_credentials(self) -> "BulkCollectScheduleUpdateRequest":
+        self.credentials = BulkScheduleCredentialsPayload(
+            bi=self.credentials.bi.strip(),
+            pos=self.credentials.pos.strip(),
+            ec=self.credentials.ec.strip(),
+        )
+        if self.enabled:
+            # 启用态强制满足 BulkCredentialsPayload 三项非空约束
+            BulkCredentialsPayload(
+                bi=self.credentials.bi,
+                pos=self.credentials.pos,
+                ec=self.credentials.ec,
+            )
+        return self
+
+
+@dataclass(frozen=True)
+class _ScheduledActor:
+    tenant_id: str
+    user_id: str
+    role: str = "ADMIN"
+
+
+@dataclass
+class BulkCollectScheduleRecord:
+    """租户级定时自动采集持久化记录（配置 + 运行状态；仅含托管账号 ID 引用，零明文）。"""
+
+    tenant_id: str
+    enabled: bool = False
+    run_times: list[str] = field(default_factory=lambda: list(DEFAULT_SCHEDULE_RUN_TIMES))
+    area_code: str = DEFAULT_AREA_CODE
+    credentials: dict[str, str] = field(default_factory=lambda: {"bi": "", "pos": "", "ec": ""})
+    month_strategy: ScheduleMonthStrategy = "auto_t_minus_1"
+    last_triggered_at: str | None = None
+    last_slot_key: str | None = None
+    last_status: str | None = None
+    last_job_id: str | None = None
+    last_message: str | None = None
+    updated_at: str | None = None
+    updated_by_user_id: str | None = None
+
+    def to_dict(
+        self,
+        *,
+        now: datetime | None = None,
+        scheduler_enabled: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant_id,
+            "enabled": bool(self.enabled),
+            "run_times": list(self.run_times),
+            "area_code": self.area_code,
+            "credentials": {
+                "bi": str(self.credentials.get("bi") or ""),
+                "pos": str(self.credentials.get("pos") or ""),
+                "ec": str(self.credentials.get("ec") or ""),
+            },
+            "month_strategy": self.month_strategy,
+            "last_triggered_at": self.last_triggered_at,
+            "last_slot_key": self.last_slot_key,
+            "last_status": self.last_status,
+            "last_job_id": self.last_job_id,
+            "last_message": self.last_message,
+            "next_run_at": compute_next_run_at(
+                self.run_times,
+                enabled=bool(self.enabled),
+                last_slot_key=self.last_slot_key,
+                now=now,
+            ),
+            "updated_at": self.updated_at,
+            "updated_by_user_id": self.updated_by_user_id,
+            "scheduler_enabled": bool(scheduler_enabled),
+        }
 
 
 def _compute_summary(reports: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -301,7 +490,11 @@ class BulkCollectorService:
         self.max_jobs = max_jobs
         self._jobs: dict[str, BulkJob] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._schedules: dict[str, BulkCollectScheduleRecord] = {}
+        self._scheduler_task: asyncio.Task[Any] | None = None
+        self._scheduler_stop_event: asyncio.Event | None = None
         self.reload_from_disk()
+        self.reload_schedules_from_disk()
 
     def _manifest_extra(self, job: BulkJob) -> dict[str, Any]:
         extra: dict[str, Any] = {
@@ -471,10 +664,11 @@ class BulkCollectorService:
         *,
         user: Any,
         payload: BulkCollectCreateRequest,
+        now: datetime | None = None,
     ) -> BulkJob:
         raw_month = (payload.target_month or "").strip() or _default_target_month()
         try:
-            period = resolve_collection_period(raw_month)
+            period = resolve_collection_period(raw_month, now=now)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
         area_code = str(payload.area_code or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
@@ -492,7 +686,7 @@ class BulkCollectorService:
         self._validate_credential(payload.credentials.pos, user.tenant_id, user.role)
         self._validate_credential(payload.credentials.ec, user.tenant_id, user.role)
 
-        now = datetime.now(timezone.utc)
+        now_utc = datetime.now(timezone.utc)
         job_id = f"bc_{datetime.now(BEIJING_TZ).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(3)}"
         try:
             batch_dir, rel_dir = resolve_batch_dir(
@@ -521,7 +715,7 @@ class BulkCollectorService:
             download_dir=rel_dir,
             batch_dir=batch_dir,
             status="queued",
-            created_at=now.isoformat(),
+            created_at=now_utc.isoformat(),
             reports=reports,
             credential_ids=cred_ids,
         )
@@ -545,13 +739,14 @@ class BulkCollectorService:
         credential_ids: Mapping[str, str],
         *,
         only_report_keys: Sequence[str] | None = None,
+        now: datetime | None = None,
     ) -> None:
         job = self._jobs[job_id]
         if credential_ids:
             job.credential_ids = {str(k): str(v).strip() for k, v in credential_ids.items()}
         loop = asyncio.get_running_loop()
         task = loop.create_task(
-            self._run_job(job, dict(credential_ids), only_report_keys=only_report_keys)
+            self._run_job(job, dict(credential_ids), only_report_keys=only_report_keys, now=now)
         )
         self._tasks[job_id] = task
 
@@ -590,6 +785,7 @@ class BulkCollectorService:
             )
         except Exception:
             pass
+        self._sync_schedule_job_terminal(job)
 
     async def _run_job(
         self,
@@ -597,6 +793,7 @@ class BulkCollectorService:
         credential_ids: Mapping[str, str],
         *,
         only_report_keys: Sequence[str] | None = None,
+        now: datetime | None = None,
     ) -> None:
         if job.cancel_requested:
             self._mark_job_cancelled(job)
@@ -644,6 +841,8 @@ class BulkCollectorService:
             if retry_set is not None:
                 runner_kwargs["only_report_keys"] = list(only_report_keys or ())
                 runner_kwargs["initial_items"] = [dict(r) for r in job.reports]
+            if now is not None:
+                runner_kwargs["now"] = now
             manifest = await self.runner(**runner_kwargs)
             if job.cancel_requested:
                 self._mark_job_cancelled(job)
@@ -690,6 +889,7 @@ class BulkCollectorService:
                 )
             except Exception:
                 pass
+            self._sync_schedule_job_terminal(job)
         except asyncio.CancelledError:
             self._mark_job_cancelled(job)
             raise
@@ -719,6 +919,7 @@ class BulkCollectorService:
                 )
             except Exception:
                 pass
+            self._sync_schedule_job_terminal(job)
             _LOGGER.warning("批量采集作业 %s 异常终止: %s", job.job_id, type(exc).__name__)
 
     async def cancel_job(self, job_id: str, *, tenant_id: str, user_id: str, role: str) -> BulkJob:
@@ -985,6 +1186,371 @@ class BulkCollectorService:
             raise FileNotFoundError("采集文件不存在")
         return item, resolved
 
+    # ------------------------------------------------------------------
+    # W35.11 · 租户级定时自动采集配置持久化与后台调度循环
+    # ------------------------------------------------------------------
+    def _schedules_dir(self) -> Path:
+        downloads_root = Path(os.path.abspath(str(resolve_downloads_root(self.settings))))
+        return downloads_root.parent / "bulk_collect_schedules"
+
+    def _schedule_file_path(self, tenant_id: str) -> Path:
+        clean_tid = str(tenant_id or "").strip()
+        if not _SCHEDULE_TENANT_RE.match(clean_tid):
+            raise ValueError(f"非法租户 ID: {tenant_id!r}")
+        base_dir = self._schedules_dir()
+        base_dir.mkdir(parents=True, exist_ok=True)
+        return ensure_no_symlink_escape(base_dir, base_dir / f"{clean_tid}.json")
+
+    def _is_scheduler_enabled(self) -> bool:
+        return bool(getattr(self.settings, "bulk_collect_scheduler_enabled", False))
+
+    def _persist_schedule(self, record: BulkCollectScheduleRecord) -> None:
+        target = self._schedule_file_path(record.tenant_id)
+        payload = {
+            "schema_version": "w35.11.schedule.v1",
+            "tenant_id": record.tenant_id,
+            "enabled": bool(record.enabled),
+            "run_times": list(record.run_times),
+            "area_code": record.area_code,
+            "credentials": {
+                "bi": str(record.credentials.get("bi") or ""),
+                "pos": str(record.credentials.get("pos") or ""),
+                "ec": str(record.credentials.get("ec") or ""),
+            },
+            "month_strategy": record.month_strategy,
+            "last_triggered_at": record.last_triggered_at,
+            "last_slot_key": record.last_slot_key,
+            "last_status": record.last_status,
+            "last_job_id": record.last_job_id,
+            "last_message": record.last_message,
+            "updated_at": record.updated_at,
+            "updated_by_user_id": record.updated_by_user_id,
+        }
+        tmp_path = target.parent / f".{target.name}.tmp"
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.replace(tmp_path, target)
+
+    def reload_schedules_from_disk(self) -> int:
+        """启动时从受控数据目录安全重载全部租户定时采集配置与最近触发状态。"""
+        try:
+            base_dir = self._schedules_dir()
+        except Exception:
+            return 0
+        if not base_dir.is_dir():
+            return 0
+        loaded = 0
+        for path in sorted(base_dir.glob("*.json")):
+            try:
+                if path.is_symlink():
+                    continue
+                resolved = ensure_no_symlink_escape(base_dir, path)
+                data = json.loads(resolved.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if not str(data.get("schema_version") or "").startswith("w35.11.schedule."):
+                    continue
+                tenant_id = str(data.get("tenant_id") or "").strip()
+                if not tenant_id or tenant_id != path.stem or not _SCHEDULE_TENANT_RE.match(tenant_id):
+                    continue
+                run_times = normalize_schedule_run_times(data.get("run_times") or list(DEFAULT_SCHEDULE_RUN_TIMES))
+                area_code = str(data.get("area_code") or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
+                if not _SCHEDULE_AREA_RE.match(area_code):
+                    area_code = DEFAULT_AREA_CODE
+                raw_creds = data.get("credentials") if isinstance(data.get("credentials"), Mapping) else {}
+                creds = {
+                    "bi": str(raw_creds.get("bi") or "").strip(),
+                    "pos": str(raw_creds.get("pos") or "").strip(),
+                    "ec": str(raw_creds.get("ec") or "").strip(),
+                }
+                strategy_raw = str(data.get("month_strategy") or "auto_t_minus_1").strip()
+                month_strategy: ScheduleMonthStrategy = (
+                    "auto_t_minus_1" if strategy_raw == "auto_t_minus_1" else "auto_t_minus_1"
+                )
+                record = BulkCollectScheduleRecord(
+                    tenant_id=tenant_id,
+                    enabled=bool(data.get("enabled", False)),
+                    run_times=run_times,
+                    area_code=area_code,
+                    credentials=creds,
+                    month_strategy=month_strategy,
+                    last_triggered_at=(str(data["last_triggered_at"]) if data.get("last_triggered_at") else None),
+                    last_slot_key=(str(data["last_slot_key"]) if data.get("last_slot_key") else None),
+                    last_status=(str(data["last_status"]) if data.get("last_status") else None),
+                    last_job_id=(str(data["last_job_id"]) if data.get("last_job_id") else None),
+                    last_message=(str(data["last_message"]) if data.get("last_message") else None),
+                    updated_at=(str(data["updated_at"]) if data.get("updated_at") else None),
+                    updated_by_user_id=(str(data["updated_by_user_id"]) if data.get("updated_by_user_id") else None),
+                )
+                self._schedules[tenant_id] = record
+                loaded += 1
+            except Exception:
+                continue
+        return loaded
+
+    def get_schedule_record(self, tenant_id: str) -> BulkCollectScheduleRecord:
+        existing = self._schedules.get(tenant_id)
+        if existing is not None:
+            return existing
+        return BulkCollectScheduleRecord(tenant_id=tenant_id)
+
+    def get_schedule_dict(
+        self,
+        tenant_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        record = self.get_schedule_record(tenant_id)
+        return record.to_dict(now=now, scheduler_enabled=self._is_scheduler_enabled())
+
+    def save_schedule(
+        self,
+        *,
+        user: Any,
+        payload: BulkCollectScheduleUpdateRequest,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        creds = {
+            "bi": payload.credentials.bi.strip(),
+            "pos": payload.credentials.pos.strip(),
+            "ec": payload.credentials.ec.strip(),
+        }
+        if payload.enabled:
+            for slot in ("bi", "pos", "ec"):
+                self._validate_credential(creds[slot], user.tenant_id, user.role)
+        else:
+            # 停用态允许清空或保留已过期本租户账号以便停用，但仍禁止保存他租户账号引用
+            for slot in ("bi", "pos", "ec"):
+                cid = creds[slot]
+                if cid and self.state_store.get_resource_tenant("credential", cid) != user.tenant_id:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="所选托管账号不存在")
+
+        prev = self._schedules.get(user.tenant_id)
+        now_bj = _to_beijing_dt(now)
+        record = BulkCollectScheduleRecord(
+            tenant_id=user.tenant_id,
+            enabled=bool(payload.enabled),
+            run_times=list(payload.run_times),
+            area_code=payload.area_code,
+            credentials=creds,
+            month_strategy=payload.month_strategy,
+            last_triggered_at=prev.last_triggered_at if prev else None,
+            last_slot_key=prev.last_slot_key if prev else None,
+            last_status=prev.last_status if prev else None,
+            last_job_id=prev.last_job_id if prev else None,
+            last_message=prev.last_message if prev else None,
+            updated_at=now_bj.isoformat(),
+            updated_by_user_id=user.user_id,
+        )
+        self._persist_schedule(record)
+        self._schedules[user.tenant_id] = record
+        return record.to_dict(now=now_bj, scheduler_enabled=self._is_scheduler_enabled())
+
+    def find_running_job(self, tenant_id: str) -> BulkJob | None:
+        for job in self._jobs.values():
+            if job.tenant_id != tenant_id:
+                continue
+            if job.status in ("queued", "running") or job.job_id in self._tasks:
+                return job
+        return None
+
+    def _sync_schedule_job_terminal(self, job: BulkJob) -> None:
+        sched = self._schedules.get(job.tenant_id)
+        if sched is None or sched.last_job_id != job.job_id:
+            return
+        sched.last_status = job.status
+        success = int(job.summary.get("success", 0))
+        total = int(job.summary.get("total", len(job.reports)))
+        if job.status == "completed":
+            sched.last_message = f"采集完成（{job.target_month}，成功 {success}/{total}）"
+        elif job.status == "partial_failed":
+            failed = int(job.summary.get("failed", 0))
+            sched.last_message = f"部分成功（{job.target_month}，成功 {success}/{total}，失败 {failed}）"
+        elif job.status == "cancelled":
+            sched.last_message = f"作业已中断（{job.target_month}，成功 {success}/{total}）"
+        else:
+            sched.last_message = f"采集失败（{job.target_month}，成功 {success}/{total}）"
+        try:
+            self._persist_schedule(sched)
+        except Exception:
+            pass
+
+    def trigger_schedule_run_now(
+        self,
+        *,
+        user: Any,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        sched = self.get_schedule_record(user.tenant_id)
+        bi_id = str(sched.credentials.get("bi") or "").strip()
+        pos_id = str(sched.credentials.get("pos") or "").strip()
+        ec_id = str(sched.credentials.get("ec") or "").strip()
+        if not (bi_id and pos_id and ec_id):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="请先配置并保存 BI / POS / EC 托管账号后再试跑",
+            )
+        self._validate_credential(bi_id, user.tenant_id, user.role)
+        self._validate_credential(pos_id, user.tenant_id, user.role)
+        self._validate_credential(ec_id, user.tenant_id, user.role)
+
+        running = self.find_running_job(user.tenant_id)
+        if running is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"当前租户已有正在运行的批量采集作业（{running.job_id}），请等待完成或先中断",
+            )
+
+        now_bj = _to_beijing_dt(now)
+        target_month = resolve_scheduled_target_month(now_bj, strategy=sched.month_strategy)
+        payload = BulkCollectCreateRequest(
+            target_month=target_month,
+            area_code=sched.area_code,
+            subdir="",
+            credentials=BulkCredentialsPayload(bi=bi_id, pos=pos_id, ec=ec_id),
+        )
+        job = self.create_job(user=user, payload=payload, now=now_bj)
+        self.start_job(job.job_id, job.credential_ids, now=now_bj)
+
+        sched.last_triggered_at = now_bj.isoformat()
+        sched.last_status = "triggered"
+        sched.last_job_id = job.job_id
+        sched.last_message = f"手动试跑触发 {target_month} 采集（作业 {job.job_id}）"
+        self._schedules[user.tenant_id] = sched
+        self._persist_schedule(sched)
+        return {
+            "target_month": target_month,
+            "job": job.to_dict(),
+            "schedule": sched.to_dict(now=now_bj, scheduler_enabled=self._is_scheduler_enabled()),
+        }
+
+    def tick_schedules(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """检查所有启用定时的租户：同一天同一 HH:MM 槽位仅触发一次，运行中防重入跳过并落盘状态。"""
+        now_bj = _to_beijing_dt(now)
+        cur_hhmm = now_bj.strftime("%H:%M")
+        slot_key = f"{now_bj.strftime('%Y-%m-%d')} {cur_hhmm}"
+        events: list[dict[str, Any]] = []
+
+        for sched in list(self._schedules.values()):
+            if not sched.enabled:
+                continue
+            if cur_hhmm not in sched.run_times:
+                continue
+            if sched.last_slot_key == slot_key:
+                continue
+
+            sched.last_slot_key = slot_key
+            sched.last_triggered_at = now_bj.isoformat()
+            running = self.find_running_job(sched.tenant_id)
+            if running is not None:
+                sched.last_status = "skipped_running"
+                sched.last_message = f"检测到运行中作业 {running.job_id}，已跳过定时槽位 {slot_key}"
+                try:
+                    self._persist_schedule(sched)
+                except Exception:
+                    pass
+                events.append(
+                    {
+                        "tenant_id": sched.tenant_id,
+                        "slot_key": slot_key,
+                        "action": "skipped_running",
+                        "running_job_id": running.job_id,
+                    }
+                )
+                continue
+
+            target_month = resolve_scheduled_target_month(now_bj, strategy=sched.month_strategy)
+            try:
+                bi_id = str(sched.credentials.get("bi") or "").strip()
+                pos_id = str(sched.credentials.get("pos") or "").strip()
+                ec_id = str(sched.credentials.get("ec") or "").strip()
+                if not (bi_id and pos_id and ec_id):
+                    raise ValueError("定时配置缺少托管账号引用")
+                actor = _ScheduledActor(
+                    tenant_id=sched.tenant_id,
+                    user_id=sched.updated_by_user_id or f"scheduler:{sched.tenant_id}",
+                    role="ADMIN",
+                )
+                payload = BulkCollectCreateRequest(
+                    target_month=target_month,
+                    area_code=sched.area_code,
+                    subdir="",
+                    credentials=BulkCredentialsPayload(bi=bi_id, pos=pos_id, ec=ec_id),
+                )
+                job = self.create_job(user=actor, payload=payload, now=now_bj)
+                self.start_job(job.job_id, job.credential_ids, now=now_bj)
+                sched.last_status = "triggered"
+                sched.last_job_id = job.job_id
+                sched.last_message = f"定时触发 {target_month} 采集（槽位 {slot_key}，作业 {job.job_id}）"
+                try:
+                    self._persist_schedule(sched)
+                except Exception:
+                    pass
+                events.append(
+                    {
+                        "tenant_id": sched.tenant_id,
+                        "slot_key": slot_key,
+                        "action": "triggered",
+                        "target_month": target_month,
+                        "job_id": job.job_id,
+                    }
+                )
+            except Exception as exc:
+                detail = getattr(exc, "detail", None) or f"{type(exc).__name__}"
+                sched.last_status = "failed"
+                sched.last_message = f"定时触发失败（{slot_key}）: {detail}"
+                try:
+                    self._persist_schedule(sched)
+                except Exception:
+                    pass
+                _LOGGER.warning("租户 %s 定时批量采集触发失败: %s", sched.tenant_id, type(exc).__name__)
+                events.append(
+                    {
+                        "tenant_id": sched.tenant_id,
+                        "slot_key": slot_key,
+                        "action": "failed",
+                        "target_month": target_month,
+                    }
+                )
+        return events
+
+    async def start_scheduler(self, *, poll_interval_sec: float = 20.0) -> None:
+        """启动后台轻量级定时调度循环（幂等）。"""
+        if self._scheduler_task is not None and not self._scheduler_task.done():
+            return
+        interval = max(0.05, float(poll_interval_sec))
+        stop_ev = asyncio.Event()
+        self._scheduler_stop_event = stop_ev
+
+        async def _loop() -> None:
+            while not stop_ev.is_set():
+                try:
+                    self.tick_schedules()
+                except Exception as exc:
+                    _LOGGER.warning("批量直采定时调度轮询异常: %s", type(exc).__name__)
+                try:
+                    await asyncio.wait_for(stop_ev.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    continue
+
+        self._scheduler_task = asyncio.get_running_loop().create_task(_loop())
+
+    async def stop_scheduler(self) -> None:
+        """优雅停止后台定时调度循环。"""
+        if self._scheduler_stop_event is not None:
+            self._scheduler_stop_event.set()
+        task = self._scheduler_task
+        self._scheduler_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+
 
 def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
     """在 FastAPI 应用上挂载 W35 批量直采 REST 接口并返回服务实例。"""
@@ -1031,6 +1597,31 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
                 for spec in REPORT_CATALOG
             ],
         }
+
+    @app.get("/api/v1/bulk-collect/schedule")
+    def get_bulk_collect_schedule(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_READ)
+        return service.get_schedule_dict(user.tenant_id)
+
+    @app.put("/api/v1/bulk-collect/schedule")
+    def update_bulk_collect_schedule(
+        payload: BulkCollectScheduleUpdateRequest,
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_roles(user, ("ADMIN",))
+        return service.save_schedule(user=user, payload=payload)
+
+    @app.post("/api/v1/bulk-collect/schedule/run-now")
+    async def run_bulk_collect_schedule_now(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_roles(user, ("ADMIN",))
+        return service.trigger_schedule_run_now(user=user)
 
     @app.post("/api/v1/bulk-collect/jobs", status_code=status.HTTP_201_CREATED)
     async def create_bulk_collect_job(

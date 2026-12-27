@@ -1198,4 +1198,24 @@
     - `GET /api/v1/bulk-collect/jobs/{job_id}/files/{report_key}`
     - `GET /api/v1/bulk-collect/jobs/{job_id}/archive.zip`
   - `BulkCollectorService.get_latest_job` / `list_jobs` / `get_job` 向后兼容新增可选参数 `allow_tenant_read: bool = False`，使租户级只读 Key 可读取所绑租户下的全部直采批次，同时保持跨租户 `404` 隔离与 Bearer `USER` 归属隔离不变。
-- **验收状态（W35.10 已落盘待入库，按 W35.2 分层门禁）**：`W35`（22/22）+ `W33`（4/4）+ `W22`（5/5）+ `W08`（14/14）+ `W14` 红队（10/10）共 `55 passed`（38.51s），`W01` 配置网关 `11 passed`（0.29s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.0"`。
+- **验收状态（W35.10 已入库 `05345c0`，按 W35.2 分层门禁）**：`W35`（22/22）+ `W33`（4/4）+ `W22`（5/5）+ `W08`（14/14）+ `W14` 红队（10/10）共 `55 passed`（38.51s），`W01` 配置网关 `11 passed`（0.29s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.0"`。
+
+## 80. W35.11 批量直采定时自动采集调度与页面可视化配置
+
+> 保持 `APP_VERSION = "1.1.1"`、PG `24` 表不新增表、零新依赖；不触碰 W14 冻结安全模块；保持 W35.10 只读 `X-API-Key` 仅放行 6 个只读路由的最小权限边界不变。
+
+- **配置与调度生命周期（`core/settings.py`, `backend/app.py`, `.env.example`, `deploy/.env.docker*.example`, `docker-compose*.yml`）**：
+  - `AppSettings` 新增 `bulk_collect_scheduler_enabled: bool = False`（环境变量 `BULK_COLLECT_SCHEDULER_ENABLED`，代码默认关闭避免污染 pytest 单测；双 Compose 与三份 `.env` 模板默认 `1` 开启）；
+  - `backend/app.py::_lifespan` 在 `cfg.bulk_collect_scheduler_enabled=True` 时自动调用 `ctx.bulk_collector.start_scheduler()`，停机 `finally` 中调用 `stop_scheduler()` 优雅释放后台任务。
+- **定时配置模型、跨月推导与文件持久化（`backend/bulk_collector.py`）**：
+  - 纯函数：`resolve_scheduled_target_month(now=None, *, strategy="auto_t_minus_1") -> str`（北京时间 1 号推上月含跨年 1 月 1 日→上年 12 月，2 号起推当月）、`normalize_schedule_run_times(raw_times) -> list[str]`（严格 `HH:MM` 校验、去重排序、限制 1–4 个）、`compute_next_run_at(run_times, *, enabled, last_slot_key=None, now=None) -> str | None`；
+  - 请求契约（`ConfigDict(extra="forbid")`）：`BulkScheduleCredentialsPayload`、`BulkCollectScheduleUpdateRequest`（`enabled`、`run_times` 默认 `["09:30", "16:30"]`、`area_code` 默认 `"QY1201"`、`credentials` 仅存 ID 引用、`month_strategy="auto_t_minus_1"`）；
+  - 持久化至 `<data_dir>/bulk_collect_schedules/<tenant_id>.json`（原子写入、UTF-8 LF、零明文），随 `BulkCollectorService.__init__` 自动重载；
+  - `BulkCollectorService` 新增 `tick_schedules(now=...)`、`start_scheduler()`、`stop_scheduler()`、`get_schedule_dict()`、`save_schedule()`、`trigger_schedule_run_now()` 与 `find_running_job()`：同日同 `HH:MM` 槽位仅触发一次（持久化 `last_slot_key`），租户已有运行中作业时跳过并记录 `last_status="skipped_running"`，作业终态自动回写 `last_status` 与 `last_message`。
+- **新增 3 个 REST 接口（均强制 Bearer JWT，拒绝 `X-API-Key` 返回 `401`）**：
+  - `GET /api/v1/bulk-collect/schedule`（`PERM_TASK_READ`）：返回当前租户定时配置、最近执行状态与下次预计触发时间（北京时间）；
+  - `PUT /api/v1/bulk-collect/schedule`（仅 `ADMIN`）：保存定时配置，启用态前置校验 `bi/pos/ec` 三个托管账号均存在、有效且属于当前租户；
+  - `POST /api/v1/bulk-collect/schedule/run-now`（仅 `ADMIN`）：按当前定时配置与跨月规则立即试跑一次，已有运行中作业返回 `409`。
+- **前端可视化卡片（`frontend/src/{types/api.ts,api/bulk_collect.ts,views/BulkCollectView.vue}`）**：
+  - `BulkCollectView.vue` 新增紧凑「定时自动采集」配置卡片（管理员可启用/停用、增删 1–4 个北京时间时刻、一键引用当前已选账号与区域、保存并立即试跑；普通用户仅只读展示，隐藏全部编辑按钮；禁用词 0 命中）。
+- **验收状态（W35.11 已通过分层门禁）**：后端 `W35`（22/22）+ `W35.11`（5/5）+ `W33`（4/4）+ `W14` 红队（10/10）共 `41 passed`（20.22s）；前端 `vue-tsc` 0 错误、`vitest` `40 files / 164 passed`（12.15s，含 `w35_bulk_collect` 11/11 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（3.55s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.1"`。

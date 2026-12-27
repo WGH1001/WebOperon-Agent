@@ -6,6 +6,9 @@ import type {
   BulkCollectDeleteResult,
   BulkCollectJob,
   BulkCollectRetryMode,
+  BulkCollectSchedule,
+  BulkCollectScheduleRunNowResponse,
+  BulkCollectScheduleUpdatePayload,
   CredentialOption,
 } from '../types/api';
 
@@ -192,5 +195,25 @@ export function downloadBulkCollectFile(
   return fetchAuthedBlob(
     `/api/v1/bulk-collect/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(reportKey)}`,
     fallbackName,
+  );
+}
+
+export function fetchBulkCollectSchedule(): Promise<BulkCollectSchedule> {
+  return requestAuthedJson<BulkCollectSchedule>('/api/v1/bulk-collect/schedule');
+}
+
+export function updateBulkCollectSchedule(
+  payload: BulkCollectScheduleUpdatePayload,
+): Promise<BulkCollectSchedule> {
+  return requestAuthedJson<BulkCollectSchedule>('/api/v1/bulk-collect/schedule', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function runBulkCollectScheduleNow(): Promise<BulkCollectScheduleRunNowResponse> {
+  return requestAuthedJson<BulkCollectScheduleRunNowResponse>(
+    '/api/v1/bulk-collect/schedule/run-now',
+    { method: 'POST' },
   );
 }

@@ -1577,9 +1577,13 @@ def create_backend_app(
         if start_background_reaper:
             await task_manager.start_reaper()
             await batch_manager.start()
+        if cfg.bulk_collect_scheduler_enabled and getattr(ctx, "bulk_collector", None) is not None:
+            await ctx.bulk_collector.start_scheduler()
         try:
             yield
         finally:
+            if getattr(ctx, "bulk_collector", None) is not None:
+                await ctx.bulk_collector.stop_scheduler()
             await batch_manager.stop()
             await task_manager.stop()
             await eff_pool.close()

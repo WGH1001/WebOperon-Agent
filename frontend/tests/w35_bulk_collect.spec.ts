@@ -8,7 +8,12 @@ import router from '../src/router';
 import { useAuthStore } from '../src/stores/auth';
 import BulkCollectView from '../src/views/BulkCollectView.vue';
 import LoginView from '../src/views/LoginView.vue';
-import type { AllowlistProfile, BulkCollectCatalog, BulkCollectJob } from '../src/types/api';
+import type {
+  AllowlistProfile,
+  BulkCollectCatalog,
+  BulkCollectJob,
+  BulkCollectSchedule,
+} from '../src/types/api';
 
 vi.mock('../src/api/bulk_collect', () => ({
   fetchBulkCollectCatalog: vi.fn(),
@@ -22,6 +27,9 @@ vi.mock('../src/api/bulk_collect', () => ({
   downloadBulkCollectArchive: vi.fn(),
   downloadBulkCollectFile: vi.fn(),
   fetchBulkCollectManifest: vi.fn(),
+  fetchBulkCollectSchedule: vi.fn(),
+  updateBulkCollectSchedule: vi.fn(),
+  runBulkCollectScheduleNow: vi.fn(),
 }));
 
 const BANNED_TERM_RE =
@@ -138,11 +146,33 @@ function makeJob(overrides: Partial<BulkCollectJob> = {}): BulkCollectJob {
   };
 }
 
+function makeSchedule(overrides: Partial<BulkCollectSchedule> = {}): BulkCollectSchedule {
+  return {
+    tenant_id: 'tenant_a',
+    enabled: false,
+    run_times: ['09:30', '16:30'],
+    area_code: 'QY1201',
+    credentials: { bi: '', pos: '', ec: '' },
+    month_strategy: 'auto_t_minus_1',
+    last_triggered_at: null,
+    last_slot_key: null,
+    last_status: null,
+    last_job_id: null,
+    last_message: null,
+    next_run_at: null,
+    updated_at: null,
+    updated_by_user_id: null,
+    scheduler_enabled: true,
+    ...overrides,
+  };
+}
+
 describe('W35 BulkCollectView 一键批量采集', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setActivePinia(createPinia());
     seedAuth('USER');
+    vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(makeSchedule());
   });
 
   async function mountView() {
@@ -700,5 +730,105 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('W35.11 renders scheduled bulk-collect card for ADMIN (edit/copy/save/run-now) and read-only view for USER with zero banned terms', async () => {
+    vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+    vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [] });
+
+    // 1. 普通用户（USER）仅只读展示定时状态，隐藏修改与操作按钮
+    seedAuth('USER');
+    vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(
+      makeSchedule({
+        enabled: true,
+        run_times: ['09:30', '16:30'],
+        credentials: { bi: 'cred_bi', pos: 'cred_pos', ec: 'cred_ec' },
+        last_status: 'completed',
+        last_triggered_at: '2026-12-27T09:30:00+08:00',
+        next_run_at: '2026-12-27T16:30:00+08:00',
+        last_message: '采集完成（2026-12，成功 24/24）',
+      }),
+    );
+    const userWrap = await mountView();
+    expect(userWrap.find('[data-testid="bulk-schedule-panel"]').exists()).toBe(true);
+    expect(userWrap.find('[data-testid="bulk-schedule-enabled-badge"]').text()).toBe('已启用');
+    expect(userWrap.find('[data-testid="bulk-schedule-month-rule"]').text()).toContain(
+      '每月 1 号自动采上月月结，2 号起采当月 T-1',
+    );
+    expect(userWrap.find('[data-testid="bulk-schedule-readonly"]').exists()).toBe(true);
+    expect(userWrap.find('[data-testid="bulk-schedule-enabled-toggle"]').exists()).toBe(false);
+    expect(userWrap.find('[data-testid="bulk-schedule-save-btn"]').exists()).toBe(false);
+    expect(userWrap.find('[data-testid="bulk-schedule-run-now-btn"]').exists()).toBe(false);
+    expect(userWrap.text()).not.toMatch(BANNED_TERM_RE);
+    userWrap.unmount();
+
+    // 2. 管理员（ADMIN）可编辑时间点、一键引用当前已选账号与区域、保存并立即试跑一次
+    seedAuth('ADMIN');
+    vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(makeSchedule());
+    const savedSchedule = makeSchedule({
+      enabled: true,
+      run_times: ['09:30', '12:00', '16:30'],
+      area_code: 'QY1201',
+      credentials: { bi: 'cred_bi', pos: 'cred_pos', ec: 'cred_ec' },
+      next_run_at: '2026-12-27T12:00:00+08:00',
+    });
+    vi.mocked(bulkApi.updateBulkCollectSchedule).mockResolvedValue(savedSchedule);
+    const runNowJob = makeJob({
+      job_id: 'bc_20261227100000_sched1',
+      status: 'completed',
+      summary: { total: 24, success: 24, failed: 0, pending: 0 },
+      total: 24,
+    });
+    vi.mocked(bulkApi.runBulkCollectScheduleNow).mockResolvedValue({
+      target_month: '2026-12',
+      job: runNowJob,
+      schedule: {
+        ...savedSchedule,
+        last_status: 'triggered',
+        last_job_id: runNowJob.job_id,
+        last_triggered_at: '2026-12-27T10:00:00+08:00',
+      },
+    });
+
+    const adminWrap = await mountView();
+    expect(adminWrap.find('[data-testid="bulk-schedule-readonly"]').exists()).toBe(false);
+    expect(adminWrap.find('[data-testid="bulk-schedule-time-chip-09:30"]').exists()).toBe(true);
+    expect(adminWrap.find('[data-testid="bulk-schedule-time-chip-16:30"]').exists()).toBe(true);
+
+    // 添加新时刻 12:00
+    await adminWrap.find('[data-testid="bulk-schedule-new-time-input"]').setValue('12:00');
+    await adminWrap.find('[data-testid="bulk-schedule-add-time-btn"]').trigger('click');
+    await flushPromises();
+    expect(adminWrap.find('[data-testid="bulk-schedule-time-chip-12:00"]').exists()).toBe(true);
+
+    // 一键引用当前已选托管账号与区域
+    await adminWrap.find('[data-testid="bulk-schedule-copy-current-btn"]').trigger('click');
+    await flushPromises();
+    expect((adminWrap.find('[data-testid="bulk-schedule-cred-bi"]').element as HTMLSelectElement).value).toBe('cred_bi');
+    expect((adminWrap.find('[data-testid="bulk-schedule-cred-pos"]').element as HTMLSelectElement).value).toBe('cred_pos');
+    expect((adminWrap.find('[data-testid="bulk-schedule-cred-ec"]').element as HTMLSelectElement).value).toBe('cred_ec');
+
+    // 开启开关并保存
+    await adminWrap.find('[data-testid="bulk-schedule-enabled-toggle"]').setValue(true);
+    await adminWrap.find('[data-testid="bulk-schedule-save-btn"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.updateBulkCollectSchedule).toHaveBeenCalledWith({
+      enabled: true,
+      run_times: ['09:30', '12:00', '16:30'],
+      area_code: 'QY1201',
+      credentials: { bi: 'cred_bi', pos: 'cred_pos', ec: 'cred_ec' },
+      month_strategy: 'auto_t_minus_1',
+    });
+    expect(adminWrap.find('[data-testid="bulk-schedule-enabled-badge"]').text()).toBe('已启用');
+
+    // 立即试跑一次并刷新进度面板
+    await adminWrap.find('[data-testid="bulk-schedule-run-now-btn"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.runBulkCollectScheduleNow).toHaveBeenCalledTimes(1);
+    expect(adminWrap.find('[data-testid="bulk-progress-panel"]').exists()).toBe(true);
+    expect(adminWrap.find('[data-testid="bulk-job-status"]').text()).toBe('全部完成');
+    expect(adminWrap.text()).not.toMatch(BANNED_TERM_RE);
+    adminWrap.unmount();
   });
 });

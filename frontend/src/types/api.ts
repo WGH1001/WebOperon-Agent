@@ -1149,3 +1149,43 @@ export interface BulkCollectCreatePayload {
     ec: string;
   };
 }
+
+export type BulkCollectScheduleMonthStrategy = 'auto_t_minus_1';
+
+export interface BulkCollectScheduleCredentials {
+  bi: string;
+  pos: string;
+  ec: string;
+}
+
+export interface BulkCollectSchedule {
+  tenant_id: string;
+  enabled: boolean;
+  run_times: string[];
+  area_code: string;
+  credentials: BulkCollectScheduleCredentials;
+  month_strategy: BulkCollectScheduleMonthStrategy;
+  last_triggered_at: string | null;
+  last_slot_key: string | null;
+  last_status: string | null;
+  last_job_id: string | null;
+  last_message: string | null;
+  next_run_at: string | null;
+  updated_at: string | null;
+  updated_by_user_id: string | null;
+  scheduler_enabled: boolean;
+}
+
+export interface BulkCollectScheduleUpdatePayload {
+  enabled: boolean;
+  run_times: string[];
+  area_code: string;
+  credentials: BulkCollectScheduleCredentials;
+  month_strategy: BulkCollectScheduleMonthStrategy;
+}
+
+export interface BulkCollectScheduleRunNowResponse {
+  target_month: string;
+  job: BulkCollectJob;
+  schedule: BulkCollectSchedule;
+}

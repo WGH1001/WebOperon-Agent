@@ -145,7 +145,7 @@ class AppSettings(BaseModel):
     # W24 · 自由访问模式内网/回环开关（代码/开发默认 True，生产模板默认收紧为 0）
     free_browse_allow_private_ip: bool = Field(default=True)
 
-    # W35.9 / W35.10 · 批量直采默认调度/超时参数（103 生产实测稳定口径）与跨机只读 API Key 鉴权
+    # W35.9 / W35.10 / W35.11 · 批量直采默认调度/超时参数、跨机只读 API Key 鉴权与定时调度器开关
     bulk_collect_serial_systems: bool = Field(default=False)
     bulk_collect_finebi_concurrency: int = Field(default=3, ge=1, le=6)
     bulk_collect_page_timeout_ms: int = Field(default=300000, ge=5000, le=600000)
@@ -153,6 +153,7 @@ class AppSettings(BaseModel):
     bulk_collect_login_max_attempts: int = Field(default=5, ge=1, le=10)
     bulk_collect_read_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
     bulk_collect_read_api_tenant_id: str = Field(default="tenant_a")
+    bulk_collect_scheduler_enabled: bool = Field(default=False)
 
     @model_validator(mode="after")
     def _validate_demo_login(self) -> "AppSettings":
@@ -320,6 +321,7 @@ class AppSettings(BaseModel):
             bulk_collect_read_api_tenant_id=(
                 (src.get("BULK_COLLECT_READ_API_TENANT_ID") or "tenant_a").strip() or "tenant_a"
             ),
+            bulk_collect_scheduler_enabled=_parse_bool(src.get("BULK_COLLECT_SCHEDULER_ENABLED"), False),
         )
 
     @staticmethod
