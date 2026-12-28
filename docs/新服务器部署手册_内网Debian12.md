@@ -149,11 +149,10 @@ weboperon-deploy-1.1.2/
 
 ```bash
 # 本地上传至目标服务器（MobaXterm 拖拽或 scp）
-scp weboperon-deploy-1.1.2.tar.gz root@<服务器IP>:/opt/weboperon/
+scp weboperon-deploy-1.1.2.tar.gz root@<服务器IP>:/root/
 
 # 服务器解压并一键安装（最小化 Debian 12 默认未装 sudo，root 下直接执行 ./install.sh）
-mkdir -p /opt/weboperon
-cd /opt/weboperon
+cd /root
 tar -xzf weboperon-deploy-1.1.2.tar.gz
 cd weboperon-deploy-1.1.2
 chmod +x install.sh ctl.sh
@@ -204,7 +203,7 @@ vim .env
 生成四条随机值：
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.2
+cd /root/weboperon-deploy-1.1.2
 openssl rand -hex 24   # 第 1 条：POSTGRES_PASSWORD
 openssl rand -hex 32   # 第 2 条：VAULT_MASTER_KEY
 openssl rand -hex 32   # 第 3 条：JWT_SECRET_KEY
@@ -484,14 +483,14 @@ docker compose -f docker-compose.prod.yml up -d --force-recreate --no-build
 如果已部署过且需要重置密码，直接编辑 `.env` 中的 `ADMIN_INITIAL_PASSWORD` 后执行：
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.2
+cd /root/weboperon-deploy-1.1.2
 ./install.sh --reset-password --skip-checksum --skip-load
 ```
 
 或手动执行 seed：
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.2
+cd /root/weboperon-deploy-1.1.2
 docker compose -f docker-compose.prod.yml exec -T \
   -e DEMO_LOGIN_TENANT_ID=tenant_a \
   -e ADMIN_INITIAL_PASSWORD='<新密码，至少 8 位>' \
@@ -503,7 +502,7 @@ docker compose -f docker-compose.prod.yml exec -T \
 ### 2.6 验收五连
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.2
+cd /root/weboperon-deploy-1.1.2
 
 # ① 五个容器均 Up / healthy，且镜像 tag 均为 1.1.2（app / browser-farm / nginx）
 ./ctl.sh status
@@ -553,9 +552,9 @@ chmod 600 /opt/backup/weboperon-data-$(date +%F).tgz
 适用场景：旧目录已采用 `./data/pgdata` + `./data/app-data` 绑定目录挂载（如 `10.0.2.103` 上的 `weboperon-deploy-1.1.1`），升级至 `weboperon-deploy-1.1.2`。
 
 ```bash
-OLD_DIR="/opt/weboperon/weboperon-deploy-1.1.1"
-NEW_TAR="/opt/weboperon/weboperon-deploy-1.1.2.tar.gz"
-NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.2"
+OLD_DIR="/root/weboperon-deploy-1.1.1"
+NEW_TAR="/root/weboperon-deploy-1.1.2.tar.gz"
+NEW_DIR="/root/weboperon-deploy-1.1.2"
 
 # 1. 在旧目录做一次逻辑备份并优雅停机（确保 PG 数据页落盘一致）
 cd "${OLD_DIR}"
@@ -563,7 +562,7 @@ cd "${OLD_DIR}"
 ./ctl.sh down
 
 # 2. 解压新版部署包（与旧目录平级，切勿覆盖旧目录以便随时回退）
-cd /opt/weboperon
+cd /root
 tar -xzf "${NEW_TAR}"
 
 # 3. 带权限完整复制 .env 与 ./data/（-a 保留 postgres uid 70 与 app uid 10001）
@@ -596,8 +595,8 @@ chmod +x install.sh ctl.sh
 > **严禁**跳过停机步骤直接复制运行中的 PG 数据目录，否则可能导致数据页不一致。
 
 ```bash
-OLD_DIR="/opt/weboperon/weboperon-deploy-old"
-NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.2"
+OLD_DIR="/root/weboperon-deploy-old"
+NEW_DIR="/root/weboperon-deploy-1.1.2"
 
 # 1. 确认旧命名卷名称（通常为 weboperon_pgdata 或 <项目名>_weboperon_pgdata）
 docker volume ls | grep pgdata
@@ -609,7 +608,7 @@ cd "${OLD_DIR}"
 docker compose -f docker-compose.prod.yml down
 
 # 3. 解压新版部署包并复制 .env
-cd /opt/weboperon
+cd /root
 tar -xzf weboperon-deploy-1.1.2.tar.gz
 cp -a "${OLD_DIR}/.env" "${NEW_DIR}/.env"
 
@@ -653,8 +652,8 @@ docker compose -f docker-compose.prod.yml exec -T postgres \
 升级后若发现异常（如健康检查失败、接口报错或版本不符），立即按以下步骤回退到升级前保留的旧目录：
 
 ```bash
-NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.2"
-OLD_DIR="/opt/weboperon/weboperon-deploy-1.1.1"
+NEW_DIR="/root/weboperon-deploy-1.1.2"
+OLD_DIR="/root/weboperon-deploy-1.1.1"
 
 # 1. 停止新版容器（不删除任何数据）
 cd "${NEW_DIR}"
@@ -688,7 +687,7 @@ cd "${OLD_DIR}"
 1. 推荐：登录网页后直接在界面右上角自助改密或由管理员在「用户管理」中重置；
 2. 命令行按 `.env` 同步重置 `admin1` / `op1`：先改 `.env` 中的 `ADMIN_INITIAL_PASSWORD`，再执行：
    ```bash
-   cd /opt/weboperon/weboperon-deploy-1.1.2
+   cd /root/weboperon-deploy-1.1.2
    ./install.sh --reset-password --skip-checksum --skip-load
    ```
 
@@ -705,7 +704,7 @@ PostgreSQL 官方镜像只在 **`./data/pgdata` 第一次初始化**时读取 `P
 #### D. 测试机彻底清库重装（会清空全部数据，仅限测试环境）
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.2
+cd /root/weboperon-deploy-1.1.2
 ./ctl.sh down
 rm -rf ./data/pgdata ./data/redis-data ./data/app-data
 # 如需同时固定初始登录密码，此时编辑 .env 中的 ADMIN_INITIAL_PASSWORD
