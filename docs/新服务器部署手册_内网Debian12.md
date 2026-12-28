@@ -1,10 +1,10 @@
 # 新服务器部署手册（Debian 12 · 公司内网 · 行者 WebOperon）
 
-> 适用场景：公司分配一台全新 IP 的最小化 Debian 12（x86_64）虚拟机/物理机，离线部署 **行者 · WebOperon V1.1.1（含 W33 绑定目录挂载、W35.8 24 表批量直采封板、W35.9 弱网调度与 W35.10 默认参数收口及跨机只读 API Key 鉴权）** 五容器应用；同时涵盖常规换目录无损升级、旧版命名卷一次性迁移与 3 分钟快速回退。
+> 适用场景：公司分配一台全新 IP 的最小化 Debian 12（x86_64）虚拟机/物理机，离线部署 **行者 · WebOperon V1.1.2（含 W33 绑定目录挂载、W35.8 24 表批量直采、W35.9 弱网调度、W35.10 默认参数收口与跨机只读 API Key 鉴权、W35.11 批量直采定时自动采集与页面可视化配置）** 五容器应用；同时涵盖常规换目录无损升级、旧版命名卷一次性迁移与 3 分钟快速回退。
 >
 > 端口与架构口径：生产入口默认 **80**（`NGINX_HTTP_PORT`，可经 `--port <端口>` 调整）；本地开发/冒烟为 **8080**；PostgreSQL 在生产编排中不暴露宿主机端口（本地开发编排映射 **15433**）；严禁分配禁用端口 **8081**（VMware NAT）。服务器按“一台机器一个智能体、一个独立 IP”分配，行者默认使用 80，无需与其他智能体错开端口。Debian 12 默认在 `root` 会话下直接执行 `./install.sh` / `./ctl.sh`，**无需加 `sudo`**。
 >
-> 核心思路：**公司网络外网受限，系统软件源与 Docker 安装走国内镜像；应用镜像用离线包带走，不在服务器上联网拉取或构建。** 裸机初始化与标书/合同手册保持同一套流程；第二章起按行者 V1.1.1 规范定制。
+> 核心思路：**公司网络外网受限，系统软件源与 Docker 安装走国内镜像；应用镜像用离线包带走，不在服务器上联网拉取或构建。** 裸机初始化与标书/合同手册保持同一套流程；第二章起按行者 V1.1.2 规范定制。
 
 ---
 
@@ -107,17 +107,17 @@ docker run --rm hello-world && docker compose version
 
 ---
 
-## 二、行者 WebOperon 离线应用部署（V1.1.1）
+## 二、行者 WebOperon 离线应用部署（V1.1.2）
 
 ### 2.1 离线部署包目录结构
 
-解压 `weboperon-deploy-1.1.1.tar.gz`（约 **884.96 MiB** / `927,949,441` 字节，SHA-256：`733b16d2cacfa0f1a9cc04345107891eef17a1b77da0b88f498f20ff5fffb8e7`）后，顶层目录名为 `weboperon-deploy-1.1.1/`：
+解压 `weboperon-deploy-1.1.2.tar.gz`（约 **884.97 MiB** / `927,955,873` 字节，SHA-256：`6f1b383759b2835ae9c65e42ea4b3cbc29db969a0bbbcf0f544f0725a138caaf`）后，顶层目录名为 `weboperon-deploy-1.1.2/`：
 
 ```text
-weboperon-deploy-1.1.1/
-├── weboperon-app.tar              # 后端服务镜像（weboperon-app:1.1.1）
-├── weboperon-browser-farm.tar     # Chromium 浏览器农场镜像（weboperon-browser-farm:1.1.1）
-├── weboperon-infra.tar            # 基础设施镜像（weboperon-nginx:1.1.1 + postgres:16.8-alpine + redis:7.4.3-alpine）
+weboperon-deploy-1.1.2/
+├── weboperon-app.tar              # 后端服务镜像（weboperon-app:1.1.2）
+├── weboperon-browser-farm.tar     # Chromium 浏览器农场镜像（weboperon-browser-farm:1.1.2）
+├── weboperon-infra.tar            # 基础设施镜像（weboperon-nginx:1.1.2 + postgres:16.8-alpine + redis:7.4.3-alpine）
 ├── docker-compose.prod.yml        # 五容器生产编排（固定 name: weboperon，全绑定目录挂载，固定镜像 tag）
 ├── install.sh                     # 一键安装：生成/核验 .env → 校验 SHA256SUMS → docker load → 启动 → 探活 → 种子账号
 ├── ctl.sh                         # 日常运维：status/health/logs/restart/recreate/up/down/backup（自动探测 prod compose）
@@ -132,7 +132,7 @@ weboperon-deploy-1.1.1/
 └── SHA256SUMS                     # 全部 12 项产物的 SHA-256 校验清单
 ```
 
-> Compose 中虽保留了 `build:` 段，但离线部署**只使用 `--no-build`**（`install.sh` 与 `./ctl.sh up` 已内置），不要执行 `--build`；离线包内不含构建上下文与 Dockerfile。镜像标签均已锁定具体版本号（如 `1.1.1`），严禁使用 `:latest` 或在 `.env` 中覆盖镜像版本 tag。
+> Compose 中虽保留了 `build:` 段，但离线部署**只使用 `--no-build`**（`install.sh` 与 `./ctl.sh up` 已内置），不要执行 `--build`；离线包内不含构建上下文与 Dockerfile。镜像标签均已锁定具体版本号（如 `1.1.2`），严禁使用 `:latest` 或在 `.env` 中覆盖镜像版本 tag。
 
 ### 2.2 数据持久化目录规范（彻底取消命名卷）
 
@@ -149,13 +149,13 @@ weboperon-deploy-1.1.1/
 
 ```bash
 # 本地上传至目标服务器（MobaXterm 拖拽或 scp）
-scp weboperon-deploy-1.1.1.tar.gz root@<服务器IP>:/opt/weboperon/
+scp weboperon-deploy-1.1.2.tar.gz root@<服务器IP>:/opt/weboperon/
 
 # 服务器解压并一键安装（最小化 Debian 12 默认未装 sudo，root 下直接执行 ./install.sh）
 mkdir -p /opt/weboperon
 cd /opt/weboperon
-tar -xzf weboperon-deploy-1.1.1.tar.gz
-cd weboperon-deploy-1.1.1
+tar -xzf weboperon-deploy-1.1.2.tar.gz
+cd weboperon-deploy-1.1.2
 chmod +x install.sh ctl.sh
 
 ./install.sh                  # 默认 80，内网开箱显示 admin1/op1 快捷登录卡片（SHOW_DEMO_LOGIN=1）
@@ -171,7 +171,7 @@ chmod +x install.sh ctl.sh
 2. **前置安全校验**：校验四项必填密钥、`VAULT_MASTER_KEY` 长度（43/44 字符 URL-safe Base64 或 64 位 hex）以及 `NGINX_CLIENT_MAX_BODY_MB >= MAX_UPLOAD_FILE_MB + 5`（默认 `410 >= 200 + 5`）；
 3. **初始化绑定数据目录**：创建 `data/pgdata`、`data/redis-data`、`data/app-data/{audit_frames,uploads,distilled_scripts}`，且**仅**对 `data/app-data` 执行 `chown -R 10001:10001`（绝不触碰 `data/pgdata` 权限）；
 4. **校验与启动**：核验 `SHA256SUMS` 全部 12 项文件，执行 `docker load` 导入全部 3 卷离线镜像，并执行 `docker compose -f docker-compose.prod.yml up -d --no-build`；
-5. **健康与版本探活**：等待五容器健康且 `http://127.0.0.1:${NGINX_HTTP_PORT}/health` 返回 200，解析并打印响应中的 `version` 校验信息（预期 `1.1.1`）；
+5. **健康与版本探活**：等待五容器健康且 `http://127.0.0.1:${NGINX_HTTP_PORT}/health` 返回 200，解析并打印响应中的 `version` 校验信息（预期 `1.1.2`）；
 6. **幂等初始化账号**：调用 `scripts/seed_dev_accounts.py` 自动创建/核对 `admin1`（ADMIN）与 `op1`（USER），仅传 `--reset-password` 时覆盖既有密码，最后输出真实访问地址与初始账号信息。
 
 > **模型 Key 不是启动前提**：`SILICONFLOW_API_KEY` / `PRIVATE_API_KEY` 可以留空，安装完五容器即可正常启动，后续按 2.4.3 补填并执行 `./ctl.sh recreate app` 即可。
@@ -204,7 +204,7 @@ vim .env
 生成四条随机值：
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.1
+cd /opt/weboperon/weboperon-deploy-1.1.2
 openssl rand -hex 24   # 第 1 条：POSTGRES_PASSWORD
 openssl rand -hex 32   # 第 2 条：VAULT_MASTER_KEY
 openssl rand -hex 32   # 第 3 条：JWT_SECRET_KEY
@@ -403,7 +403,46 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "X-API-Key: <你的只读Key
 
 > 审计与防泄保障：使用 `X-API-Key` 访问 6 个只读接口时，HTTP 流量日志会自动归属到绑定租户并记录 `actor_role=API_KEY_READ`、`user_id=apikey:bulk_collect_read`，全程不记录也不回显 Key 明文。
 
-#### 2.4.7 当前内网演示环境实测口径（可按需覆盖）
+#### 2.4.7 【V1.1.2 / W35.11】批量直采定时自动采集调度
+
+V1.1.2 将 W35.11 批量直采定时自动采集随离线包正式发布：管理员可在「一键批量采集」页面开启租户级定时任务，服务端按北京时间每日定时创建并启动批量直采作业，实现与下游智能体自动取数的无人值守闭环。该功能不新增数据库表，配置与运行状态原子写入 `./data/app-data/bulk_collect_schedules/<tenant_id>.json`，容器重启后自动重载。
+
+##### ① 调度器开关环境变量
+
+| 环境变量 | 代码默认值 | `docker-compose*.yml` / `.env` 模板默认值 | 说明 |
+| --- | --- | --- | --- |
+| `BULK_COLLECT_SCHEDULER_ENABLED` | `0`（关闭，避免污染单测） | `1`（开启） | `1`=应用启动时开启后台调度循环（约每 20 秒检查一次）；`0`=关闭自动触发（已保存的定时配置与页面「立即试跑一次」仍可使用） |
+
+`.env` 配置示例（中文注释必须独立成行，严禁行尾加 `#`）：
+
+```dotenv
+# W35.11 批量直采后台定时调度器开关（容器默认 1 开启；0 关闭自动触发）
+BULK_COLLECT_SCHEDULER_ENABLED=1
+```
+
+修改 `.env` 后执行 `./ctl.sh recreate app` 生效。
+
+##### ② 定时规则与默认参数
+
+- **执行时刻**：每日北京时间（`UTC+8`）执行，默认 `09:30`、`16:30` 两个时刻，可在页面增删为 `1~4` 个合法 `HH:MM` 时刻（自动去重排序）；
+- **跨月自动推导规则（`month_strategy=auto_t_minus_1`）**：
+  - 每月 **1 号**自动采集**上一个自然月**的完整月结数据（含 `1 月 1 日` 跨年推导至上年 `12 月`）；
+  - 每月 **2 号至月底**自动采集**当月**数据（范围当月 1 号至昨日 T-1）；
+- **默认区域与账号**：区域默认 `QY1201`；启用前须绑定当前租户有效的 BI / POS / EC 三项托管账号，定时配置仅保存托管账号 ID 引用，不落盘任何明文密码；
+- **防重复与防重入**：同一天同一时刻槽位仅触发一次（持久化 `last_slot_key`，容器重启不重复触发）；若当前租户已有 `queued` / `running` 批量采集作业，本次跳过并记录 `skipped_running`，不并发叠加；
+- **执行状态**：页面展示最近执行状态（`triggered` / `skipped_running` / `completed` / `partial_failed` / `failed` / `cancelled`）、最近执行时间（北京时间）、关联作业号与下次预计触发时间。
+
+##### ③ 页面配置与接口
+
+管理员登录 →「一键批量采集」→「定时自动采集」卡片 → 开启定时开关、选择 BI / POS / EC 托管账号与区域、设置每日执行时刻 → 点击「保存定时配置」；可点击「立即试跑一次」按当前规则立即触发一次采集。普通用户（`USER`）只读查看，不显示编辑与操作按钮。
+
+定时配置接口（均强制 Bearer JWT；跨机只读 `X-API-Key` 访问一律返回 `401`）：
+
+- `GET /api/v1/bulk-collect/schedule`：查看当前租户定时配置、调度器开关、最近状态与下次执行时间；
+- `PUT /api/v1/bulk-collect/schedule`（仅 `ADMIN`）：保存定时配置，启用时校验三项托管账号归属当前租户且有效；
+- `POST /api/v1/bulk-collect/schedule/run-now`（仅 `ADMIN`）：立即试跑一次；当前租户已有运行中作业时返回 `409`。
+
+#### 2.4.8 当前内网演示环境实测口径（可按需覆盖）
 
 ```dotenv
 # 仅 TUN 代理 Fake-IP（198.18.0.0/15）环境开启；直连保持 0
@@ -416,7 +455,7 @@ ALLOW_PROXY_FAKE_IP=0
 # LLM_DISABLE_THINKING=1
 ```
 
-#### 2.4.8 让配置生效
+#### 2.4.9 让配置生效
 
 ```bash
 # 只 restart 不会重读 .env，必须重建对应容器
@@ -445,14 +484,14 @@ docker compose -f docker-compose.prod.yml up -d --force-recreate --no-build
 如果已部署过且需要重置密码，直接编辑 `.env` 中的 `ADMIN_INITIAL_PASSWORD` 后执行：
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.1
+cd /opt/weboperon/weboperon-deploy-1.1.2
 ./install.sh --reset-password --skip-checksum --skip-load
 ```
 
 或手动执行 seed：
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.1
+cd /opt/weboperon/weboperon-deploy-1.1.2
 docker compose -f docker-compose.prod.yml exec -T \
   -e DEMO_LOGIN_TENANT_ID=tenant_a \
   -e ADMIN_INITIAL_PASSWORD='<新密码，至少 8 位>' \
@@ -464,12 +503,12 @@ docker compose -f docker-compose.prod.yml exec -T \
 ### 2.6 验收五连
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.1
+cd /opt/weboperon/weboperon-deploy-1.1.2
 
-# ① 五个容器均 Up / healthy，且镜像 tag 均为 1.1.1（app / browser-farm / nginx）
+# ① 五个容器均 Up / healthy，且镜像 tag 均为 1.1.2（app / browser-farm / nginx）
 ./ctl.sh status
 
-# ② 健康探针：status=ok、database=ok、db_dialect=postgresql、version=1.1.1
+# ② 健康探针：status=ok、database=ok、db_dialect=postgresql、version=1.1.2
 curl -fsS http://127.0.0.1/health
 
 # ③ 启动日志无报错（重点看 app 与 browser-farm）
@@ -509,14 +548,14 @@ tar czf /opt/backup/weboperon-data-$(date +%F).tgz data .env
 chmod 600 /opt/backup/weboperon-data-$(date +%F).tgz
 ```
 
-### 3.2 常规换目录无损升级（以 `1.1.0 -> 1.1.1` 为例，保留旧 `.env` 与 `./data/`）
+### 3.2 常规换目录无损升级（以 `1.1.1 -> 1.1.2` 为例，保留旧 `.env` 与 `./data/`）
 
-适用场景：旧目录已采用 `./data/pgdata` + `./data/app-data` 绑定目录挂载（如 `10.0.2.103` 上的 `weboperon-deploy-1.1.0`），升级至 `weboperon-deploy-1.1.1`。
+适用场景：旧目录已采用 `./data/pgdata` + `./data/app-data` 绑定目录挂载（如 `10.0.2.103` 上的 `weboperon-deploy-1.1.1`），升级至 `weboperon-deploy-1.1.2`。
 
 ```bash
-OLD_DIR="/opt/weboperon/weboperon-deploy-1.1.0"
-NEW_TAR="/opt/weboperon/weboperon-deploy-1.1.1.tar.gz"
-NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.1"
+OLD_DIR="/opt/weboperon/weboperon-deploy-1.1.1"
+NEW_TAR="/opt/weboperon/weboperon-deploy-1.1.2.tar.gz"
+NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.2"
 
 # 1. 在旧目录做一次逻辑备份并优雅停机（确保 PG 数据页落盘一致）
 cd "${OLD_DIR}"
@@ -539,7 +578,7 @@ cp -a "${OLD_DIR}/data/." "${NEW_DIR}/data/"
 #    BULK_COLLECT_READ_API_TENANT_ID=tenant_a
 #    如旧目录曾修改过 config/*.yaml，请按需 diff 合并至 ${NEW_DIR}/config/
 
-# 5. 在新目录启动（自动校验 SHA256SUMS、加载 1.1.1 镜像、启动并核对 /health version=1.1.1）
+# 5. 在新目录启动（自动校验 SHA256SUMS、加载 1.1.2 镜像、启动并核对 /health version=1.1.2）
 cd "${NEW_DIR}"
 chmod +x install.sh ctl.sh
 ./install.sh
@@ -558,7 +597,7 @@ chmod +x install.sh ctl.sh
 
 ```bash
 OLD_DIR="/opt/weboperon/weboperon-deploy-old"
-NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.1"
+NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.2"
 
 # 1. 确认旧命名卷名称（通常为 weboperon_pgdata 或 <项目名>_weboperon_pgdata）
 docker volume ls | grep pgdata
@@ -571,7 +610,7 @@ docker compose -f docker-compose.prod.yml down
 
 # 3. 解压新版部署包并复制 .env
 cd /opt/weboperon
-tar -xzf weboperon-deploy-1.1.1.tar.gz
+tar -xzf weboperon-deploy-1.1.2.tar.gz
 cp -a "${OLD_DIR}/.env" "${NEW_DIR}/.env"
 
 # 4. 初始化新数据目录结构
@@ -614,8 +653,8 @@ docker compose -f docker-compose.prod.yml exec -T postgres \
 升级后若发现异常（如健康检查失败、接口报错或版本不符），立即按以下步骤回退到升级前保留的旧目录：
 
 ```bash
-NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.1"
-OLD_DIR="/opt/weboperon/weboperon-deploy-1.1.0"
+NEW_DIR="/opt/weboperon/weboperon-deploy-1.1.2"
+OLD_DIR="/opt/weboperon/weboperon-deploy-1.1.1"
 
 # 1. 停止新版容器（不删除任何数据）
 cd "${NEW_DIR}"
@@ -649,7 +688,7 @@ cd "${OLD_DIR}"
 1. 推荐：登录网页后直接在界面右上角自助改密或由管理员在「用户管理」中重置；
 2. 命令行按 `.env` 同步重置 `admin1` / `op1`：先改 `.env` 中的 `ADMIN_INITIAL_PASSWORD`，再执行：
    ```bash
-   cd /opt/weboperon/weboperon-deploy-1.1.1
+   cd /opt/weboperon/weboperon-deploy-1.1.2
    ./install.sh --reset-password --skip-checksum --skip-load
    ```
 
@@ -666,7 +705,7 @@ PostgreSQL 官方镜像只在 **`./data/pgdata` 第一次初始化**时读取 `P
 #### D. 测试机彻底清库重装（会清空全部数据，仅限测试环境）
 
 ```bash
-cd /opt/weboperon/weboperon-deploy-1.1.1
+cd /opt/weboperon/weboperon-deploy-1.1.2
 ./ctl.sh down
 rm -rf ./data/pgdata ./data/redis-data ./data/app-data
 # 如需同时固定初始登录密码，此时编辑 .env 中的 ADMIN_INITIAL_PASSWORD
