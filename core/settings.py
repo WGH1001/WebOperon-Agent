@@ -156,6 +156,10 @@ class AppSettings(BaseModel):
     bulk_collect_retry_backoff_sec: str = Field(default="5,15")
     bulk_collect_auto_retry_rounds: int = Field(default=0, ge=0, le=5)
     bulk_collect_auto_retry_delays_sec: str = Field(default="60,180")
+    bulk_collect_auto_cleanup_enabled: bool = Field(default=False)
+    bulk_collect_keep_current_month: int = Field(default=3, ge=1, le=30)
+    bulk_collect_keep_history_month: int = Field(default=1, ge=1, le=12)
+    bulk_collect_incomplete_ttl_days: int = Field(default=3, ge=0, le=90)
     bulk_collect_read_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
     bulk_collect_read_api_tenant_id: str = Field(default="tenant_a")
     bulk_collect_scheduler_enabled: bool = Field(default=False)
@@ -351,6 +355,12 @@ class AppSettings(BaseModel):
             bulk_collect_auto_retry_delays_sec=(
                 (src.get("BULK_COLLECT_AUTO_RETRY_DELAYS_SEC") or "60,180").strip() or "60,180"
             ),
+            bulk_collect_auto_cleanup_enabled=_parse_bool(
+                src.get("BULK_COLLECT_AUTO_CLEANUP_ENABLED"), False
+            ),
+            bulk_collect_keep_current_month=int((src.get("BULK_COLLECT_KEEP_CURRENT_MONTH") or "3").strip()),
+            bulk_collect_keep_history_month=int((src.get("BULK_COLLECT_KEEP_HISTORY_MONTH") or "1").strip()),
+            bulk_collect_incomplete_ttl_days=int((src.get("BULK_COLLECT_INCOMPLETE_TTL_DAYS") or "3").strip()),
             bulk_collect_read_api_key=SecretStr((src.get("BULK_COLLECT_READ_API_KEY") or "").strip()),
             bulk_collect_read_api_tenant_id=(
                 (src.get("BULK_COLLECT_READ_API_TENANT_ID") or "tenant_a").strip() or "tenant_a"

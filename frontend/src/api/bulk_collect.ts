@@ -2,6 +2,7 @@ import { useAuthStore } from '../stores/auth';
 import { ApiError } from './client';
 import type {
   BulkCollectCatalog,
+  BulkCollectCleanupResult,
   BulkCollectCreatePayload,
   BulkCollectDeleteResult,
   BulkCollectJob,
@@ -169,6 +170,13 @@ export function deleteBulkCollectJob(
     `/api/v1/bulk-collect/jobs/${encodeURIComponent(jobId)}${qs}`,
     { method: 'DELETE' },
   );
+}
+
+export function cleanupBulkCollectJobs(dryRun = true): Promise<BulkCollectCleanupResult> {
+  return requestAuthedJson<BulkCollectCleanupResult>('/api/v1/bulk-collect/cleanup', {
+    method: 'POST',
+    body: JSON.stringify({ dry_run: dryRun }),
+  });
 }
 
 export function fetchBulkCollectManifest(jobId: string): Promise<Record<string, unknown>> {

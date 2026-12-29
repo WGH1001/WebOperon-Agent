@@ -1250,3 +1250,21 @@
 - **核心新增能力**：汇总发布 `W35.12`（单表默认 3 次递增退避重试 `5s -> 15s`、`partial_failed` 自动延迟补采 `2` 轮 `60s -> 180s`、终态异常残留 `pending` 兜底重试、`GET /api/v1/bulk-collect/latest?complete_only=true` 完整批次过滤）。
 - **全量发版门禁实测**：SQLite 16 核并发全量 **`354 passed, 0 failed, 0 skipped`**（83.35s）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（168.21s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 165 passed`**（10.01s，禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，6.08s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0。
 - **离线部署包**：`weboperon-deploy-1.1.3.tar.gz`（`884.98 MiB` / `927,970,452` 字节，SHA-256 `cf7f151399efa8729ddae53596b7a9520af2baa54c81c57652d168ce02c4e62e`），包内 `SHA256SUMS` 12/12 校验通过。
+
+## 83. W35.13 批量直采按月留锚点与当月滚动窗口自动/手动磁盘清理
+
+> 保持 `APP_VERSION = "1.1.3"` 冻结、PG `24` 表不改表结构、零新依赖、不触碰 W14 冻结安全模块与 `RetailInsight-Agent`；保持 W35.10 只读 `X-API-Key` 仅放行 6 个只读路由的最小权限边界不变（`POST /api/v1/bulk-collect/cleanup` 强制 Bearer JWT，拒绝 `X-API-Key` 返回 `401`）。
+
+- **保留清理配置项与编排透传（`core/settings.py`, `.env.example`, `deploy/.env.docker*.example`, `docker-compose*.yml`）**：
+  - `BULK_COLLECT_AUTO_CLEANUP_ENABLED`（`bulk_collect_auto_cleanup_enabled`，代码默认 `False` 以保持既有单测确定性；双 Compose 与 `.env` 模板默认 `1` 开启）；
+  - `BULK_COLLECT_KEEP_CURRENT_MONTH`（`bulk_collect_keep_current_month`，默认 `3`，范围 `1..30`）：当月保留最新完整 24/24 批次份数；
+  - `BULK_COLLECT_KEEP_HISTORY_MONTH`（`bulk_collect_keep_history_month`，默认 `1`，范围 `1..12`）：每个历史自然月保留最新完整 24/24 批次份数；
+  - `BULK_COLLECT_INCOMPLETE_TTL_DAYS`（`bulk_collect_incomplete_ttl_days`，默认 `3`，范围 `0..90`）：残缺/失败/已中断终态批次保留天数。
+- **保留策略规划与执行引擎（`backend/bulk_collector.py`）**：
+  - `BulkCollectorService.plan_retention_cleanup()` 与 `execute_retention_cleanup(dry_run=True|False)` 按 `target_month` 分组区分北京时间当月与历史月，恪守 4 条防误删红线：①运行中/排队中/自动补采排程中绝不删除；②每个自然月最后仅存 1 份完整 `completed`（24/24）批次绝不删除；③当月至少留最新 `keep_current_month` 份、历史月至少留最新 `keep_history_month` 份；④每次磁盘删除均经 `ensure_no_symlink_escape` 防逃逸与共享目录防冲突校验；
+  - `_run_job` 正常结束为完整 `completed`（24/24）且 `bulk_collect_auto_cleanup_enabled=True` 时自动执行 `execute_retention_cleanup(dry_run=False)`（异常捕获仅记 warning，绝不影响主采集结果）。
+- **新增手动预览与一键清理接口（`backend/bulk_collector.py`）**：
+  - `POST /api/v1/bulk-collect/cleanup`（`PERM_TASK_CANCEL`，Bearer JWT，`BulkCollectCleanupRequest(extra="forbid")` 接收 `{"dry_run": true|false}`）：管理员按租户清理、普通用户严格按归属仅清理本人批次，返回 `candidates`（含 `job_id`/`target_month`/`status`/`size_bytes`/`reason`）、`kept_count`、`reclaimable_bytes`、`deleted_count`、`deleted_job_ids`、`freed_bytes` 与 `policy`。
+- **前端可视化预览清理交互（`frontend/src/{types/api.ts,api/bulk_collect.ts,views/BulkCollectView.vue}`）**：
+  - 历史记录面板右上角新增「清理冗余批次」按钮，先调用 `dry_run: true` 预览待删明细与预计释放空间（无冗余时提示「当前没有可清理的冗余批次」），用户确认后调用 `dry_run: false` 执行清理并刷新列表（禁用词 0 命中）。
+- **验收状态（W35.13 已通过分层与专项门禁）**：后端 `tests/test_w35*.py -v` **`39 passed`**（32.95s，含 W35.13 5/5、W35.12 7/7、W35.11 5/5、W35 22/22），`W14` 红队 + `W33` **`14 passed`**（14.65s）；前端 `vue-tsc --noEmit` 0 错误、`vitest run`（`w35_bulk_collect` 13/13 + `w18` 7/7 禁用词 0 命中）**`20 passed`**（3.14s）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.75s）；双 Compose `config --quiet` 均为 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。

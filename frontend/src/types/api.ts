@@ -1142,6 +1142,35 @@ export interface BulkCollectDeleteResult {
   files_deleted: boolean;
 }
 
+export interface BulkCollectCleanupCandidate {
+  job_id: string;
+  target_month: string;
+  area_code?: string;
+  status: string;
+  created_at?: string;
+  finished_at?: string | null;
+  size_bytes: number;
+  reason: string;
+}
+
+export interface BulkCollectCleanupPolicy {
+  keep_current_month: number;
+  keep_history_month: number;
+  incomplete_ttl_days: number;
+}
+
+export interface BulkCollectCleanupResult {
+  dry_run: boolean;
+  current_month?: string;
+  policy?: BulkCollectCleanupPolicy;
+  candidates: BulkCollectCleanupCandidate[];
+  kept_count: number;
+  reclaimable_bytes: number;
+  deleted_count: number;
+  deleted_job_ids?: string[];
+  freed_bytes?: number;
+}
+
 export interface BulkCollectCreatePayload {
   target_month: string;
   area_code: string;

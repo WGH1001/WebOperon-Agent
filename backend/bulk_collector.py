@@ -161,6 +161,46 @@ class BulkCollectRetryRequest(BaseModel):
     mode: Literal["failed_only", "all"] = "failed_only"
 
 
+class BulkCollectCleanupRequest(BaseModel):
+    """W35.13 · 批量直采手动预览/执行保留策略清理请求模型（extra='forbid'）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dry_run: bool = True
+
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _compute_dir_size_bytes(directory: Path) -> int:
+    """安全统计目录内非符号链接常规文件总字节数。"""
+    if not directory.exists() or not directory.is_dir():
+        return 0
+    total = 0
+    for item in directory.rglob("*"):
+        try:
+            if item.is_symlink():
+                continue
+            if item.is_file():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
 DEFAULT_SCHEDULE_RUN_TIMES: tuple[str, ...] = ("09:30", "16:30")
 ScheduleMonthStrategy = Literal["auto_t_minus_1"]
 _SCHEDULE_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
@@ -503,6 +543,266 @@ class BulkCollectorService:
         self._scheduler_stop_event: asyncio.Event | None = None
         self.reload_from_disk()
         self.reload_schedules_from_disk()
+
+    def _is_auto_cleanup_enabled(self) -> bool:
+        return bool(getattr(self.settings, "bulk_collect_auto_cleanup_enabled", False))
+
+    def _effective_retention_policy(self) -> tuple[int, int, int]:
+        keep_cur = max(1, int(getattr(self.settings, "bulk_collect_keep_current_month", 3)))
+        keep_hist = max(1, int(getattr(self.settings, "bulk_collect_keep_history_month", 1)))
+        ttl_days = max(0, int(getattr(self.settings, "bulk_collect_incomplete_ttl_days", 3)))
+        return keep_cur, keep_hist, ttl_days
+
+    @staticmethod
+    def _is_job_complete_24(job: BulkJob) -> bool:
+        total_cnt = int(job.summary.get("total", len(job.reports)))
+        success_cnt = int(job.summary.get("success", 0))
+        return job.status == "completed" and total_cnt > 0 and success_cnt == total_cnt
+
+    def _is_job_protected_active(self, job: BulkJob) -> bool:
+        return (
+            job.status in ("queued", "running")
+            or self._has_active_run_task(job.job_id)
+            or self._has_active_auto_retry_timer(job.job_id)
+            or job.auto_retry_scheduled_at is not None
+        )
+
+    @staticmethod
+    def _job_sort_key(job: BulkJob) -> tuple[datetime, datetime, str]:
+        fin_dt = _parse_iso_utc(job.finished_at)
+        cre_dt = _parse_iso_utc(job.created_at)
+        return (fin_dt or cre_dt or _EPOCH_UTC, cre_dt or _EPOCH_UTC, job.job_id)
+
+    def _resolve_safe_batch_dir_for_cleanup(self, job: BulkJob) -> Path:
+        root = Path(os.path.abspath(str(resolve_downloads_root(self.settings))))
+        tenant_dir = root / job.tenant_id
+        ensure_no_symlink_escape(root, tenant_dir)
+        resolved_batch = ensure_no_symlink_escape(tenant_dir, job.batch_dir)
+        tenant_resolved = tenant_dir.resolve()
+        root_resolved = root.resolve()
+        if (
+            resolved_batch == tenant_resolved
+            or resolved_batch == root_resolved
+            or tenant_resolved not in resolved_batch.parents
+        ):
+            raise ValueError("采集目录路径安全校验未通过")
+        return resolved_batch
+
+    def _plan_retention_internal(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str | None = None,
+        role: str = "ADMIN",
+        now: datetime | None = None,
+        protect_job_ids: set[str] | frozenset[str] | None = None,
+    ) -> tuple[dict[str, Any], list[tuple[BulkJob, Path, bool, int, str]]]:
+        now_bj = _to_beijing_dt(now)
+        now_utc = now_bj.astimezone(timezone.utc)
+        current_month = now_bj.strftime("%Y-%m")
+        keep_cur, keep_hist, ttl_days = self._effective_retention_policy()
+        protected_ids = set(protect_job_ids or ())
+
+        scoped_jobs: list[BulkJob] = []
+        out_of_scope_jobs: list[BulkJob] = []
+        for job in self._jobs.values():
+            if job.tenant_id != tenant_id:
+                continue
+            if role != "ADMIN" and user_id is not None and job.owner_user_id != user_id:
+                out_of_scope_jobs.append(job)
+                continue
+            scoped_jobs.append(job)
+
+        kept_jobs: list[BulkJob] = []
+        complete_by_month: dict[str, list[BulkJob]] = {}
+        incomplete_jobs: list[BulkJob] = []
+
+        for job in scoped_jobs:
+            # 刚完成 24/24 触发自动清理的批次计入所属月份完整批次配额，同时确保永不被删
+            if job.job_id in protected_ids and self._is_job_complete_24(job):
+                month_key = str(job.target_month or "").strip() or "__unknown__"
+                complete_by_month.setdefault(month_key, []).append(job)
+                continue
+            # 红线 ①：运行中/排队中/等待自动补采中/显式受保护批次绝不删除
+            if self._is_job_protected_active(job) or job.job_id in protected_ids:
+                kept_jobs.append(job)
+                continue
+            if self._is_job_complete_24(job):
+                month_key = str(job.target_month or "").strip() or "__unknown__"
+                complete_by_month.setdefault(month_key, []).append(job)
+            else:
+                incomplete_jobs.append(job)
+
+        raw_candidates: list[tuple[BulkJob, str]] = []
+
+        # 按 target_month 分组：当月滚动保留最新 keep_cur 份，历史月按月留锚点保留最新 keep_hist 份
+        for month_key in sorted(complete_by_month.keys()):
+            group = sorted(
+                complete_by_month[month_key],
+                key=lambda j: (1 if j.job_id in protected_ids else 0, self._job_sort_key(j)),
+                reverse=True,
+            )
+            # 红线 ② & ③：每自然月最后仅存 1 份完整批次绝不删，且至少保留策略份数
+            keep_n = max(1, keep_cur) if month_key == current_month else max(1, keep_hist)
+            if len(group) <= keep_n:
+                kept_jobs.extend(group)
+                continue
+            kept_jobs.extend(group[:keep_n])
+            reason = (
+                f"当月（{month_key}）超出滚动窗口保留（保留最新 {keep_n} 份完整批次）"
+                if month_key == current_month
+                else f"历史月（{month_key}）超出按月锚点保留（保留最新 {keep_n} 份完整批次）"
+            )
+            for old_job in group[keep_n:]:
+                if old_job.job_id in protected_ids:
+                    kept_jobs.append(old_job)
+                else:
+                    raw_candidates.append((old_job, reason))
+
+        # 非完整终态批次超期清理
+        ttl_delta = timedelta(days=ttl_days)
+        for job in incomplete_jobs:
+            ref_dt = _parse_iso_utc(job.finished_at) or _parse_iso_utc(job.created_at)
+            if ref_dt is None:
+                manifest_path = job.batch_dir / "manifest.json"
+                try:
+                    if manifest_path.is_file() and not manifest_path.is_symlink():
+                        ref_dt = datetime.fromtimestamp(manifest_path.stat().st_mtime, tz=timezone.utc)
+                except OSError:
+                    ref_dt = None
+            if ref_dt is None:
+                kept_jobs.append(job)
+                continue
+            if (now_utc - ref_dt) >= ttl_delta:
+                raw_candidates.append(
+                    (job, f"非完整终态批次（{job.status}）已超过 {ttl_days} 天保留期")
+                )
+            else:
+                kept_jobs.append(job)
+
+        # 红线 ④：防符号链接逃逸校验 + 防止清理与保留批次共享的同目录
+        protected_dirs: list[Path] = []
+        for pj in (*kept_jobs, *out_of_scope_jobs):
+            try:
+                protected_dirs.append(self._resolve_safe_batch_dir_for_cleanup(pj))
+            except Exception:
+                continue
+
+        planned: list[tuple[BulkJob, Path, bool, int, str]] = []
+        candidates_payload: list[dict[str, Any]] = []
+        reclaimable_bytes = 0
+
+        raw_candidates.sort(key=lambda pair: (pair[0].target_month or "", self._job_sort_key(pair[0])))
+        for job, reason in raw_candidates:
+            try:
+                resolved_batch = self._resolve_safe_batch_dir_for_cleanup(job)
+            except Exception as exc:
+                _LOGGER.warning("跳过批量采集清理候选 %s（路径安全校验未通过: %s）", job.job_id, type(exc).__name__)
+                kept_jobs.append(job)
+                continue
+            collides_kept = any(
+                resolved_batch == pdir or resolved_batch in pdir.parents
+                for pdir in protected_dirs
+            )
+            can_delete_dir = not collides_kept
+            size_bytes = _compute_dir_size_bytes(resolved_batch) if can_delete_dir else 0
+            reclaimable_bytes += size_bytes
+            planned.append((job, resolved_batch, can_delete_dir, size_bytes, reason))
+            candidates_payload.append(
+                {
+                    "job_id": job.job_id,
+                    "target_month": job.target_month,
+                    "area_code": job.area_code,
+                    "status": job.status,
+                    "created_at": job.created_at,
+                    "finished_at": job.finished_at,
+                    "size_bytes": size_bytes,
+                    "reason": reason,
+                }
+            )
+
+        summary_result = {
+            "dry_run": True,
+            "current_month": current_month,
+            "policy": {
+                "keep_current_month": keep_cur,
+                "keep_history_month": keep_hist,
+                "incomplete_ttl_days": ttl_days,
+            },
+            "candidates": candidates_payload,
+            "kept_count": len(kept_jobs),
+            "reclaimable_bytes": reclaimable_bytes,
+            "deleted_count": 0,
+            "deleted_job_ids": [],
+            "freed_bytes": 0,
+        }
+        return summary_result, planned
+
+    def plan_retention_cleanup(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str | None = None,
+        role: str = "ADMIN",
+        now: datetime | None = None,
+        protect_job_ids: set[str] | frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        """W35.13 · 计算按月留锚点 + 当月滚动窗口的待清理批次清单（零副作用干跑）。"""
+        summary_result, _ = self._plan_retention_internal(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role=role,
+            now=now,
+            protect_job_ids=protect_job_ids,
+        )
+        return summary_result
+
+    def execute_retention_cleanup(
+        self,
+        *,
+        tenant_id: str,
+        dry_run: bool = True,
+        user_id: str | None = None,
+        role: str = "ADMIN",
+        now: datetime | None = None,
+        protect_job_ids: set[str] | frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        """W35.13 · 预览（dry_run=True）或执行（dry_run=False）冗余批量采集目录与注册表清理。"""
+        summary_result, planned = self._plan_retention_internal(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role=role,
+            now=now,
+            protect_job_ids=protect_job_ids,
+        )
+        if dry_run:
+            return summary_result
+
+        deleted_ids: list[str] = []
+        freed_bytes = 0
+        for job, _planned_dir, can_delete_dir, planned_bytes, _reason in planned:
+            cur = self._jobs.get(job.job_id)
+            if cur is None or cur.tenant_id != tenant_id:
+                continue
+            if self._is_job_protected_active(cur):
+                continue
+            try:
+                resolved_batch = self._resolve_safe_batch_dir_for_cleanup(cur)
+            except Exception as exc:
+                _LOGGER.warning("拒绝删除批量采集目录 %s（路径校验失败: %s）", cur.job_id, type(exc).__name__)
+                continue
+            if can_delete_dir and resolved_batch.exists() and resolved_batch.is_dir():
+                actual_bytes = _compute_dir_size_bytes(resolved_batch)
+                shutil.rmtree(resolved_batch)
+                freed_bytes += actual_bytes if actual_bytes > 0 else planned_bytes
+            self._jobs.pop(cur.job_id, None)
+            deleted_ids.append(cur.job_id)
+
+        summary_result["dry_run"] = False
+        summary_result["deleted_count"] = len(deleted_ids)
+        summary_result["deleted_job_ids"] = deleted_ids
+        summary_result["freed_bytes"] = freed_bytes
+        return summary_result
 
     def _effective_auto_retry_rounds(self) -> int:
         return max(0, int(getattr(self.settings, "bulk_collect_auto_retry_rounds", 0)))
@@ -1069,6 +1369,26 @@ class BulkCollectorService:
             self._schedule_auto_retry_if_needed(job)
             self._write_job_manifest(job)
             self._sync_schedule_job_terminal(job)
+            if self._is_job_complete_24(job) and self._is_auto_cleanup_enabled():
+                try:
+                    cleanup_res = self.execute_retention_cleanup(
+                        tenant_id=job.tenant_id,
+                        dry_run=False,
+                        now=now,
+                        protect_job_ids={job.job_id},
+                    )
+                    if cleanup_res.get("deleted_count", 0) > 0:
+                        _LOGGER.info(
+                            "租户 %s 批量直采自动清理完成: 删除 %d 笔冗余批次，释放 %d 字节",
+                            job.tenant_id,
+                            cleanup_res["deleted_count"],
+                            cleanup_res["freed_bytes"],
+                        )
+                except Exception as cleanup_exc:
+                    _LOGGER.warning(
+                        "批量直采自动保留清理异常（不影响主采集结果）: %s",
+                        type(cleanup_exc).__name__,
+                    )
         except asyncio.CancelledError:
             self._mark_job_cancelled(job)
             raise
@@ -1901,6 +2221,20 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
             allow_tenant_read=caller.can_view_tenant_jobs,
         )
         return job.to_dict()
+
+    @app.post("/api/v1/bulk-collect/cleanup")
+    def cleanup_bulk_collect_jobs(
+        request: Request,
+        payload: BulkCollectCleanupRequest = Body(default_factory=BulkCollectCleanupRequest),
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CANCEL)
+        return service.execute_retention_cleanup(
+            tenant_id=user.tenant_id,
+            dry_run=payload.dry_run,
+            user_id=user.user_id,
+            role=user.role,
+        )
 
     @app.post("/api/v1/bulk-collect/jobs/{job_id}/cancel")
     async def cancel_bulk_collect_job(

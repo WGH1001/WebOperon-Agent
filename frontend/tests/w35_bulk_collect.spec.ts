@@ -24,6 +24,7 @@ vi.mock('../src/api/bulk_collect', () => ({
   cancelBulkCollectJob: vi.fn(),
   retryBulkCollectJob: vi.fn(),
   deleteBulkCollectJob: vi.fn(),
+  cleanupBulkCollectJobs: vi.fn(),
   downloadBulkCollectArchive: vi.fn(),
   downloadBulkCollectFile: vi.fn(),
   fetchBulkCollectManifest: vi.fn(),
@@ -961,5 +962,104 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('W35.13 previews retention cleanup via dry_run, shows empty notice when clean, and executes cleanup after confirmation', async () => {
+    seedAuth('ADMIN');
+    vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+    vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+    const keepJob = makeJob({
+      job_id: 'bc_keep_1',
+      status: 'completed',
+      summary: { total: 24, success: 24, failed: 0, pending: 0 },
+      total: 24,
+    });
+    const oldJob = makeJob({
+      job_id: 'bc_old_1',
+      target_month: '2026-11',
+      status: 'completed',
+      summary: { total: 24, success: 24, failed: 0, pending: 0 },
+      total: 24,
+    });
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [keepJob, oldJob] });
+
+    // 1. 无冗余批次时提示「当前没有可清理的冗余批次」，不弹确认框
+    vi.mocked(bulkApi.cleanupBulkCollectJobs).mockResolvedValueOnce({
+      dry_run: true,
+      current_month: '2026-12',
+      policy: { keep_current_month: 3, keep_history_month: 1, incomplete_ttl_days: 3 },
+      candidates: [],
+      kept_count: 2,
+      reclaimable_bytes: 0,
+      deleted_count: 0,
+      deleted_job_ids: [],
+      freed_bytes: 0,
+    });
+
+    const wrapper = await mountView();
+    await wrapper.find('[data-testid="bulk-cleanup-btn"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.cleanupBulkCollectJobs).toHaveBeenCalledWith(true);
+    expect(wrapper.find('[data-testid="bulk-cleanup-confirm-box"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-cleanup-notice"]').text()).toContain('当前没有可清理的冗余批次');
+    expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+
+    // 2. 有冗余批次时先 dry_run 展示逐项明细与预计释放空间，点击取消不执行；再确认后调用 dry_run: false 并刷新列表
+    const previewRes = {
+      dry_run: true,
+      current_month: '2026-12',
+      policy: { keep_current_month: 3, keep_history_month: 1, incomplete_ttl_days: 3 },
+      candidates: [
+        {
+          job_id: 'bc_old_1',
+          target_month: '2026-11',
+          status: 'completed',
+          size_bytes: 2 * 1024 * 1024,
+          reason: '历史月（2026-11）超出按月锚点保留（保留最新 1 份完整批次）',
+        },
+      ],
+      kept_count: 1,
+      reclaimable_bytes: 2 * 1024 * 1024,
+      deleted_count: 0,
+      deleted_job_ids: [],
+      freed_bytes: 0,
+    };
+    vi.mocked(bulkApi.cleanupBulkCollectJobs)
+      .mockResolvedValueOnce(previewRes)
+      .mockResolvedValueOnce(previewRes)
+      .mockResolvedValueOnce({
+        ...previewRes,
+        dry_run: false,
+        deleted_count: 1,
+        deleted_job_ids: ['bc_old_1'],
+        freed_bytes: 2 * 1024 * 1024,
+      });
+
+    await wrapper.find('[data-testid="bulk-cleanup-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="bulk-cleanup-confirm-box"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="bulk-cleanup-summary"]').text()).toContain('共 1 个待清理批次');
+    expect(wrapper.find('[data-testid="bulk-cleanup-summary"]').text()).toContain('2.00 MB');
+    expect(wrapper.find('[data-testid="bulk-cleanup-candidate-bc_old_1"]').text()).toContain('2026-11');
+    expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+
+    // 点击取消关闭弹窗，不调用 dry_run: false
+    await wrapper.find('[data-testid="bulk-cleanup-cancel-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="bulk-cleanup-confirm-box"]').exists()).toBe(false);
+    expect(bulkApi.cleanupBulkCollectJobs).not.toHaveBeenCalledWith(false);
+
+    // 重新预览并确认执行清理
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [keepJob] });
+    await wrapper.find('[data-testid="bulk-cleanup-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.find('[data-testid="bulk-cleanup-confirm-btn"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.cleanupBulkCollectJobs).toHaveBeenLastCalledWith(false);
+    expect(wrapper.find('[data-testid="bulk-cleanup-confirm-box"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-cleanup-notice"]').text()).toContain('已清理 1 个冗余批次');
+    expect(wrapper.find('[data-testid="bulk-cleanup-notice"]').text()).toContain('2.00 MB');
+    expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+    wrapper.unmount();
   });
 });

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router';
 import {
   cancelBulkCollectJob,
+  cleanupBulkCollectJobs,
   createBulkCollectJob,
   deleteBulkCollectJob,
   downloadBulkCollectArchive,
@@ -21,6 +22,7 @@ import TopNavShell from '../components/TopNavShell.vue';
 import { useAuthStore } from '../stores/auth';
 import type {
   BulkCollectCatalog,
+  BulkCollectCleanupResult,
   BulkCollectItem,
   BulkCollectJob,
   BulkCollectRetryMode,
@@ -43,6 +45,10 @@ const detailsCollapsed = ref(false);
 const deleteConfirmJob = ref<BulkCollectJob | null>(null);
 const deleteFilesChecked = ref(false);
 const deletingJobId = ref('');
+const cleanupLoading = ref(false);
+const cleanupExecuting = ref(false);
+const cleanupPreview = ref<BulkCollectCleanupResult | null>(null);
+const cleanupNoticeMsg = ref('');
 const errorMsg = ref('');
 const successMsg = ref('');
 const nowTickMs = ref(Date.now());
@@ -421,6 +427,20 @@ function formatSize(bytes: number | null | undefined): string {
   return `${value} B`;
 }
 
+function formatStorageBytes(bytes: number | null | undefined): string {
+  const value = Math.max(0, Number(bytes || 0));
+  if (value >= 1024 * 1024 * 1024) {
+    return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  }
+  if (value >= 1024 * 1024) {
+    return `${(value / 1024 / 1024).toFixed(2)} MB`;
+  }
+  if (value >= 1024) {
+    return `${(value / 1024).toFixed(1)} KB`;
+  }
+  return `${value} B`;
+}
+
 function formatDuration(ms: number | null | undefined): string {
   const value = Number(ms || 0);
   if (!value) {
@@ -741,6 +761,61 @@ function requestDeleteJob(job: BulkCollectJob): void {
 function cancelDeleteJob(): void {
   deleteConfirmJob.value = null;
   deleteFilesChecked.value = false;
+}
+
+async function previewRetentionCleanup(): Promise<void> {
+  if (cleanupLoading.value || cleanupExecuting.value) {
+    return;
+  }
+  cleanupLoading.value = true;
+  cleanupNoticeMsg.value = '';
+  errorMsg.value = '';
+  try {
+    const res = await cleanupBulkCollectJobs(true);
+    if (!res.candidates || res.candidates.length === 0) {
+      cleanupPreview.value = null;
+      cleanupNoticeMsg.value = '当前没有可清理的冗余批次';
+    } else {
+      cleanupPreview.value = res;
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '扫描冗余批次失败';
+  } finally {
+    cleanupLoading.value = false;
+  }
+}
+
+function closeCleanupPreview(): void {
+  if (cleanupExecuting.value) {
+    return;
+  }
+  cleanupPreview.value = null;
+}
+
+async function confirmRetentionCleanup(): Promise<void> {
+  if (!cleanupPreview.value || cleanupExecuting.value) {
+    return;
+  }
+  cleanupExecuting.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const res = await cleanupBulkCollectJobs(false);
+    const deletedSet = new Set(res.deleted_job_ids || res.candidates.map((c) => c.job_id));
+    if (activeJob.value && deletedSet.has(activeJob.value.job_id)) {
+      stopPolling();
+      activeJob.value = null;
+    }
+    cleanupPreview.value = null;
+    const freed = res.freed_bytes ?? res.reclaimable_bytes;
+    cleanupNoticeMsg.value = `已清理 ${res.deleted_count} 个冗余批次，释放磁盘空间 ${formatStorageBytes(freed)}`;
+    successMsg.value = cleanupNoticeMsg.value;
+    await refreshJobs();
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '清理冗余批次失败';
+  } finally {
+    cleanupExecuting.value = false;
+  }
 }
 
 async function confirmDeleteJob(): Promise<void> {
@@ -1360,7 +1435,81 @@ onBeforeUnmount(() => {
       </section>
 
       <section class="panel-card" data-testid="bulk-history-panel">
-        <h2 class="panel-title">最近采集记录</h2>
+        <div class="history-header">
+          <h2 class="panel-title">最近采集记录</h2>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="cleanupLoading || cleanupExecuting"
+            data-testid="bulk-cleanup-btn"
+            @click="previewRetentionCleanup"
+          >
+            {{ cleanupLoading ? '正在扫描…' : '清理冗余批次' }}
+          </button>
+        </div>
+        <div
+          v-if="cleanupNoticeMsg"
+          class="cleanup-notice"
+          data-testid="bulk-cleanup-notice"
+        >
+          <span>{{ cleanupNoticeMsg }}</span>
+        </div>
+        <div
+          v-if="cleanupPreview"
+          class="cleanup-confirm-box"
+          role="dialog"
+          aria-label="确认清理冗余批次"
+          data-testid="bulk-cleanup-confirm-box"
+        >
+          <div class="cleanup-confirm-head">
+            <strong>确认清理冗余批次？</strong>
+            <span class="field-hint" data-testid="bulk-cleanup-summary">
+              共 {{ cleanupPreview.candidates.length }} 个待清理批次（保留 {{ cleanupPreview.kept_count }} 个有效批次），预计释放磁盘空间
+              <strong>{{ formatStorageBytes(cleanupPreview.reclaimable_bytes) }}</strong>
+            </span>
+          </div>
+          <p v-if="cleanupPreview.policy" class="field-hint cleanup-policy-hint">
+            保留策略：当月留最新 {{ cleanupPreview.policy.keep_current_month }} 份完整批次，历史月各留最新
+            {{ cleanupPreview.policy.keep_history_month }} 份，残缺终态批次超过
+            {{ cleanupPreview.policy.incomplete_ttl_days }} 天可清理。
+          </p>
+          <ul class="cleanup-candidate-list" data-testid="bulk-cleanup-candidate-list">
+            <li
+              v-for="item in cleanupPreview.candidates"
+              :key="item.job_id"
+              class="cleanup-candidate-item"
+              :data-testid="`bulk-cleanup-candidate-${item.job_id}`"
+            >
+              <span class="cleanup-candidate-main">
+                <strong>{{ item.target_month }}</strong>
+                <span class="job-short-id">{{ item.job_id }}</span>
+                <span class="badge badge-muted badge-inline">{{ jobStatusLabel(item.status) }}</span>
+                <span class="field-hint">{{ item.reason }}</span>
+              </span>
+              <span class="cleanup-candidate-size">{{ formatStorageBytes(item.size_bytes) }}</span>
+            </li>
+          </ul>
+          <div class="delete-confirm-actions">
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              :disabled="cleanupExecuting"
+              data-testid="bulk-cleanup-confirm-btn"
+              @click="confirmRetentionCleanup"
+            >
+              {{ cleanupExecuting ? '正在清理…' : `确认清理（释放 ${formatStorageBytes(cleanupPreview.reclaimable_bytes)}）` }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="cleanupExecuting"
+              data-testid="bulk-cleanup-cancel-btn"
+              @click="closeCleanupPreview"
+            >
+              取消
+            </button>
+          </div>
+        </div>
         <div
           v-if="deleteConfirmJob"
           class="delete-confirm-bar"
@@ -1628,6 +1777,88 @@ onBeforeUnmount(() => {
 
 .job-delete-btn {
   flex-shrink: 0;
+}
+
+.history-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.history-header .panel-title {
+  margin: 0;
+}
+
+.cleanup-notice {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  background: rgba(37, 99, 235, 0.06);
+  color: var(--text-primary, #1e293b);
+  font-size: 12px;
+}
+
+.cleanup-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.05);
+  font-size: 12px;
+}
+
+.cleanup-confirm-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.cleanup-policy-hint {
+  margin: 0;
+}
+
+.cleanup-candidate-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cleanup-candidate-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.cleanup-candidate-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cleanup-candidate-size {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
 }
 
 .delete-confirm-bar {
