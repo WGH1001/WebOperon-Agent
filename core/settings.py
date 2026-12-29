@@ -2,6 +2,7 @@
 """W01 · 运行时配置与并发/审计存储参数化加载器（严禁写死硬件并发与路径）。"""
 from __future__ import annotations
 
+import math
 import os
 import re
 from datetime import datetime, time, timedelta, timezone, tzinfo
@@ -9,7 +10,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, ValidationInfo, field_validator, model_validator
 
 TierMode = Literal["fast", "balanced", "precision"]
 AuditImageFormat = Literal["webp", "jpeg"]
@@ -151,6 +152,10 @@ class AppSettings(BaseModel):
     bulk_collect_page_timeout_ms: int = Field(default=300000, ge=5000, le=600000)
     bulk_collect_login_timeout_sec: float = Field(default=180.0, ge=5.0, le=600.0)
     bulk_collect_login_max_attempts: int = Field(default=5, ge=1, le=10)
+    bulk_collect_report_max_attempts: int = Field(default=3, ge=1, le=5)
+    bulk_collect_retry_backoff_sec: str = Field(default="5,15")
+    bulk_collect_auto_retry_rounds: int = Field(default=0, ge=0, le=5)
+    bulk_collect_auto_retry_delays_sec: str = Field(default="60,180")
     bulk_collect_read_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
     bulk_collect_read_api_tenant_id: str = Field(default="tenant_a")
     bulk_collect_scheduler_enabled: bool = Field(default=False)
@@ -176,6 +181,27 @@ class AppSettings(BaseModel):
         if not dec.is_finite() or dec < Decimal("0"):
             raise ValueError(f"BATCH_MAX_COST_RMB 必须为非负有限 Decimal，收到: {value!r}")
         return dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+    @field_validator("bulk_collect_retry_backoff_sec", "bulk_collect_auto_retry_delays_sec", mode="before")
+    @classmethod
+    def _validate_retry_delays_csv(cls, value: object, info: ValidationInfo) -> str:
+        default_val = "5,15" if info.field_name == "bulk_collect_retry_backoff_sec" else "60,180"
+        raw = str(value if value is not None else "").strip()
+        if not raw:
+            return default_val
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if not parts:
+            return default_val
+        normalized: list[str] = []
+        for part in parts:
+            try:
+                sec = float(part)
+            except ValueError:
+                raise ValueError(f"{info.field_name} 必须为逗号分隔的非负秒数，收到: {value!r}") from None
+            if not math.isfinite(sec) or sec < 0.0 or sec > 86400.0:
+                raise ValueError(f"{info.field_name} 秒数须在 0..86400 范围内，收到: {value!r}")
+            normalized.append(str(int(sec)) if sec.is_integer() else f"{sec:g}")
+        return ",".join(normalized)
 
     @field_validator("bulk_collect_read_api_key", mode="before")
     @classmethod
@@ -317,6 +343,14 @@ class AppSettings(BaseModel):
             bulk_collect_page_timeout_ms=int((src.get("BULK_COLLECT_PAGE_TIMEOUT_MS") or "300000").strip()),
             bulk_collect_login_timeout_sec=float((src.get("BULK_COLLECT_LOGIN_TIMEOUT_SEC") or "180").strip()),
             bulk_collect_login_max_attempts=int((src.get("BULK_COLLECT_LOGIN_MAX_ATTEMPTS") or "5").strip()),
+            bulk_collect_report_max_attempts=int((src.get("BULK_COLLECT_REPORT_MAX_ATTEMPTS") or "3").strip()),
+            bulk_collect_retry_backoff_sec=(
+                (src.get("BULK_COLLECT_RETRY_BACKOFF_SEC") or "5,15").strip() or "5,15"
+            ),
+            bulk_collect_auto_retry_rounds=int((src.get("BULK_COLLECT_AUTO_RETRY_ROUNDS") or "0").strip()),
+            bulk_collect_auto_retry_delays_sec=(
+                (src.get("BULK_COLLECT_AUTO_RETRY_DELAYS_SEC") or "60,180").strip() or "60,180"
+            ),
             bulk_collect_read_api_key=SecretStr((src.get("BULK_COLLECT_READ_API_KEY") or "").strip()),
             bulk_collect_read_api_tenant_id=(
                 (src.get("BULK_COLLECT_READ_API_TENANT_ID") or "tenant_a").strip() or "tenant_a"

@@ -1126,6 +1126,9 @@ export interface BulkCollectJob {
   success_count: number;
   failed_count: number;
   cancelled_count?: number;
+  auto_retry_count?: number;
+  auto_retry_max?: number;
+  auto_retry_scheduled_at?: string | null;
   archive_ready: boolean;
   manifest_url: string;
   archive_url: string;

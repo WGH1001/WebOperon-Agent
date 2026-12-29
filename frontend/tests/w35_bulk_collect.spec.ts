@@ -831,4 +831,135 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     expect(adminWrap.text()).not.toMatch(BANNED_TERM_RE);
     adminWrap.unmount();
   });
+
+  it('W35.12 displays auto-retry scheduled/running status, allows immediate retry & cancel during countdown, and retries residual pending items', async () => {
+    vi.useFakeTimers();
+    try {
+      seedAuth('ADMIN');
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+
+      // 场景 1：终态部分失败但仅残留 pending 项（无 failed/cancelled）仍展示重试按钮
+      const pendingResidualJob = makeJob({
+        job_id: 'bc_pending_residual',
+        status: 'partial_failed',
+        summary: { total: 24, success: 23, failed: 0, pending: 1 },
+        reports: [
+          makeJob().reports[0],
+          {
+            ...makeJob().reports[1],
+            status: 'pending',
+            error: null,
+          },
+        ],
+        total: 24,
+        success_count: 23,
+        failed_count: 0,
+      });
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [pendingResidualJob] });
+      vi.mocked(bulkApi.retryBulkCollectJob).mockResolvedValue({
+        ...pendingResidualJob,
+        status: 'completed',
+        summary: { total: 24, success: 24, failed: 0, pending: 0 },
+        reports: [makeJob().reports[0]],
+      });
+
+      const wrapPending = await mountView();
+      const retryPendingBtn = wrapPending.find('[data-testid="bulk-retry-failed-btn"]');
+      expect(retryPendingBtn.exists()).toBe(true);
+      expect(retryPendingBtn.text()).toBe('仅重试失败项');
+      await retryPendingBtn.trigger('click');
+      await flushPromises();
+      expect(bulkApi.retryBulkCollectJob).toHaveBeenCalledWith('bc_pending_residual', 'failed_only');
+      expect(wrapPending.text()).not.toMatch(BANNED_TERM_RE);
+      wrapPending.unmount();
+
+      // 场景 2：自动补采已排程 -> 展示排程状态、支持「立即重试失败项」与「取消自动补采」、轮询衔接进行中与完成
+      vi.clearAllMocks();
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+      vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(makeSchedule());
+
+      const scheduledJob = makeJob({
+        job_id: 'bc_auto_retry_1',
+        status: 'partial_failed',
+        summary: { total: 24, success: 22, failed: 2, pending: 0 },
+        total: 24,
+        success_count: 22,
+        failed_count: 2,
+        auto_retry_count: 0,
+        auto_retry_max: 2,
+        auto_retry_scheduled_at: '2026-12-29T02:30:00+00:00',
+      });
+      const autoRetryingRunningJob = makeJob({
+        ...scheduledJob,
+        status: 'running',
+        auto_retry_count: 1,
+        auto_retry_max: 2,
+        auto_retry_scheduled_at: null,
+        summary: { total: 24, success: 22, failed: 0, pending: 2 },
+      });
+      const autoRetriedDoneJob = makeJob({
+        ...scheduledJob,
+        status: 'completed',
+        auto_retry_count: 1,
+        auto_retry_max: 2,
+        auto_retry_scheduled_at: null,
+        summary: { total: 24, success: 24, failed: 0, pending: 0 },
+        reports: [makeJob().reports[0]],
+      });
+      const cancelledCountdownJob = makeJob({
+        ...scheduledJob,
+        auto_retry_scheduled_at: null,
+      });
+
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [scheduledJob] });
+      vi.mocked(bulkApi.fetchBulkCollectJob)
+        .mockResolvedValueOnce(autoRetryingRunningJob)
+        .mockResolvedValueOnce(autoRetriedDoneJob);
+
+      const wrapAuto = await mountView();
+      expect(wrapAuto.find('[data-testid="bulk-auto-retry-badge"]').text()).toContain('第 1/2 轮自动补采已排程');
+      expect(wrapAuto.find('[data-testid="bulk-auto-retry-banner"]').text()).toContain('2026-12-29 10:30:00');
+      expect(wrapAuto.find('[data-testid="bulk-retry-failed-btn"]').text()).toBe('立即重试失败项');
+      expect(wrapAuto.find('[data-testid="bulk-cancel-auto-retry-btn"]').exists()).toBe(true);
+      expect(wrapAuto.find('[data-testid="bulk-history-meta-0"]').text()).toContain('自动补采已排程');
+      expect(wrapAuto.text()).not.toMatch(BANNED_TERM_RE);
+
+      // 倒计时期间保持轮询，进入第 1/2 轮自动补采进行中
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushPromises();
+      expect(wrapAuto.find('[data-testid="bulk-job-status"]').text()).toBe('采集中');
+      expect(wrapAuto.find('[data-testid="bulk-auto-retry-badge"]').text()).toContain('第 1/2 轮自动补采进行中');
+      expect(wrapAuto.find('[data-testid="bulk-auto-retry-banner"]').text()).toContain('第 1/2 轮自动补采进行中');
+      expect(wrapAuto.text()).not.toMatch(BANNED_TERM_RE);
+
+      // 自动补采完成
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushPromises();
+      expect(wrapAuto.find('[data-testid="bulk-job-status"]').text()).toBe('全部完成');
+      expect(wrapAuto.find('[data-testid="bulk-auto-retry-badge"]').exists()).toBe(false);
+      wrapAuto.unmount();
+
+      // 场景 3：倒计时期间点击「取消自动补采」调用 cancel 接口并清除排程提示
+      vi.clearAllMocks();
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+      vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(makeSchedule());
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [scheduledJob] });
+      vi.mocked(bulkApi.cancelBulkCollectJob).mockResolvedValue(cancelledCountdownJob);
+
+      const wrapCancel = await mountView();
+      await wrapCancel.find('[data-testid="bulk-cancel-auto-retry-btn"]').trigger('click');
+      await flushPromises();
+      expect(bulkApi.cancelBulkCollectJob).toHaveBeenCalledWith('bc_auto_retry_1');
+      expect(wrapCancel.find('[data-testid="bulk-auto-retry-badge"]').exists()).toBe(false);
+      expect(wrapCancel.find('[data-testid="bulk-cancel-auto-retry-btn"]').exists()).toBe(false);
+      expect(wrapCancel.find('[data-testid="bulk-retry-failed-btn"]').text()).toBe('仅重试失败项');
+      expect(wrapCancel.text()).not.toMatch(BANNED_TERM_RE);
+      wrapCancel.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

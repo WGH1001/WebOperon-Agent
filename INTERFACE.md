@@ -1219,3 +1219,25 @@
 - **前端可视化卡片（`frontend/src/{types/api.ts,api/bulk_collect.ts,views/BulkCollectView.vue}`）**：
   - `BulkCollectView.vue` 新增紧凑「定时自动采集」配置卡片（管理员可启用/停用、增删 1–4 个北京时间时刻、一键引用当前已选账号与区域、保存并立即试跑；普通用户仅只读展示，隐藏全部编辑按钮；禁用词 0 命中）。
 - **验收状态（W35.11 已通过分层门禁）**：后端 `W35`（22/22）+ `W35.11`（5/5）+ `W33`（4/4）+ `W14` 红队（10/10）共 `41 passed`（20.22s）；前端 `vue-tsc` 0 错误、`vitest` `40 files / 164 passed`（12.15s，含 `w35_bulk_collect` 11/11 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（3.55s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.1"`。
+
+## 81. W35.12 批量直采双层容错重试与完整批次发布加固
+
+> 保持 `APP_VERSION = "1.1.2"` 冻结、PG `24` 表不新增/不改表结构、零新依赖、不触碰 W14 冻结安全模块与 `RetailInsight-Agent` 目录；保持 W35.10 只读 `X-API-Key` 仅放行 6 个只读路由的最小权限边界不变。
+
+- **配置项与编排透传（`core/settings.py`, `.env.example`, `deploy/.env.docker*.example`, `docker-compose*.yml`）**：
+  - `BULK_COLLECT_REPORT_MAX_ATTEMPTS`（`bulk_collect_report_max_attempts`，默认 `3`，范围 `1..5`）：单表最大尝试次数；
+  - `BULK_COLLECT_RETRY_BACKOFF_SEC`（`bulk_collect_retry_backoff_sec`，默认 `"5,15"`）：单表失败递增退避秒数（逗号分隔非负有限浮点数）；
+  - `BULK_COLLECT_AUTO_RETRY_ROUNDS`（`bulk_collect_auto_retry_rounds`，代码默认 `0` 以保持单测确定性，双 Compose 与 `.env` 模板默认 `2`，范围 `0..5`）：批次 `partial_failed` 自动延迟补采最大轮数；
+  - `BULK_COLLECT_AUTO_RETRY_DELAYS_SEC`（`bulk_collect_auto_retry_delays_sec`，默认 `"60,180"`）：每轮批次自动延迟补采等待秒数。
+- **单表递增退避重试（`core/direct_collector.py`）**：
+  - 新增 `DEFAULT_REPORT_MAX_ATTEMPTS = 3`、`DEFAULT_RETRY_BACKOFF_SEC = (5.0, 15.0)`、`parse_retry_delays_sec()` 与 `resolve_bulk_collect_retry_options()`（保持 `resolve_bulk_collect_runtime_options()` 5 键向后兼容）；
+  - `run_collect_batch()` 参数 `max_attempts: int | None = None`、`retry_backoff_sec: str | Sequence[float | int] | None = None`，`_run_spec()` 首试成功零等待，失败按递增退避睡眠后再重试。
+- **批次结束自动延迟补采、`pending` 兜底重试与 `complete_only` 过滤（`backend/bulk_collector.py`）**：
+  - `BulkJob` 与 `manifest.json` 扩展字段新增 `auto_retry_count: int`、`auto_retry_max: int`、`auto_retry_scheduled_at: str | None`（启动磁盘重载时 `auto_retry_scheduled_at` 复位 `None`）；
+  - `_run_job()` 非人工中断结束为 `partial_failed`、存在非 `success` 表、`auto_retry_count < eff_auto_retry_rounds` 且内存中仍持有三套 `credential_ids` 时，排程可随 `cancel_job` / `retry_job` / `delete_job` / `stop_scheduler` 安全取消的延迟任务，原地复用同一 `job_id` 仅重采未成功项并累计 `prior_duration_ms`；
+  - `POST /api/v1/bulk-collect/jobs/{job_id}/cancel` 同步支持取消 `partial_failed` 倒计时态的自动补采排程（保留 `partial_failed` 与已成功结果）；
+  - `retry_job(mode="failed_only")` 覆盖终态下所有 `status != "success"` 报表（含异常残留 `pending`）；
+  - `GET /api/v1/bulk-collect/latest` 与 `BulkCollectorService.get_latest_job()` 新增查询参数 `complete_only: bool = Query(default=False)`（默认 `False` 向后兼容；设为 `True` 时严格要求 `job.status == "completed"` 且 `summary["total"] > 0` 且 `summary["success"] == summary["total"]` 且无待触发自动补采，跳过 `partial_failed` 与半成品批次，Bearer JWT 与只读 `X-API-Key` 均生效）。
+- **前端展示与兜底重试（`frontend/src/{types/api.ts,views/BulkCollectView.vue}`）**：
+  - `BulkCollectJob` 补齐 `auto_retry_count?`/`auto_retry_max?`/`auto_retry_scheduled_at?`；`hasRetryableItems` 终态覆盖所有 `status !== 'success'`（含残留 `pending`）；进度栏展示「第 X/Y 轮自动补采已排程 / 进行中」徽章与横幅，倒计时期间保持轮询衔接并支持手动点击「立即重试失败项」或「取消自动补采」（禁用词 0 命中）。
+- **验收状态（W35.12 已通过全量门禁）**：后端 `tests/test_w35*.py -v` **`34 passed`**（36.70s，含 W35.12 7/7、W35.11 5/5、W35 22/22），SQLite 16 核并发全量 **`354 passed, 0 failed, 0 skipped`**（84.55s，含 W14 R1–R10 10/10 与 W33 4/4）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 165 passed`**（25.25s，含 `w35_bulk_collect` 12/12 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（9.74s）；双 Compose `config --quiet` 均为 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.2"`。

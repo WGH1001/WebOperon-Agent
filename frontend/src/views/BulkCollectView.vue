@@ -257,7 +257,7 @@ async function triggerScheduleRunNow(): Promise<void> {
       activeJob.value = res.job;
       detailsCollapsed.value = false;
       syncJobIntoHistory(res.job);
-      if (!TERMINAL_JOB.has(res.job.status)) {
+      if (shouldPollJob(res.job)) {
         schedulePoll(res.job.job_id);
       }
     }
@@ -277,6 +277,14 @@ function isJobRunning(job: BulkCollectJob | null | undefined): boolean {
   return st === 'queued' || st === 'running';
 }
 
+function hasPendingAutoRetry(job: BulkCollectJob | null | undefined): boolean {
+  return Boolean(job && job.status === 'partial_failed' && job.auto_retry_scheduled_at);
+}
+
+function shouldPollJob(job: BulkCollectJob | null | undefined): boolean {
+  return isJobRunning(job) || hasPendingAutoRetry(job);
+}
+
 const isRunning = computed(() => isJobRunning(activeJob.value));
 
 const isTerminal = computed(() => {
@@ -284,15 +292,52 @@ const isTerminal = computed(() => {
   return TERMINAL_JOB.has(st);
 });
 
+const isAutoRetryScheduled = computed(() => hasPendingAutoRetry(activeJob.value));
+
+const isAutoRetryRunning = computed(() => {
+  const job = activeJob.value;
+  if (!job || !isJobRunning(job)) {
+    return false;
+  }
+  return Number(job.auto_retry_count || 0) > 0 && Number(job.auto_retry_max || 0) > 0;
+});
+
+const autoRetryNextRound = computed(() => Number(activeJob.value?.auto_retry_count || 0) + 1);
+
+const autoRetryTotalRounds = computed(() =>
+  Math.max(autoRetryNextRound.value, Number(activeJob.value?.auto_retry_max || 0)),
+);
+
+const autoRetryBannerText = computed(() => {
+  const job = activeJob.value;
+  if (!job) {
+    return '';
+  }
+  if (isAutoRetryScheduled.value) {
+    const atText = formatBeijingDateTime(job.auto_retry_scheduled_at);
+    return `第 ${autoRetryNextRound.value}/${autoRetryTotalRounds.value} 轮自动补采已排程（预计北京时间 ${atText} 自动重试未成功报表）`;
+  }
+  if (isAutoRetryRunning.value) {
+    const curRound = Number(job.auto_retry_count || 0);
+    const maxRounds = Math.max(curRound, Number(job.auto_retry_max || 0));
+    return `第 ${curRound}/${maxRounds} 轮自动补采进行中，正在原地补采未成功报表…`;
+  }
+  return '';
+});
+
 const hasRetryableItems = computed(() => {
   const job = activeJob.value;
   if (!job || !TERMINAL_JOB.has(job.status)) {
     return false;
   }
-  if (job.summary.failed > 0 || (job.summary.cancelled ?? 0) > 0) {
+  if (
+    job.summary.failed > 0 ||
+    (job.summary.cancelled ?? 0) > 0 ||
+    (job.summary.pending ?? 0) > 0
+  ) {
     return true;
   }
-  return job.reports.some((r) => r.status === 'failed' || r.status === 'cancelled');
+  return job.reports.some((r) => r.status !== 'success');
 });
 
 const progressPercent = computed(() => {
@@ -514,6 +559,9 @@ function syncJobIntoHistory(job: BulkCollectJob): void {
       success_count: job.success_count,
       failed_count: job.failed_count,
       cancelled_count: job.cancelled_count,
+      auto_retry_count: job.auto_retry_count,
+      auto_retry_max: job.auto_retry_max,
+      auto_retry_scheduled_at: job.auto_retry_scheduled_at,
       total_duration_ms: job.total_duration_ms,
       started_at: job.started_at,
       finished_at: job.finished_at,
@@ -532,7 +580,7 @@ async function pollJob(jobId: string): Promise<void> {
       activeJob.value = job;
     }
     syncJobIntoHistory(job);
-    if (TERMINAL_JOB.has(job.status)) {
+    if (!shouldPollJob(job)) {
       stopPolling();
       void refreshJobs();
       void refreshSchedule();
@@ -577,7 +625,7 @@ async function loadInitial(): Promise<void> {
   }
   await Promise.all([refreshJobs(), refreshSchedule()]);
   if (!activeJob.value && jobs.value.length > 0) {
-    const running = jobs.value.find((j) => isJobRunning(j));
+    const running = jobs.value.find((j) => shouldPollJob(j));
     if (running) {
       activeJob.value = running;
       detailsCollapsed.value = false;
@@ -608,7 +656,7 @@ async function submitJob(): Promise<void> {
     });
     activeJob.value = job;
     successMsg.value = `已启动 ${job.target_month} 批量采集（共 ${job.total} 份报表）`;
-    if (!TERMINAL_JOB.has(job.status)) {
+    if (shouldPollJob(job)) {
       schedulePoll(job.job_id);
     }
     await Promise.all([refreshJobs(), refreshSchedule()]);
@@ -622,7 +670,7 @@ async function submitJob(): Promise<void> {
 function selectHistoryJob(job: BulkCollectJob): void {
   activeJob.value = job;
   stopPolling();
-  if (!TERMINAL_JOB.has(job.status)) {
+  if (shouldPollJob(job)) {
     schedulePoll(job.job_id);
   }
 }
@@ -633,9 +681,10 @@ function toggleDetails(): void {
 
 async function handleCancelJob(): Promise<void> {
   const job = activeJob.value;
-  if (!job || !isJobRunning(job) || cancelling.value) {
+  if (!job || (!isJobRunning(job) && !hasPendingAutoRetry(job)) || cancelling.value) {
     return;
   }
+  const cancellingAutoRetryOnly = !isJobRunning(job) && hasPendingAutoRetry(job);
   cancelling.value = true;
   errorMsg.value = '';
   successMsg.value = '';
@@ -643,7 +692,9 @@ async function handleCancelJob(): Promise<void> {
     const updated = await cancelBulkCollectJob(job.job_id);
     activeJob.value = updated;
     stopPolling();
-    successMsg.value = `已中断采集作业 ${updated.job_id}，已成功文件已保留`;
+    successMsg.value = cancellingAutoRetryOnly
+      ? `已取消作业 ${updated.job_id} 的自动补采排程，已成功文件已保留`
+      : `已中断采集作业 ${updated.job_id}，已成功文件已保留`;
     await Promise.all([refreshJobs(), refreshSchedule()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '中断采集作业失败';
@@ -667,7 +718,7 @@ async function handleRetryJob(mode: BulkCollectRetryMode): Promise<void> {
       mode === 'failed_only'
         ? `已启动仅重试失败项（作业 ${nextJob.job_id}）`
         : `已启动重新全量采集（新作业 ${nextJob.job_id}）`;
-    if (!TERMINAL_JOB.has(nextJob.status)) {
+    if (shouldPollJob(nextJob)) {
       schedulePoll(nextJob.job_id);
     }
     await Promise.all([refreshJobs(), refreshSchedule()]);
@@ -1143,6 +1194,20 @@ onBeforeUnmount(() => {
           </div>
           <div class="progress-actions">
             <span class="badge badge-sky" data-testid="bulk-job-status">{{ jobStatusLabel(activeJob.status) }}</span>
+            <span
+              v-if="isAutoRetryRunning"
+              class="badge badge-warn"
+              data-testid="bulk-auto-retry-badge"
+            >
+              第 {{ activeJob.auto_retry_count }}/{{ activeJob.auto_retry_max }} 轮自动补采进行中
+            </span>
+            <span
+              v-else-if="isAutoRetryScheduled"
+              class="badge badge-warn"
+              data-testid="bulk-auto-retry-badge"
+            >
+              第 {{ autoRetryNextRound }}/{{ autoRetryTotalRounds }} 轮自动补采已排程
+            </span>
             <span class="badge badge-time" data-testid="bulk-job-duration">
               {{ isRunning ? `已用 ${formatClockDuration(activeJobElapsedMs)}` : `总耗时 ${formatClockDuration(activeJobElapsedMs)}` }}
             </span>
@@ -1157,6 +1222,16 @@ onBeforeUnmount(() => {
               {{ cancelling ? '正在中断…' : '中断采集' }}
             </button>
             <button
+              v-if="isAutoRetryScheduled"
+              type="button"
+              class="btn btn-danger btn-sm"
+              :disabled="cancelling"
+              data-testid="bulk-cancel-auto-retry-btn"
+              @click="handleCancelJob"
+            >
+              {{ cancelling ? '正在取消…' : '取消自动补采' }}
+            </button>
+            <button
               v-if="hasRetryableItems"
               type="button"
               class="btn btn-primary btn-sm"
@@ -1164,7 +1239,7 @@ onBeforeUnmount(() => {
               data-testid="bulk-retry-failed-btn"
               @click="handleRetryJob('failed_only')"
             >
-              {{ retrying ? '正在重采…' : '仅重试失败项' }}
+              {{ retrying ? '正在重采…' : isAutoRetryScheduled ? '立即重试失败项' : '仅重试失败项' }}
             </button>
             <button
               v-if="isTerminal"
@@ -1194,6 +1269,14 @@ onBeforeUnmount(() => {
               {{ detailsCollapsed ? '展开详情' : '收起详情' }}
             </button>
           </div>
+        </div>
+
+        <div
+          v-if="autoRetryBannerText"
+          class="auto-retry-banner"
+          data-testid="bulk-auto-retry-banner"
+        >
+          <span>{{ autoRetryBannerText }}</span>
         </div>
 
         <div class="progress-bar-wrap">
@@ -1340,7 +1423,7 @@ onBeforeUnmount(() => {
               </span>
               <span class="job-meta" :data-testid="`bulk-history-meta-${idx}`">
                 {{ jobStatusLabel(job.status) }} ｜ 成功 {{ job.summary.success }} / {{ job.summary.total }} ｜
-                {{ isJobRunning(job) ? `已用 ${formatClockDuration(jobTotalDurationMs(job))}` : `总耗时 ${formatClockDuration(jobTotalDurationMs(job))}` }}
+                {{ isJobRunning(job) ? `已用 ${formatClockDuration(jobTotalDurationMs(job))}` : `总耗时 ${formatClockDuration(jobTotalDurationMs(job))}` }}<template v-if="hasPendingAutoRetry(job)"> ｜ 自动补采已排程</template>
                 ｜ {{ formatTime(job.created_at) }}
               </span>
             </button>
@@ -1401,6 +1484,16 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.auto-retry-banner {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.1);
+  color: #92400e;
+  font-size: 12px;
 }
 
 .progress-bar-track {

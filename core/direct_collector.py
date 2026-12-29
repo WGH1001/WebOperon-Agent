@@ -22,6 +22,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -2586,6 +2587,59 @@ def _normalize_spec_result(raw_result: Any) -> tuple[bytes, str | None]:
     raise ValueError(f"采集器返回格式异常: {type(raw_result).__name__}")
 
 
+DEFAULT_REPORT_MAX_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF_SEC: tuple[float, ...] = (5.0, 15.0)
+
+
+def parse_retry_delays_sec(
+    raw: str | Sequence[float | int] | None,
+    *,
+    default: tuple[float, ...] = DEFAULT_RETRY_BACKOFF_SEC,
+) -> tuple[float, ...]:
+    """解析逗号分隔或序列形式的非负重试退避秒数；空输入回落至默认值。"""
+    if raw is None:
+        return default
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if not parts:
+            return default
+        parsed: list[float] = []
+        for part in parts:
+            val = float(part)
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"重试退避秒数必须为非负有限数，收到: {raw!r}")
+            parsed.append(val)
+        return tuple(parsed)
+    parsed_seq: list[float] = []
+    for item in raw:
+        val = float(item)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"重试退避秒数必须为非负有限数，收到: {item!r}")
+        parsed_seq.append(val)
+    return tuple(parsed_seq) if parsed_seq else default
+
+
+def resolve_bulk_collect_retry_options(
+    settings: AppSettings | None,
+    *,
+    max_attempts: int | None = None,
+    retry_backoff_sec: str | Sequence[float | int] | None = None,
+) -> tuple[int, tuple[float, ...]]:
+    """解析单表最大尝试次数与递增退避间隔：显式传参优先，否则回落到 AppSettings 配置。"""
+    eff_max = (
+        max(1, int(max_attempts))
+        if max_attempts is not None
+        else max(1, int(getattr(settings, "bulk_collect_report_max_attempts", DEFAULT_REPORT_MAX_ATTEMPTS)))
+    )
+    raw_backoff = (
+        retry_backoff_sec
+        if retry_backoff_sec is not None
+        else getattr(settings, "bulk_collect_retry_backoff_sec", None)
+    )
+    eff_backoff = parse_retry_delays_sec(raw_backoff, default=DEFAULT_RETRY_BACKOFF_SEC)
+    return eff_max, eff_backoff
+
+
 def resolve_bulk_collect_runtime_options(
     settings: AppSettings | None,
     *,
@@ -2644,7 +2698,8 @@ async def run_collect_batch(
     batch_dir: Path,
     download_dir: str,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
-    max_attempts: int = 2,
+    max_attempts: int | None = None,
+    retry_backoff_sec: str | Sequence[float | int] | None = None,
     finebi_wait_secs: float = 120.0,
     finebi_max_concurrency: int | None = None,
     serial_systems: bool | None = None,
@@ -2659,8 +2714,11 @@ async def run_collect_batch(
     initial_items: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """执行一次 24 份标准表直采（或按 only_report_keys 增量重试）并返回 manifest。"""
-    if max_attempts < 1:
-        max_attempts = 1
+    eff_max_attempts, eff_retry_backoff = resolve_bulk_collect_retry_options(
+        settings,
+        max_attempts=max_attempts,
+        retry_backoff_sec=retry_backoff_sec,
+    )
     runtime_opts = resolve_bulk_collect_runtime_options(
         settings,
         serial_systems=serial_systems,
@@ -2729,7 +2787,7 @@ async def run_collect_batch(
         idx = item_index[spec.report_key]
         t0 = time.monotonic()
         last_err = ""
-        for attempt in range(1, max_attempts + 1):
+        for attempt in range(1, eff_max_attempts + 1):
             async with state_lock:
                 items[idx]["status"] = "running"
                 items[idx]["attempts"] = attempt
@@ -2764,8 +2822,14 @@ async def run_collect_batch(
                 return
             except Exception as exc:
                 last_err = _scrub_secrets(f"{type(exc).__name__}: {exc}", secrets_in_memory)
-                if attempt < max_attempts:
-                    await asyncio.sleep(1.0)
+                if attempt < eff_max_attempts:
+                    delay_sec = (
+                        eff_retry_backoff[min(attempt - 1, len(eff_retry_backoff) - 1)]
+                        if eff_retry_backoff
+                        else 0.0
+                    )
+                    if delay_sec > 0.0:
+                        await asyncio.sleep(delay_sec)
         async with state_lock:
             items[idx].update(
                 {

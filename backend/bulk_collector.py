@@ -45,6 +45,7 @@ from core.direct_collector import (
     build_manifest,
     compute_duration_ms,
     new_item_state,
+    parse_retry_delays_sec,
     resolve_batch_dir,
     resolve_collection_period,
     run_collect_batch,
@@ -425,6 +426,9 @@ class BulkJob:
     # 仅内存保留原作业所用 credential_id 引用用于重试，严禁序列化或落盘明文
     credential_ids: dict[str, str] = field(default_factory=dict, repr=False)
     cancel_requested: bool = False
+    auto_retry_count: int = 0
+    auto_retry_max: int = 0
+    auto_retry_scheduled_at: str | None = None
 
     def effective_duration_ms(self, *, now: datetime | None = None) -> int:
         prior = max(0, int(self.prior_duration_ms or 0))
@@ -458,6 +462,9 @@ class BulkJob:
             "success_count": success,
             "failed_count": int(self.summary.get("failed", 0)),
             "cancelled_count": int(self.summary.get("cancelled", 0)),
+            "auto_retry_count": int(self.auto_retry_count or 0),
+            "auto_retry_max": int(self.auto_retry_max or 0),
+            "auto_retry_scheduled_at": self.auto_retry_scheduled_at,
             "archive_ready": success > 0,
             "manifest_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/manifest",
             "archive_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/archive.zip",
@@ -490,11 +497,58 @@ class BulkCollectorService:
         self.max_jobs = max_jobs
         self._jobs: dict[str, BulkJob] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._auto_retry_tasks: dict[str, asyncio.Task[Any]] = {}
         self._schedules: dict[str, BulkCollectScheduleRecord] = {}
         self._scheduler_task: asyncio.Task[Any] | None = None
         self._scheduler_stop_event: asyncio.Event | None = None
         self.reload_from_disk()
         self.reload_schedules_from_disk()
+
+    def _effective_auto_retry_rounds(self) -> int:
+        return max(0, int(getattr(self.settings, "bulk_collect_auto_retry_rounds", 0)))
+
+    def _effective_auto_retry_delays(self) -> tuple[float, ...]:
+        raw = getattr(self.settings, "bulk_collect_auto_retry_delays_sec", "60,180")
+        try:
+            return parse_retry_delays_sec(raw, default=(60.0, 180.0))
+        except ValueError:
+            return (60.0, 180.0)
+
+    def _has_active_auto_retry_timer(self, job_id: str) -> bool:
+        timer = self._auto_retry_tasks.get(job_id)
+        return timer is not None and not timer.done()
+
+    def _has_active_run_task(self, job_id: str) -> bool:
+        task = self._tasks.get(job_id)
+        return task is not None and not task.done()
+
+    def _cancel_auto_retry_timer(self, job_id: str) -> bool:
+        timer = self._auto_retry_tasks.pop(job_id, None)
+        cancelled_any = False
+        if timer is not None and not timer.done():
+            timer.cancel()
+            cancelled_any = True
+        job = self._jobs.get(job_id)
+        if job is not None and job.auto_retry_scheduled_at is not None:
+            job.auto_retry_scheduled_at = None
+            cancelled_any = True
+        return cancelled_any
+
+    async def _cancel_auto_retry_timer_async(self, job_id: str) -> bool:
+        timer = self._auto_retry_tasks.pop(job_id, None)
+        cancelled_any = False
+        if timer is not None and not timer.done():
+            timer.cancel()
+            cancelled_any = True
+            try:
+                await asyncio.wait_for(asyncio.gather(timer, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+        job = self._jobs.get(job_id)
+        if job is not None and job.auto_retry_scheduled_at is not None:
+            job.auto_retry_scheduled_at = None
+            cancelled_any = True
+        return cancelled_any
 
     def _manifest_extra(self, job: BulkJob) -> dict[str, Any]:
         extra: dict[str, Any] = {
@@ -505,10 +559,30 @@ class BulkCollectorService:
             "started_at": job.started_at,
             "finished_at": job.finished_at,
             "total_duration_ms": job.effective_duration_ms(),
+            "auto_retry_count": int(job.auto_retry_count or 0),
+            "auto_retry_max": int(job.auto_retry_max or 0),
+            "auto_retry_scheduled_at": job.auto_retry_scheduled_at,
         }
         if job.error:
             extra["error"] = job.error
         return extra
+
+    def _write_job_manifest(self, job: BulkJob) -> None:
+        try:
+            write_manifest_atomic(
+                job.batch_dir,
+                build_manifest(
+                    job_id=job.job_id,
+                    tenant_id=job.tenant_id,
+                    target_month=job.target_month,
+                    area_code=job.area_code,
+                    download_dir=job.download_dir,
+                    items=job.reports,
+                    extra=self._manifest_extra(job),
+                ),
+            )
+        except Exception:
+            pass
 
     def reload_from_disk(self) -> int:
         """启动时扫描受控下载目录，将已落盘的终态 manifest.json 安全重载进内存注册表。"""
@@ -599,6 +673,10 @@ class BulkCollectorService:
                     rel_leaf = resolved_batch.relative_to(tenant_dir.resolve()).as_posix()
                     download_dir = str(data.get("download_dir") or f"downloads/{tenant_id}/{rel_leaf}")
                     subdir = str(data.get("subdir") or ("" if rel_leaf == job_id else rel_leaf))
+                    raw_ar_cnt = data.get("auto_retry_count")
+                    raw_ar_max = data.get("auto_retry_max")
+                    auto_retry_count = max(0, int(raw_ar_cnt)) if isinstance(raw_ar_cnt, (int, float)) else 0
+                    auto_retry_max = max(0, int(raw_ar_max)) if isinstance(raw_ar_max, (int, float)) else 0
                     job = BulkJob(
                         job_id=job_id,
                         tenant_id=tenant_id,
@@ -617,6 +695,9 @@ class BulkCollectorService:
                         error=str(data["error"]) if data.get("error") else None,
                         reports=reports,
                         summary=summary,
+                        auto_retry_count=auto_retry_count,
+                        auto_retry_max=auto_retry_max,
+                        auto_retry_scheduled_at=None,
                     )
                     self._jobs[job_id] = job
                     loaded += 1
@@ -718,6 +799,9 @@ class BulkCollectorService:
             created_at=now_utc.isoformat(),
             reports=reports,
             credential_ids=cred_ids,
+            auto_retry_count=0,
+            auto_retry_max=self._effective_auto_retry_rounds(),
+            auto_retry_scheduled_at=None,
         )
         initial_manifest = build_manifest(
             job_id=job_id,
@@ -766,26 +850,134 @@ class BulkCollectorService:
                 r["finished_at"] = now_iso
         job.summary = _compute_summary(job.reports)
         job.status = "cancelled"
+        job.auto_retry_scheduled_at = None
         job.finished_at = job.finished_at or now_iso
         round_ms = compute_duration_ms(job.started_at, job.finished_at) if job.started_at else 0
         job.total_duration_ms = max(0, int(job.prior_duration_ms or 0)) + round_ms
         job.error = None
-        try:
-            write_manifest_atomic(
-                job.batch_dir,
-                build_manifest(
-                    job_id=job.job_id,
-                    tenant_id=job.tenant_id,
-                    target_month=job.target_month,
-                    area_code=job.area_code,
-                    download_dir=job.download_dir,
-                    items=job.reports,
-                    extra=self._manifest_extra(job),
-                ),
-            )
-        except Exception:
-            pass
+        self._write_job_manifest(job)
         self._sync_schedule_job_terminal(job)
+
+    def _schedule_auto_retry_if_needed(self, job: BulkJob) -> bool:
+        """非人工中断且部分失败时，若未达自动补采上限且内存中仍持有托管账号引用，则排程后台延迟补采。"""
+        eff_rounds = self._effective_auto_retry_rounds()
+        job.auto_retry_max = eff_rounds
+        job.auto_retry_scheduled_at = None
+        if job.cancel_requested or job.status != "partial_failed" or job.job_id not in self._jobs:
+            return False
+        if eff_rounds <= 0 or job.auto_retry_count >= eff_rounds:
+            return False
+        unsuccessful_keys = [str(r["report_key"]) for r in job.reports if r.get("status") != "success"]
+        if not unsuccessful_keys:
+            return False
+        bi_id = str(job.credential_ids.get("bi") or "").strip()
+        pos_id = str(job.credential_ids.get("pos") or "").strip()
+        ec_id = str(job.credential_ids.get("ec") or "").strip()
+        if not (bi_id and pos_id and ec_id):
+            return False
+
+        self._cancel_auto_retry_timer(job.job_id)
+        delays = self._effective_auto_retry_delays()
+        delay_sec = delays[min(job.auto_retry_count, len(delays) - 1)] if delays else 60.0
+        scheduled_dt = datetime.now(timezone.utc) + timedelta(seconds=delay_sec)
+        job.auto_retry_scheduled_at = scheduled_dt.isoformat()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            job.auto_retry_scheduled_at = None
+            return False
+
+        timer_task = loop.create_task(self._delayed_auto_retry(job.job_id, delay_sec))
+        self._auto_retry_tasks[job.job_id] = timer_task
+
+        def _cleanup_timer(done_task: asyncio.Task[Any]) -> None:
+            if self._auto_retry_tasks.get(job.job_id) is done_task:
+                self._auto_retry_tasks.pop(job.job_id, None)
+
+        timer_task.add_done_callback(_cleanup_timer)
+        return True
+
+    async def _delayed_auto_retry(self, job_id: str, delay_sec: float) -> None:
+        current_task = asyncio.current_task()
+        try:
+            await asyncio.sleep(max(0.0, float(delay_sec)))
+        except asyncio.CancelledError:
+            return
+
+        if self._auto_retry_tasks.get(job_id) is not current_task:
+            return
+        self._auto_retry_tasks.pop(job_id, None)
+
+        job = self._jobs.get(job_id)
+        if job is None:
+            return
+        if job.cancel_requested or job.status != "partial_failed" or self._has_active_run_task(job_id):
+            job.auto_retry_scheduled_at = None
+            return
+
+        eff_rounds = self._effective_auto_retry_rounds()
+        job.auto_retry_max = eff_rounds
+        if eff_rounds <= 0 or job.auto_retry_count >= eff_rounds:
+            job.auto_retry_scheduled_at = None
+            self._write_job_manifest(job)
+            return
+
+        bi_id = str(job.credential_ids.get("bi") or "").strip()
+        pos_id = str(job.credential_ids.get("pos") or "").strip()
+        ec_id = str(job.credential_ids.get("ec") or "").strip()
+        if not (bi_id and pos_id and ec_id):
+            job.auto_retry_scheduled_at = None
+            self._write_job_manifest(job)
+            return
+
+        retry_keys = [str(r["report_key"]) for r in job.reports if r.get("status") != "success"]
+        if not retry_keys:
+            job.auto_retry_scheduled_at = None
+            self._write_job_manifest(job)
+            return
+
+        try:
+            self._validate_credential(bi_id, job.tenant_id, job.actor_role)
+            self._validate_credential(pos_id, job.tenant_id, job.actor_role)
+            self._validate_credential(ec_id, job.tenant_id, job.actor_role)
+        except HTTPException:
+            job.auto_retry_scheduled_at = None
+            self._write_job_manifest(job)
+            self._sync_schedule_job_terminal(job)
+            _LOGGER.warning("批量采集作业 %s 自动补采取消：托管账号校验未通过", job.job_id)
+            return
+
+        retry_set = set(retry_keys)
+        for r in job.reports:
+            if r.get("report_key") in retry_set:
+                r.update(
+                    {
+                        "filename": None,
+                        "size_bytes": 0,
+                        "sha256": None,
+                        "row_count": None,
+                        "status": "pending",
+                        "attempts": 0,
+                        "duration_ms": 0,
+                        "error": None,
+                        "note": None,
+                        "started_at": None,
+                        "finished_at": None,
+                    }
+                )
+        accumulated_ms = job.effective_duration_ms()
+        job.prior_duration_ms = accumulated_ms
+        job.auto_retry_count += 1
+        job.auto_retry_scheduled_at = None
+        job.status = "queued"
+        job.started_at = None
+        job.finished_at = None
+        job.total_duration_ms = accumulated_ms
+        job.error = None
+        job.cancel_requested = False
+        job.summary = _compute_summary(job.reports)
+        self._write_job_manifest(job)
+        self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys)
 
     async def _run_job(
         self,
@@ -874,27 +1066,15 @@ class BulkCollectorService:
             job.finished_at = datetime.now(timezone.utc).isoformat()
             round_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
             job.total_duration_ms = max(0, int(job.prior_duration_ms or 0)) + round_ms
-            try:
-                write_manifest_atomic(
-                    job.batch_dir,
-                    build_manifest(
-                        job_id=job.job_id,
-                        tenant_id=job.tenant_id,
-                        target_month=job.target_month,
-                        area_code=job.area_code,
-                        download_dir=job.download_dir,
-                        items=job.reports,
-                        extra=self._manifest_extra(job),
-                    ),
-                )
-            except Exception:
-                pass
+            self._schedule_auto_retry_if_needed(job)
+            self._write_job_manifest(job)
             self._sync_schedule_job_terminal(job)
         except asyncio.CancelledError:
             self._mark_job_cancelled(job)
             raise
         except Exception as exc:
             job.status = "failed"
+            job.auto_retry_scheduled_at = None
             job.error = f"批量采集执行异常: {type(exc).__name__}"
             for r in job.reports:
                 if r.get("status") not in ("success", "failed", "cancelled"):
@@ -904,40 +1084,37 @@ class BulkCollectorService:
             job.finished_at = datetime.now(timezone.utc).isoformat()
             round_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
             job.total_duration_ms = max(0, int(job.prior_duration_ms or 0)) + round_ms
-            try:
-                write_manifest_atomic(
-                    job.batch_dir,
-                    build_manifest(
-                        job_id=job.job_id,
-                        tenant_id=job.tenant_id,
-                        target_month=job.target_month,
-                        area_code=job.area_code,
-                        download_dir=job.download_dir,
-                        items=job.reports,
-                        extra=self._manifest_extra(job),
-                    ),
-                )
-            except Exception:
-                pass
+            self._write_job_manifest(job)
             self._sync_schedule_job_terminal(job)
             _LOGGER.warning("批量采集作业 %s 异常终止: %s", job.job_id, type(exc).__name__)
 
     async def cancel_job(self, job_id: str, *, tenant_id: str, user_id: str, role: str) -> BulkJob:
         job = self.get_job(job_id, tenant_id=tenant_id, user_id=user_id, role=role)
-        if job.status not in ("queued", "running"):
+        is_running = job.status in ("queued", "running") or self._has_active_run_task(job.job_id)
+        has_pending_auto_retry = self._has_active_auto_retry_timer(job.job_id) or (
+            job.status == "partial_failed" and job.auto_retry_scheduled_at is not None
+        )
+        if not is_running and not has_pending_auto_retry:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="仅排队中或采集中的作业可中断",
+                detail="仅排队中、采集中或等待自动补采的作业可中断",
             )
         job.cancel_requested = True
-        task = self._tasks.get(job.job_id)
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
-            except asyncio.TimeoutError:
-                _LOGGER.warning("等待中断批量采集作业 %s 收尾超时", job.job_id)
-        self._mark_job_cancelled(job)
+        await self._cancel_auto_retry_timer_async(job.job_id)
+        job.auto_retry_scheduled_at = None
+        if is_running:
+            task = self._tasks.get(job.job_id)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+                except asyncio.TimeoutError:
+                    _LOGGER.warning("等待中断批量采集作业 %s 收尾超时", job.job_id)
+            self._mark_job_cancelled(job)
+        else:
+            # 仅取消等待中的自动补采定时器，保留 partial_failed 与已有报表结果
+            self._write_job_manifest(job)
+            self._sync_schedule_job_terminal(job)
         return job
 
     def retry_job(
@@ -948,7 +1125,7 @@ class BulkCollectorService:
         mode: Literal["failed_only", "all"] = "failed_only",
     ) -> BulkJob:
         job = self.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
-        if job.status in ("queued", "running") or job.job_id in self._tasks:
+        if job.status in ("queued", "running") or self._has_active_run_task(job.job_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="采集作业正在运行中，请先中断后再重采",
@@ -966,6 +1143,8 @@ class BulkCollectorService:
         self._validate_credential(ec_id, user.tenant_id, user.role)
 
         if mode == "all":
+            if self._cancel_auto_retry_timer(job.job_id):
+                self._write_job_manifest(job)
             new_payload = BulkCollectCreateRequest(
                 target_month=job.target_month,
                 area_code=job.area_code,
@@ -976,16 +1155,19 @@ class BulkCollectorService:
             self.start_job(new_job.job_id, new_job.credential_ids)
             return new_job
 
+        # 兜底覆盖终态下所有非 success 报表（包含 failed / cancelled 以及异常残留 pending）
         retry_keys = [
             str(r["report_key"])
             for r in job.reports
-            if r.get("status") in ("failed", "cancelled")
+            if r.get("status") != "success"
         ]
         if not retry_keys:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="当前作业没有失败或已中断的报表可重试",
+                detail="当前作业没有未成功的报表可重试",
             )
+        self._cancel_auto_retry_timer(job.job_id)
+        job.auto_retry_scheduled_at = None
         retry_set = set(retry_keys)
         for r in job.reports:
             if r.get("report_key") in retry_set:
@@ -1014,18 +1196,7 @@ class BulkCollectorService:
         job.error = None
         job.cancel_requested = False
         job.summary = _compute_summary(job.reports)
-        write_manifest_atomic(
-            job.batch_dir,
-            build_manifest(
-                job_id=job.job_id,
-                tenant_id=job.tenant_id,
-                target_month=job.target_month,
-                area_code=job.area_code,
-                download_dir=job.download_dir,
-                items=job.reports,
-                extra=self._manifest_extra(job),
-            ),
-        )
+        self._write_job_manifest(job)
         self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys)
         return job
 
@@ -1039,11 +1210,14 @@ class BulkCollectorService:
         delete_files: bool = False,
     ) -> dict[str, Any]:
         job = self.get_job(job_id, tenant_id=tenant_id, user_id=user_id, role=role)
-        if job.status in ("queued", "running") or job.job_id in self._tasks:
+        if job.status in ("queued", "running") or self._has_active_run_task(job.job_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="采集作业仍在运行中，无法删除，请先中断",
             )
+        # 删除前先取消待触发的自动补采定时器，避免竞态冲突
+        job.cancel_requested = True
+        self._cancel_auto_retry_timer(job.job_id)
         files_deleted = False
         if delete_files:
             root = Path(os.path.abspath(str(resolve_downloads_root(self.settings))))
@@ -1075,6 +1249,7 @@ class BulkCollectorService:
                 job
                 for job in self._jobs.values()
                 if job.status in ("completed", "partial_failed", "failed", "cancelled")
+                and not self._has_active_auto_retry_timer(job.job_id)
             ),
             key=lambda j: (j.created_at or "", j.job_id),
         )
@@ -1091,6 +1266,7 @@ class BulkCollectorService:
         role: str,
         target_month: str | None = None,
         area_code: str | None = None,
+        complete_only: bool = False,
         allow_tenant_read: bool = False,
     ) -> BulkJob:
         month_filter = str(target_month or "").strip()
@@ -1101,8 +1277,20 @@ class BulkCollectorService:
                 continue
             if not allow_tenant_read and role != "ADMIN" and job.owner_user_id != user_id:
                 continue
-            if job.status not in ("completed", "partial_failed"):
-                continue
+            if complete_only:
+                total_cnt = int(job.summary.get("total", len(job.reports)))
+                success_cnt = int(job.summary.get("success", 0))
+                if (
+                    job.status != "completed"
+                    or total_cnt <= 0
+                    or success_cnt != total_cnt
+                    or job.auto_retry_scheduled_at is not None
+                    or self._has_active_auto_retry_timer(job.job_id)
+                ):
+                    continue
+            else:
+                if job.status not in ("completed", "partial_failed"):
+                    continue
             if month_filter and job.target_month != month_filter:
                 continue
             if area_filter and job.area_code != area_filter:
@@ -1353,7 +1541,11 @@ class BulkCollectorService:
         for job in self._jobs.values():
             if job.tenant_id != tenant_id:
                 continue
-            if job.status in ("queued", "running") or job.job_id in self._tasks:
+            if (
+                job.status in ("queued", "running")
+                or self._has_active_run_task(job.job_id)
+                or self._has_active_auto_retry_timer(job.job_id)
+            ):
                 return job
         return None
 
@@ -1368,7 +1560,14 @@ class BulkCollectorService:
             sched.last_message = f"采集完成（{job.target_month}，成功 {success}/{total}）"
         elif job.status == "partial_failed":
             failed = int(job.summary.get("failed", 0))
-            sched.last_message = f"部分成功（{job.target_month}，成功 {success}/{total}，失败 {failed}）"
+            if job.auto_retry_scheduled_at and job.auto_retry_max > 0:
+                next_round = int(job.auto_retry_count or 0) + 1
+                sched.last_message = (
+                    f"部分成功（{job.target_month}，成功 {success}/{total}，失败 {failed}，"
+                    f"已排程第 {next_round}/{job.auto_retry_max} 轮自动补采）"
+                )
+            else:
+                sched.last_message = f"部分成功（{job.target_month}，成功 {success}/{total}，失败 {failed}）"
         elif job.status == "cancelled":
             sched.last_message = f"作业已中断（{job.target_month}，成功 {success}/{total}）"
         else:
@@ -1539,7 +1738,7 @@ class BulkCollectorService:
         self._scheduler_task = asyncio.get_running_loop().create_task(_loop())
 
     async def stop_scheduler(self) -> None:
-        """优雅停止后台定时调度循环。"""
+        """优雅停止后台定时调度循环与所有待触发的自动补采定时器。"""
         if self._scheduler_stop_event is not None:
             self._scheduler_stop_event.set()
         task = self._scheduler_task
@@ -1548,6 +1747,21 @@ class BulkCollectorService:
             task.cancel()
             try:
                 await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+        pending_timers = list(self._auto_retry_tasks.items())
+        self._auto_retry_tasks.clear()
+        to_await: list[asyncio.Task[Any]] = []
+        for jid, timer in pending_timers:
+            job = self._jobs.get(jid)
+            if job is not None:
+                job.auto_retry_scheduled_at = None
+            if not timer.done():
+                timer.cancel()
+                to_await.append(timer)
+        if to_await:
+            try:
+                await asyncio.wait_for(asyncio.gather(*to_await, return_exceptions=True), timeout=5.0)
             except asyncio.TimeoutError:
                 pass
 
@@ -1644,6 +1858,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         request: Request,
         target_month: str | None = Query(default=None, max_length=7),
         area_code: str | None = Query(default=None, max_length=32),
+        complete_only: bool = Query(default=False),
         caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
     ) -> dict[str, Any]:
         job = service.get_latest_job(
@@ -1652,6 +1867,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
             role=caller.role,
             target_month=target_month,
             area_code=area_code,
+            complete_only=complete_only,
             allow_tenant_read=caller.can_view_tenant_jobs,
         )
         return job.to_dict()
