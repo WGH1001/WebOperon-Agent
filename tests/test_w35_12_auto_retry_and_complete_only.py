@@ -484,16 +484,16 @@ def test_w35_12_03_auto_retry_recovers_partial_failed_in_place(tmp_path: Path) -
         )
         assert mid["auto_retry_count"] == 0
         assert mid["auto_retry_max"] == 2
-        assert mid["summary"]["success"] == 22
+        assert mid["summary"]["success"] == len(REPORT_CATALOG) - 2
         assert mid["summary"]["failed"] == 2
         manifest_mid = client.get(f"/api/v1/bulk-collect/jobs/{job_id}/manifest", headers=adm_hdr).json()
         assert manifest_mid["auto_retry_max"] == 2
         assert manifest_mid["auto_retry_scheduled_at"] is not None
 
-        # 等待两轮自动补采完成，最终全部 24/24 成功
+        # 等待两轮自动补采完成，最终全部成功
         done = _wait_job(client, job_id, adm_hdr, lambda j: j["status"] == "completed", timeout_sec=5.0)
         assert done["job_id"] == job_id
-        assert done["summary"]["success"] == 24
+        assert done["summary"]["success"] == len(REPORT_CATALOG)
         assert done["summary"]["failed"] == 0
         assert done["auto_retry_count"] == 2
         assert done["auto_retry_max"] == 2
@@ -584,7 +584,7 @@ def test_w35_12_04_auto_retry_stops_at_max_rounds_and_ignores_full_failure(tmp_p
         assert mode_box["calls"] == 3  # 1 次首跑 + 2 轮自动补采
         assert still_done1["auto_retry_count"] == 2
         assert still_done1["auto_retry_scheduled_at"] is None
-        assert done1["summary"]["success"] == 23
+        assert done1["summary"]["success"] == len(REPORT_CATALOG) - 1
 
         # 全表失败不排程自动补采
         mode_box["fail_all"] = True
@@ -671,7 +671,7 @@ def test_w35_12_05_manual_cancel_retry_delete_interrupts_auto_retry_timer(tmp_pa
         c_data = c_resp.json()
         assert c_data["status"] == "partial_failed"
         assert c_data["auto_retry_scheduled_at"] is None
-        assert c_data["summary"]["success"] == 23
+        assert c_data["summary"]["success"] == len(REPORT_CATALOG) - 1
         assert ctx.bulk_collector._has_active_auto_retry_timer(job_a) is False
         assert client.post(f"/api/v1/bulk-collect/jobs/{job_a}/cancel", headers=adm_hdr).status_code == 409
 
@@ -689,7 +689,7 @@ def test_w35_12_05_manual_cancel_retry_delete_interrupts_auto_retry_timer(tmp_pa
         assert r_resp.status_code == 200, r_resp.text
         done_b = _wait_job(client, job_b, adm_hdr, lambda j: j["status"] == "completed", timeout_sec=2.0)
         assert time.monotonic() - t0 < 2.0
-        assert done_b["summary"]["success"] == 24
+        assert done_b["summary"]["success"] == len(REPORT_CATALOG)
         assert done_b["auto_retry_scheduled_at"] is None
         assert ctx.bulk_collector._has_active_auto_retry_timer(job_b) is False
 
@@ -885,7 +885,7 @@ def test_w35_12_07_latest_complete_only_filters_partial_failed_batches(tmp_path:
             assert r_complete.status_code == 200, r_complete.text
             assert r_complete.json()["job_id"] == job_complete
             assert r_complete.json()["status"] == "completed"
-            assert r_complete.json()["summary"]["success"] == 24
+            assert r_complete.json()["summary"]["success"] == len(REPORT_CATALOG)
 
         # 3. 仅有 partial_failed 的月份：默认 200，complete_only=true 返回 404
         job_nov_partial = client.post(
@@ -921,4 +921,4 @@ def test_w35_12_07_latest_complete_only_filters_partial_failed_batches(tmp_path:
         assert r_after.status_code == 200, r_after.text
         assert r_after.json()["job_id"] == job_partial
         assert r_after.json()["status"] == "completed"
-        assert r_after.json()["summary"]["success"] == 24
+        assert r_after.json()["summary"]["success"] == len(REPORT_CATALOG)

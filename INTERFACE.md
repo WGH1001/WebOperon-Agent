@@ -1293,4 +1293,20 @@
 - **方案 B 实用增强（零改表）**：
   - **单表精准重采与跨重启凭据补填**：`manifest.json` 仅持久化托管账号 ID 引用 `credential_ids`（零明文密码），`reload_from_disk()` 自动恢复；`POST /api/v1/bulk-collect/jobs/{job_id}/retry`（`BulkCollectRetryRequest`）新增可选 `report_keys: list[str] | None` 与可选 `credentials: BulkCredentialsPayload | None`（凭据解析顺序：请求体显式补填 → 作业记录 `credential_ids` → 当前租户定时配置账号回退 → 无账号返回 `409`）；前端进度表每行操作列新增「重采」按钮（运行中禁用）。
   - **0 数据行预警 + `period_window` + `/latest` 磁盘核验**：单表解析 `row_count <= 1` 时保持 `status="success"` 契约不变并写入 `data_warning = "EMPTY_DATA_ROWS"`（前端黄色高亮「仅表头无数据行」）；`manifest.json` 与 `BulkJob.to_dict()` 透出只读 `period_window`（`current_start`/`current_end`/`prior_start`/`prior_end`/`natural_month_end`）；`get_latest_job(complete_only=True)` 额外核验 24 份目标文件在磁盘 `is_file()` 真实存在，跳过缺文件脏索引。
-- **验收状态（W35.14 全量门禁全绿）**：SQLite 16 核并发全量 **`367 passed, 0 failed, 0 skipped`**（81.90s，含 `W35.14` 8/8、`W35.13` 5/5、`W35.12` 7/7、`W35.11` 5/5、`W35` 22/22、`W03` 8/8、`W14` R1–R10 10/10、`W33` 4/4）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（118.53s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 167 passed`**（11.00s，含 `w35_bulk_collect` 14/14 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.81s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
+- **验收状态（W35.14 已入库 `8f04fba`）**：SQLite 16 核并发全量 **`367 passed, 0 failed, 0 skipped`**（81.90s，含 `W35.14` 8/8、`W35.13` 5/5、`W35.12` 7/7、`W35.11` 5/5、`W35` 22/22、`W03` 8/8、`W14` R1–R10 10/10、`W33` 4/4）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（118.53s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 167 passed`**（11.00s，含 `w35_bulk_collect` 14/14 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.81s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
+
+## 85. W35.15 新增 4409 券使用开发门店报表直采（25 表）与月份输入自动补零兼容
+
+> 保持 `APP_VERSION = "1.1.3"` 冻结、PG `24` 表不新增/不改表结构、零新依赖、不触碰 W14 冻结安全模块与 `RetailInsight-Agent` 目录；保持 W35.10 只读 `X-API-Key` 6 路由最小权限边界不变。
+
+- **新增 `bi_4409_current` 报表直采（`core/direct_collector.py`）**：
+  - 在 `REPORT_CATALOG` 中紧邻 `bi_4411_current` 新增 `ReportSpec`：`report_key="bi_4409_current"`、`name="4409-券使用-开发门店及券类别"`、`system="bi_finereport"`、`period="current"`、`area_policy="region"`、`file_stem="4409_券使用_开发门店及券类别"`、`entry_id="ba9a5f9c-8eec-48d9-8635-4489410e78a1"`（对应入口 URL `https://fbi.eeka.com:47797/webroot/decision/v10/entry/access/ba9a5f9c-8eec-48d9-8635-4489410e78a1`）、`engine="v10"`；
+  - 新增 `_normalize_bi_entry_id()` 与 `_build_bi_entry_url()` 统一兼容纯 UUID 与完整 `entry/access` URL（杜绝重复拼接前缀），并在 `_fr_params_for()` 注册 `ba9a5f9c-8eec-48d9-8635-4489410e78a1` 走 FineReport v10 参数提交与导出接口；
+  - 标准表清单总数由 `24` 扩展为 **`25`**（FineReport `12` / FineBI `9` / POS `1` / EC `3`，其中区域过滤表 `16` 份，`GET /api/v1/bulk-collect/catalog` 动态返回 `total: 25`）。
+- **动态清单口径与历史 `24/24` 批次向后兼容（`backend/bulk_collector.py`）**：
+  - `_is_job_complete_24` 更名为 `_is_job_complete`（保留 `_is_job_complete_24` 向后兼容别名），严格按批次自身 `summary["total"]`（回退 `len(job.reports)`）与 `success == total > 0` 判定完整批次；
+  - 历史已落盘的 `24/24` 终态清单在 `reload_from_disk()`、按月锚点保留清理（`plan_retention_cleanup`/`execute_retention_cleanup`）与 `GET /api/v1/bulk-collect/latest?complete_only=true` 中仍正常识别为完整批次并受保护。
+- **前端月份输入自动补零兼容（`frontend/src/views/BulkCollectView.vue`）**：
+  - 新增 `normalizeTargetMonthInput()`，允许用户输入 `YYYY-M`（如 `2026-9`、`2026-1`～`2026-9`）并立即放行提交按钮，在输入框失焦（`@blur`）或点击提交时自动补零为标准 `YYYY-MM`（如 `2026-09`、`2026-01`）发往后端（后端 API 契约仍保持严格 `YYYY-MM`）；非法月份（如 `2026-0`、`2026-13`、`2026/9`）继续拦截禁用提交；
+  - 目录回退徽章与副标题同步使用 `DEFAULT_CATALOG_TOTAL = 25`（优先动态展示 `catalog?.total`）。
+- **验收状态（W35.15 全量门禁全绿）**：SQLite 16 核并发全量 **`368 passed, 0 failed, 0 skipped`**（87.13s，含新增 `test_w35_23` 4409 v10 导出与历史 24/24 兼容及 `W14` R1–R10 10/10）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 168 passed`**（11.42s，含 `w35_bulk_collect` 15/15 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，3.19s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。

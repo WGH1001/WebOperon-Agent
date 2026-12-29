@@ -207,9 +207,9 @@ def _create_credential(
 
 
 def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
-    assert len(REPORT_CATALOG) == 24
+    assert len(REPORT_CATALOG) == 25
     keys = [s.report_key for s in REPORT_CATALOG]
-    assert len(set(keys)) == 24
+    assert len(set(keys)) == 25
     assert set(keys) == {
         "bi_4204_current",
         "bi_4203_current",
@@ -220,6 +220,7 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         "bi_4113_current",
         "bi_4113_prior",
         "bi_4411_current",
+        "bi_4409_current",
         "bi_4406_current",
         "bi_4407_current",
         "bi_4105_current",
@@ -237,18 +238,19 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
         "ec_task_store_current",
     }
     systems = [s.system for s in REPORT_CATALOG]
-    assert systems.count("bi_finereport") == 11
+    assert systems.count("bi_finereport") == 12
     assert systems.count("bi_finebi") == 9
     assert systems.count("pos") == 1
     assert systems.count("ec") == 3
 
-    # 区域口径锁定：东北过滤 / 全区域（W35.8 新增 bi_4406_current / bi_4407_current / bi_2106_prior，锁定 24 份）
+    # 区域口径锁定：东北过滤 / 全区域（W35.15 新增 bi_4409_current，锁定 25 份）
     region_keys = {s.report_key for s in REPORT_CATALOG if s.area_policy == "region"}
     assert region_keys == {
         "bi_4204_current",
         "bi_4113_current",
         "bi_4113_prior",
         "bi_4411_current",
+        "bi_4409_current",
         "bi_4406_current",
         "bi_4407_current",
         "bi_4105_current",
@@ -309,8 +311,9 @@ def test_w35_01_catalog_has_20_locked_reports_and_policies() -> None:
     # 4302 双期且需要 P_DATE_RANGE
     assert CATALOG_BY_KEY["bi_4302_current"].requires_p_date_range is True
     assert CATALOG_BY_KEY["bi_4302_prior"].requires_p_date_range is True
-    # 4411 走 v10 新引擎
+    # 4411 与 4409 均走 v10 新引擎
     assert CATALOG_BY_KEY["bi_4411_current"].engine == "v10"
+    assert CATALOG_BY_KEY["bi_4409_current"].engine == "v10"
     # 4302/4112/4113 同期成对存在
     for base in ("4302", "4112", "4113"):
         assert f"bi_{base}_current" in CATALOG_BY_KEY
@@ -425,8 +428,13 @@ def test_w35_04_manifest_and_filename_and_row_counters(tmp_path: Path) -> None:
         download_dir=rel,
         items=items,
     )
-    assert manifest["summary"] == {"total": 24, "success": 1, "failed": 1, "pending": 22}
-    assert len(manifest["reports"]) == 24
+    assert manifest["summary"] == {
+        "total": len(REPORT_CATALOG),
+        "success": 1,
+        "failed": 1,
+        "pending": len(REPORT_CATALOG) - 2,
+    }
+    assert len(manifest["reports"]) == len(REPORT_CATALOG)
     assert len(manifest["files"]) == 1
     for required in ("report_key", "system", "period", "area_code", "filename", "size_bytes", "sha256", "row_count", "status"):
         assert required in manifest["reports"][0]
@@ -534,8 +542,8 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         cat_resp = client.get("/api/v1/bulk-collect/catalog", headers=usr_hdr)
         assert cat_resp.status_code == 200, cat_resp.text
         cat = cat_resp.json()
-        assert cat["total"] == 24
-        assert len(cat["reports"]) == 24
+        assert cat["total"] == len(REPORT_CATALOG)
+        assert len(cat["reports"]) == len(REPORT_CATALOG)
         assert cat["area_code_default"] == "QY1201"
 
         payload = {
@@ -551,8 +559,8 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert job_id.startswith("bc_")
         assert created["download_dir"] == f"downloads/tenant_a/{job_id}"
         assert created["target_month"] == "2025-12"
-        assert created["total"] == 24
-        assert len(created["reports"]) == 24
+        assert created["total"] == len(REPORT_CATALOG)
+        assert len(created["reports"]) == len(REPORT_CATALOG)
         # 创建回执严禁泄露账号密码
         assert secret_user not in create_resp.text and secret_pass not in create_resp.text
 
@@ -568,9 +576,9 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert final["status"] == "partial_failed"
         assert final["summary"]["success"] == 1
         assert final["summary"]["failed"] == 1
-        assert final["summary"]["total"] == 24
+        assert final["summary"]["total"] == len(REPORT_CATALOG)
         assert final["archive_ready"] is True
-        assert len(final["reports"]) == 24
+        assert len(final["reports"]) == len(REPORT_CATALOG)
         assert final["reports"][0]["row_count"] == 3
         assert secret_user not in json.dumps(final, ensure_ascii=False)
         assert secret_pass not in json.dumps(final, ensure_ascii=False)
@@ -581,7 +589,7 @@ def test_w35_05_api_create_job_poll_manifest_archive_and_download(tmp_path: Path
         assert man_resp.status_code == 200, man_resp.text
         manifest = man_resp.json()
         assert manifest["schema_version"] == "w35.manifest.v1"
-        assert len(manifest["reports"]) == 24
+        assert len(manifest["reports"]) == len(REPORT_CATALOG)
         assert manifest["reports"][0]["report_key"] == "bi_4204_current"
         assert manifest["summary"]["success"] == 1
 
@@ -794,7 +802,7 @@ def test_w35_07_custom_tenant_allowlist_guard_and_vault_in_bulk_collect(tmp_path
                 break
             time.sleep(0.05)
         assert final["status"] == "completed", final
-        assert final["summary"]["success"] == 24
+        assert final["summary"]["success"] == len(REPORT_CATALOG)
         assert secret_user not in json.dumps(final, ensure_ascii=False)
         assert secret_pass not in json.dumps(final, ensure_ascii=False)
 
@@ -1405,7 +1413,7 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
         cancelled = cancel_resp.json()
         assert cancelled["status"] == "cancelled"
         assert cancelled["summary"]["success"] == 1
-        assert cancelled["summary"]["cancelled"] == 23
+        assert cancelled["summary"]["cancelled"] == len(REPORT_CATALOG) - 1
         assert cancelled["summary"]["pending"] == 0
         assert cancelled["archive_ready"] is True
         assert state["cleanup_count"] == 1
@@ -1413,7 +1421,7 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
         man_after_cancel = client.get(f"/api/v1/bulk-collect/jobs/{job_id}/manifest", headers=usr_a_hdr).json()
         assert man_after_cancel["status"] == "cancelled"
         assert man_after_cancel["summary"]["success"] == 1
-        assert man_after_cancel["summary"]["cancelled"] == 23
+        assert man_after_cancel["summary"]["cancelled"] == len(REPORT_CATALOG) - 1
         batch_dir = ctx.bulk_collector._jobs[job_id].batch_dir
         first_file = batch_dir / build_output_filename(REPORT_CATALOG[0], "2025-12", "QY1201")
         assert first_file.is_file()
@@ -1434,10 +1442,10 @@ def test_w35_11_api_cancel_retry_failed_only_all_and_delete(tmp_path: Path) -> N
                 break
             time.sleep(0.03)
         assert done["status"] == "completed", done
-        assert done["summary"]["success"] == 24
+        assert done["summary"]["success"] == len(REPORT_CATALOG)
         assert done["reports"][0]["sha256"] == "first-ok"
         assert done["reports"][1]["sha256"] == "sha-2"
-        assert len(state["seen_only_keys"][1]) == 23
+        assert len(state["seen_only_keys"][1]) == len(REPORT_CATALOG) - 1
         assert "bi_4204_current" not in state["seen_only_keys"][1]
         # 全部完成后再调 failed_only 返回 409
         assert (
@@ -3544,3 +3552,157 @@ def test_w35_22_read_api_key_auth_least_privilege_and_security(
 
     assert api_key not in caplog.text
     assert wrong_key not in caplog.text
+
+
+def test_w35_23_catalog_4409_v10_and_legacy_24_manifest_compat(tmp_path: Path) -> None:
+    """W35.15 · 验证 4409 紧邻 4411、v10 入口/参数/HTTP 导出，以及历史 24/24 清单重载/清理/latest 兼容。"""
+    import core.direct_collector as dc
+    import httpx
+
+    # 1. 目录规格紧邻 bi_4411_current，总数为 25
+    keys = [s.report_key for s in REPORT_CATALOG]
+    assert len(REPORT_CATALOG) == 25
+    idx_4411 = keys.index("bi_4411_current")
+    idx_4409 = keys.index("bi_4409_current")
+    assert abs(idx_4409 - idx_4411) == 1
+
+    spec_4409 = CATALOG_BY_KEY["bi_4409_current"]
+    assert spec_4409.name == "4409-券使用-开发门店及券类别"
+    assert spec_4409.system == "bi_finereport"
+    assert spec_4409.period == "current"
+    assert spec_4409.area_policy == "region"
+    assert spec_4409.file_stem == "4409_券使用_开发门店及券类别"
+    assert spec_4409.entry_id == "ba9a5f9c-8eec-48d9-8635-4489410e78a1"
+    assert spec_4409.engine == "v10"
+    assert (
+        dc._build_bi_entry_url(spec_4409.entry_id)
+        == "https://fbi.eeka.com:47797/webroot/decision/v10/entry/access/ba9a5f9c-8eec-48d9-8635-4489410e78a1"
+    )
+    # 若传入完整 URL，同样归一化为 UUID 且不重复拼接前缀
+    full_url = "https://fbi.eeka.com:47797/webroot/decision/v10/entry/access/ba9a5f9c-8eec-48d9-8635-4489410e78a1"
+    assert dc._normalize_bi_entry_id(full_url) == "ba9a5f9c-8eec-48d9-8635-4489410e78a1"
+    assert dc._build_bi_entry_url(full_url) == full_url
+
+    period = resolve_collection_period("2026-12", now=datetime(2026, 12, 23, 10, 0, tzinfo=BEIJING_TZ))
+    params_4409 = _fr_params_for(spec_4409, period, "QY1201")
+    assert params_4409 == _fr_params_for(CATALOG_BY_KEY["bi_4411_current"], period, "QY1201")
+    assert params_4409["P_START_DATE"] == "2026-12-01"
+    assert params_4409["P_END_DATE"] == "2026-12-22"
+    assert params_4409["P_AREA_CODE"] == "QY1201"
+    assert (
+        build_output_filename(spec_4409, "2026-12", "QY1201")
+        == "4409_券使用_开发门店及券类别_2026-12_QY1201.xlsx"
+    )
+
+    # 2. v10 HTTP 导出闭环校验（访问精确入口 URL，走 v10/para/submit 与 v10/export）
+    xlsx = _xlsx_bytes(4)
+    seen_urls: list[str] = []
+
+    class _NoopGuard:
+        def check(self, _url: str, *, context: str = "api_call") -> None:
+            return None
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        if str(req.url) == full_url:
+            return httpx.Response(200, text="FR.SessionMgr.register('sid-4409-ok', {})")
+        if str(req.url).endswith("/webroot/decision/url/report/v10/para/submit"):
+            return httpx.Response(200, json={"ok": True})
+        if str(req.url).endswith("/webroot/decision/url/report/v10/export"):
+            return httpx.Response(200, content=xlsx)
+        return httpx.Response(404)
+
+    async def _fetch_4409() -> bytes:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as cli:
+            return await dc.fetch_bi_finereport_http(
+                spec_4409,
+                period,
+                area_code="QY1201",
+                cookies={"fine_auth_token": "tok"},
+                auth_token="tok",
+                url_guard=_NoopGuard(),  # type: ignore[arg-type]
+                client=cli,
+            )
+
+    assert asyncio.run(_fetch_4409()) == xlsx
+    assert seen_urls == [
+        full_url,
+        "https://fbi.eeka.com:47797/webroot/decision/url/report/v10/para/submit",
+        "https://fbi.eeka.com:47797/webroot/decision/url/report/v10/export",
+    ]
+
+    # 3. 历史已落盘的 24/24 清单（不含 bi_4409_current）：
+    #    reload_from_disk 正常识别为 completed(24/24)，保留清理按完整批次保护锚点，latest?complete_only=true 正常返回
+    legacy_specs = [s for s in REPORT_CATALOG if s.report_key != "bi_4409_current"]
+    assert len(legacy_specs) == 24
+
+    app = _build_app(tmp_path)
+    ctx = app.state.backend_ctx
+    seeded = _seed_tenant(ctx, "tenant_a")
+    _, adm_pw = seeded["adm"]
+
+    from core.browser_pool import resolve_downloads_root
+
+    dl_root = resolve_downloads_root(ctx.settings)
+    legacy_dir = dl_root / "tenant_a" / "bc_20251130_legacy24"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_items = []
+    for sp in legacy_specs:
+        fname = build_output_filename(sp, "2025-11", "QY1201")
+        (legacy_dir / fname).write_bytes(xlsx)
+        it = new_item_state(sp, "2025-11", "QY1201")
+        it.update(
+            {
+                "status": "success",
+                "filename": fname,
+                "size_bytes": len(xlsx),
+                "sha256": "legacy24",
+                "row_count": 4,
+            }
+        )
+        legacy_items.append(it)
+    write_manifest_atomic(
+        legacy_dir,
+        build_manifest(
+            job_id="bc_20251130_legacy24",
+            tenant_id="tenant_a",
+            target_month="2025-11",
+            area_code="QY1201",
+            download_dir="downloads/tenant_a/bc_20251130_legacy24",
+            items=legacy_items,
+            extra={
+                "owner_user_id": seeded["adm"][0].user_id,
+                "status": "completed",
+                "created_at": "2025-11-30T09:00:00+00:00",
+                "finished_at": "2025-11-30T09:05:00+00:00",
+            },
+        ),
+    )
+
+    reloaded_count = ctx.bulk_collector.reload_from_disk()
+    assert reloaded_count >= 1
+    legacy_job = ctx.bulk_collector._jobs["bc_20251130_legacy24"]
+    assert legacy_job.status == "completed"
+    assert legacy_job.summary == {"total": 24, "success": 24, "failed": 0, "pending": 0}
+    assert ctx.bulk_collector._is_job_complete(legacy_job) is True
+
+    # 历史月仅存这 1 份 24/24 锚点，即使超过 3 天残缺期也绝不列入待清理候选
+    plan = ctx.bulk_collector.plan_retention_cleanup(
+        tenant_id="tenant_a",
+        role="ADMIN",
+        now=datetime(2026, 12, 29, 10, 0, tzinfo=BEIJING_TZ),
+    )
+    assert plan["candidates"] == []
+    assert plan["kept_count"] >= 1
+
+    # GET /api/v1/bulk-collect/latest?target_month=2025-11&complete_only=true 正常识别返回该 24/24 历史批次
+    with TestClient(app) as client:
+        adm_hdr = _hdr(_login(client, "tenant_a", "adm", adm_pw))
+        r_latest = client.get(
+            "/api/v1/bulk-collect/latest?target_month=2025-11&complete_only=true",
+            headers=adm_hdr,
+        )
+        assert r_latest.status_code == 200, r_latest.text
+        assert r_latest.json()["job_id"] == "bc_20251130_legacy24"
+        assert r_latest.json()["summary"]["total"] == 24
+        assert r_latest.json()["summary"]["success"] == 24

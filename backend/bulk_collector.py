@@ -592,10 +592,14 @@ class BulkCollectorService:
         return keep_cur, keep_hist, ttl_days
 
     @staticmethod
-    def _is_job_complete_24(job: BulkJob) -> bool:
+    def _is_job_complete(job: BulkJob) -> bool:
+        """判断批次是否为完整成功批次（按批次自身 summary.total 动态判定，兼容历史 24/24 与当前全量批次）。"""
         total_cnt = int(job.summary.get("total", len(job.reports)))
         success_cnt = int(job.summary.get("success", 0))
         return job.status == "completed" and total_cnt > 0 and success_cnt == total_cnt
+
+    # 向后兼容别名（避免外部调用方破坏）
+    _is_job_complete_24 = _is_job_complete
 
     def _is_job_protected_active(self, job: BulkJob) -> bool:
         return (
@@ -658,15 +662,15 @@ class BulkCollectorService:
         for job in scoped_jobs:
             month_key = str(job.target_month or "").strip() or "__unknown__"
             area_key = str(job.area_code or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
-            # 刚完成 24/24 触发自动清理的批次计入所属 (月, 区域) 完整批次配额，同时确保永不被删
-            if job.job_id in protected_ids and self._is_job_complete_24(job):
+            # 刚完成的完整批次计入所属 (月, 区域) 完整批次配额，同时确保永不被删
+            if job.job_id in protected_ids and self._is_job_complete(job):
                 complete_by_month_area.setdefault((month_key, area_key), []).append(job)
                 continue
             # 红线 ①：运行中/排队中/等待自动补采中/显式受保护批次绝不删除
             if self._is_job_protected_active(job) or job.job_id in protected_ids:
                 kept_jobs.append(job)
                 continue
-            if self._is_job_complete_24(job):
+            if self._is_job_complete(job):
                 complete_by_month_area.setdefault((month_key, area_key), []).append(job)
             else:
                 incomplete_jobs.append(job)
@@ -1544,7 +1548,7 @@ class BulkCollectorService:
             self._schedule_auto_retry_if_needed(job)
             self._write_job_manifest(job)
             self._sync_schedule_job_terminal(job)
-            if self._is_job_complete_24(job) and self._is_auto_cleanup_enabled():
+            if self._is_job_complete(job) and self._is_auto_cleanup_enabled():
                 try:
                     cleanup_res = self.execute_retention_cleanup(
                         tenant_id=job.tenant_id,
@@ -1869,10 +1873,10 @@ class BulkCollectorService:
     def _trim_jobs(self) -> None:
         if len(self._jobs) <= self.max_jobs:
             return
-        # 保留每个 (tenant_id, target_month, area_code) 最新完整 24/24 锚点不被淘汰
+        # 保留每个 (tenant_id, target_month, area_code) 最新完整批次锚点不被淘汰
         anchors: dict[tuple[str, str, str], BulkJob] = {}
         for job in self._jobs.values():
-            if not self._is_job_complete_24(job):
+            if not self._is_job_complete(job):
                 continue
             key = (
                 job.tenant_id,

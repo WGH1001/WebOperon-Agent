@@ -363,10 +363,34 @@ const progressPercent = computed(() => {
   return Math.min(100, Math.round((done / job.total) * 100));
 });
 
+const DEFAULT_CATALOG_TOTAL = 25;
+const STANDARD_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+function normalizeTargetMonthInput(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  const m = /^(\d{4})-(\d{1,2})$/.exec(trimmed);
+  if (!m) {
+    return trimmed;
+  }
+  const monthNum = Number(m[2]);
+  if (monthNum < 1 || monthNum > 12) {
+    return trimmed;
+  }
+  return `${m[1]}-${String(monthNum).padStart(2, '0')}`;
+}
+
+function normalizeFormTargetMonth(): void {
+  const normalized = normalizeTargetMonthInput(form.targetMonth);
+  if (STANDARD_MONTH_RE.test(normalized) && normalized !== form.targetMonth) {
+    form.targetMonth = normalized;
+  }
+}
+
 const canSubmit = computed(() => {
+  const normalizedMonth = normalizeTargetMonthInput(form.targetMonth);
   return (
     !loading.value &&
-    /^\d{4}-(0[1-9]|1[0-2])$/.test(form.targetMonth.trim()) &&
+    STANDARD_MONTH_RE.test(normalizedMonth) &&
     Boolean(form.biCred && form.posCred && form.ecCred) &&
     Boolean(auth.canCreateTask)
   );
@@ -718,12 +742,16 @@ async function submitJob(): Promise<void> {
   if (!canSubmit.value) {
     return;
   }
+  const normalizedMonth = normalizeTargetMonthInput(form.targetMonth);
+  if (STANDARD_MONTH_RE.test(normalizedMonth)) {
+    form.targetMonth = normalizedMonth;
+  }
   loading.value = true;
   errorMsg.value = '';
   successMsg.value = '';
   try {
     const job = await createBulkCollectJob({
-      target_month: form.targetMonth.trim(),
+      target_month: normalizedMonth,
       area_code: form.areaCode.trim() || catalog.value?.area_code_default || 'QY1201',
       subdir: form.subdir.trim(),
       credentials: {
@@ -1055,11 +1083,11 @@ onBeforeUnmount(() => {
           <h1 class="view-title">一键批量采集本月数据</h1>
           <p class="view-subtitle">
             零模型调用，按北京时间自动计算目标月份日期区间，一次性采集 BI / POS / EC 三个系统共
-            {{ catalog?.total ?? 24 }} 份标准报表并生成数据清单
+            {{ catalog?.total ?? DEFAULT_CATALOG_TOTAL }} 份标准报表并生成数据清单
           </p>
         </div>
         <span class="badge badge-sky" data-testid="bulk-catalog-badge">
-          标准报表 {{ catalog?.total ?? 24 }} 份
+          标准报表 {{ catalog?.total ?? DEFAULT_CATALOG_TOTAL }} 份
         </span>
       </div>
 
@@ -1082,6 +1110,7 @@ onBeforeUnmount(() => {
               class="input-control"
               placeholder="2026-12"
               data-testid="bulk-month-input"
+              @blur="normalizeFormTargetMonth"
             />
           </div>
           <div class="field-row">

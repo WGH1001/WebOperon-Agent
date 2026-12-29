@@ -683,7 +683,12 @@ def test_w35_14_05_first_day_default_month_period_anchor_and_area_422(tmp_path: 
         job.reports[0]["status"] = "failed"
         for rec in job.reports[1:]:
             rec["status"] = "success"
-        job.summary = {"total": 24, "success": 23, "failed": 1, "pending": 0}
+        job.summary = {
+            "total": len(REPORT_CATALOG),
+            "success": len(REPORT_CATALOG) - 1,
+            "failed": 1,
+            "pending": 0,
+        }
 
         r_retry = client.post(
             f"/api/v1/bulk-collect/jobs/{job.job_id}/retry",

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """W35 · 确定性批量直采通道（0 大模型、无实时画面）。
 
-覆盖三个业务系统共 20 份标准表：
+覆盖三个业务系统标准报表清单（`REPORT_CATALOG`，当前 25 份标准表）：
 - BI 帆软 FineReport 普通报表（纯 HTTP，参数提交 + 导出）；
 - BI 帆软 FineBI 仪表板（无头 Playwright 确定性操作：改日期 / 切页签 / 选区域 / 导出）；
 - POS 充值消费记录（无头登录后表单接口直采）；
@@ -239,6 +239,16 @@ REPORT_CATALOG: tuple[ReportSpec, ...] = (
         area_policy="region",
         file_stem="4411_券使用_核销门店及券类别",
         entry_id="c0b32fca-c361-49c5-a571-72146668f812",
+        engine="v10",
+    ),
+    ReportSpec(
+        report_key="bi_4409_current",
+        name="4409-券使用-开发门店及券类别",
+        system="bi_finereport",
+        period="current",
+        area_policy="region",
+        file_stem="4409_券使用_开发门店及券类别",
+        entry_id="ba9a5f9c-8eec-48d9-8635-4489410e78a1",
         engine="v10",
     ),
     ReportSpec(
@@ -981,11 +991,29 @@ def _extract_sid(html: str) -> str | None:
     return None
 
 
+def _normalize_bi_entry_id(entry_id: str) -> str:
+    """兼容纯 UUID 与完整 /webroot/decision/v10/entry/access/<uuid> 地址，统一归一化为 UUID。"""
+    raw = str(entry_id or "").strip().rstrip("/")
+    marker = "/webroot/decision/v10/entry/access/"
+    if marker in raw:
+        return raw.split(marker, 1)[1].split("?", 1)[0].strip("/")
+    return raw
+
+
+def _build_bi_entry_url(entry_id: str) -> str:
+    """由 entry_id（UUID 或完整 URL）拼装 FineReport/FineBI 入口地址，避免重复拼接前缀。"""
+    raw = str(entry_id or "").strip()
+    if raw.startswith(("http://", "https://")):
+        return raw
+    return f"{BI_BASE}/webroot/decision/v10/entry/access/{raw.lstrip('/')}"
+
+
 def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -> dict[str, Any]:
     start, end = period.window_for(spec)
     s, e = start.isoformat(), end.isoformat()
     eff_area = spec.effective_area(area_code)
-    if spec.entry_id == "4b5b9c2d-e5a2-4a2e-88d6-5e7957071fdc":
+    norm_entry_id = _normalize_bi_entry_id(spec.entry_id)
+    if norm_entry_id == "4b5b9c2d-e5a2-4a2e-88d6-5e7957071fdc":
         return {
             "P_FORMAT_TYPE_CODE": "",
             "P_CHANNEL_CODE": "10",
@@ -997,7 +1025,7 @@ def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -
             "P_SHOP_NO": "",
             "TP_CHANNEL_CODE_DEFAULT": "",
         }
-    if spec.entry_id == "1132df65-c500-4292-874b-4d38993a5fd4":
+    if norm_entry_id == "1132df65-c500-4292-874b-4d38993a5fd4":
         return {
             "P_FORMAT_TYPE_CODE": "",
             "P_CHANNEL_CODE": "10",
@@ -1009,7 +1037,7 @@ def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -
             "P_SHOP_NO": "",
             "TP_CHANNEL_CODE_DEFAULT": "",
         }
-    if spec.entry_id == "3b9b11f6-cb6e-47ba-9197-69c842857430":
+    if norm_entry_id == "3b9b11f6-cb6e-47ba-9197-69c842857430":
         return {
             "P_START_DATE": s,
             "P_END_DATE": e,
@@ -1022,7 +1050,7 @@ def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -
             "P_XF_MEMBER_BRAND_CODE": "",
             "P_DATE_RANGE": period.p_date_range_for(spec).isoformat(),
         }
-    if spec.entry_id == "95076a28-35e9-4ad4-9c09-07a783789d04":
+    if norm_entry_id == "95076a28-35e9-4ad4-9c09-07a783789d04":
         return {
             "P_START_DATE": s,
             "P_END_DATE": e,
@@ -1031,7 +1059,7 @@ def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -
             "P_SHOP_NO": "",
             "P_OPERATION_STATUS_CODE": "",
         }
-    if spec.entry_id == "dca8f5dc-0484-4cb1-802d-113be8668491":
+    if norm_entry_id == "dca8f5dc-0484-4cb1-802d-113be8668491":
         return {
             "P_START_DATE": s,
             "P_END_DATE": e,
@@ -1041,7 +1069,10 @@ def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -
             "P_BIND_BRAND_MALL_FLAG": "",
             "P_ADD_GUIDE_WECHAT_FLAG": "",
         }
-    if spec.entry_id == "c0b32fca-c361-49c5-a571-72146668f812":
+    if norm_entry_id in (
+        "c0b32fca-c361-49c5-a571-72146668f812",  # 4411-券使用-核销门店及券类别
+        "ba9a5f9c-8eec-48d9-8635-4489410e78a1",  # 4409-券使用-开发门店及券类别
+    ):
         return {
             "P_START_DATE": s,
             "P_END_DATE": e,
@@ -1054,7 +1085,7 @@ def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -
             "P_ISSUE_SCENE": "",
             "P_COUPON_CATEGORY_ID": "",
         }
-    if spec.entry_id == "26016b2e-4e6b-4553-947b-ff8c1f43dd14":
+    if norm_entry_id == "26016b2e-4e6b-4553-947b-ff8c1f43dd14":
         return {
             "P_START_DATE": s,
             "P_END_DATE": e,
@@ -1064,7 +1095,7 @@ def _fr_params_for(spec: ReportSpec, period: CollectionPeriod, area_code: str) -
             "P_TELEPHONE": "",
             "P_SKC": "",
         }
-    if spec.entry_id == "6c83ebc3-352b-4ad6-97a5-fb37a8962522":
+    if norm_entry_id == "6c83ebc3-352b-4ad6-97a5-fb37a8962522":
         return {
             "P_START_DATE": s,
             "P_END_DATE": e,
@@ -1090,7 +1121,7 @@ async def fetch_bi_finereport_http(
     if not auth_token:
         raise ValueError("BI 会话缺少访问令牌")
     params = _fr_params_for(spec, period, area_code)
-    entry_url = f"{BI_BASE}/webroot/decision/v10/entry/access/{spec.entry_id}"
+    entry_url = _build_bi_entry_url(spec.entry_id)
     url_guard.check(entry_url, context="navigation")
     url_guard.check(f"{BI_BASE}/webroot/decision/view/report", context="api_call")
     url_guard.check(f"{BI_BASE}/webroot/decision/url/report/v10/export", context="api_call")
@@ -2615,7 +2646,7 @@ async def _collect_finebi_dashboard(
     )
     try:
         await page.goto(
-            f"{BI_BASE}/webroot/decision/v10/entry/access/{spec.entry_id}",
+            _build_bi_entry_url(spec.entry_id),
             wait_until="domcontentloaded",
             timeout=eff_page_ms,
         )
@@ -2864,7 +2895,7 @@ async def run_collect_batch(
     initial_items: Sequence[Mapping[str, Any]] | None = None,
     manifest_extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """执行一次 24 份标准表直采（或按 only_report_keys 增量重试）并返回 manifest。"""
+    """执行一次标准表直采（按 REPORT_CATALOG 全量或按 only_report_keys 增量重试）并返回 manifest。"""
     eff_max_attempts, eff_retry_backoff = resolve_bulk_collect_retry_options(
         settings,
         max_attempts=max_attempts,

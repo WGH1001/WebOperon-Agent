@@ -52,7 +52,7 @@ function seedAuth(role: 'USER' | 'ADMIN' = 'USER') {
 const CATALOG: BulkCollectCatalog = {
   target_month_default: '2026-12',
   area_code_default: 'QY1201',
-  total: 24,
+  total: 25,
   systems: [
     { key: 'bi_finereport', label: 'BI 普通报表' },
     { key: 'bi_finebi', label: 'BI 仪表板' },
@@ -638,8 +638,8 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [jobA, jobB] });
 
     const wrapper = await mountView();
-    // 目录徽章动态展示 24 份
-    expect(wrapper.find('[data-testid="bulk-catalog-badge"]').text()).toContain('24 份');
+    // 目录徽章动态展示 catalog.total（25 份）
+    expect(wrapper.find('[data-testid="bulk-catalog-badge"]').text()).toContain(`${CATALOG.total} 份`);
 
     // 默认自动选中首条 jobA：具备高亮样式与「当前查看」徽章，左侧展示东北区域、子目录与短编号
     const item0 = wrapper.find('[data-testid="bulk-history-item-0"]');
@@ -1170,5 +1170,55 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('W35.15 renders 25-report catalog badge and auto zero-pads single-digit month on blur and submit', async () => {
+    vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+    vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [] });
+    vi.mocked(bulkApi.createBulkCollectJob).mockImplementation(async (payload) =>
+      makeJob({
+        target_month: payload.target_month || '2026-09',
+        summary: { total: 25, success: 25, failed: 0, pending: 0 },
+        total: 25,
+        status: 'completed',
+      }),
+    );
+
+    const wrapper = await mountView();
+    expect(wrapper.find('[data-testid="bulk-catalog-badge"]').text()).toContain('25');
+
+    const monthInput = wrapper.find('[data-testid="bulk-month-input"]');
+    const startBtn = wrapper.find('[data-testid="bulk-start-btn"]');
+
+    // 1. 输入 2026-9：按钮立即可点击，失焦后自动补零为 2026-09
+    await monthInput.setValue('2026-9');
+    expect(startBtn.attributes('disabled')).toBeUndefined();
+    await monthInput.trigger('blur');
+    expect((monthInput.element as HTMLInputElement).value).toBe('2026-09');
+
+    // 2. 直接输入 2026-1 不失焦立即点提交：自动补零并发出标准 target_month="2026-01"
+    await monthInput.setValue('2026-1');
+    expect(startBtn.attributes('disabled')).toBeUndefined();
+    await startBtn.trigger('click');
+    await flushPromises();
+    expect((monthInput.element as HTMLInputElement).value).toBe('2026-01');
+    expect(bulkApi.createBulkCollectJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_month: '2026-01',
+      }),
+    );
+
+    // 3. 非法月份（0 月、13 月、斜杠）仍禁用提交，不发往后端
+    vi.mocked(bulkApi.createBulkCollectJob).mockClear();
+    for (const invalidMonth of ['2026-0', '2026-00', '2026-13', '2026/9', '2026-009']) {
+      await monthInput.setValue(invalidMonth);
+      await monthInput.trigger('blur');
+      expect((monthInput.element as HTMLInputElement).value).toBe(invalidMonth);
+      expect(startBtn.attributes('disabled')).toBeDefined();
+    }
+    expect(bulkApi.createBulkCollectJob).not.toHaveBeenCalled();
+    expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+    wrapper.unmount();
   });
 });

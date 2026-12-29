@@ -514,7 +514,7 @@ def test_w35_13_04_auto_cleanup_on_completed_and_exception_isolated(
                 break
             time.sleep(0.02)
         assert st_safe["status"] == "completed"
-        assert st_safe["summary"]["success"] == 24
+        assert st_safe["summary"]["success"] == len(REPORT_CATALOG)
 
 
 def test_w35_13_05_cleanup_api_rbac_isolation_and_readonly_key_blocked(tmp_path: Path) -> None:
