@@ -1220,9 +1220,9 @@
   - `BulkCollectView.vue` 新增紧凑「定时自动采集」配置卡片（管理员可启用/停用、增删 1–4 个北京时间时刻、一键引用当前已选账号与区域、保存并立即试跑；普通用户仅只读展示，隐藏全部编辑按钮；禁用词 0 命中）。
 - **验收状态（W35.11 已通过分层门禁）**：后端 `W35`（22/22）+ `W35.11`（5/5）+ `W33`（4/4）+ `W14` 红队（10/10）共 `41 passed`（20.22s）；前端 `vue-tsc` 0 错误、`vitest` `40 files / 164 passed`（12.15s，含 `w35_bulk_collect` 11/11 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（3.55s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.1"`。
 
-## 81. W35.12 批量直采双层容错重试与完整批次发布加固
+## 81. W35.12 批量直采双层容错重试与完整批次发布加固（随 V1.1.3 发布）
 
-> 保持 `APP_VERSION = "1.1.2"` 冻结、PG `24` 表不新增/不改表结构、零新依赖、不触碰 W14 冻结安全模块与 `RetailInsight-Agent` 目录；保持 W35.10 只读 `X-API-Key` 仅放行 6 个只读路由的最小权限边界不变。
+> 已入库 `4e53b1c`（功能封卡时冻结 `1.1.2`，现随 `V1.1.3` 正式发版升号，PG `24` 表不新增/不改表结构、零新依赖、不触碰 W14 冻结安全模块与 `RetailInsight-Agent` 目录；保持 W35.10 只读 `X-API-Key` 仅放行 6 个只读路由的最小权限边界不变）。
 
 - **配置项与编排透传（`core/settings.py`, `.env.example`, `deploy/.env.docker*.example`, `docker-compose*.yml`）**：
   - `BULK_COLLECT_REPORT_MAX_ATTEMPTS`（`bulk_collect_report_max_attempts`，默认 `3`，范围 `1..5`）：单表最大尝试次数；
@@ -1240,4 +1240,13 @@
   - `GET /api/v1/bulk-collect/latest` 与 `BulkCollectorService.get_latest_job()` 新增查询参数 `complete_only: bool = Query(default=False)`（默认 `False` 向后兼容；设为 `True` 时严格要求 `job.status == "completed"` 且 `summary["total"] > 0` 且 `summary["success"] == summary["total"]` 且无待触发自动补采，跳过 `partial_failed` 与半成品批次，Bearer JWT 与只读 `X-API-Key` 均生效）。
 - **前端展示与兜底重试（`frontend/src/{types/api.ts,views/BulkCollectView.vue}`）**：
   - `BulkCollectJob` 补齐 `auto_retry_count?`/`auto_retry_max?`/`auto_retry_scheduled_at?`；`hasRetryableItems` 终态覆盖所有 `status !== 'success'`（含残留 `pending`）；进度栏展示「第 X/Y 轮自动补采已排程 / 进行中」徽章与横幅，倒计时期间保持轮询衔接并支持手动点击「立即重试失败项」或「取消自动补采」（禁用词 0 命中）。
-- **验收状态（W35.12 已通过全量门禁）**：后端 `tests/test_w35*.py -v` **`34 passed`**（36.70s，含 W35.12 7/7、W35.11 5/5、W35 22/22），SQLite 16 核并发全量 **`354 passed, 0 failed, 0 skipped`**（84.55s，含 W14 R1–R10 10/10 与 W33 4/4）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 165 passed`**（25.25s，含 `w35_bulk_collect` 12/12 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（9.74s）；双 Compose `config --quiet` 均为 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.2"`。
+- **验收状态（W35.12 已入库 `4e53b1c`）**：后端 `tests/test_w35*.py -v` **`34 passed`**（36.70s，含 W35.12 7/7、W35.11 5/5、W35 22/22），SQLite 16 核并发全量 **`354 passed, 0 failed, 0 skipped`**（84.55s，含 W14 R1–R10 10/10 与 W33 4/4）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 165 passed`**（25.25s，含 `w35_bulk_collect` 12/12 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（9.74s）；双 Compose `config --quiet` 均为 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.2"`。
+
+## 82. V1.1.3 正式发版升号（当前版本）
+
+> 按 `AGENTS.md` §3.6 单一清单同步递增版本号：`backend/version.py`、`frontend/package.json`（及 `package-lock.json` 顶层与 `packages[""]`）、`docker-compose.yml`、`docker-compose.prod.yml`、`install.sh` 统一为 `1.1.3`（严禁 `:latest` 或 `.env` 变量覆盖 tag）。PG `24` 表不新增/不改表结构，W14 冻结安全模块零改动，W35.10 只读 `X-API-Key` 6 路由最小权限边界不变。
+
+- **当前版本**：`APP_VERSION = "1.1.3"`（`GET /health` `"version": "1.1.3"`，镜像 `weboperon-{browser-farm,app,nginx}:1.1.3`）。
+- **核心新增能力**：汇总发布 `W35.12`（单表默认 3 次递增退避重试 `5s -> 15s`、`partial_failed` 自动延迟补采 `2` 轮 `60s -> 180s`、终态异常残留 `pending` 兜底重试、`GET /api/v1/bulk-collect/latest?complete_only=true` 完整批次过滤）。
+- **全量发版门禁实测**：SQLite 16 核并发全量 **`354 passed, 0 failed, 0 skipped`**（83.35s）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（168.21s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 165 passed`**（10.01s，禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，6.08s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0。
+- **离线部署包**：`weboperon-deploy-1.1.3.tar.gz`（`884.98 MiB` / `927,970,452` 字节，SHA-256 `cf7f151399efa8729ddae53596b7a9520af2baa54c81c57652d168ce02c4e62e`），包内 `SHA256SUMS` 12/12 校验通过。

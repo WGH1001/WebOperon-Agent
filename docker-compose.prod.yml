@@ -40,7 +40,7 @@ services:
       start_period: 5s
 
   browser-farm:
-    image: weboperon-browser-farm:1.1.2
+    image: weboperon-browser-farm:1.1.3
     container_name: weboperon-browser-farm
     build:
       context: .
@@ -59,7 +59,7 @@ services:
       start_period: 40s
 
   app:
-    image: weboperon-app:1.1.2
+    image: weboperon-app:1.1.3
     container_name: weboperon-app
     build:
       context: .
@@ -152,7 +152,7 @@ services:
       start_period: 20s
 
   nginx:
-    image: weboperon-nginx:1.1.2
+    image: weboperon-nginx:1.1.3
     container_name: weboperon-nginx
     build:
       context: .
