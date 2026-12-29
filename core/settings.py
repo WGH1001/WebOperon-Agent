@@ -160,6 +160,7 @@ class AppSettings(BaseModel):
     bulk_collect_keep_current_month: int = Field(default=3, ge=1, le=30)
     bulk_collect_keep_history_month: int = Field(default=1, ge=1, le=12)
     bulk_collect_incomplete_ttl_days: int = Field(default=3, ge=0, le=90)
+    bulk_collect_job_max_duration_sec: int = Field(default=3600, ge=30, le=86400)
     bulk_collect_read_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
     bulk_collect_read_api_tenant_id: str = Field(default="tenant_a")
     bulk_collect_scheduler_enabled: bool = Field(default=False)
@@ -361,6 +362,9 @@ class AppSettings(BaseModel):
             bulk_collect_keep_current_month=int((src.get("BULK_COLLECT_KEEP_CURRENT_MONTH") or "3").strip()),
             bulk_collect_keep_history_month=int((src.get("BULK_COLLECT_KEEP_HISTORY_MONTH") or "1").strip()),
             bulk_collect_incomplete_ttl_days=int((src.get("BULK_COLLECT_INCOMPLETE_TTL_DAYS") or "3").strip()),
+            bulk_collect_job_max_duration_sec=int(
+                (src.get("BULK_COLLECT_JOB_MAX_DURATION_SEC") or "3600").strip()
+            ),
             bulk_collect_read_api_key=SecretStr((src.get("BULK_COLLECT_READ_API_KEY") or "").strip()),
             bulk_collect_read_api_tenant_id=(
                 (src.get("BULK_COLLECT_READ_API_TENANT_ID") or "tenant_a").strip() or "tenant_a"

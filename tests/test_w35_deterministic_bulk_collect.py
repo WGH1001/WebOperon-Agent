@@ -1904,7 +1904,7 @@ def test_w35_13_disk_manifest_reload_and_latest_api_tenant_isolation(tmp_path: P
             adm_b_hdr,
             {
                 "target_month": "2025-12",
-                "area_code": "QY9999",
+                "area_code": "QY1201",
                 "subdir": "",
                 "credentials": {"bi": "cred_bi_b", "pos": "cred_pos_b", "ec": "cred_ec_b"},
             },
@@ -1949,12 +1949,15 @@ def test_w35_13_disk_manifest_reload_and_latest_api_tenant_isolation(tmp_path: P
         adm_b_hdr2 = _hdr(_login(client2, "tenant_b", "adm", adm_b_pw))
         adm_c_hdr2 = _hdr(_login(client2, "tenant_c", "adm", adm_c_pw))
 
-        # 重启后历史列表恢复，且篡改/未终态清单未混入
+        # 重启后历史列表恢复：跨租户篡改清单仍拒载，未终态孤儿清单转为 failed("服务重启中断") 便于可见与回收
         listed_a = client2.get("/api/v1/bulk-collect/jobs", headers=adm_a_hdr2).json()["jobs"]
         listed_ids_a = {j["job_id"] for j in listed_a}
         assert {job_ids["a_nov_ok"], job_ids["a_dec_part"], job_ids["a_dec_fail"]} <= listed_ids_a
         assert "bc_tampered_001" not in listed_ids_a
-        assert "bc_unfinished_001" not in listed_ids_a
+        assert "bc_unfinished_001" in listed_ids_a
+        rec_unfin = next(j for j in listed_a if j["job_id"] == "bc_unfinished_001")
+        assert rec_unfin["status"] == "failed"
+        assert rec_unfin["error"] == "服务重启中断"
 
         # 重启后单文件与 ZIP 下载依然可用
         dl_resp = client2.get(
@@ -3418,10 +3421,16 @@ def test_w35_22_read_api_key_auth_least_privilege_and_security(
             "credentials": {"bi": "cred_bi_b", "pos": "cred_pos_b", "ec": "cred_ec_b"},
         }
         job_a_usr = client.post("/api/v1/bulk-collect/jobs", json=payload_a, headers=usr_a_hdr).json()["job_id"]
-        job_a_adm = client.post("/api/v1/bulk-collect/jobs", json=payload_a, headers=adm_a_hdr).json()["job_id"]
         job_b_adm = client.post("/api/v1/bulk-collect/jobs", json=payload_b, headers=adm_b_hdr).json()["job_id"]
+        # 同租户并发互斥：先等 tenant_a 首笔完成，再创建同租户第 2 笔（tenant_b 跨租户并行不受阻）
+        for _ in range(100):
+            st = client.get(f"/api/v1/bulk-collect/jobs/{job_a_usr}", headers=usr_a_hdr).json()["status"]
+            if st in ("completed", "partial_failed", "failed"):
+                break
+            time.sleep(0.02)
+        job_a_adm = client.post("/api/v1/bulk-collect/jobs", json=payload_a, headers=adm_a_hdr).json()["job_id"]
 
-        for jid, hdr in ((job_a_usr, usr_a_hdr), (job_a_adm, adm_a_hdr), (job_b_adm, adm_b_hdr)):
+        for jid, hdr in ((job_a_adm, adm_a_hdr), (job_b_adm, adm_b_hdr)):
             for _ in range(100):
                 st = client.get(f"/api/v1/bulk-collect/jobs/{jid}", headers=hdr).json()["status"]
                 if st in ("completed", "partial_failed", "failed"):

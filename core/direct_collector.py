@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -26,10 +27,11 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import struct
 import time
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 import zipfile
 from zoneinfo import ZoneInfo
 
@@ -50,6 +52,18 @@ _LOGGER = logging.getLogger(__name__)
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_AREA_CODE = "QY1201"
 DEFAULT_REGION_NAME = "东北区域"
+AREA_CODE_TO_REGION_NAME: dict[str, str] = {
+    "QY1201": "东北区域",
+}
+
+
+def resolve_region_name(area_code: str) -> str:
+    """将区域编码显式映射为业务区域名；未登记区域码直接报错，杜绝静默跨区混账。"""
+    clean = str(area_code or "").strip()
+    if clean in AREA_CODE_TO_REGION_NAME:
+        return AREA_CODE_TO_REGION_NAME[clean]
+    supported = "、".join(f"{code}({name})" for code, name in sorted(AREA_CODE_TO_REGION_NAME.items()))
+    raise ValueError(f"暂不支持的区域编码 {clean!r}，当前仅支持：{supported}")
 DEFAULT_BI_CREDENTIAL_ENTRY = "https://fbi.eeka.com:47797/webroot/decision"
 DEFAULT_POS_CREDENTIAL_ENTRY = "https://pos.eeka.info:2022/Login/Index"
 DEFAULT_EC_CREDENTIAL_ENTRY = "https://ec-console.eeka.com/workplace"
@@ -440,6 +454,16 @@ class CollectionPeriod:
     def p_date_range_for(self, spec: ReportSpec) -> date:
         return self.prior_p_date_range if spec.period == "prior" else self.current_p_date_range
 
+    def to_window_dict(self) -> dict[str, str]:
+        """导出供 manifest.json 与前端只读展示的精确时间窗元数据。"""
+        return {
+            "current_start": self.current_start.isoformat(),
+            "current_end": self.current_end.isoformat(),
+            "prior_start": self.prior_start.isoformat(),
+            "prior_end": self.prior_end.isoformat(),
+            "natural_month_end": self.natural_end.isoformat(),
+        }
+
 
 def _month_last_day(year: int, month: int) -> date:
     return date(year, month, calendar.monthrange(year, month)[1])
@@ -512,7 +536,7 @@ def resolve_batch_dir(
     batch_id: str,
     subdir: str = "",
 ) -> tuple[Path, str]:
-    """在受控下载根目录下解析 <tenant>/<batch_dir>，禁止路径穿越与符号链接逃逸。"""
+    """在受控下载根目录下解析 <tenant>/<[subdir/]batch_id>，始终以 batch_id 为末级防止目录覆写。"""
     clean_tenant = str(tenant_id or "").strip()
     if not re.match(r"^[A-Za-z0-9_-]+$", clean_tenant):
         raise ValueError(f"非法 tenant_id: {tenant_id!r}")
@@ -520,7 +544,9 @@ def resolve_batch_dir(
     if not re.match(r"^[A-Za-z0-9_-]+$", clean_batch):
         raise ValueError(f"非法 batch_id: {batch_id!r}")
     clean_sub = validate_download_subdir(subdir)
-    leaf = clean_sub if clean_sub else clean_batch
+    if clean_sub and len(clean_sub.split("/")) > 5:
+        raise ValueError("批量采集子目录层级不能超过 5 层")
+    leaf = f"{clean_sub}/{clean_batch}" if clean_sub else clean_batch
     root = Path(os.path.abspath(str(resolve_downloads_root(settings))))
     tenant_dir = root / clean_tenant
     target_dir = tenant_dir / leaf
@@ -817,6 +843,7 @@ def new_item_state(spec: ReportSpec, target_month: str, area_code: str) -> dict[
         "duration_ms": 0,
         "error": None,
         "note": None,
+        "data_warning": None,
         "started_at": None,
         "finished_at": None,
         "target_month": target_month,
@@ -865,10 +892,15 @@ def build_manifest(
 def write_manifest_atomic(batch_dir: Path, manifest: Mapping[str, Any]) -> Path:
     batch_dir.mkdir(parents=True, exist_ok=True)
     target = batch_dir / "manifest.json"
-    tmp = batch_dir / ".manifest.json.tmp"
+    tmp = batch_dir / f".manifest.{secrets.token_hex(6)}.tmp"
     payload = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-    tmp.write_bytes(payload.encode("utf-8"))
-    os.replace(tmp, target)
+    try:
+        tmp.write_bytes(payload.encode("utf-8"))
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            with suppress(OSError):
+                tmp.unlink()
     return target
 
 
@@ -1205,6 +1237,71 @@ def _ec_filter_params(spec: ReportSpec, period: CollectionPeriod) -> dict[str, s
     return {}
 
 
+def _url_origin(raw_url: str) -> tuple[str, str, int]:
+    parts = urlsplit(raw_url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port or (443 if scheme == "https" else (80 if scheme == "http" else 0))
+    return scheme, host, port
+
+
+async def _safe_http_get_with_redirects(
+    cli: Any,
+    url: str,
+    *,
+    url_guard: _UrlGuard,
+    headers: Mapping[str, str] | None = None,
+    params: Mapping[str, Any] | None = None,
+    max_hops: int = 5,
+    context: str = "api_call",
+) -> Any:
+    """带域名白名单逐跳校验的受控 GET：禁自动重定向、最多 5 跳、跨源剥离 Cookie/Authorization。"""
+    cur_url = str(url)
+    cur_headers: dict[str, str] = dict(headers or {})
+    cur_params: dict[str, Any] | None = dict(params) if params is not None else None
+    crossed_origin = False
+    base_origin = _url_origin(cur_url)
+
+    for _hop in range(max_hops + 1):
+        url_guard.check(cur_url, context=context)
+        if crossed_origin and callable(getattr(cli, "build_request", None)) and callable(getattr(cli, "send", None)):
+            req = cli.build_request("GET", cur_url, headers=cur_headers or None, params=cur_params)
+            req.headers.pop("cookie", None)
+            req.headers.pop("authorization", None)
+            resp = await cli.send(req, follow_redirects=False)
+        else:
+            get_kwargs: dict[str, Any] = {}
+            if cur_headers:
+                get_kwargs["headers"] = cur_headers
+            if cur_params is not None:
+                get_kwargs["params"] = cur_params
+            try:
+                resp = await cli.get(cur_url, follow_redirects=False, **get_kwargs)
+            except TypeError:
+                resp = await cli.get(cur_url, **get_kwargs)
+
+        resp_headers = getattr(resp, "headers", None) or {}
+        location = resp_headers.get("location") or resp_headers.get("Location")
+        if getattr(resp, "status_code", 0) in (301, 302, 303, 307, 308) and location:
+            if _hop >= max_hops:
+                raise ValueError(f"EC 下载重定向次数超过上限（{max_hops} 跳）")
+            next_url = urljoin(cur_url, str(location).strip())
+            url_guard.check(next_url, context=context)
+            next_origin = _url_origin(next_url)
+            if next_origin != base_origin:
+                crossed_origin = True
+                cur_headers = {
+                    k: v
+                    for k, v in cur_headers.items()
+                    if k.lower() not in ("authorization", "cookie")
+                }
+            cur_url = next_url
+            cur_params = None
+            continue
+        return resp
+    raise ValueError(f"EC 下载重定向次数超过上限（{max_hops} 跳）")
+
+
 async def fetch_ec_report_http(
     spec: ReportSpec,
     period: CollectionPeriod,
@@ -1216,7 +1313,7 @@ async def fetch_ec_report_http(
     poll_timeout_sec: float = 150.0,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[bytes, str | None]:
-    """EC 报表导出：触发导出→异步任务轮询→下载文件；空表自动回退全量并返回说明。"""
+    """EC 报表导出：触发导出→异步任务轮询→受控重定向下载文件；空表自动回退全量并返回说明。"""
     if not access_token:
         raise ValueError("EC 会话缺少访问令牌")
     api_headers = {
@@ -1230,7 +1327,7 @@ async def fetch_ec_report_http(
     exported_url = f"{EC_API_BASE}/hrpt/v1/2/reports/export/{spec.ec_uuid}/XLSX"
     url_guard.check(exported_url, context="api_call")
     own_client = client is None
-    cli = client or httpx.AsyncClient(verify=False, cookies=dict(cookies), timeout=180.0, follow_redirects=True)
+    cli = client or httpx.AsyncClient(verify=False, cookies=dict(cookies), timeout=180.0, follow_redirects=False)
     try:
         if own_client:
             cli.cookies.update(cookies)
@@ -1238,8 +1335,10 @@ async def fetch_ec_report_http(
 
         async def _known_request_ids() -> set[str]:
             try:
-                lr = await cli.get(
+                lr = await _safe_http_get_with_redirects(
+                    cli,
                     list_url,
+                    url_guard=url_guard,
                     headers=api_headers,
                     params={"backPatch": "/hrpt/report-query", "page": 0, "size": 20},
                 )
@@ -1258,15 +1357,23 @@ async def fetch_ec_report_http(
             known = await _known_request_ids()
             params: dict[str, str] = {"f-columns": cols}
             params.update({k: v for k, v in date_params.items() if v})
-            ex = await cli.get(exported_url, headers=api_headers, params=params)
+            ex = await _safe_http_get_with_redirects(
+                cli,
+                exported_url,
+                url_guard=url_guard,
+                headers=api_headers,
+                params=params,
+            )
             if ex.status_code != 200:
                 raise ValueError(f"EC 导出触发失败 status={ex.status_code}")
             if ex.content[:4] == b"PK\x03\x04":
                 return ex.content, None
             deadline = time.monotonic() + poll_timeout_sec
             while time.monotonic() < deadline:
-                lr = await cli.get(
+                lr = await _safe_http_get_with_redirects(
+                    cli,
                     list_url,
+                    url_guard=url_guard,
                     headers=api_headers,
                     params={"backPatch": "/hrpt/report-query", "page": 0, "size": 20},
                 )
@@ -1282,11 +1389,19 @@ async def fetch_ec_report_http(
                             and rid not in known
                         ):
                             file_url = str(it["fileUrl"])
-                            url_guard.check(file_url, context="api_call")
-                            fr = await cli.get(file_url)
+                            fr = await _safe_http_get_with_redirects(
+                                cli,
+                                file_url,
+                                url_guard=url_guard,
+                                context="api_call",
+                            )
                             if fr.status_code == 404:
-                                url_guard.check(file_url, context="navigation")
-                                fr = await cli.get(file_url)
+                                fr = await _safe_http_get_with_redirects(
+                                    cli,
+                                    file_url,
+                                    url_guard=url_guard,
+                                    context="navigation",
+                                )
                             if fr.status_code != 200:
                                 raise ValueError(f"EC 结果文件下载失败 status={fr.status_code}")
                             if fr.content[:4] != b"PK\x03\x04":
@@ -1453,8 +1568,6 @@ async def _login_bi(
             locale="zh-CN",
             accept_downloads=True,
         )
-        await _BrowserGuard.install(context, url_guard)
-        page = await context.new_page()
 
         async def _extract_bi_session() -> tuple[dict[str, str], str]:
             cookies_list = await context.cookies()
@@ -1467,7 +1580,10 @@ async def _login_bi(
             low = cur_url.lower()
             return "/decision" in low and "login" not in low
 
+        page: Any = None
         try:
+            await _BrowserGuard.install(context, url_guard)
+            page = await context.new_page()
             await page.goto(
                 f"{BI_BASE}/webroot/decision#/directory?activeTab=dec-tabs-homepage",
                 wait_until="domcontentloaded",
@@ -1481,6 +1597,10 @@ async def _login_bi(
                 cookies, token = await _extract_bi_session()
                 cur_url = str(getattr(page, "url", "") or "")
                 if _is_decision_logged_in(cur_url, token):
+                    close_fn = getattr(page, "close", None)
+                    if callable(close_fn):
+                        with suppress(Exception):
+                            await close_fn()
                     return context, cookies, token
                 has_username = False
                 try:
@@ -1502,6 +1622,10 @@ async def _login_bi(
             if not login_form_found:
                 cookies, token = await _extract_bi_session()
                 if token:
+                    close_fn = getattr(page, "close", None)
+                    if callable(close_fn):
+                        with suppress(Exception):
+                            await close_fn()
                     return context, cookies, token
                 diag = await _safe_page_diag(page, (username, password))
                 raise ValueError(f"BI 登录页面未就绪且未获取到会话令牌 ({diag})")
@@ -1536,6 +1660,10 @@ async def _login_bi(
             while True:
                 cookies, token = await _extract_bi_session()
                 if token:
+                    close_fn = getattr(page, "close", None)
+                    if callable(close_fn):
+                        with suppress(Exception):
+                            await close_fn()
                     return context, cookies, token
                 if time.monotonic() >= deadline:
                     break
@@ -1544,10 +1672,12 @@ async def _login_bi(
             diag = await _safe_page_diag(page, (username, password))
             raise ValueError(f"BI 登录后未获取到会话令牌 ({diag})")
         except asyncio.CancelledError:
-            await context.close()
+            with suppress(Exception):
+                await context.close()
             raise
         except Exception as exc:
-            await context.close()
+            with suppress(Exception):
+                await context.close()
             last_exc = exc
             if attempt < max_attempts:
                 if backoff_sec > 0:
@@ -1587,9 +1717,10 @@ async def _login_pos(
             locale="zh-CN",
             accept_downloads=True,
         )
-        await _BrowserGuard.install(context, url_guard)
-        page = await context.new_page()
+        page: Any = None
         try:
+            await _BrowserGuard.install(context, url_guard)
+            page = await context.new_page()
             await page.goto(f"{POS_BASE}/Login/Index", wait_until="domcontentloaded", timeout=eff_page_ms)
             await page.wait_for_selector("#username", timeout=selector_wait_ms)
             await page.fill("#username", username)
@@ -1632,6 +1763,10 @@ async def _login_pos(
                 cur_url = str(getattr(page, "url", "") or "")
                 on_login_page = "/login" in cur_url.lower()
                 if cookies and "门店区域" not in txt and not on_login_page:
+                    close_fn = getattr(page, "close", None)
+                    if callable(close_fn):
+                        with suppress(Exception):
+                            await close_fn()
                     return context, cookies
 
                 if time.monotonic() >= deadline:
@@ -1641,10 +1776,12 @@ async def _login_pos(
             diag = await _safe_page_diag(page, (username, password))
             raise ValueError(f"POS 登录后未获取到会话 Cookie ({diag})")
         except asyncio.CancelledError:
-            await context.close()
+            with suppress(Exception):
+                await context.close()
             raise
         except Exception as exc:
-            await context.close()
+            with suppress(Exception):
+                await context.close()
             last_exc = exc
             if attempt < max_attempts:
                 if backoff_sec > 0:
@@ -1688,9 +1825,10 @@ async def _login_ec(
             locale="zh-CN",
             accept_downloads=True,
         )
-        await _BrowserGuard.install(context, url_guard)
-        page = await context.new_page()
+        page: Any = None
         try:
+            await _BrowserGuard.install(context, url_guard)
+            page = await context.new_page()
             await page.goto(f"{EC_CONSOLE_BASE}/workplace", wait_until="domcontentloaded", timeout=ec_goto_ms)
             await page.wait_for_selector('input[placeholder*="登录名"]', timeout=ec_selector_ms)
             await page.fill('input[placeholder*="登录名"]', username)
@@ -1730,6 +1868,10 @@ async def _login_ec(
                         for c in await context.cookies()
                         if c.get("name") and "eeka" in str(c.get("domain", ""))
                     }
+                    close_fn = getattr(page, "close", None)
+                    if callable(close_fn):
+                        with suppress(Exception):
+                            await close_fn()
                     return context, cookies, token
 
                 # 点击后 5s 仍未取到 token 且登录按钮仍可见时，补点一次登录按钮（防偶发首次点击未触发）
@@ -1749,10 +1891,12 @@ async def _login_ec(
             diag = await _safe_page_diag(page, (username, password))
             raise ValueError(f"EC 登录后未获取到访问令牌 ({diag})")
         except asyncio.CancelledError:
-            await context.close()
+            with suppress(Exception):
+                await context.close()
             raise
         except Exception as exc:
-            await context.close()
+            with suppress(Exception):
+                await context.close()
             last_exc = exc
             if attempt < max_attempts:
                 if backoff_sec > 0:
@@ -2457,6 +2601,7 @@ async def _collect_finebi_dashboard(
     query_wait_ms: int = 6000,
     date_settle_ms: int = 500,
     page_timeout_ms: int = DEFAULT_PAGE_TIMEOUT_MS,
+    temp_dir: Path | None = None,
 ) -> tuple[bytes, str | None]:
     page = await context.new_page()
     downloads: list[Any] = []
@@ -2505,7 +2650,8 @@ async def _collect_finebi_dashboard(
         start, end = period.window_for(spec)
         await _set_finebi_dates(page, start, end, period=spec.period, settle_ms=date_settle_ms)
         if spec.needs_region_filter and spec.filter_label:
-            err = await _apply_finebi_region_filter(page, spec.filter_label, DEFAULT_REGION_NAME)
+            region_label = AREA_CODE_TO_REGION_NAME.get(area_code, DEFAULT_REGION_NAME)
+            err = await _apply_finebi_region_filter(page, spec.filter_label, region_label)
             if err:
                 raise ValueError(err)
             if post_filter_wait_ms > 0:
@@ -2554,15 +2700,19 @@ async def _collect_finebi_dashboard(
         if not downloads:
             raise ValueError("等待导出文件下载超时")
         download = downloads[0]
-        tmp_path = Path(os.environ.get("TEMP", "/tmp")) / f"w35_{spec.report_key}_{int(time.time() * 1000)}.part"
-        await download.save_as(str(tmp_path))
+        tmp_root = (
+            temp_dir
+            if (temp_dir is not None and temp_dir.exists() and temp_dir.is_dir())
+            else Path(os.environ.get("TEMP", "/tmp"))
+        )
+        tmp_path = tmp_root / f".w35_{spec.report_key}_{secrets.token_hex(6)}.part"
         try:
+            await download.save_as(str(tmp_path))
             data = tmp_path.read_bytes()
         finally:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+            if tmp_path.exists():
+                with suppress(OSError):
+                    tmp_path.unlink()
         return data, note
     finally:
         try:
@@ -2712,6 +2862,7 @@ async def run_collect_batch(
     now: datetime | None = None,
     only_report_keys: Sequence[str] | None = None,
     initial_items: Sequence[Mapping[str, Any]] | None = None,
+    manifest_extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """执行一次 24 份标准表直采（或按 only_report_keys 增量重试）并返回 manifest。"""
     eff_max_attempts, eff_retry_backoff = resolve_bulk_collect_retry_options(
@@ -2757,7 +2908,13 @@ async def run_collect_batch(
     state_lock = asyncio.Lock()
     secrets_in_memory: list[str] = []
 
+    base_manifest_extra: dict[str, Any] = dict(manifest_extra or {})
+    base_manifest_extra.setdefault("period_window", period.to_window_dict())
+
     def _snapshot_manifest(extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        merged_extra = dict(base_manifest_extra)
+        if extra:
+            merged_extra.update(dict(extra))
         return build_manifest(
             job_id=job_id,
             tenant_id=tenant_id,
@@ -2765,7 +2922,7 @@ async def run_collect_batch(
             area_code=area_code,
             download_dir=download_dir,
             items=items,
-            extra=extra,
+            extra=merged_extra,
         )
 
     async def _emit(idx: int) -> None:
@@ -2801,10 +2958,16 @@ async def run_collect_batch(
                     raise ValueError("导出结果为空表（0 行）")
                 filename = build_output_filename(spec, period.target_month, area_code)
                 target_path = batch_dir / filename
-                tmp_path = batch_dir / f".{filename}.tmp"
-                tmp_path.write_bytes(data)
-                os.replace(tmp_path, target_path)
+                tmp_path = batch_dir / f".{filename}.{secrets.token_hex(4)}.tmp"
+                try:
+                    tmp_path.write_bytes(data)
+                    os.replace(tmp_path, target_path)
+                finally:
+                    if tmp_path.exists():
+                        with suppress(OSError):
+                            tmp_path.unlink()
                 digest = sha256_bytes(data)
+                data_warning = "EMPTY_DATA_ROWS" if rows <= 1 else None
                 async with state_lock:
                     items[idx].update(
                         {
@@ -2814,6 +2977,7 @@ async def run_collect_batch(
                             "row_count": rows,
                             "status": "success",
                             "note": note,
+                            "data_warning": data_warning,
                             "duration_ms": int((time.monotonic() - t0) * 1000),
                             "finished_at": utc_now_iso(),
                         }
@@ -2940,6 +3104,12 @@ async def run_collect_batch(
                 return
 
             try:
+                # 仅重采 FineReport（无 FineBI 仪表板）时，登录取票后立即关闭 context 释放浏览器内存
+                if not finebi_specs and context is not None:
+                    with suppress(Exception):
+                        await context.close()
+                    context = None
+
                 # FineReport 纯 HTTP 并发与 FineBI 按 entry_id 分组并发（弱网串行模式下依次执行）
                 async def _run_all_fr() -> None:
                     if not fr_specs:
@@ -2977,6 +3147,7 @@ async def run_collect_batch(
                                 area_code=area_code,
                                 wait_secs=finebi_wait_secs,
                                 page_timeout_ms=eff_page_timeout_ms,
+                                temp_dir=batch_dir,
                             ),
                         ),
                         max_concurrency=eff_finebi_concurrency,
@@ -2999,10 +3170,9 @@ async def run_collect_batch(
                         await asyncio.gather(*bi_subtasks, return_exceptions=True)
                         raise
             finally:
-                try:
-                    await context.close()
-                except Exception:
-                    pass
+                if context is not None:
+                    with suppress(Exception):
+                        await context.close()
 
         async def _run_pos() -> None:
             if not pos_specs:
@@ -3011,6 +3181,7 @@ async def run_collect_batch(
                 await _fail_system("pos", missing_msg)
                 return
             url_guard = _UrlGuard(allowlist_guard, "")
+            context: Any = None
             try:
                 summary = vault.get_credential_summary(pos_cred)
                 url_guard.profile_id = summary.allowlist_profile_id
@@ -3029,7 +3200,7 @@ async def run_collect_batch(
                     username=username,
                     password=password,
                     url_guard=url_guard,
-                    region_name=DEFAULT_REGION_NAME,
+                    region_name=AREA_CODE_TO_REGION_NAME.get(area_code, DEFAULT_REGION_NAME),
                     timeout_sec=eff_login_timeout_sec,
                     max_login_attempts=eff_login_max_attempts,
                     page_timeout_ms=eff_page_timeout_ms,
@@ -3037,25 +3208,24 @@ async def run_collect_batch(
             except Exception as exc:
                 await _fail_system("pos", f"POS 登录失败: {type(exc).__name__}: {exc}")
                 return
-            try:
-                async with httpx.AsyncClient(verify=False, cookies=cookies, timeout=180.0) as http_cli:
-                    for spec in pos_specs:
-                        await _run_spec(
-                            spec,
-                            lambda sp=spec: fetch_pos_export_http(
-                                sp,
-                                period,
-                                area_code=area_code,
-                                cookies=cookies,
-                                url_guard=url_guard,
-                                client=http_cli,
-                            ),
-                        )
-            finally:
-                try:
+            # 取到 Cookie 后立即释放浏览器 context，避免占用 2GB browser-farm 内存
+            if context is not None:
+                with suppress(Exception):
                     await context.close()
-                except Exception:
-                    pass
+                context = None
+            async with httpx.AsyncClient(verify=False, cookies=cookies, timeout=180.0) as http_cli:
+                for spec in pos_specs:
+                    await _run_spec(
+                        spec,
+                        lambda sp=spec: fetch_pos_export_http(
+                            sp,
+                            period,
+                            area_code=area_code,
+                            cookies=cookies,
+                            url_guard=url_guard,
+                            client=http_cli,
+                        ),
+                    )
 
         async def _run_ec() -> None:
             if not ec_specs:
@@ -3064,6 +3234,7 @@ async def run_collect_batch(
                 await _fail_system("ec", missing_msg)
                 return
             url_guard = _UrlGuard(allowlist_guard, "")
+            context: Any = None
             try:
                 summary = vault.get_credential_summary(ec_cred)
                 url_guard.profile_id = summary.allowlist_profile_id
@@ -3090,32 +3261,36 @@ async def run_collect_batch(
                 await _fail_system("ec", f"EC 登录失败: {type(exc).__name__}: {exc}")
                 return
 
-            try:
-                async with httpx.AsyncClient(verify=False, cookies=cookies, timeout=180.0, follow_redirects=True) as http_cli:
-                    ec_sem = asyncio.Semaphore(2)
-
-                    async def _run_one(spec: ReportSpec) -> None:
-                        async with ec_sem:
-                            await _run_spec(
-                                spec,
-                                lambda sp=spec: fetch_ec_report_http(
-                                    sp,
-                                    period,
-                                    cookies=cookies,
-                                    access_token=token,
-                                    url_guard=url_guard,
-                                    poll_interval_sec=ec_poll_interval_sec,
-                                    poll_timeout_sec=ec_poll_timeout_sec,
-                                    client=http_cli,
-                                ),
-                            )
-
-                    await asyncio.gather(*(_run_one(s) for s in ec_specs))
-            finally:
-                try:
+            # 取到 Cookie 与 Token 后立即释放浏览器 context，进入受控 HTTP 下载阶段
+            if context is not None:
+                with suppress(Exception):
                     await context.close()
-                except Exception:
-                    pass
+                context = None
+            async with httpx.AsyncClient(
+                verify=False,
+                cookies=cookies,
+                timeout=180.0,
+                follow_redirects=False,
+            ) as http_cli:
+                ec_sem = asyncio.Semaphore(2)
+
+                async def _run_one(spec: ReportSpec) -> None:
+                    async with ec_sem:
+                        await _run_spec(
+                            spec,
+                            lambda sp=spec: fetch_ec_report_http(
+                                sp,
+                                period,
+                                cookies=cookies,
+                                access_token=token,
+                                url_guard=url_guard,
+                                poll_interval_sec=ec_poll_interval_sec,
+                                poll_timeout_sec=ec_poll_timeout_sec,
+                                client=http_cli,
+                            ),
+                        )
+
+                await asyncio.gather(*(_run_one(s) for s in ec_specs))
 
         if eff_serial_systems:
             try:

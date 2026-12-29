@@ -1062,4 +1062,113 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
     wrapper.unmount();
   });
+
+  it('W35.14 renders scheduler-disabled warn, attempts badge, EMPTY_DATA_ROWS warning, period_window, single-report retry, and polling backoff reconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      seedAuth('ADMIN');
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+      vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(
+        makeSchedule({ enabled: true, scheduler_enabled: false }),
+      );
+
+      const enrichedJob = makeJob({
+        job_id: 'bc_w3514_ui',
+        status: 'partial_failed',
+        period_window: {
+          current_start: '2026-12-01',
+          current_end: '2026-12-28',
+          prior_start: '2025-12-01',
+          prior_end: '2025-12-28',
+          natural_month_end: '2026-12-31',
+        },
+        reports: [
+          {
+            ...makeJob().reports[0],
+            attempts: 2,
+            row_count: 1,
+            data_warning: 'EMPTY_DATA_ROWS',
+          },
+          makeJob().reports[1],
+        ],
+      });
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [enrichedJob] });
+      vi.mocked(bulkApi.retryBulkCollectJob).mockResolvedValue({
+        ...enrichedJob,
+        status: 'completed',
+      });
+
+      const wrapper = await mountView();
+      // 1. scheduler_enabled=false 黄色告警条 + period_window + 第 2 次徽章 + 仅表头无数据行预警
+      expect(wrapper.find('[data-testid="bulk-scheduler-disabled-warn"]').text()).toContain(
+        'BULK_COLLECT_SCHEDULER_ENABLED=0',
+      );
+      expect(wrapper.find('[data-testid="bulk-period-window"]').text()).toContain('2026-12-01 ~ 2026-12-28');
+      expect(wrapper.find('[data-testid="bulk-report-attempts-bi_4204_current"]').text()).toContain('第 2 次');
+      expect(wrapper.find('[data-testid="bulk-report-warning-bi_4204_current"]').text()).toContain(
+        '仅表头无数据行',
+      );
+      expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+
+      // 2. 单表精准重采按钮
+      await wrapper.find('[data-testid="bulk-retry-report-ec_task_store_current"]').trigger('click');
+      await flushPromises();
+      expect(bulkApi.retryBulkCollectJob).toHaveBeenCalledWith('bc_w3514_ui', 'failed_only', {
+        reportKeys: ['ec_task_store_current'],
+      });
+      wrapper.unmount();
+
+      // 3. 轮询瞬时失败退避（3s -> 5s -> 10s）后展示「重新连接」按钮，点击后恢复拉取；卸载后不再轮询
+      vi.clearAllMocks();
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+      vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(makeSchedule());
+      const runningJob = makeJob({
+        job_id: 'bc_poll_backoff',
+        status: 'running',
+        summary: { total: 24, success: 1, failed: 0, pending: 23 },
+      });
+      const recoveredJob = makeJob({
+        job_id: 'bc_poll_backoff',
+        status: 'completed',
+        summary: { total: 24, success: 24, failed: 0, pending: 0 },
+      });
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [runningJob] });
+      vi.mocked(bulkApi.fetchBulkCollectJob)
+        .mockRejectedValueOnce(new Error('network glitch 1'))
+        .mockRejectedValueOnce(new Error('network glitch 2'))
+        .mockRejectedValueOnce(new Error('network glitch 3'))
+        .mockRejectedValueOnce(new Error('network glitch 4'))
+        .mockResolvedValueOnce(recoveredJob);
+
+      const wrapPoll = await mountView();
+      // 初次 1.5s 轮询失败 -> 第 1 次退避 3s
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushPromises();
+      expect(wrapPoll.find('[data-testid="bulk-poll-status-banner"]').text()).toContain('3 秒后自动重连');
+      // 3s 后失败 -> 第 2 次退避 5s
+      await vi.advanceTimersByTimeAsync(3000);
+      await flushPromises();
+      expect(wrapPoll.find('[data-testid="bulk-poll-status-banner"]').text()).toContain('5 秒后自动重连');
+      // 5s 后失败 -> 第 3 次退避 10s
+      await vi.advanceTimersByTimeAsync(5000);
+      await flushPromises();
+      expect(wrapPoll.find('[data-testid="bulk-poll-status-banner"]').text()).toContain('10 秒后自动重连');
+      // 10s 后第 4 次仍失败 -> 停轮询并显示「重新连接」按钮
+      await vi.advanceTimersByTimeAsync(10000);
+      await flushPromises();
+      const reconnectBtn = wrapPoll.find('[data-testid="bulk-poll-reconnect-btn"]');
+      expect(reconnectBtn.exists()).toBe(true);
+      expect(wrapPoll.text()).not.toMatch(BANNED_TERM_RE);
+
+      // 点击重新连接立即恢复并刷新至 completed
+      await reconnectBtn.trigger('click');
+      await flushPromises();
+      expect(wrapPoll.find('[data-testid="bulk-job-status"]').text()).toBe('全部完成');
+      wrapPoll.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

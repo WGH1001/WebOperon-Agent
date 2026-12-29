@@ -20,6 +20,7 @@ import {
 import { ApiError } from '../api/client';
 import TopNavShell from '../components/TopNavShell.vue';
 import { useAuthStore } from '../stores/auth';
+import { useCockpitStore } from '../stores/cockpit';
 import type {
   BulkCollectCatalog,
   BulkCollectCleanupResult,
@@ -40,6 +41,7 @@ const activeJob = ref<BulkCollectJob | null>(null);
 const loading = ref(false);
 const cancelling = ref(false);
 const retrying = ref(false);
+const retryingReportKey = ref('');
 const downloading = ref(false);
 const detailsCollapsed = ref(false);
 const deleteConfirmJob = ref<BulkCollectJob | null>(null);
@@ -51,10 +53,16 @@ const cleanupPreview = ref<BulkCollectCleanupResult | null>(null);
 const cleanupNoticeMsg = ref('');
 const errorMsg = ref('');
 const successMsg = ref('');
+const pollWarningMsg = ref('');
+const pollDisconnected = ref(false);
 const nowTickMs = ref(Date.now());
 const activeJobSyncedAtMs = ref(Date.now());
 let pollTimer: number | null = null;
 let elapsedTimer: number | null = null;
+let isUnmounted = false;
+let pollSeq = 0;
+let pollFailureCount = 0;
+const POLL_BACKOFF_MS = [3000, 5000, 10000] as const;
 
 const form = reactive({
   targetMonth: '',
@@ -548,6 +556,7 @@ function guessCredential(kind: 'bi' | 'pos' | 'ec', options: CredentialOption[])
 }
 
 function stopPolling(): void {
+  pollSeq += 1;
   if (pollTimer !== null) {
     window.clearTimeout(pollTimer);
     pollTimer = null;
@@ -561,11 +570,29 @@ function stopElapsedTimer(): void {
   }
 }
 
-function schedulePoll(jobId: string): void {
+function schedulePoll(jobId: string, delayMs = 1500): void {
+  if (isUnmounted) {
+    return;
+  }
   stopPolling();
+  const mySeq = pollSeq;
   pollTimer = window.setTimeout(() => {
-    void pollJob(jobId);
-  }, 1500);
+    void pollJob(jobId, mySeq);
+  }, delayMs);
+}
+
+function reconnectPolling(): void {
+  const job = activeJob.value;
+  if (!job || isUnmounted) {
+    return;
+  }
+  pollFailureCount = 0;
+  pollDisconnected.value = false;
+  pollWarningMsg.value = '';
+  errorMsg.value = '';
+  stopPolling();
+  const mySeq = pollSeq;
+  void pollJob(job.job_id, mySeq);
 }
 
 function syncJobIntoHistory(job: BulkCollectJob): void {
@@ -582,6 +609,8 @@ function syncJobIntoHistory(job: BulkCollectJob): void {
       auto_retry_count: job.auto_retry_count,
       auto_retry_max: job.auto_retry_max,
       auto_retry_scheduled_at: job.auto_retry_scheduled_at,
+      period_anchor_at: job.period_anchor_at,
+      period_window: job.period_window,
       total_duration_ms: job.total_duration_ms,
       started_at: job.started_at,
       finished_at: job.finished_at,
@@ -593,9 +622,18 @@ function syncJobIntoHistory(job: BulkCollectJob): void {
   }
 }
 
-async function pollJob(jobId: string): Promise<void> {
+async function pollJob(jobId: string, seq: number): Promise<void> {
+  if (isUnmounted || seq !== pollSeq) {
+    return;
+  }
   try {
     const job = await fetchBulkCollectJob(jobId);
+    if (isUnmounted || seq !== pollSeq) {
+      return;
+    }
+    pollFailureCount = 0;
+    pollDisconnected.value = false;
+    pollWarningMsg.value = '';
     if (activeJob.value?.job_id === jobId) {
       activeJob.value = job;
     }
@@ -608,12 +646,32 @@ async function pollJob(jobId: string): Promise<void> {
     }
     schedulePoll(jobId);
   } catch (err) {
-    stopPolling();
-    if (err instanceof ApiError) {
-      errorMsg.value = err.message;
-    } else {
-      errorMsg.value = '获取采集进度失败，请稍后重试';
+    if (isUnmounted || seq !== pollSeq) {
+      return;
     }
+    const isTerminalAuthOrMissing =
+      err instanceof ApiError && (err.status === 401 || err.status === 404);
+    if (isTerminalAuthOrMissing) {
+      stopPolling();
+      pollDisconnected.value = false;
+      pollWarningMsg.value = '';
+      errorMsg.value = err.message;
+      return;
+    }
+    if (pollFailureCount < POLL_BACKOFF_MS.length) {
+      const waitMs = POLL_BACKOFF_MS[pollFailureCount];
+      pollFailureCount += 1;
+      pollWarningMsg.value = `进度轮询暂时抖动，${Math.round(waitMs / 1000)} 秒后自动重连（第 ${pollFailureCount}/${POLL_BACKOFF_MS.length} 次）…`;
+      schedulePoll(jobId, waitMs);
+      return;
+    }
+    stopPolling();
+    pollDisconnected.value = true;
+    pollWarningMsg.value = '';
+    errorMsg.value =
+      err instanceof ApiError
+        ? `${err.message}（连续重连失败，可点击「重新连接」继续跟踪进度）`
+        : '获取采集进度连续失败，网络恢复后可点击「重新连接」继续跟踪进度';
   }
 }
 
@@ -689,6 +747,9 @@ async function submitJob(): Promise<void> {
 
 function selectHistoryJob(job: BulkCollectJob): void {
   activeJob.value = job;
+  pollFailureCount = 0;
+  pollDisconnected.value = false;
+  pollWarningMsg.value = '';
   stopPolling();
   if (shouldPollJob(job)) {
     schedulePoll(job.job_id);
@@ -746,6 +807,51 @@ async function handleRetryJob(mode: BulkCollectRetryMode): Promise<void> {
     errorMsg.value = err instanceof ApiError ? err.message : '重采启动失败';
   } finally {
     retrying.value = false;
+  }
+}
+
+async function handleRetrySingleReport(reportKey: string): Promise<void> {
+  const job = activeJob.value;
+  if (!job || isJobRunning(job) || retrying.value || Boolean(retryingReportKey.value)) {
+    return;
+  }
+  retryingReportKey.value = reportKey;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    let nextJob: BulkCollectJob;
+    try {
+      nextJob = await retryBulkCollectJob(job.job_id, 'failed_only', {
+        reportKeys: [reportKey],
+      });
+    } catch (firstErr) {
+      const canSupplyCreds = Boolean(form.biCred && form.posCred && form.ecCred);
+      if (firstErr instanceof ApiError && firstErr.status === 409 && canSupplyCreds) {
+        nextJob = await retryBulkCollectJob(job.job_id, 'failed_only', {
+          reportKeys: [reportKey],
+          credentials: {
+            bi: form.biCred,
+            pos: form.posCred,
+            ec: form.ecCred,
+          },
+        });
+      } else {
+        throw firstErr;
+      }
+    }
+    activeJob.value = nextJob;
+    pollFailureCount = 0;
+    pollDisconnected.value = false;
+    pollWarningMsg.value = '';
+    successMsg.value = `已启动单表重采（${reportKey}，作业 ${nextJob.job_id}）`;
+    if (shouldPollJob(nextJob)) {
+      schedulePoll(nextJob.job_id);
+    }
+    await Promise.all([refreshJobs(), refreshSchedule()]);
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '单表重采启动失败';
+  } finally {
+    retryingReportKey.value = '';
   }
 }
 
@@ -920,17 +1026,21 @@ async function downloadSingle(item: BulkCollectItem): Promise<void> {
 }
 
 function handleLogout(): void {
+  isUnmounted = true;
   stopPolling();
   stopElapsedTimer();
+  useCockpitStore().resetWorkspace();
   auth.logout();
   void router.push('/login');
 }
 
 onMounted(() => {
+  isUnmounted = false;
   void loadInitial();
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   stopPolling();
   stopElapsedTimer();
 });
@@ -1078,6 +1188,16 @@ onBeforeUnmount(() => {
               </template>
             </span>
           </div>
+        </div>
+
+        <div
+          v-if="scheduleInfo && !scheduleInfo.scheduler_enabled"
+          class="scheduler-disabled-warn"
+          data-testid="bulk-scheduler-disabled-warn"
+        >
+          <span>
+            当前后台定时调度开关未开启（BULK_COLLECT_SCHEDULER_ENABLED=0），定时配置不会自动触发，请在部署环境变量中设为 1 后重启服务。
+          </span>
         </div>
 
         <p v-if="scheduleInfo?.last_message" class="field-hint schedule-last-msg" data-testid="bulk-schedule-last-message">
@@ -1266,6 +1386,15 @@ onBeforeUnmount(() => {
             <p class="field-hint">
               作业编号 {{ activeJob.job_id }} ｜ 保存目录 {{ activeJob.download_dir }}
             </p>
+            <p
+              v-if="activeJob.period_window"
+              class="field-hint"
+              data-testid="bulk-period-window"
+            >
+              统计时间窗：当期 {{ activeJob.period_window.current_start }} ~ {{ activeJob.period_window.current_end }}
+              ｜ 同期 {{ activeJob.period_window.prior_start }} ~ {{ activeJob.period_window.prior_end }}
+              （自然月末 {{ activeJob.period_window.natural_month_end }}）
+            </p>
           </div>
           <div class="progress-actions">
             <span class="badge badge-sky" data-testid="bulk-job-status">{{ jobStatusLabel(activeJob.status) }}</span>
@@ -1347,6 +1476,24 @@ onBeforeUnmount(() => {
         </div>
 
         <div
+          v-if="pollWarningMsg || pollDisconnected"
+          class="auto-retry-banner poll-reconnect-banner"
+          data-testid="bulk-poll-status-banner"
+        >
+          <span v-if="pollWarningMsg">{{ pollWarningMsg }}</span>
+          <span v-else>进度连接已断开，网络恢复后可手动重新连接继续跟踪</span>
+          <button
+            v-if="pollDisconnected"
+            type="button"
+            class="btn btn-sm"
+            data-testid="bulk-poll-reconnect-btn"
+            @click="reconnectPolling"
+          >
+            重新连接
+          </button>
+        </div>
+
+        <div
           v-if="autoRetryBannerText"
           class="auto-retry-banner"
           data-testid="bulk-auto-retry-banner"
@@ -1408,26 +1555,50 @@ onBeforeUnmount(() => {
                 >
                   {{ itemStatusLabel(item.status) }}
                 </span>
+                <span
+                  v-if="item.attempts > 1"
+                  class="badge badge-muted badge-inline attempts-badge"
+                  :data-testid="`bulk-report-attempts-${item.report_key}`"
+                >
+                  第 {{ item.attempts }} 次
+                </span>
               </td>
               <td>{{ item.row_count ?? '-' }}</td>
               <td>{{ formatSize(item.size_bytes) }}</td>
               <td>{{ formatDuration(item.duration_ms) }}</td>
               <td class="note-cell">
+                <span
+                  v-if="item.data_warning === 'EMPTY_DATA_ROWS'"
+                  class="badge badge-warn badge-inline warning-badge"
+                  :data-testid="`bulk-report-warning-${item.report_key}`"
+                >
+                  仅表头无数据行
+                </span>
                 <span v-if="item.error">{{ item.error }}</span>
                 <span v-else-if="item.note">{{ item.note }}</span>
-                <span v-else>-</span>
+                <span v-else-if="item.data_warning !== 'EMPTY_DATA_ROWS'">-</span>
               </td>
               <td>
-                <button
-                  v-if="item.status === 'success'"
-                  type="button"
-                  class="btn btn-sm"
-                  :data-testid="`bulk-download-${item.report_key}`"
-                  @click="downloadSingle(item)"
-                >
-                  下载
-                </button>
-                <span v-else>-</span>
+                <div class="row-action-group">
+                  <button
+                    v-if="item.status === 'success'"
+                    type="button"
+                    class="btn btn-sm"
+                    :data-testid="`bulk-download-${item.report_key}`"
+                    @click="downloadSingle(item)"
+                  >
+                    下载
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="isRunning || retrying || Boolean(retryingReportKey)"
+                    :data-testid="`bulk-retry-report-${item.report_key}`"
+                    @click="handleRetrySingleReport(item.report_key)"
+                  >
+                    {{ retryingReportKey === item.report_key ? '重采中…' : '重采' }}
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -1643,6 +1814,39 @@ onBeforeUnmount(() => {
   background: rgba(245, 158, 11, 0.1);
   color: #92400e;
   font-size: 12px;
+}
+
+.poll-reconnect-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.scheduler-disabled-warn {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #92400e;
+  font-size: 12px;
+}
+
+.attempts-badge {
+  margin-left: 4px;
+}
+
+.warning-badge {
+  margin-right: 6px;
+}
+
+.row-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
 }
 
 .progress-bar-track {

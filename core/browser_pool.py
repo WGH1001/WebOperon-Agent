@@ -306,6 +306,29 @@ class _PlaywrightDriver:
         self._pw: Any = None
         self._browser: Any = None
         self._mode: str = "local"
+        self._reconnect_lock = asyncio.Lock()
+
+    def _is_browser_connected(self) -> bool:
+        if self._browser is None:
+            return False
+        is_conn = getattr(self._browser, "is_connected", None)
+        if callable(is_conn):
+            try:
+                return bool(is_conn())
+            except Exception:
+                return False
+        return True
+
+    async def _ensure_connected(self) -> None:
+        if self._is_browser_connected():
+            return
+        async with self._reconnect_lock:
+            if self._is_browser_connected():
+                return
+            if self._browser is not None or self._pw is not None:
+                _LOGGER.warning("Playwright browser disconnected; rebuilding driver connection")
+                await self.close()
+            await self.start()
 
     async def start(self) -> None:
         from playwright.async_api import async_playwright
@@ -342,6 +365,9 @@ class _PlaywrightDriver:
     ) -> tuple[AsyncContextProtocol, AsyncPageProtocol]:
         if self._browser is None:
             raise RuntimeError("Playwright browser not started")
+        await self._ensure_connected()
+        if self._browser is None:
+            raise RuntimeError("Playwright browser not started")
 
         context = await self._browser.new_context(
             viewport={"width": 1280, "height": 800},
@@ -364,9 +390,14 @@ class _PlaywrightDriver:
                 return
             await route.continue_()
 
-        await context.route("**/*", _guard_route)
-        page = await context.new_page()
-        return context, page
+        try:
+            await context.route("**/*", _guard_route)
+            page = await context.new_page()
+            return context, page
+        except BaseException:
+            with suppress(Exception):
+                await asyncio.wait_for(context.close(), timeout=5.0)
+            raise
 
     async def close(self) -> None:
         if self._browser is not None:
@@ -729,7 +760,7 @@ class AsyncBrowserPool:
             )
             self._sessions[sid] = sess
             return sess
-        except Exception:
+        except BaseException:
             self._sem.release()
             raise
 
@@ -741,8 +772,12 @@ class AsyncBrowserPool:
         with suppress(Exception):
             sess.detach_download_listeners()
         try:
-            with suppress(Exception):
-                await sess.context.close()
+            try:
+                await asyncio.wait_for(sess.context.close(), timeout=5.0)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("Closing browser session %s timed out after 5s", session_id)
+            except Exception:
+                pass
         finally:
             self._sem.release()
 

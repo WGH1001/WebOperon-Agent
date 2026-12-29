@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hmac
+import inspect
 import json
 import logging
 import mimetypes
@@ -38,7 +40,9 @@ from core.browser_pool import (
 )
 from core.credential_vault import CredentialVault, is_vault_role_allowed
 from core.direct_collector import (
+    AREA_CODE_TO_REGION_NAME,
     BEIJING_TZ,
+    CATALOG_BY_KEY,
     DEFAULT_AREA_CODE,
     REPORT_CATALOG,
     SYSTEM_LABELS,
@@ -48,6 +52,7 @@ from core.direct_collector import (
     parse_retry_delays_sec,
     resolve_batch_dir,
     resolve_collection_period,
+    resolve_region_name,
     run_collect_batch,
     write_manifest_atomic,
 )
@@ -159,6 +164,26 @@ class BulkCollectRetryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["failed_only", "all"] = "failed_only"
+    report_keys: list[str] | None = None
+    credentials: BulkCredentialsPayload | None = None
+
+    @field_validator("report_keys")
+    @classmethod
+    def _validate_report_keys(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            key = str(raw or "").strip()
+            if not key or key not in CATALOG_BY_KEY:
+                raise ValueError(f"未知报表标识: {raw!r}")
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(key)
+        if not cleaned:
+            raise ValueError("report_keys 不能为空列表")
+        return cleaned
 
 
 class BulkCollectCleanupRequest(BaseModel):
@@ -311,6 +336,7 @@ class BulkCollectScheduleUpdateRequest(BaseModel):
         clean = str(value or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
         if not _SCHEDULE_AREA_RE.match(clean):
             raise ValueError("区域编码仅允许字母、数字、下划线与连字符（2-32 位）")
+        resolve_region_name(clean)
         return clean
 
     @model_validator(mode="after")
@@ -405,8 +431,16 @@ def _compute_summary(reports: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return out
 
 
-def _default_target_month() -> str:
-    return datetime.now(BEIJING_TZ).strftime("%Y-%m")
+def _default_target_month(now: datetime | None = None) -> str:
+    """W35.14 · 默认目标月份复用跨月规则：每月 1 号（含元旦）默认上月，2 号起默认当月。"""
+    return resolve_scheduled_target_month(now, strategy="auto_t_minus_1")
+
+
+def _parse_beijing_dt(raw: str | None) -> datetime | None:
+    dt_utc = _parse_iso_utc(raw)
+    if dt_utc is None:
+        return None
+    return dt_utc.astimezone(BEIJING_TZ)
 
 
 def _attachment_disposition(filename: str) -> str:
@@ -463,12 +497,14 @@ class BulkJob:
     summary: dict[str, int] = field(
         default_factory=lambda: {"total": len(REPORT_CATALOG), "success": 0, "failed": 0, "pending": len(REPORT_CATALOG)}
     )
-    # 仅内存保留原作业所用 credential_id 引用用于重试，严禁序列化或落盘明文
+    # 仅保留原作业所用 credential_id 引用（不含任何明文密码），支持重启后单表/失败项重采
     credential_ids: dict[str, str] = field(default_factory=dict, repr=False)
     cancel_requested: bool = False
     auto_retry_count: int = 0
     auto_retry_max: int = 0
     auto_retry_scheduled_at: str | None = None
+    period_anchor_at: str | None = None
+    period_window: dict[str, str] | None = None
 
     def effective_duration_ms(self, *, now: datetime | None = None) -> int:
         prior = max(0, int(self.prior_duration_ms or 0))
@@ -505,6 +541,8 @@ class BulkJob:
             "auto_retry_count": int(self.auto_retry_count or 0),
             "auto_retry_max": int(self.auto_retry_max or 0),
             "auto_retry_scheduled_at": self.auto_retry_scheduled_at,
+            "period_anchor_at": self.period_anchor_at,
+            "period_window": dict(self.period_window) if isinstance(self.period_window, Mapping) else None,
             "archive_ready": success > 0,
             "manifest_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/manifest",
             "archive_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/archive.zip",
@@ -614,44 +652,44 @@ class BulkCollectorService:
             scoped_jobs.append(job)
 
         kept_jobs: list[BulkJob] = []
-        complete_by_month: dict[str, list[BulkJob]] = {}
+        complete_by_month_area: dict[tuple[str, str], list[BulkJob]] = {}
         incomplete_jobs: list[BulkJob] = []
 
         for job in scoped_jobs:
-            # 刚完成 24/24 触发自动清理的批次计入所属月份完整批次配额，同时确保永不被删
+            month_key = str(job.target_month or "").strip() or "__unknown__"
+            area_key = str(job.area_code or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
+            # 刚完成 24/24 触发自动清理的批次计入所属 (月, 区域) 完整批次配额，同时确保永不被删
             if job.job_id in protected_ids and self._is_job_complete_24(job):
-                month_key = str(job.target_month or "").strip() or "__unknown__"
-                complete_by_month.setdefault(month_key, []).append(job)
+                complete_by_month_area.setdefault((month_key, area_key), []).append(job)
                 continue
             # 红线 ①：运行中/排队中/等待自动补采中/显式受保护批次绝不删除
             if self._is_job_protected_active(job) or job.job_id in protected_ids:
                 kept_jobs.append(job)
                 continue
             if self._is_job_complete_24(job):
-                month_key = str(job.target_month or "").strip() or "__unknown__"
-                complete_by_month.setdefault(month_key, []).append(job)
+                complete_by_month_area.setdefault((month_key, area_key), []).append(job)
             else:
                 incomplete_jobs.append(job)
 
         raw_candidates: list[tuple[BulkJob, str]] = []
 
-        # 按 target_month 分组：当月滚动保留最新 keep_cur 份，历史月按月留锚点保留最新 keep_hist 份
-        for month_key in sorted(complete_by_month.keys()):
+        # 按 (target_month, area_code) 双维分组：当月滚动保留最新 keep_cur 份，历史月按月+区域留锚点
+        for month_key, area_key in sorted(complete_by_month_area.keys()):
             group = sorted(
-                complete_by_month[month_key],
+                complete_by_month_area[(month_key, area_key)],
                 key=lambda j: (1 if j.job_id in protected_ids else 0, self._job_sort_key(j)),
                 reverse=True,
             )
-            # 红线 ② & ③：每自然月最后仅存 1 份完整批次绝不删，且至少保留策略份数
+            # 红线 ② & ③：每 (自然月, 区域) 最后仅存 1 份完整批次绝不删，且至少保留策略份数
             keep_n = max(1, keep_cur) if month_key == current_month else max(1, keep_hist)
             if len(group) <= keep_n:
                 kept_jobs.extend(group)
                 continue
             kept_jobs.extend(group[:keep_n])
             reason = (
-                f"当月（{month_key}）超出滚动窗口保留（保留最新 {keep_n} 份完整批次）"
+                f"当月（{month_key}/{area_key}）超出滚动窗口保留（保留最新 {keep_n} 份完整批次）"
                 if month_key == current_month
-                else f"历史月（{month_key}）超出按月锚点保留（保留最新 {keep_n} 份完整批次）"
+                else f"历史月（{month_key}/{area_key}）超出按月锚点保留（保留最新 {keep_n} 份完整批次）"
             )
             for old_job in group[keep_n:]:
                 if old_job.job_id in protected_ids:
@@ -804,6 +842,72 @@ class BulkCollectorService:
         summary_result["freed_bytes"] = freed_bytes
         return summary_result
 
+    async def execute_retention_cleanup_async(
+        self,
+        *,
+        tenant_id: str,
+        dry_run: bool = True,
+        user_id: str | None = None,
+        role: str = "ADMIN",
+        now: datetime | None = None,
+        protect_job_ids: set[str] | frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        """W35.14 · 异步路由专用清理：主循环线程内完成内存规划与隔离，磁盘统计/删除卸载至工作线程。"""
+        summary_result, planned = self._plan_retention_internal(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role=role,
+            now=now,
+            protect_job_ids=protect_job_ids,
+        )
+        # 在工作线程中重新精确核算各候选目录字节数，避免阻塞事件循环
+        recalculated_total = 0
+        for idx, (_job, resolved_batch, can_delete_dir, _size_bytes, _reason) in enumerate(planned):
+            if can_delete_dir and resolved_batch.exists():
+                sz = await asyncio.to_thread(_compute_dir_size_bytes, resolved_batch)
+            else:
+                sz = 0
+            summary_result["candidates"][idx]["size_bytes"] = sz
+            recalculated_total += sz
+        summary_result["reclaimable_bytes"] = recalculated_total
+        if dry_run:
+            return summary_result
+
+        # 先在主事件循环内完成内存状态隔离（校验活跃态并从 _jobs 移除），再卸载 shutil.rmtree
+        to_delete_dirs: list[tuple[str, Path, int]] = []
+        deleted_ids: list[str] = []
+        for idx, (job, _planned_dir, can_delete_dir, _planned_bytes, _reason) in enumerate(planned):
+            cur = self._jobs.get(job.job_id)
+            if cur is None or cur.tenant_id != tenant_id:
+                continue
+            if self._is_job_protected_active(cur):
+                continue
+            try:
+                resolved_batch = self._resolve_safe_batch_dir_for_cleanup(cur)
+            except Exception as exc:
+                _LOGGER.warning("拒绝删除批量采集目录 %s（路径校验失败: %s）", cur.job_id, type(exc).__name__)
+                continue
+            self._jobs.pop(cur.job_id, None)
+            deleted_ids.append(cur.job_id)
+            if can_delete_dir:
+                to_delete_dirs.append((cur.job_id, resolved_batch, int(summary_result["candidates"][idx]["size_bytes"])))
+
+        def _rmtree_dirs(items: list[tuple[str, Path, int]]) -> int:
+            freed = 0
+            for _jid, path, fallback_bytes in items:
+                if path.exists() and path.is_dir():
+                    actual = _compute_dir_size_bytes(path)
+                    shutil.rmtree(path)
+                    freed += actual if actual > 0 else fallback_bytes
+            return freed
+
+        freed_bytes = await asyncio.to_thread(_rmtree_dirs, to_delete_dirs) if to_delete_dirs else 0
+        summary_result["dry_run"] = False
+        summary_result["deleted_count"] = len(deleted_ids)
+        summary_result["deleted_job_ids"] = deleted_ids
+        summary_result["freed_bytes"] = freed_bytes
+        return summary_result
+
     def _effective_auto_retry_rounds(self) -> int:
         return max(0, int(getattr(self.settings, "bulk_collect_auto_retry_rounds", 0)))
 
@@ -851,6 +955,11 @@ class BulkCollectorService:
         return cancelled_any
 
     def _manifest_extra(self, job: BulkJob) -> dict[str, Any]:
+        safe_cred_ids = {
+            slot: str(job.credential_ids.get(slot) or "").strip()
+            for slot in ("bi", "pos", "ec")
+            if str(job.credential_ids.get(slot) or "").strip()
+        }
         extra: dict[str, Any] = {
             "owner_user_id": job.owner_user_id,
             "subdir": job.subdir,
@@ -862,6 +971,9 @@ class BulkCollectorService:
             "auto_retry_count": int(job.auto_retry_count or 0),
             "auto_retry_max": int(job.auto_retry_max or 0),
             "auto_retry_scheduled_at": job.auto_retry_scheduled_at,
+            "period_anchor_at": job.period_anchor_at,
+            "period_window": dict(job.period_window) if isinstance(job.period_window, Mapping) else None,
+            "credential_ids": safe_cred_ids,
         }
         if job.error:
             extra["error"] = job.error
@@ -910,7 +1022,8 @@ class BulkCollectorService:
                     if manifest_path.is_symlink():
                         continue
                     rel_parts = manifest_path.relative_to(tenant_dir).parts
-                    if len(rel_parts) > 6 or len(rel_parts) < 2:
+                    # 允许最多 5 级 subdir + 1 级 batch_id + manifest.json = 7 段
+                    if len(rel_parts) > 7 or len(rel_parts) < 2:
                         continue
                     batch_dir = manifest_path.parent
                     resolved_batch = ensure_no_symlink_escape(tenant_dir, batch_dir)
@@ -934,10 +1047,15 @@ class BulkCollectorService:
                     reports = [dict(r) for r in raw_reports if isinstance(r, Mapping)]
                     if not reports:
                         continue
+                    mtime_iso = datetime.fromtimestamp(
+                        manifest_path.stat().st_mtime, tz=timezone.utc
+                    ).isoformat()
                     summary = _compute_summary(reports)
                     finished_at_raw = data.get("finished_at")
                     finished_at = str(finished_at_raw) if finished_at_raw else None
                     raw_status = str(data.get("status") or "").strip()
+                    recovered_unfinished = False
+                    error_msg = str(data["error"]) if data.get("error") else None
                     if raw_status in ("completed", "partial_failed", "failed", "cancelled"):
                         status_val = raw_status
                     elif summary["total"] > 0 and summary["success"] == summary["total"]:
@@ -949,11 +1067,17 @@ class BulkCollectorService:
                     elif finished_at or (summary["failed"] > 0 and summary["pending"] == 0):
                         status_val = "failed"
                     else:
-                        # 未进入终态的初始清单不重载
-                        continue
-                    mtime_iso = datetime.fromtimestamp(
-                        manifest_path.stat().st_mtime, tz=timezone.utc
-                    ).isoformat()
+                        # W35.14：未终态孤儿清单重启后转为 failed("服务重启中断") 载入，便于可见并按 3 天残缺规则回收
+                        recovered_unfinished = True
+                        status_val = "failed"
+                        error_msg = "服务重启中断"
+                        for rec in reports:
+                            if rec.get("status") not in ("success", "failed", "cancelled"):
+                                rec["status"] = "failed"
+                                rec["error"] = "服务重启中断"
+                                rec["finished_at"] = rec.get("finished_at") or mtime_iso
+                        summary = _compute_summary(reports)
+                        finished_at = finished_at or mtime_iso
                     created_at = str(
                         data.get("created_at")
                         or data.get("generated_at")
@@ -972,11 +1096,30 @@ class BulkCollectorService:
                     )
                     rel_leaf = resolved_batch.relative_to(tenant_dir.resolve()).as_posix()
                     download_dir = str(data.get("download_dir") or f"downloads/{tenant_id}/{rel_leaf}")
-                    subdir = str(data.get("subdir") or ("" if rel_leaf == job_id else rel_leaf))
+                    default_subdir = (
+                        ""
+                        if rel_leaf == job_id
+                        else (rel_leaf[: -(len(job_id) + 1)] if rel_leaf.endswith(f"/{job_id}") else rel_leaf)
+                    )
+                    subdir = str(data.get("subdir") if data.get("subdir") is not None else default_subdir)
                     raw_ar_cnt = data.get("auto_retry_count")
                     raw_ar_max = data.get("auto_retry_max")
                     auto_retry_count = max(0, int(raw_ar_cnt)) if isinstance(raw_ar_cnt, (int, float)) else 0
                     auto_retry_max = max(0, int(raw_ar_max)) if isinstance(raw_ar_max, (int, float)) else 0
+                    raw_creds = data.get("credential_ids")
+                    restored_creds: dict[str, str] = {}
+                    if isinstance(raw_creds, Mapping):
+                        for slot in ("bi", "pos", "ec"):
+                            val = str(raw_creds.get(slot) or "").strip()
+                            if val:
+                                restored_creds[slot] = val
+                    raw_anchor = str(data.get("period_anchor_at") or "").strip() or None
+                    raw_window = data.get("period_window")
+                    restored_window = (
+                        {str(k): str(v) for k, v in raw_window.items()}
+                        if isinstance(raw_window, Mapping)
+                        else None
+                    )
                     job = BulkJob(
                         job_id=job_id,
                         tenant_id=tenant_id,
@@ -992,13 +1135,18 @@ class BulkCollectorService:
                         started_at=started_at,
                         finished_at=eff_finished,
                         total_duration_ms=total_dur_ms,
-                        error=str(data["error"]) if data.get("error") else None,
+                        error=error_msg,
                         reports=reports,
                         summary=summary,
+                        credential_ids=restored_creds,
                         auto_retry_count=auto_retry_count,
                         auto_retry_max=auto_retry_max,
                         auto_retry_scheduled_at=None,
+                        period_anchor_at=raw_anchor,
+                        period_window=restored_window,
                     )
+                    if recovered_unfinished:
+                        self._write_job_manifest(job)
                     self._jobs[job_id] = job
                     loaded += 1
                 except Exception:
@@ -1047,9 +1195,10 @@ class BulkCollectorService:
         payload: BulkCollectCreateRequest,
         now: datetime | None = None,
     ) -> BulkJob:
-        raw_month = (payload.target_month or "").strip() or _default_target_month()
+        anchor_bj = _to_beijing_dt(now)
+        raw_month = (payload.target_month or "").strip() or _default_target_month(anchor_bj)
         try:
-            period = resolve_collection_period(raw_month, now=now)
+            period = resolve_collection_period(raw_month, now=anchor_bj)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
         area_code = str(payload.area_code or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
@@ -1059,9 +1208,20 @@ class BulkCollectorService:
                 detail="区域编码仅允许字母、数字、下划线与连字符（2-32 位）",
             )
         try:
+            resolve_region_name(area_code)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+        try:
             subdir = validate_download_subdir(payload.subdir)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+
+        running = self.find_running_job(user.tenant_id, include_auto_retry_waiting=False)
+        if running is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"当前租户已有正在运行的批量采集作业（{running.job_id}），请等待完成或先中断",
+            )
 
         self._validate_credential(payload.credentials.bi, user.tenant_id, user.role)
         self._validate_credential(payload.credentials.pos, user.tenant_id, user.role)
@@ -1102,6 +1262,8 @@ class BulkCollectorService:
             auto_retry_count=0,
             auto_retry_max=self._effective_auto_retry_rounds(),
             auto_retry_scheduled_at=None,
+            period_anchor_at=anchor_bj.isoformat(),
+            period_window=period.to_window_dict(),
         )
         initial_manifest = build_manifest(
             job_id=job_id,
@@ -1214,6 +1376,11 @@ class BulkCollectorService:
         if job.cancel_requested or job.status != "partial_failed" or self._has_active_run_task(job_id):
             job.auto_retry_scheduled_at = None
             return
+        if self.find_running_job(job.tenant_id, include_auto_retry_waiting=False, exclude_job_id=job_id) is not None:
+            job.auto_retry_scheduled_at = None
+            self._write_job_manifest(job)
+            _LOGGER.warning("批量采集作业 %s 自动补采跳过：当前租户已有运行中的采集作业", job.job_id)
+            return
 
         eff_rounds = self._effective_auto_retry_rounds()
         job.auto_retry_max = eff_rounds
@@ -1277,7 +1444,8 @@ class BulkCollectorService:
         job.cancel_requested = False
         job.summary = _compute_summary(job.reports)
         self._write_job_manifest(job)
-        self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys)
+        anchor_dt = _parse_beijing_dt(job.period_anchor_at)
+        self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys, now=anchor_dt)
 
     async def _run_job(
         self,
@@ -1316,6 +1484,7 @@ class BulkCollectorService:
 
         try:
             tenant_guard = self._resolve_allowlist_guard(job.tenant_id)
+            eff_now = now if now is not None else _parse_beijing_dt(job.period_anchor_at)
             runner_kwargs: dict[str, Any] = {
                 "settings": self.settings,
                 "vault": self.vault,
@@ -1333,9 +1502,13 @@ class BulkCollectorService:
             if retry_set is not None:
                 runner_kwargs["only_report_keys"] = list(only_report_keys or ())
                 runner_kwargs["initial_items"] = [dict(r) for r in job.reports]
-            if now is not None:
-                runner_kwargs["now"] = now
-            manifest = await self.runner(**runner_kwargs)
+            if eff_now is not None:
+                runner_kwargs["now"] = eff_now
+            if self._runner_accepts_kwarg("manifest_extra"):
+                runner_kwargs["manifest_extra"] = self._manifest_extra(job)
+
+            max_dur_sec = max(30, int(getattr(self.settings, "bulk_collect_job_max_duration_sec", 3600)))
+            manifest = await asyncio.wait_for(self.runner(**runner_kwargs), timeout=float(max_dur_sec))
             if job.cancel_requested:
                 self._mark_job_cancelled(job)
                 return
@@ -1355,6 +1528,8 @@ class BulkCollectorService:
                         rk = str(rec.get("report_key") or "")
                         if rk in index and (retry_set is None or rk in retry_set):
                             job.reports[index[rk]].update(dict(rec))
+                if isinstance(manifest.get("period_window"), Mapping) and not job.period_window:
+                    job.period_window = {str(k): str(v) for k, v in manifest["period_window"].items()}
                 job.summary = _compute_summary(job.reports)
             success = job.summary.get("success", 0)
             if success == len(job.reports):
@@ -1374,7 +1549,9 @@ class BulkCollectorService:
                     cleanup_res = self.execute_retention_cleanup(
                         tenant_id=job.tenant_id,
                         dry_run=False,
-                        now=now,
+                        user_id=job.owner_user_id,
+                        role=job.actor_role,
+                        now=eff_now,
                         protect_job_ids={job.job_id},
                     )
                     if cleanup_res.get("deleted_count", 0) > 0:
@@ -1392,8 +1569,23 @@ class BulkCollectorService:
         except asyncio.CancelledError:
             self._mark_job_cancelled(job)
             raise
+        except asyncio.TimeoutError:
+            max_dur_sec = max(30, int(getattr(self.settings, "bulk_collect_job_max_duration_sec", 3600)))
+            job.auto_retry_scheduled_at = None
+            job.error = f"批量采集超过单批最大时长上限（{max_dur_sec} 秒）"
+            for r in job.reports:
+                if r.get("status") not in ("success", "failed", "cancelled"):
+                    r["status"] = "failed"
+                    r["error"] = job.error
+            job.summary = _compute_summary(job.reports)
+            job.status = "partial_failed" if job.summary.get("success", 0) > 0 else "failed"
+            job.finished_at = datetime.now(timezone.utc).isoformat()
+            round_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
+            job.total_duration_ms = max(0, int(job.prior_duration_ms or 0)) + round_ms
+            self._write_job_manifest(job)
+            self._sync_schedule_job_terminal(job)
+            _LOGGER.warning("批量采集作业 %s 超过单批总超时上限（%ds）", job.job_id, max_dur_sec)
         except Exception as exc:
-            job.status = "failed"
             job.auto_retry_scheduled_at = None
             job.error = f"批量采集执行异常: {type(exc).__name__}"
             for r in job.reports:
@@ -1401,6 +1593,7 @@ class BulkCollectorService:
                     r["status"] = "failed"
                     r["error"] = job.error
             job.summary = _compute_summary(job.reports)
+            job.status = "partial_failed" if job.summary.get("success", 0) > 0 else "failed"
             job.finished_at = datetime.now(timezone.utc).isoformat()
             round_ms = compute_duration_ms(job.started_at or job.created_at, job.finished_at)
             job.total_duration_ms = max(0, int(job.prior_duration_ms or 0)) + round_ms
@@ -1437,12 +1630,24 @@ class BulkCollectorService:
             self._sync_schedule_job_terminal(job)
         return job
 
+    def _runner_accepts_kwarg(self, name: str) -> bool:
+        try:
+            sig = inspect.signature(self.runner)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+                return True
+        return False
+
     def retry_job(
         self,
         job_id: str,
         *,
         user: Any,
         mode: Literal["failed_only", "all"] = "failed_only",
+        report_keys: Sequence[str] | None = None,
+        credentials: BulkCredentialsPayload | None = None,
     ) -> BulkJob:
         job = self.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
         if job.status in ("queued", "running") or self._has_active_run_task(job.job_id):
@@ -1450,19 +1655,45 @@ class BulkCollectorService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="采集作业正在运行中，请先中断后再重采",
             )
-        bi_id = str(job.credential_ids.get("bi") or "").strip()
-        pos_id = str(job.credential_ids.get("pos") or "").strip()
-        ec_id = str(job.credential_ids.get("ec") or "").strip()
+        running_other = self.find_running_job(
+            user.tenant_id,
+            include_auto_retry_waiting=False,
+            exclude_job_id=job.job_id,
+        )
+        if running_other is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"当前租户已有正在运行的批量采集作业（{running_other.job_id}），请等待完成或先中断",
+            )
+
+        # 凭据引用解析优先级：请求体显式补填 -> 作业持久化/内存 credential_ids -> 本租户定时配置账号兜底
+        if credentials is not None:
+            bi_id = credentials.bi.strip()
+            pos_id = credentials.pos.strip()
+            ec_id = credentials.ec.strip()
+        else:
+            bi_id = str(job.credential_ids.get("bi") or "").strip()
+            pos_id = str(job.credential_ids.get("pos") or "").strip()
+            ec_id = str(job.credential_ids.get("ec") or "").strip()
+            if not (bi_id and pos_id and ec_id):
+                sched = self._schedules.get(user.tenant_id)
+                if sched is not None:
+                    bi_id = bi_id or str(sched.credentials.get("bi") or "").strip()
+                    pos_id = pos_id or str(sched.credentials.get("pos") or "").strip()
+                    ec_id = ec_id or str(sched.credentials.get("ec") or "").strip()
+
         if not (bi_id and pos_id and ec_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="原作业缺少托管账号引用，请重新创建采集作业",
+                detail="原作业缺少托管账号引用，请补填托管账号或重新创建采集作业",
             )
         self._validate_credential(bi_id, user.tenant_id, user.role)
         self._validate_credential(pos_id, user.tenant_id, user.role)
         self._validate_credential(ec_id, user.tenant_id, user.role)
 
-        if mode == "all":
+        resolved_creds = {"bi": bi_id, "pos": pos_id, "ec": ec_id}
+
+        if mode == "all" and not report_keys:
             if self._cancel_auto_retry_timer(job.job_id):
                 self._write_job_manifest(job)
             new_payload = BulkCollectCreateRequest(
@@ -1475,12 +1706,15 @@ class BulkCollectorService:
             self.start_job(new_job.job_id, new_job.credential_ids)
             return new_job
 
-        # 兜底覆盖终态下所有非 success 报表（包含 failed / cancelled 以及异常残留 pending）
-        retry_keys = [
-            str(r["report_key"])
-            for r in job.reports
-            if r.get("status") != "success"
-        ]
+        if report_keys:
+            retry_keys = [str(k).strip() for k in report_keys if str(k).strip() in CATALOG_BY_KEY]
+        else:
+            # 兜底覆盖终态下所有非 success 报表（包含 failed / cancelled 以及异常残留 pending）
+            retry_keys = [
+                str(r["report_key"])
+                for r in job.reports
+                if r.get("status") != "success"
+            ]
         if not retry_keys:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1488,6 +1722,7 @@ class BulkCollectorService:
             )
         self._cancel_auto_retry_timer(job.job_id)
         job.auto_retry_scheduled_at = None
+        job.credential_ids = resolved_creds
         retry_set = set(retry_keys)
         for r in job.reports:
             if r.get("report_key") in retry_set:
@@ -1502,6 +1737,7 @@ class BulkCollectorService:
                         "duration_ms": 0,
                         "error": None,
                         "note": None,
+                        "data_warning": None,
                         "started_at": None,
                         "finished_at": None,
                     }
@@ -1517,10 +1753,11 @@ class BulkCollectorService:
         job.cancel_requested = False
         job.summary = _compute_summary(job.reports)
         self._write_job_manifest(job)
-        self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys)
+        anchor_dt = _parse_beijing_dt(job.period_anchor_at)
+        self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys, now=anchor_dt)
         return job
 
-    def delete_job(
+    def _prepare_job_delete(
         self,
         job_id: str,
         *,
@@ -1528,7 +1765,7 @@ class BulkCollectorService:
         user_id: str,
         role: str,
         delete_files: bool = False,
-    ) -> dict[str, Any]:
+    ) -> tuple[BulkJob, Path | None, str | None]:
         job = self.get_job(job_id, tenant_id=tenant_id, user_id=user_id, role=role)
         if job.status in ("queued", "running") or self._has_active_run_task(job.job_id):
             raise HTTPException(
@@ -1538,7 +1775,9 @@ class BulkCollectorService:
         # 删除前先取消待触发的自动补采定时器，避免竞态冲突
         job.cancel_requested = True
         self._cancel_auto_retry_timer(job.job_id)
-        files_deleted = False
+
+        dir_to_delete: Path | None = None
+        warning_msg: str | None = None
         if delete_files:
             root = Path(os.path.abspath(str(resolve_downloads_root(self.settings))))
             tenant_dir = root / job.tenant_id
@@ -1555,21 +1794,103 @@ class BulkCollectorService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="采集目录路径安全校验未通过，拒绝删除文件",
                 )
-            if resolved_batch.exists() and resolved_batch.is_dir():
-                shutil.rmtree(resolved_batch)
-                files_deleted = True
+            # 校验不与同租户其他现存作业共享物理目录（含父子目录关系）
+            shared_with_other = False
+            for other in self._jobs.values():
+                if other.job_id == job.job_id or other.tenant_id != job.tenant_id:
+                    continue
+                try:
+                    other_resolved = self._resolve_safe_batch_dir_for_cleanup(other)
+                except Exception:
+                    continue
+                if resolved_batch == other_resolved or resolved_batch in other_resolved.parents:
+                    shared_with_other = True
+                    break
+            if shared_with_other:
+                warning_msg = "采集目录与其他现存作业共享，已仅删除记录并保留磁盘文件以防误删"
+            elif resolved_batch.exists() and resolved_batch.is_dir():
+                dir_to_delete = resolved_batch
+
+        # 先从内存注册表隔离，再执行磁盘清理
         self._jobs.pop(job.job_id, None)
-        return {"deleted": True, "job_id": job.job_id, "files_deleted": files_deleted}
+        return job, dir_to_delete, warning_msg
+
+    def delete_job(
+        self,
+        job_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        role: str,
+        delete_files: bool = False,
+    ) -> dict[str, Any]:
+        job, dir_to_delete, warning_msg = self._prepare_job_delete(
+            job_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role=role,
+            delete_files=delete_files,
+        )
+        files_deleted = False
+        if dir_to_delete is not None and dir_to_delete.exists() and dir_to_delete.is_dir():
+            shutil.rmtree(dir_to_delete)
+            files_deleted = True
+        out: dict[str, Any] = {"deleted": True, "job_id": job.job_id, "files_deleted": files_deleted}
+        if warning_msg:
+            out["warning"] = warning_msg
+        return out
+
+    async def delete_job_async(
+        self,
+        job_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        role: str,
+        delete_files: bool = False,
+    ) -> dict[str, Any]:
+        """W35.14 · 异步路由专用删除：主循环线程内隔离内存状态，shutil.rmtree 卸载至工作线程。"""
+        job, dir_to_delete, warning_msg = self._prepare_job_delete(
+            job_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role=role,
+            delete_files=delete_files,
+        )
+        files_deleted = False
+        if dir_to_delete is not None and dir_to_delete.exists() and dir_to_delete.is_dir():
+            await asyncio.to_thread(shutil.rmtree, dir_to_delete)
+            files_deleted = True
+        out: dict[str, Any] = {"deleted": True, "job_id": job.job_id, "files_deleted": files_deleted}
+        if warning_msg:
+            out["warning"] = warning_msg
+        return out
 
     def _trim_jobs(self) -> None:
         if len(self._jobs) <= self.max_jobs:
             return
+        # 保留每个 (tenant_id, target_month, area_code) 最新完整 24/24 锚点不被淘汰
+        anchors: dict[tuple[str, str, str], BulkJob] = {}
+        for job in self._jobs.values():
+            if not self._is_job_complete_24(job):
+                continue
+            key = (
+                job.tenant_id,
+                str(job.target_month or "").strip(),
+                str(job.area_code or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE,
+            )
+            prev = anchors.get(key)
+            if prev is None or self._job_sort_key(job) > self._job_sort_key(prev):
+                anchors[key] = job
+        protected_anchor_ids = {j.job_id for j in anchors.values()}
+
         terminal = sorted(
             (
                 job
                 for job in self._jobs.values()
                 if job.status in ("completed", "partial_failed", "failed", "cancelled")
                 and not self._has_active_auto_retry_timer(job.job_id)
+                and job.job_id not in protected_anchor_ids
             ),
             key=lambda j: (j.created_at or "", j.job_id),
         )
@@ -1577,6 +1898,22 @@ class BulkCollectorService:
             if len(self._jobs) <= self.max_jobs:
                 break
             self._jobs.pop(job.job_id, None)
+
+    def _all_report_files_present(self, job: BulkJob) -> bool:
+        """核验完整批次的每张报表文件均在受控磁盘目录中真实存在。"""
+        if not job.reports:
+            return False
+        for rec in job.reports:
+            rk = str(rec.get("report_key") or "").strip()
+            if not rk:
+                return False
+            try:
+                _item, resolved = self.resolve_job_file(job, rk)
+            except (FileNotFoundError, ValueError):
+                return False
+            if not resolved.is_file():
+                return False
+        return True
 
     def get_latest_job(
         self,
@@ -1616,15 +1953,23 @@ class BulkCollectorService:
             if area_filter and job.area_code != area_filter:
                 continue
             candidates.append(job)
+        candidates.sort(
+            key=lambda j: (j.finished_at or j.created_at or "", j.created_at or "", j.job_id),
+            reverse=True,
+        )
+        if complete_only:
+            for cand in candidates:
+                if self._all_report_files_present(cand):
+                    return cand
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="未找到符合条件的已完成采集批次",
+            )
         if not candidates:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="未找到符合条件的已完成采集批次",
             )
-        candidates.sort(
-            key=lambda j: (j.finished_at or j.created_at or "", j.created_at or "", j.job_id),
-            reverse=True,
-        )
         return candidates[0]
 
     # ------------------------------------------------------------------
@@ -1734,13 +2079,18 @@ class BulkCollectorService:
             "updated_at": record.updated_at,
             "updated_by_user_id": record.updated_by_user_id,
         }
-        tmp_path = target.parent / f".{target.name}.tmp"
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        os.replace(tmp_path, target)
+        tmp_path = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            os.replace(tmp_path, target)
+        finally:
+            if tmp_path.exists():
+                with suppress(OSError):
+                    tmp_path.unlink()
 
     def reload_schedules_from_disk(self) -> int:
         """启动时从受控数据目录安全重载全部租户定时采集配置与最近触发状态。"""
@@ -1857,15 +2207,21 @@ class BulkCollectorService:
         self._schedules[user.tenant_id] = record
         return record.to_dict(now=now_bj, scheduler_enabled=self._is_scheduler_enabled())
 
-    def find_running_job(self, tenant_id: str) -> BulkJob | None:
+    def find_running_job(
+        self,
+        tenant_id: str,
+        *,
+        include_auto_retry_waiting: bool = True,
+        exclude_job_id: str | None = None,
+    ) -> BulkJob | None:
         for job in self._jobs.values():
             if job.tenant_id != tenant_id:
                 continue
-            if (
-                job.status in ("queued", "running")
-                or self._has_active_run_task(job.job_id)
-                or self._has_active_auto_retry_timer(job.job_id)
-            ):
+            if exclude_job_id and job.job_id == exclude_job_id:
+                continue
+            if job.status in ("queued", "running") or self._has_active_run_task(job.job_id):
+                return job
+            if include_auto_retry_waiting and self._has_active_auto_retry_timer(job.job_id):
                 return job
         return None
 
@@ -2058,7 +2414,7 @@ class BulkCollectorService:
         self._scheduler_task = asyncio.get_running_loop().create_task(_loop())
 
     async def stop_scheduler(self) -> None:
-        """优雅停止后台定时调度循环与所有待触发的自动补采定时器。"""
+        """优雅停止后台定时调度循环、待触发自动补采定时器及正在运行的采集作业任务。"""
         if self._scheduler_stop_event is not None:
             self._scheduler_stop_event.set()
         task = self._scheduler_task
@@ -2084,6 +2440,26 @@ class BulkCollectorService:
                 await asyncio.wait_for(asyncio.gather(*to_await, return_exceptions=True), timeout=5.0)
             except asyncio.TimeoutError:
                 pass
+        # W35.14：停机时取消并限时等待所有运行中的批量采集作业任务，超时或未收尾者标 cancelled 落盘
+        running_tasks = list(self._tasks.items())
+        running_to_await: list[asyncio.Task[Any]] = []
+        for jid, run_task in running_tasks:
+            job = self._jobs.get(jid)
+            if job is not None:
+                job.cancel_requested = True
+            if not run_task.done():
+                run_task.cancel()
+                running_to_await.append(run_task)
+        if running_to_await:
+            try:
+                await asyncio.wait_for(asyncio.gather(*running_to_await, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("停机收口等待运行中批量采集任务超时（5s），强制标为 cancelled 落盘")
+        for jid, _run_task in running_tasks:
+            self._tasks.pop(jid, None)
+            job = self._jobs.get(jid)
+            if job is not None and job.status in ("queued", "running"):
+                self._mark_job_cancelled(job)
 
 
 def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
@@ -2133,7 +2509,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         }
 
     @app.get("/api/v1/bulk-collect/schedule")
-    def get_bulk_collect_schedule(
+    async def get_bulk_collect_schedule(
         request: Request,
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
@@ -2141,7 +2517,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         return service.get_schedule_dict(user.tenant_id)
 
     @app.put("/api/v1/bulk-collect/schedule")
-    def update_bulk_collect_schedule(
+    async def update_bulk_collect_schedule(
         payload: BulkCollectScheduleUpdateRequest,
         request: Request,
         user=Depends(authenticate_bearer_request),
@@ -2174,7 +2550,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         return job.to_dict()
 
     @app.get("/api/v1/bulk-collect/latest")
-    def get_bulk_collect_latest(
+    async def get_bulk_collect_latest(
         request: Request,
         target_month: str | None = Query(default=None, max_length=7),
         area_code: str | None = Query(default=None, max_length=32),
@@ -2193,7 +2569,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         return job.to_dict()
 
     @app.get("/api/v1/bulk-collect/jobs")
-    def list_bulk_collect_jobs(
+    async def list_bulk_collect_jobs(
         request: Request,
         limit: int = 20,
         caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
@@ -2208,7 +2584,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         return {"jobs": items}
 
     @app.get("/api/v1/bulk-collect/jobs/{job_id}")
-    def get_bulk_collect_job(
+    async def get_bulk_collect_job(
         job_id: str,
         request: Request,
         caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),
@@ -2223,13 +2599,13 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         return job.to_dict()
 
     @app.post("/api/v1/bulk-collect/cleanup")
-    def cleanup_bulk_collect_jobs(
+    async def cleanup_bulk_collect_jobs(
         request: Request,
         payload: BulkCollectCleanupRequest = Body(default_factory=BulkCollectCleanupRequest),
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
         assert_permission(user, PERM_TASK_CANCEL)
-        return service.execute_retention_cleanup(
+        return await service.execute_retention_cleanup_async(
             tenant_id=user.tenant_id,
             dry_run=payload.dry_run,
             user_id=user.user_id,
@@ -2259,18 +2635,24 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
         assert_permission(user, PERM_TASK_CREATE)
-        job = service.retry_job(job_id, user=user, mode=payload.mode)
+        job = service.retry_job(
+            job_id,
+            user=user,
+            mode=payload.mode,
+            report_keys=payload.report_keys,
+            credentials=payload.credentials,
+        )
         return job.to_dict()
 
     @app.delete("/api/v1/bulk-collect/jobs/{job_id}")
-    def delete_bulk_collect_job(
+    async def delete_bulk_collect_job(
         job_id: str,
         request: Request,
         delete_files: bool = Query(default=False),
         user=Depends(authenticate_bearer_request),
     ) -> dict[str, Any]:
         assert_permission(user, PERM_TASK_CANCEL)
-        return service.delete_job(
+        return await service.delete_job_async(
             job_id,
             tenant_id=user.tenant_id,
             user_id=user.user_id,
@@ -2279,7 +2661,7 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
         )
 
     @app.get("/api/v1/bulk-collect/jobs/{job_id}/manifest")
-    def get_bulk_collect_manifest(
+    async def get_bulk_collect_manifest(
         job_id: str,
         request: Request,
         caller: BulkCollectReadCaller = Depends(authenticate_bulk_collect_read_request),

@@ -148,15 +148,32 @@ export function cancelBulkCollectJob(jobId: string): Promise<BulkCollectJob> {
   );
 }
 
+export interface BulkCollectRetryOptions {
+  reportKeys?: string[];
+  credentials?: {
+    bi: string;
+    pos: string;
+    ec: string;
+  };
+}
+
 export function retryBulkCollectJob(
   jobId: string,
   mode: BulkCollectRetryMode = 'failed_only',
+  options?: BulkCollectRetryOptions,
 ): Promise<BulkCollectJob> {
+  const body: Record<string, unknown> = { mode };
+  if (options?.reportKeys && options.reportKeys.length > 0) {
+    body.report_keys = options.reportKeys;
+  }
+  if (options?.credentials) {
+    body.credentials = options.credentials;
+  }
   return requestAuthedJson<BulkCollectJob>(
     `/api/v1/bulk-collect/jobs/${encodeURIComponent(jobId)}/retry`,
     {
       method: 'POST',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(body),
     },
   );
 }

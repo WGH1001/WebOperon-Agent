@@ -1267,4 +1267,30 @@
   - `POST /api/v1/bulk-collect/cleanup`（`PERM_TASK_CANCEL`，Bearer JWT，`BulkCollectCleanupRequest(extra="forbid")` 接收 `{"dry_run": true|false}`）：管理员按租户清理、普通用户严格按归属仅清理本人批次，返回 `candidates`（含 `job_id`/`target_month`/`status`/`size_bytes`/`reason`）、`kept_count`、`reclaimable_bytes`、`deleted_count`、`deleted_job_ids`、`freed_bytes` 与 `policy`。
 - **前端可视化预览清理交互（`frontend/src/{types/api.ts,api/bulk_collect.ts,views/BulkCollectView.vue}`）**：
   - 历史记录面板右上角新增「清理冗余批次」按钮，先调用 `dry_run: true` 预览待删明细与预计释放空间（无冗余时提示「当前没有可清理的冗余批次」），用户确认后调用 `dry_run: false` 执行清理并刷新列表（禁用词 0 命中）。
-- **验收状态（W35.13 已通过分层与专项门禁）**：后端 `tests/test_w35*.py -v` **`39 passed`**（32.95s，含 W35.13 5/5、W35.12 7/7、W35.11 5/5、W35 22/22），`W14` 红队 + `W33` **`14 passed`**（14.65s）；前端 `vue-tsc --noEmit` 0 错误、`vitest run`（`w35_bulk_collect` 13/13 + `w18` 7/7 禁用词 0 命中）**`20 passed`**（3.14s）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.75s）；双 Compose `config --quiet` 均为 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
+- **验收状态（W35.13 已入库 `04ea2f1`）**：后端 `tests/test_w35*.py -v` **`39 passed`**（32.95s，含 W35.13 5/5、W35.12 7/7、W35.11 5/5、W35 22/22），`W14` 红队 + `W33` **`14 passed`**（14.65s）；前端 `vue-tsc --noEmit` 0 错误、`vitest run`（`w35_bulk_collect` 13/13 + `w18` 7/7 禁用词 0 命中）**`20 passed`**（3.14s）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.75s）；双 Compose `config --quiet` 均为 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
+
+## 84. W35.14 安全与稳定性收口 + 批量直采实用增强（方案 B）
+
+> 保持 `APP_VERSION = "1.1.3"` 冻结、PG `24` 表不新增/不改表结构、零新依赖、不触碰 W14 冻结安全模块（`core/safety_gate.py`、`core/credential_vault.py`、`core/domain_allowlist.py`）与 `RetailInsight-Agent` 目录、不接入外部 Webhook；保持 W35.10 只读 `X-API-Key` 仅放行 6 个只读路由的最小权限边界不变。
+
+- **P0 安全 / 并发 / 资源防泄漏修复**：
+  - **浏览器池（`core/browser_pool.py`）**：`AsyncBrowserPool.acquire()` 改为 `except BaseException:` 确保任务取消（`asyncio.CancelledError`）必定归还信号量；`_PlaywrightDriver.new_context()` 增加 `_reconnect_lock` + `is_connected()` 断连自动重建，且在 `route()`/`new_page()` 失败或取消时兜底 `await context.close()`；`release()` 对 `context.close()` 增加 `asyncio.wait_for(..., timeout=5.0)` 防僵死卡死回收器。
+  - **批量直采路由线程安全收敛（`backend/bulk_collector.py`, `core/direct_collector.py`）**：将读写 `_jobs`/`_schedules`/`_auto_retry_tasks` 的路由统一改为 `async def` 收敛至主事件循环线程（`DELETE /jobs/{id}`、`POST /cleanup` 的 `shutil.rmtree` 与体积统计在内存状态隔离后经 `asyncio.to_thread` 卸载）；`_persist_schedule()` 与 `write_manifest_atomic()` 临时文件追加随机后缀防并发 `os.replace` 碰撞。
+  - **自定义 `subdir` 永不覆写与共享目录删除防护（`core/direct_collector.py`, `backend/bulk_collector.py`）**：`resolve_batch_dir()` 始终将 `batch_id` 设为末级目录（`subdir` 非空时拼接为 `{clean_sub}/{clean_batch}`，限制 `subdir` 最多 5 层）；`delete_job(..., delete_files=True)` 若检测到与其他现存作业共享物理目录则跳过删目录并在响应 `warning` 字段明确提示。
+  - **2GB `browser-farm` 内存瘦身与同租户并发互斥（`core/direct_collector.py`, `backend/bulk_collector.py`）**：三处 `_login_*` 将 `_BrowserGuard.install` 与 `new_page()` 移入 `try:` 内、成功取票后立即关闭登录页签、异常/取消兜底关闭 `context`；`_run_pos`、`_run_ec` 及仅 FineReport 的 `_run_bi` 在取票后立即 `context.close()` 再进 HTTP 下载；`create_job` 与 `retry_job` 入口增加同租户运行/排队互斥返回 HTTP `409`（保留跨租户并发与历史读取）。
+  - **多区域锚点保护与自动清理权限收口（`backend/bulk_collector.py`）**：`_plan_retention_internal()` 按 `(month_key, area_code)` 双维分组保护各区域月度锚点；`_run_job()` 完工自动清理透传 `user_id=job.owner_user_id, role=job.actor_role`，禁止普通 `USER` 作业越权清理 `ADMIN`/定时留存锚点。
+- **P1 跨年边界与稳定性修复**：
+  - `_default_target_month(now=None)` 复用 `resolve_scheduled_target_month(..., strategy="auto_t_minus_1")`，消除每月 1 号与元旦默认月份 `422`；
+  - `BulkJob` 与 `manifest.json` 持久化首次创建北京时间 `period_anchor_at`，自动补采与手动重采均显式锚定该时间窗，确保跨零点/跨月补采口径一致；
+  - `run_collect_batch` 每次 `_emit()` 保留 `manifest_extra` 作业元数据不抹空；`stop_scheduler()` 取消并限时等待在途 `_tasks`（超时标 `cancelled` 落盘）；`reload_from_disk()` 将重启遗留未终态清单转为 `failed`（`error="服务重启中断"`）并支持最高 7 级目录扫描；`_trim_jobs()` 淘汰旧记录时保留各 `(tenant_id, target_month, area_code)` 最新完整 24/24 锚点；
+  - `fetch_ec_report_http` 与 `_run_ec` 改用 `follow_redirects=False` + `_safe_http_get_with_redirects()`（最多 5 跳、每跳强制 `url_guard.check()`、跨源跳转剥离 `Cookie`/`Authorization`）；
+  - `_run_job()` 异常/超时分支若 `summary["success"] > 0` 保底置 `partial_failed`；
+  - 显式区域映射 `AREA_CODE_TO_REGION_NAME = {"QY1201": "东北区域"}` + `resolve_region_name()`，未登记区域码在 `create_job` / `save_schedule` 直接返回 HTTP `422`；
+  - `BulkCollectView.vue` `pollJob` 增加 `isUnmounted` + `pollSeq` 代次防护及非 `401/404` 瞬时抖动 `3s -> 5s -> 10s` 退避重试与「重新连接」按钮。
+- **P2 运维优化**：
+  - `BulkCollectView.vue`：当 `!scheduleInfo.scheduler_enabled` 展示黄色告警条提示 `BULK_COLLECT_SCHEDULER_ENABLED=0`；进度表 `attempts > 1` 展示「第 N 次」徽章；`handleLogout()` 补调 `useCockpitStore().resetWorkspace()`；
+  - `core/direct_collector.py` / `core/settings.py` / `.env*` / `docker-compose*.yml`：FineBI 下载优先落 `batch_dir` `.part` 临时文件并纳入 `try...finally` 清理；新增 `BULK_COLLECT_JOB_MAX_DURATION_SEC`（`bulk_collect_job_max_duration_sec`，默认 `3600`，范围 `30..86400`）单批次总超时保护。
+- **方案 B 实用增强（零改表）**：
+  - **单表精准重采与跨重启凭据补填**：`manifest.json` 仅持久化托管账号 ID 引用 `credential_ids`（零明文密码），`reload_from_disk()` 自动恢复；`POST /api/v1/bulk-collect/jobs/{job_id}/retry`（`BulkCollectRetryRequest`）新增可选 `report_keys: list[str] | None` 与可选 `credentials: BulkCredentialsPayload | None`（凭据解析顺序：请求体显式补填 → 作业记录 `credential_ids` → 当前租户定时配置账号回退 → 无账号返回 `409`）；前端进度表每行操作列新增「重采」按钮（运行中禁用）。
+  - **0 数据行预警 + `period_window` + `/latest` 磁盘核验**：单表解析 `row_count <= 1` 时保持 `status="success"` 契约不变并写入 `data_warning = "EMPTY_DATA_ROWS"`（前端黄色高亮「仅表头无数据行」）；`manifest.json` 与 `BulkJob.to_dict()` 透出只读 `period_window`（`current_start`/`current_end`/`prior_start`/`prior_end`/`natural_month_end`）；`get_latest_job(complete_only=True)` 额外核验 24 份目标文件在磁盘 `is_file()` 真实存在，跳过缺文件脏索引。
+- **验收状态（W35.14 全量门禁全绿）**：SQLite 16 核并发全量 **`367 passed, 0 failed, 0 skipped`**（81.90s，含 `W35.14` 8/8、`W35.13` 5/5、`W35.12` 7/7、`W35.11` 5/5、`W35` 22/22、`W03` 8/8、`W14` R1–R10 10/10、`W33` 4/4）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（118.53s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 167 passed`**（11.00s，含 `w35_bulk_collect` 14/14 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.81s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。

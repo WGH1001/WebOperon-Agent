@@ -1093,9 +1093,18 @@ export interface BulkCollectItem {
   duration_ms: number;
   error: string | null;
   note: string | null;
+  data_warning?: string | null;
   started_at: string | null;
   finished_at: string | null;
   target_month: string;
+}
+
+export interface BulkCollectPeriodWindow {
+  current_start: string;
+  current_end: string;
+  prior_start: string;
+  prior_end: string;
+  natural_month_end: string;
 }
 
 export interface BulkCollectSummary {
@@ -1129,6 +1138,8 @@ export interface BulkCollectJob {
   auto_retry_count?: number;
   auto_retry_max?: number;
   auto_retry_scheduled_at?: string | null;
+  period_anchor_at?: string | null;
+  period_window?: BulkCollectPeriodWindow | null;
   archive_ready: boolean;
   manifest_url: string;
   archive_url: string;
@@ -1140,6 +1151,7 @@ export interface BulkCollectDeleteResult {
   deleted: boolean;
   job_id: string;
   files_deleted: boolean;
+  warning?: string;
 }
 
 export interface BulkCollectCleanupCandidate {
