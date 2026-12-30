@@ -26,7 +26,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP_VERSION="1.1.3"
+APP_VERSION="1.1.4"
 
 PORT="80"
 PORT_SET=0

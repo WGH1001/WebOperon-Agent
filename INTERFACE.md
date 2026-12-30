@@ -1242,7 +1242,7 @@
   - `BulkCollectJob` 补齐 `auto_retry_count?`/`auto_retry_max?`/`auto_retry_scheduled_at?`；`hasRetryableItems` 终态覆盖所有 `status !== 'success'`（含残留 `pending`）；进度栏展示「第 X/Y 轮自动补采已排程 / 进行中」徽章与横幅，倒计时期间保持轮询衔接并支持手动点击「立即重试失败项」或「取消自动补采」（禁用词 0 命中）。
 - **验收状态（W35.12 已入库 `4e53b1c`）**：后端 `tests/test_w35*.py -v` **`34 passed`**（36.70s，含 W35.12 7/7、W35.11 5/5、W35 22/22），SQLite 16 核并发全量 **`354 passed, 0 failed, 0 skipped`**（84.55s，含 W14 R1–R10 10/10 与 W33 4/4）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 165 passed`**（25.25s，含 `w35_bulk_collect` 12/12 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（9.74s）；双 Compose `config --quiet` 均为 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.2"`。
 
-## 82. V1.1.3 正式发版升号（当前版本）
+## 82. V1.1.3 正式发版升号（已入库 `147050c`）
 
 > 按 `AGENTS.md` §3.6 单一清单同步递增版本号：`backend/version.py`、`frontend/package.json`（及 `package-lock.json` 顶层与 `packages[""]`）、`docker-compose.yml`、`docker-compose.prod.yml`、`install.sh` 统一为 `1.1.3`（严禁 `:latest` 或 `.env` 变量覆盖 tag）。PG `24` 表不新增/不改表结构，W14 冻结安全模块零改动，W35.10 只读 `X-API-Key` 6 路由最小权限边界不变。
 
@@ -1326,4 +1326,13 @@
   - 切换或空闲加载历史终态批次时「采集进度」默认折叠 25 表长清单（保留摘要与进度条，点击「展开详情」查看），运行/补采/新发起任务自动保持展开；「最近采集记录」标题栏新增「收起 / 展开」切换按钮；
   - 「最近采集记录」标题栏新增年份下拉筛选（全部年份 / 按记录自动提取年份）与三态排序切换（默认「目标月份倒序（同月按创建时间倒序）」，可选「采集时间倒序」「目标月份正序」）；
   - 终态批次 `missing_catalog_keys.length > 0` 时，在进度卡片顶部与历史记录行右侧展示「补采新增表（+N）」按钮，点击调用 `mode: "missing_catalog"` 原地补齐并自动展开跟踪（禁用词 0 命中）。
-- **验收状态（W35.16 全量门禁全绿）**：SQLite 16 核并发全量 **`371 passed, 0 failed, 0 skipped`**（96.98s，含新增 `tests/test_w35_16_backfill_missing_catalog.py` 3/3、`W35*` 51/51、`W14` R1–R10 10/10、`W33` 4/4）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 169 passed`**（16.99s，含 `w35_bulk_collect` 16/16 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.77s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
+- **验收状态（W35.16 已入库 `2349e41`）**：SQLite 16 核并发全量 **`371 passed, 0 failed, 0 skipped`**（96.98s，含新增 `tests/test_w35_16_backfill_missing_catalog.py` 3/3、`W35*` 51/51、`W14` R1–R10 10/10、`W33` 4/4）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 169 passed`**（16.99s，含 `w35_bulk_collect` 16/16 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.77s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
+
+## 87. V1.1.4 正式发版升号（当前版本）
+
+> 按 `AGENTS.md` §3.6 单一清单同步递增版本号：`backend/version.py`、`frontend/package.json`（及 `package-lock.json` 顶层与 `packages[""]`）、`docker-compose.yml`、`docker-compose.prod.yml`、`install.sh` 统一为 `1.1.4`（严禁 `:latest` 或 `.env` 变量覆盖 tag）。PG `24` 表不新增/不改表结构，W14 冻结安全模块零改动，W35.10 只读 `X-API-Key` 6 路由最小权限边界不变。
+
+- **当前版本**：`APP_VERSION = "1.1.4"`（`GET /health` `"version": "1.1.4"`，镜像 `weboperon-{browser-farm,app,nginx}:1.1.4`）。
+- **核心新增能力**：汇总发布 `W35.13~W35.16`（25 表扩展与历史批次通用「一键补采新增表」、按月留锚点 + 当月滚动窗口自动与手动预览磁盘清理、红队安全稳定性加固与单表精准重采、跨年 1 号默认月份修复、仅表头预警与 `period_window` 透出、单数字月份自动补零及进度/历史折叠按年筛选排序）。
+- **全量发版门禁实测**：SQLite 16 核并发全量 **`371 passed, 0 failed, 0 skipped`**（106.18s）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（180.16s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 169 passed`**（10.30s，禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.4`，6.49s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0。
+- **离线部署包**：`weboperon-deploy-1.1.4.tar.gz`（`885.13 MiB` / `928,127,746` 字节，SHA-256 `4c297ef48d0aeb18d55741ce512f9e087b1fa18ad1e543b5267d97d1ac46f251`），包内 `SHA256SUMS` 12/12 校验通过。
