@@ -2,12 +2,14 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
+  cancelBulkCollectBackfillAll,
   cancelBulkCollectJob,
   cleanupBulkCollectJobs,
   createBulkCollectJob,
   deleteBulkCollectJob,
   downloadBulkCollectArchive,
   downloadBulkCollectFile,
+  fetchBulkCollectBackfillAllStatus,
   fetchBulkCollectCatalog,
   fetchBulkCollectCredentialOptions,
   fetchBulkCollectJob,
@@ -15,6 +17,7 @@ import {
   fetchBulkCollectSchedule,
   retryBulkCollectJob,
   runBulkCollectScheduleNow,
+  startBulkCollectBackfillAll,
   updateBulkCollectSchedule,
 } from '../api/bulk_collect';
 import { ApiError } from '../api/client';
@@ -22,6 +25,7 @@ import TopNavShell from '../components/TopNavShell.vue';
 import { useAuthStore } from '../stores/auth';
 import { useCockpitStore } from '../stores/cockpit';
 import type {
+  BulkCollectBackfillAllStatus,
   BulkCollectCatalog,
   BulkCollectCleanupResult,
   BulkCollectItem,
@@ -43,6 +47,9 @@ const cancelling = ref(false);
 const retrying = ref(false);
 const retryingReportKey = ref('');
 const backfillingJobId = ref('');
+const backfillBatch = ref<BulkCollectBackfillAllStatus | null>(null);
+const backfillBatchStarting = ref(false);
+const backfillBatchCancelling = ref(false);
 const downloading = ref(false);
 const detailsCollapsed = ref(false);
 const historyCollapsed = ref(false);
@@ -63,9 +70,11 @@ const pollDisconnected = ref(false);
 const nowTickMs = ref(Date.now());
 const activeJobSyncedAtMs = ref(Date.now());
 let pollTimer: number | null = null;
+let backfillPollTimer: number | null = null;
 let elapsedTimer: number | null = null;
 let isUnmounted = false;
 let pollSeq = 0;
+let backfillPollSeq = 0;
 let pollFailureCount = 0;
 const POLL_BACKOFF_MS = [3000, 5000, 10000] as const;
 
@@ -308,6 +317,27 @@ function missingCatalogCount(job: BulkCollectJob | null | undefined): number {
   return Array.isArray(job?.missing_catalog_keys) ? job.missing_catalog_keys.length : 0;
 }
 
+function emptyDataCount(job: BulkCollectJob | null | undefined): number {
+  if (!job) {
+    return 0;
+  }
+  if (typeof job.empty_data_count === 'number') {
+    return Math.max(0, job.empty_data_count);
+  }
+  if (Array.isArray(job.empty_data_reports)) {
+    return job.empty_data_reports.length;
+  }
+  return 0;
+}
+
+function emptyDataTooltip(job: BulkCollectJob | null | undefined): string {
+  const names = Array.isArray(job?.empty_data_reports) ? job.empty_data_reports : [];
+  if (!names.length) {
+    return '存在仅表头无数据行的报表，展开详情可查看并单独重采';
+  }
+  return `仅表头无数据行：${names.join('、')}`;
+}
+
 function canBackfillMissing(job: BulkCollectJob | null | undefined): boolean {
   return Boolean(
     job &&
@@ -316,6 +346,50 @@ function canBackfillMissing(job: BulkCollectJob | null | undefined): boolean {
       auth.canCreateTask,
   );
 }
+
+const missingBackfillMonthCount = computed(() => {
+  const byGroup = new Map<string, BulkCollectJob[]>();
+  for (const job of jobs.value) {
+    if (!TERMINAL_JOB.has(job.status)) {
+      continue;
+    }
+    const monthKey = String(job.target_month || '').trim();
+    if (!monthKey) {
+      continue;
+    }
+    const areaKey = String(job.area_code || 'QY1201').trim() || 'QY1201';
+    const gKey = `${monthKey}::${areaKey}`;
+    const arr = byGroup.get(gKey) ?? [];
+    arr.push(job);
+    byGroup.set(gKey, arr);
+  }
+  let count = 0;
+  for (const group of byGroup.values()) {
+    const hasFullComplete = group.some(
+      (j) =>
+        j.status === 'completed' &&
+        j.summary.total > 0 &&
+        j.summary.success === j.summary.total &&
+        missingCatalogCount(j) === 0,
+    );
+    if (hasFullComplete) {
+      continue;
+    }
+    if (group.some((j) => missingCatalogCount(j) > 0)) {
+      count += 1;
+    }
+  }
+  return count;
+});
+
+const backfillBatchProgressStep = computed(() => {
+  const st = backfillBatch.value;
+  if (!st || st.total <= 0) {
+    return 0;
+  }
+  const finished = st.completed_count + st.failed_count + st.cancelled_count;
+  return Math.min(st.total, finished + 1);
+});
 
 function extractJobYear(job: BulkCollectJob): string {
   const m = /^(\d{4})-/.exec(String(job.target_month || '').trim());
@@ -674,6 +748,155 @@ function stopPolling(): void {
   }
 }
 
+function stopBackfillPolling(): void {
+  backfillPollSeq += 1;
+  if (backfillPollTimer !== null) {
+    window.clearTimeout(backfillPollTimer);
+    backfillPollTimer = null;
+  }
+}
+
+function scheduleBackfillPoll(delayMs = 1500): void {
+  if (isUnmounted) {
+    return;
+  }
+  stopBackfillPolling();
+  const mySeq = backfillPollSeq;
+  backfillPollTimer = window.setTimeout(() => {
+    void pollBackfillBatch(mySeq);
+  }, delayMs);
+}
+
+async function pollBackfillBatch(seq: number): Promise<void> {
+  if (isUnmounted || seq !== backfillPollSeq) {
+    return;
+  }
+  try {
+    const status = await fetchBulkCollectBackfillAllStatus();
+    if (isUnmounted || seq !== backfillPollSeq) {
+      return;
+    }
+    backfillBatch.value = status;
+    await refreshJobs();
+    if (isUnmounted || seq !== backfillPollSeq) {
+      return;
+    }
+    if (activeJob.value) {
+      const updatedActive = jobs.value.find((j) => j.job_id === activeJob.value?.job_id);
+      if (updatedActive) {
+        activeJob.value = updatedActive;
+      }
+    }
+    if (status.running) {
+      scheduleBackfillPoll();
+      return;
+    }
+    stopBackfillPolling();
+    await refreshSchedule();
+    if (status.total > 0) {
+      if (status.cancelled_count > 0) {
+        successMsg.value = `已中止批量补采队列（已完成 ${status.completed_count}/${status.total} 个月，已中止 ${status.cancelled_count} 个月）`;
+      } else if (status.failed_count > 0) {
+        successMsg.value = `批量补采全部缺失月已结束：成功 ${status.completed_count} 个月，失败 ${status.failed_count} 个月`;
+      } else {
+        successMsg.value = `批量补采全部缺失月已完成：共补齐 ${status.completed_count} 个月`;
+      }
+    }
+  } catch {
+    if (isUnmounted || seq !== backfillPollSeq) {
+      return;
+    }
+    scheduleBackfillPoll(3000);
+  }
+}
+
+async function refreshBackfillBatchStatus(): Promise<void> {
+  if (!auth.canCreateTask) {
+    return;
+  }
+  try {
+    const status = await fetchBulkCollectBackfillAllStatus();
+    if (isUnmounted) {
+      return;
+    }
+    if (status && typeof status === 'object') {
+      backfillBatch.value = status;
+      if (status.running) {
+        scheduleBackfillPoll();
+      }
+    }
+  } catch {
+    // 批量补采状态查询失败不影响主采集流程
+  }
+}
+
+async function handleStartBackfillAll(): Promise<void> {
+  if (
+    !auth.canCreateTask ||
+    backfillBatchStarting.value ||
+    backfillBatch.value?.running ||
+    isRunning.value
+  ) {
+    return;
+  }
+  backfillBatchStarting.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    let status: BulkCollectBackfillAllStatus;
+    try {
+      status = await startBulkCollectBackfillAll();
+    } catch (firstErr) {
+      const canSupplyCreds = Boolean(form.biCred && form.posCred && form.ecCred);
+      if (
+        firstErr instanceof ApiError &&
+        firstErr.status === 409 &&
+        firstErr.message.includes('托管账号') &&
+        canSupplyCreds
+      ) {
+        status = await startBulkCollectBackfillAll({
+          bi: form.biCred,
+          pos: form.posCred,
+          ec: form.ecCred,
+        });
+      } else {
+        throw firstErr;
+      }
+    }
+    backfillBatch.value = status;
+    successMsg.value = `已启动串行补采队列（共 ${status.total} 个缺失月，按月份倒序逐月执行）`;
+    if (status.running) {
+      scheduleBackfillPoll();
+    } else {
+      await Promise.all([refreshJobs(), refreshSchedule()]);
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '启动批量补采全部缺失月失败';
+  } finally {
+    backfillBatchStarting.value = false;
+  }
+}
+
+async function handleCancelBackfillAll(): Promise<void> {
+  if (!backfillBatch.value?.running || backfillBatchCancelling.value) {
+    return;
+  }
+  backfillBatchCancelling.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const status = await cancelBulkCollectBackfillAll();
+    backfillBatch.value = status;
+    stopBackfillPolling();
+    successMsg.value = `已中止批量补采队列（已完成 ${status.completed_count}/${status.total} 个月）`;
+    await Promise.all([refreshJobs(), refreshSchedule()]);
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '中止批量补采队列失败';
+  } finally {
+    backfillBatchCancelling.value = false;
+  }
+}
+
 function stopElapsedTimer(): void {
   if (elapsedTimer !== null) {
     window.clearInterval(elapsedTimer);
@@ -723,6 +946,8 @@ function syncJobIntoHistory(job: BulkCollectJob): void {
       period_anchor_at: job.period_anchor_at,
       period_window: job.period_window,
       missing_catalog_keys: job.missing_catalog_keys,
+      empty_data_count: job.empty_data_count,
+      empty_data_reports: job.empty_data_reports,
       total_duration_ms: job.total_duration_ms,
       started_at: job.started_at,
       finished_at: job.finished_at,
@@ -813,7 +1038,7 @@ async function loadInitial(): Promise<void> {
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '加载采集配置失败';
   }
-  await Promise.all([refreshJobs(), refreshSchedule()]);
+  await Promise.all([refreshJobs(), refreshSchedule(), refreshBackfillBatchStatus()]);
   if (!activeJob.value && jobs.value.length > 0) {
     const running = jobs.value.find((j) => shouldPollJob(j));
     if (running) {
@@ -856,7 +1081,7 @@ async function submitJob(): Promise<void> {
     if (shouldPollJob(job)) {
       schedulePoll(job.job_id);
     }
-    await Promise.all([refreshJobs(), refreshSchedule()]);
+    await Promise.all([refreshJobs(), refreshSchedule(), refreshBackfillBatchStatus()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '启动批量采集失败';
   } finally {
@@ -900,7 +1125,7 @@ async function handleCancelJob(): Promise<void> {
     successMsg.value = cancellingAutoRetryOnly
       ? `已取消作业 ${updated.job_id} 的自动补采排程，已成功文件已保留`
       : `已中断采集作业 ${updated.job_id}，已成功文件已保留`;
-    await Promise.all([refreshJobs(), refreshSchedule()]);
+    await Promise.all([refreshJobs(), refreshSchedule(), refreshBackfillBatchStatus()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '中断采集作业失败';
   } finally {
@@ -927,7 +1152,7 @@ async function handleRetryJob(mode: BulkCollectRetryMode): Promise<void> {
     if (shouldPollJob(nextJob)) {
       schedulePoll(nextJob.job_id);
     }
-    await Promise.all([refreshJobs(), refreshSchedule()]);
+    await Promise.all([refreshJobs(), refreshSchedule(), refreshBackfillBatchStatus()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '重采启动失败';
   } finally {
@@ -983,7 +1208,7 @@ async function handleBackfillMissing(targetJob?: BulkCollectJob): Promise<void> 
     if (shouldPollJob(nextJob)) {
       schedulePoll(nextJob.job_id);
     }
-    await Promise.all([refreshJobs(), refreshSchedule()]);
+    await Promise.all([refreshJobs(), refreshSchedule(), refreshBackfillBatchStatus()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '补采新增表启动失败';
   } finally {
@@ -1029,7 +1254,7 @@ async function handleRetrySingleReport(reportKey: string): Promise<void> {
     if (shouldPollJob(nextJob)) {
       schedulePoll(nextJob.job_id);
     }
-    await Promise.all([refreshJobs(), refreshSchedule()]);
+    await Promise.all([refreshJobs(), refreshSchedule(), refreshBackfillBatchStatus()]);
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : '单表重采启动失败';
   } finally {
@@ -1211,6 +1436,7 @@ async function downloadSingle(item: BulkCollectItem): Promise<void> {
 function handleLogout(): void {
   isUnmounted = true;
   stopPolling();
+  stopBackfillPolling();
   stopElapsedTimer();
   useCockpitStore().resetWorkspace();
   auth.logout();
@@ -1225,6 +1451,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   isUnmounted = true;
   stopPolling();
+  stopBackfillPolling();
   stopElapsedTimer();
 });
 </script>
@@ -1583,6 +1810,14 @@ onBeforeUnmount(() => {
           <div class="progress-actions">
             <span class="badge badge-sky" data-testid="bulk-job-status">{{ jobStatusLabel(activeJob.status) }}</span>
             <span
+              v-if="emptyDataCount(activeJob) > 0"
+              class="badge badge-warn"
+              :title="emptyDataTooltip(activeJob)"
+              data-testid="bulk-active-empty-badge"
+            >
+              {{ emptyDataCount(activeJob) }} 表无数据
+            </span>
+            <span
               v-if="isAutoRetryRunning"
               class="badge badge-warn"
               data-testid="bulk-auto-retry-badge"
@@ -1830,6 +2065,16 @@ onBeforeUnmount(() => {
               <option value="month_asc">目标月份正序</option>
             </select>
             <button
+              v-if="auth.canCreateTask && missingBackfillMonthCount > 0 && !backfillBatch?.running"
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="isRunning || backfillBatchStarting || Boolean(backfillingJobId)"
+              data-testid="bulk-backfill-all-btn"
+              @click="handleStartBackfillAll"
+            >
+              {{ backfillBatchStarting ? '正在启动队列…' : `一键补采全部缺失月（${missingBackfillMonthCount} 个月）` }}
+            </button>
+            <button
               type="button"
               class="btn btn-sm"
               :disabled="cleanupLoading || cleanupExecuting"
@@ -1847,6 +2092,28 @@ onBeforeUnmount(() => {
               {{ historyCollapsed ? '展开' : '收起' }}
             </button>
           </div>
+        </div>
+        <div
+          v-if="backfillBatch && backfillBatch.running"
+          class="backfill-queue-bar"
+          data-testid="bulk-backfill-all-bar"
+        >
+          <div class="backfill-queue-info">
+            <span class="badge badge-sky badge-inline">串行补采队列</span>
+            <span data-testid="bulk-backfill-all-text">
+              正在顺序补采 {{ backfillBatchProgressStep }}/{{ backfillBatch.total }}：{{ backfillBatch.current_month || '准备中' }}
+              （已完成 {{ backfillBatch.completed_count }}<template v-if="backfillBatch.failed_count">，失败 {{ backfillBatch.failed_count }}</template>）
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-danger btn-sm"
+            :disabled="backfillBatchCancelling"
+            data-testid="bulk-backfill-all-cancel-btn"
+            @click="handleCancelBackfillAll"
+          >
+            {{ backfillBatchCancelling ? '正在中止…' : '中止队列' }}
+          </button>
         </div>
         <div v-if="!historyCollapsed" data-testid="bulk-history-body">
         <div
@@ -1967,6 +2234,14 @@ onBeforeUnmount(() => {
                 <strong>{{ job.target_month }} · {{ formatAreaBadge(job.area_code) }}</strong>
                 <span v-if="job.subdir" class="job-subdir">{{ job.subdir }}</span>
                 <span class="job-short-id">{{ shortJobId(job.job_id) }}</span>
+                <span
+                  v-if="emptyDataCount(job) > 0"
+                  class="badge badge-warn badge-inline empty-data-badge"
+                  :title="emptyDataTooltip(job)"
+                  :data-testid="`bulk-history-empty-badge-${job.job_id}`"
+                >
+                  {{ emptyDataCount(job) }} 表无数据
+                </span>
                 <span
                   v-if="isActiveHistoryJob(job)"
                   class="badge badge-current"
@@ -2261,6 +2536,31 @@ onBeforeUnmount(() => {
 
 .history-header .panel-title {
   margin: 0;
+}
+
+.backfill-queue-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(37, 99, 235, 0.3);
+  background: rgba(37, 99, 235, 0.07);
+  font-size: 12px;
+}
+
+.backfill-queue-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.empty-data-badge {
+  cursor: help;
 }
 
 .cleanup-notice {

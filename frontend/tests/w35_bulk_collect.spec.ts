@@ -10,6 +10,7 @@ import BulkCollectView from '../src/views/BulkCollectView.vue';
 import LoginView from '../src/views/LoginView.vue';
 import type {
   AllowlistProfile,
+  BulkCollectBackfillAllStatus,
   BulkCollectCatalog,
   BulkCollectJob,
   BulkCollectSchedule,
@@ -25,6 +26,9 @@ vi.mock('../src/api/bulk_collect', () => ({
   retryBulkCollectJob: vi.fn(),
   deleteBulkCollectJob: vi.fn(),
   cleanupBulkCollectJobs: vi.fn(),
+  startBulkCollectBackfillAll: vi.fn(),
+  fetchBulkCollectBackfillAllStatus: vi.fn(),
+  cancelBulkCollectBackfillAll: vi.fn(),
   downloadBulkCollectArchive: vi.fn(),
   downloadBulkCollectFile: vi.fn(),
   fetchBulkCollectManifest: vi.fn(),
@@ -168,12 +172,36 @@ function makeSchedule(overrides: Partial<BulkCollectSchedule> = {}): BulkCollect
   };
 }
 
+function makeBackfillStatus(
+  overrides: Partial<BulkCollectBackfillAllStatus> = {},
+): BulkCollectBackfillAllStatus {
+  return {
+    batch_id: null,
+    tenant_id: 'tenant_a',
+    owner_user_id: 'u_w35',
+    running: false,
+    cancel_requested: false,
+    total: 0,
+    completed_count: 0,
+    failed_count: 0,
+    cancelled_count: 0,
+    pending_count: 0,
+    current_month: null,
+    current_job_id: null,
+    started_at: null,
+    finished_at: null,
+    items: [],
+    ...overrides,
+  };
+}
+
 describe('W35 BulkCollectView 一键批量采集', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setActivePinia(createPinia());
     seedAuth('USER');
     vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(makeSchedule());
+    vi.mocked(bulkApi.fetchBulkCollectBackfillAllStatus).mockResolvedValue(makeBackfillStatus());
   });
 
   async function mountView() {
@@ -1355,5 +1383,173 @@ describe('W35 BulkCollectView 一键批量采集', () => {
     expect(wrapper.find('[data-testid="bulk-backfill-job-bc_20251231_old24"]').exists()).toBe(false);
     expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
     wrapper.unmount();
+  });
+
+  it('W35.17 displays yellow empty-data warning badge on history items and runs/cancels serial backfill-all queue', async () => {
+    vi.useFakeTimers();
+    try {
+      seedAuth('ADMIN');
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+
+      // 2026-12 已有满表 25/25 completed（且含 1 张无数据表预警）-> 不计入待补采月份
+      const job12FullWithEmpty = makeJob({
+        job_id: 'bc_20261228_full_empty',
+        target_month: '2026-12',
+        created_at: '2026-12-28T05:00:00+00:00',
+        status: 'completed',
+        summary: { total: 25, success: 25, failed: 0, pending: 0 },
+        total: 25,
+        missing_catalog_keys: [],
+        empty_data_count: 1,
+        empty_data_reports: ['EC-群发执行明细'],
+      });
+      // 2026-12 旧 24/24 -> 同月已有 25/25 completed，应被跳过不重复计月
+      const job12Old24 = makeJob({
+        job_id: 'bc_20261210_old24',
+        target_month: '2026-12',
+        created_at: '2026-12-10T05:00:00+00:00',
+        status: 'completed',
+        summary: { total: 24, success: 24, failed: 0, pending: 0 },
+        total: 24,
+        missing_catalog_keys: ['bi_4409_current'],
+        empty_data_count: 0,
+        empty_data_reports: [],
+      });
+      // 2026-11 与 2026-10 均缺失 bi_4409_current -> 合并统计为 2 个待补采月份
+      const job11Missing = makeJob({
+        job_id: 'bc_20261125_miss11',
+        target_month: '2026-11',
+        created_at: '2026-11-25T05:00:00+00:00',
+        status: 'completed',
+        summary: { total: 24, success: 24, failed: 0, pending: 0 },
+        total: 24,
+        missing_catalog_keys: ['bi_4409_current'],
+        empty_data_count: 2,
+        empty_data_reports: ['EC-群发执行明细', '4406-礼品核销-门店'],
+      });
+      const job10Missing = makeJob({
+        job_id: 'bc_20261025_miss10',
+        target_month: '2026-10',
+        created_at: '2026-10-25T05:00:00+00:00',
+        status: 'completed',
+        summary: { total: 24, success: 24, failed: 0, pending: 0 },
+        total: 24,
+        missing_catalog_keys: ['bi_4409_current'],
+        empty_data_count: 0,
+        empty_data_reports: [],
+      });
+
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({
+        jobs: [job12FullWithEmpty, job12Old24, job11Missing, job10Missing],
+      });
+
+      const wrapper = await mountView();
+
+      // 1. 历史列表中直接渲染黄色「N 表无数据」徽章与悬停表名提示（无需展开详情）
+      const badge12 = wrapper.find('[data-testid="bulk-history-empty-badge-bc_20261228_full_empty"]');
+      expect(badge12.exists()).toBe(true);
+      expect(badge12.text()).toBe('1 表无数据');
+      expect(badge12.attributes('title')).toBe('仅表头无数据行：EC-群发执行明细');
+
+      const badge11 = wrapper.find('[data-testid="bulk-history-empty-badge-bc_20261125_miss11"]');
+      expect(badge11.exists()).toBe(true);
+      expect(badge11.text()).toBe('2 表无数据');
+      expect(badge11.attributes('title')).toBe('仅表头无数据行：EC-群发执行明细、4406-礼品核销-门店');
+
+      expect(wrapper.find('[data-testid="bulk-history-empty-badge-bc_20261025_miss10"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="bulk-active-empty-badge"]').text()).toBe('1 表无数据');
+
+      // 2. 顶栏去重展示「一键补采全部缺失月（2 个月）」（已跳过去重满表月 2026-12）
+      const batchBtn = wrapper.find('[data-testid="bulk-backfill-all-btn"]');
+      expect(batchBtn.exists()).toBe(true);
+      expect(batchBtn.text()).toBe('一键补采全部缺失月（2 个月）');
+
+      // 3. 点击启动队列 -> 展示串行进度条并轮询直至全部完成
+      const stRunning1 = makeBackfillStatus({
+        batch_id: 'bf_test_1',
+        running: true,
+        total: 2,
+        completed_count: 0,
+        pending_count: 2,
+        current_month: '2026-11',
+        current_job_id: 'bc_20261125_miss11',
+      });
+      const stRunning2 = makeBackfillStatus({
+        batch_id: 'bf_test_1',
+        running: true,
+        total: 2,
+        completed_count: 1,
+        pending_count: 1,
+        current_month: '2026-10',
+        current_job_id: 'bc_20261025_miss10',
+      });
+      const stDone = makeBackfillStatus({
+        batch_id: 'bf_test_1',
+        running: false,
+        total: 2,
+        completed_count: 2,
+        pending_count: 0,
+      });
+
+      vi.mocked(bulkApi.startBulkCollectBackfillAll).mockResolvedValueOnce(stRunning1);
+      vi.mocked(bulkApi.fetchBulkCollectBackfillAllStatus)
+        .mockResolvedValueOnce(stRunning2)
+        .mockResolvedValueOnce(stDone);
+
+      await batchBtn.trigger('click');
+      await flushPromises();
+      expect(bulkApi.startBulkCollectBackfillAll).toHaveBeenCalledTimes(1);
+      expect(wrapper.find('[data-testid="bulk-backfill-all-bar"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="bulk-backfill-all-text"]').text()).toContain('正在顺序补采 1/2：2026-11');
+
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushPromises();
+      expect(wrapper.find('[data-testid="bulk-backfill-all-text"]').text()).toContain('正在顺序补采 2/2：2026-10');
+
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({
+        jobs: [
+          job12FullWithEmpty,
+          { ...job11Missing, summary: { total: 25, success: 25, failed: 0, pending: 0 }, total: 25, missing_catalog_keys: [] },
+          { ...job10Missing, summary: { total: 25, success: 25, failed: 0, pending: 0 }, total: 25, missing_catalog_keys: [] },
+        ],
+      });
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushPromises();
+      expect(wrapper.find('[data-testid="bulk-backfill-all-bar"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="bulk-success-box"]').text()).toContain('共补齐 2 个月');
+      expect(wrapper.find('[data-testid="bulk-backfill-all-btn"]').exists()).toBe(false);
+      expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+      wrapper.unmount();
+
+      // 4. 运行中点击「中止队列」调用 cancel 接口并停止轮询
+      vi.clearAllMocks();
+      vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+      vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+      vi.mocked(bulkApi.fetchBulkCollectSchedule).mockResolvedValue(makeSchedule());
+      vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({ jobs: [job11Missing, job10Missing] });
+      vi.mocked(bulkApi.fetchBulkCollectBackfillAllStatus).mockResolvedValue(stRunning1);
+      vi.mocked(bulkApi.cancelBulkCollectBackfillAll).mockResolvedValue(
+        makeBackfillStatus({
+          batch_id: 'bf_test_1',
+          running: false,
+          cancel_requested: true,
+          total: 2,
+          completed_count: 0,
+          cancelled_count: 2,
+        }),
+      );
+
+      const wrapCancel = await mountView();
+      expect(wrapCancel.find('[data-testid="bulk-backfill-all-bar"]').exists()).toBe(true);
+      await wrapCancel.find('[data-testid="bulk-backfill-all-cancel-btn"]').trigger('click');
+      await flushPromises();
+      expect(bulkApi.cancelBulkCollectBackfillAll).toHaveBeenCalledTimes(1);
+      expect(wrapCancel.find('[data-testid="bulk-backfill-all-bar"]').exists()).toBe(false);
+      expect(wrapCancel.text()).not.toMatch(BANNED_TERM_RE);
+      wrapCancel.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

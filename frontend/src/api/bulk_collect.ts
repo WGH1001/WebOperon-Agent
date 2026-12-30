@@ -1,6 +1,7 @@
 import { useAuthStore } from '../stores/auth';
 import { ApiError } from './client';
 import type {
+  BulkCollectBackfillAllStatus,
   BulkCollectCatalog,
   BulkCollectCleanupResult,
   BulkCollectCreatePayload,
@@ -194,6 +195,32 @@ export function cleanupBulkCollectJobs(dryRun = true): Promise<BulkCollectCleanu
     method: 'POST',
     body: JSON.stringify({ dry_run: dryRun }),
   });
+}
+
+export function startBulkCollectBackfillAll(
+  credentials?: { bi: string; pos: string; ec: string },
+): Promise<BulkCollectBackfillAllStatus> {
+  const body = credentials ? { credentials } : {};
+  return requestAuthedJson<BulkCollectBackfillAllStatus>(
+    '/api/v1/bulk-collect/backfill-missing-all',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function fetchBulkCollectBackfillAllStatus(): Promise<BulkCollectBackfillAllStatus> {
+  return requestAuthedJson<BulkCollectBackfillAllStatus>(
+    '/api/v1/bulk-collect/backfill-missing-all/status',
+  );
+}
+
+export function cancelBulkCollectBackfillAll(): Promise<BulkCollectBackfillAllStatus> {
+  return requestAuthedJson<BulkCollectBackfillAllStatus>(
+    '/api/v1/bulk-collect/backfill-missing-all/cancel',
+    { method: 'POST' },
+  );
 }
 
 export function fetchBulkCollectManifest(jobId: string): Promise<Record<string, unknown>> {

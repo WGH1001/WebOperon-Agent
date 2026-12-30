@@ -1141,12 +1141,43 @@ export interface BulkCollectJob {
   period_anchor_at?: string | null;
   period_window?: BulkCollectPeriodWindow | null;
   missing_catalog_keys?: string[];
+  empty_data_count?: number;
+  empty_data_reports?: string[];
   archive_ready: boolean;
   manifest_url: string;
   archive_url: string;
 }
 
 export type BulkCollectRetryMode = 'failed_only' | 'all' | 'missing_catalog';
+
+export interface BulkCollectBackfillAllItem {
+  job_id: string;
+  target_month: string;
+  area_code: string;
+  missing_keys: string[];
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface BulkCollectBackfillAllStatus {
+  batch_id: string | null;
+  tenant_id: string;
+  owner_user_id: string;
+  running: boolean;
+  cancel_requested: boolean;
+  total: number;
+  completed_count: number;
+  failed_count: number;
+  cancelled_count: number;
+  pending_count: number;
+  current_month: string | null;
+  current_job_id: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  items: BulkCollectBackfillAllItem[];
+}
 
 export interface BulkCollectDeleteResult {
   deleted: boolean;

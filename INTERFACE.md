@@ -1336,3 +1336,18 @@
 - **核心新增能力**：汇总发布 `W35.13~W35.16`（25 表扩展与历史批次通用「一键补采新增表」、按月留锚点 + 当月滚动窗口自动与手动预览磁盘清理、红队安全稳定性加固与单表精准重采、跨年 1 号默认月份修复、仅表头预警与 `period_window` 透出、单数字月份自动补零及进度/历史折叠按年筛选排序）。
 - **全量发版门禁实测**：SQLite 16 核并发全量 **`371 passed, 0 failed, 0 skipped`**（106.18s）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（180.16s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 169 passed`**（10.30s，禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.4`，6.49s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0。
 - **离线部署包**：`weboperon-deploy-1.1.4.tar.gz`（`885.13 MiB` / `928,127,746` 字节，SHA-256 `4c297ef48d0aeb18d55741ce512f9e087b1fa18ad1e543b5267d97d1ac46f251`），包内 `SHA256SUMS` 12/12 校验通过。
+
+## 88. W35.17 历史列表「仅表头无数据」黄标预警外显与原生串行「一键补采全部缺失月」队列
+
+> 保持 `APP_VERSION = "1.1.4"` 冻结、PG `24` 表不新增/不改表结构、零新依赖、不触碰 W14 冻结安全模块与 `RetailInsight-Agent` 目录；保持 W35.10 只读 `X-API-Key` 6 路由最小权限边界不变（新增 3 个批量补采队列端点均强制 Bearer JWT + `PERM_TASK_CREATE`，拒绝 `X-API-Key` 返回 `401`）。
+
+- **历史批次「仅表头无数据」汇总外显（`backend/bulk_collector.py`, `frontend/src/{types/api.ts,views/BulkCollectView.vue}`）**：
+  - `BulkJob.empty_data_report_names()` + `BulkJob.to_dict()` 新增只读字段 `empty_data_count: int` 与 `empty_data_reports: list[str]`，统计 `status == "success"` 且 `data_warning == "EMPTY_DATA_ROWS"`（或兼容历史旧清单 `row_count is not None and row_count <= 1`）的报表中文名列表（排除 `failed` 等非成功态）；
+  - 前端 `BulkCollectView.vue`「最近采集记录」折叠列表中，当 `empty_data_count > 0` 时直接渲染黄色预警徽章（`N 表无数据`），`title` 悬停展示具体空数据表名（`仅表头无数据行：...`），同时在进度卡片顶部外显，无需展开明细即可第一时间发现。
+- **原生后端串行队列「一键补采全部缺失月」（`backend/bulk_collector.py`, `frontend/src/{types/api.ts,api/bulk_collect.ts,views/BulkCollectView.vue}`）**：
+  - 新增 3 个 Bearer JWT + `PERM_TASK_CREATE` 路由（只读 `X-API-Key` 均 `401` 拦截）：
+    - `POST /api/v1/bulk-collect/backfill-missing-all`（`BulkCollectBackfillAllRequest(extra="forbid")`，可选传 `credentials`）：扫描当前租户（非 `ADMIN` 严格仅限本人作业）全部终态历史记录，按 `(target_month, area_code)` 去重跳过已有 `completed` 且 `missing_catalog_keys == []` 的月份，其余缺失月各取最新一条按月份倒序组成串行队列；与正在运行的单次采集/批量补采互斥返回 `409`；无缺失月返回 `409`「当前所有月份均已包含最新目录报表」；后台严格逐月等待上一笔 `mode="missing_catalog"` 跑至终态（并清除单月延迟自动补采定时器）后再启下一笔，严禁并发拉起多个浏览器，单月失败仅记错并继续下一月；
+    - `GET /api/v1/bulk-collect/backfill-missing-all/status`：返回当前租户批量补采队列状态（`running`/`total`/`completed_count`/`failed_count`/`cancelled_count`/`pending_count`/`current_month`/`current_job_id`/`items`，非发起人 `USER` 隔离返回空态）；
+    - `POST /api/v1/bulk-collect/backfill-missing-all/cancel`：中止剩余未开始队列并同时向当前在跑月发送 cancel 信号（非发起人 `USER` 返回 `403`）；`stop_scheduler()` 停机时同步安全取消所有运行中的批量补采队列；`tick_schedules()`、`create_job()`、`retry_job()`、`delete_job()` 与自动保留清理同步纳入队列保护与防重入互斥。
+  - 前端 `BulkCollectView.vue` 历史顶栏按 `(target_month, area_code)` 去重展示「一键补采全部缺失月（N 个月）」按钮；队列运行中展示轻量串行进度条（如 `正在顺序补采 3/11：2026-09`）与「中止队列」按钮，支持自动轮询刷新与 `isUnmounted` 卸载清理（禁用词 0 命中）。
+- **验收状态（W35.17 全量门禁全绿）**：SQLite 16 核并发全量 **`374 passed, 0 failed, 0 skipped`**（128.64s，含新增 `tests/test_w35_17_empty_badge_and_batch_backfill.py` 3/3、`W35*` 54/54、`W14` R1–R10 10/10、`W33` 4/4）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（186.76s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 170 passed`**（10.65s，含 `w35_bulk_collect` 17/17 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.4`，10.53s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.4"`。

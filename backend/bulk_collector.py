@@ -194,6 +194,77 @@ class BulkCollectCleanupRequest(BaseModel):
     dry_run: bool = True
 
 
+class BulkCollectBackfillAllRequest(BaseModel):
+    """W35.17 · 一键串行补采全部缺失月请求模型（extra='forbid'）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    credentials: BulkCredentialsPayload | None = None
+
+
+@dataclass
+class BackfillQueueItem:
+    job_id: str
+    target_month: str
+    area_code: str
+    missing_keys: list[str]
+    status: str = "pending"  # pending | running | completed | failed | cancelled
+    error: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "target_month": self.target_month,
+            "area_code": self.area_code,
+            "missing_keys": list(self.missing_keys),
+            "status": self.status,
+            "error": self.error,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        }
+
+
+@dataclass
+class BackfillBatchState:
+    batch_id: str
+    tenant_id: str
+    owner_user_id: str
+    actor_role: str
+    running: bool = False
+    cancel_requested: bool = False
+    started_at: str | None = None
+    finished_at: str | None = None
+    current_index: int = -1
+    current_month: str | None = None
+    current_job_id: str | None = None
+    items: list[BackfillQueueItem] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        completed_count = sum(1 for it in self.items if it.status == "completed")
+        failed_count = sum(1 for it in self.items if it.status == "failed")
+        cancelled_count = sum(1 for it in self.items if it.status == "cancelled")
+        pending_count = sum(1 for it in self.items if it.status in ("pending", "running"))
+        return {
+            "batch_id": self.batch_id,
+            "tenant_id": self.tenant_id,
+            "owner_user_id": self.owner_user_id,
+            "running": self.running,
+            "cancel_requested": self.cancel_requested,
+            "total": len(self.items),
+            "completed_count": completed_count,
+            "failed_count": failed_count,
+            "cancelled_count": cancelled_count,
+            "pending_count": pending_count,
+            "current_month": self.current_month,
+            "current_job_id": self.current_job_id,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "items": [it.to_dict() for it in self.items],
+        }
+
+
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -524,9 +595,34 @@ class BulkJob:
         }
         return [spec.report_key for spec in REPORT_CATALOG if spec.report_key not in existing_keys]
 
+    def empty_data_report_names(self) -> list[str]:
+        """W35.17 · 统计 status=='success' 且仅表头无数据行（EMPTY_DATA_ROWS 或 row_count <= 1）的报表中文名。"""
+        names: list[str] = []
+        for rec in self.reports:
+            if not isinstance(rec, Mapping):
+                continue
+            if rec.get("status") != "success":
+                continue
+            warn = str(rec.get("data_warning") or "").strip()
+            raw_rc = rec.get("row_count")
+            is_empty = warn == "EMPTY_DATA_ROWS" or (
+                isinstance(raw_rc, (int, float))
+                and not isinstance(raw_rc, bool)
+                and int(raw_rc) <= 1
+            )
+            if not is_empty:
+                continue
+            rk = str(rec.get("report_key") or "").strip()
+            label = str(rec.get("name") or "").strip()
+            if not label and rk in CATALOG_BY_KEY:
+                label = CATALOG_BY_KEY[rk].name
+            names.append(label or rk)
+        return names
+
     def to_dict(self) -> dict[str, Any]:
         success = int(self.summary.get("success", 0))
         total = int(self.summary.get("total", len(self.reports)))
+        empty_names = self.empty_data_report_names()
         return {
             "job_id": self.job_id,
             "tenant_id": self.tenant_id,
@@ -553,6 +649,8 @@ class BulkJob:
             "period_anchor_at": self.period_anchor_at,
             "period_window": dict(self.period_window) if isinstance(self.period_window, Mapping) else None,
             "missing_catalog_keys": self.missing_catalog_keys(),
+            "empty_data_count": len(empty_names),
+            "empty_data_reports": empty_names,
             "archive_ready": success > 0,
             "manifest_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/manifest",
             "archive_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/archive.zip",
@@ -586,11 +684,26 @@ class BulkCollectorService:
         self._jobs: dict[str, BulkJob] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._auto_retry_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._backfill_batches: dict[str, BackfillBatchState] = {}
+        self._backfill_tasks: dict[str, asyncio.Task[Any]] = {}
         self._schedules: dict[str, BulkCollectScheduleRecord] = {}
         self._scheduler_task: asyncio.Task[Any] | None = None
         self._scheduler_stop_event: asyncio.Event | None = None
         self.reload_from_disk()
         self.reload_schedules_from_disk()
+
+    def has_active_backfill_batch(self, tenant_id: str) -> bool:
+        state = self._backfill_batches.get(tenant_id)
+        task = self._backfill_tasks.get(tenant_id)
+        return bool((state is not None and state.running) or (task is not None and not task.done()))
+
+    def _active_backfill_job_ids(self, tenant_id: str) -> set[str]:
+        if not self.has_active_backfill_batch(tenant_id):
+            return set()
+        state = self._backfill_batches.get(tenant_id)
+        if state is None:
+            return set()
+        return {it.job_id for it in state.items if it.status in ("pending", "running")}
 
     def _is_auto_cleanup_enabled(self) -> bool:
         return bool(getattr(self.settings, "bulk_collect_auto_cleanup_enabled", False))
@@ -653,7 +766,7 @@ class BulkCollectorService:
         now_utc = now_bj.astimezone(timezone.utc)
         current_month = now_bj.strftime("%Y-%m")
         keep_cur, keep_hist, ttl_days = self._effective_retention_policy()
-        protected_ids = set(protect_job_ids or ())
+        protected_ids = set(protect_job_ids or ()) | self._active_backfill_job_ids(tenant_id)
 
         scoped_jobs: list[BulkJob] = []
         out_of_scope_jobs: list[BulkJob] = []
@@ -1236,6 +1349,11 @@ class BulkCollectorService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"当前租户已有正在运行的批量采集作业（{running.job_id}），请等待完成或先中断",
             )
+        if self.has_active_backfill_batch(user.tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="当前租户已有正在运行的批量补采队列，请等待完成或先中止",
+            )
 
         self._validate_credential(payload.credentials.bi, user.tenant_id, user.role)
         self._validate_credential(payload.credentials.pos, user.tenant_id, user.role)
@@ -1662,12 +1780,18 @@ class BulkCollectorService:
         mode: Literal["failed_only", "all", "missing_catalog"] = "failed_only",
         report_keys: Sequence[str] | None = None,
         credentials: BulkCredentialsPayload | None = None,
+        _allow_during_backfill_batch: bool = False,
     ) -> BulkJob:
         job = self.get_job(job_id, tenant_id=user.tenant_id, user_id=user.user_id, role=user.role)
         if job.status in ("queued", "running") or self._has_active_run_task(job.job_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="采集作业正在运行中，请先中断后再重采",
+            )
+        if not _allow_during_backfill_batch and self.has_active_backfill_batch(user.tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="当前租户已有正在运行的批量补采队列，请等待完成或先中止",
             )
         running_other = self.find_running_job(
             user.tenant_id,
@@ -1802,6 +1926,317 @@ class BulkCollectorService:
         self.start_job(job.job_id, job.credential_ids, only_report_keys=retry_keys, now=anchor_dt)
         return job
 
+    # ------------------------------------------------------------------
+    # W35.17 · 原生串行「一键补采全部缺失月」队列
+    # ------------------------------------------------------------------
+    def _plan_backfill_missing_all_items(self, *, user: Any) -> list[BackfillQueueItem]:
+        """按 (target_month, area_code) 去重：跳过已有 completed 且无缺失表的月份，其余各取最新一条按月倒序。"""
+        by_group: dict[tuple[str, str], list[BulkJob]] = {}
+        for job in self._jobs.values():
+            if job.tenant_id != user.tenant_id:
+                continue
+            if user.role != "ADMIN" and job.owner_user_id != user.user_id:
+                continue
+            if job.status not in ("completed", "partial_failed", "failed", "cancelled"):
+                continue
+            month_key = str(job.target_month or "").strip()
+            if not month_key:
+                continue
+            area_key = str(job.area_code or DEFAULT_AREA_CODE).strip() or DEFAULT_AREA_CODE
+            by_group.setdefault((month_key, area_key), []).append(job)
+
+        selected: list[BackfillQueueItem] = []
+        for (month_key, area_key), group in by_group.items():
+            # 跳过已有 completed 且已满最新目录表的 (月, 区域)
+            if any(self._is_job_complete(j) and not j.missing_catalog_keys() for j in group):
+                continue
+            with_missing = [j for j in group if j.missing_catalog_keys()]
+            if not with_missing:
+                continue
+            latest = max(with_missing, key=self._job_sort_key)
+            selected.append(
+                BackfillQueueItem(
+                    job_id=latest.job_id,
+                    target_month=month_key,
+                    area_code=area_key,
+                    missing_keys=latest.missing_catalog_keys(),
+                )
+            )
+        selected.sort(key=lambda it: (it.target_month, it.area_code), reverse=True)
+        return selected
+
+    def _has_resolvable_credentials_for_job(self, job: BulkJob, tenant_id: str) -> bool:
+        bi_id = str(job.credential_ids.get("bi") or "").strip()
+        pos_id = str(job.credential_ids.get("pos") or "").strip()
+        ec_id = str(job.credential_ids.get("ec") or "").strip()
+        if not (bi_id and pos_id and ec_id):
+            sched = self._schedules.get(tenant_id)
+            if sched is not None:
+                bi_id = bi_id or str(sched.credentials.get("bi") or "").strip()
+                pos_id = pos_id or str(sched.credentials.get("pos") or "").strip()
+                ec_id = ec_id or str(sched.credentials.get("ec") or "").strip()
+        return bool(bi_id and pos_id and ec_id)
+
+    def start_backfill_missing_all(
+        self,
+        *,
+        user: Any,
+        credentials: BulkCredentialsPayload | None = None,
+    ) -> dict[str, Any]:
+        if self.has_active_backfill_batch(user.tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="当前租户已有正在运行的批量补采队列，请等待完成或先中止",
+            )
+        running = self.find_running_job(user.tenant_id, include_auto_retry_waiting=False)
+        if running is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"当前租户已有正在运行的批量采集作业（{running.job_id}），请等待完成或先中断",
+            )
+
+        items = self._plan_backfill_missing_all_items(user=user)
+        if not items:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="当前所有月份均已包含最新目录报表",
+            )
+
+        if credentials is not None:
+            self._validate_credential(credentials.bi.strip(), user.tenant_id, user.role)
+            self._validate_credential(credentials.pos.strip(), user.tenant_id, user.role)
+            self._validate_credential(credentials.ec.strip(), user.tenant_id, user.role)
+        else:
+            any_resolvable = any(
+                (j := self._jobs.get(it.job_id)) is not None
+                and self._has_resolvable_credentials_for_job(j, user.tenant_id)
+                for it in items
+            )
+            if not any_resolvable:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="待补采历史批次缺少托管账号引用，请补填托管账号或先配置定时采集账号",
+                )
+
+        batch_id = f"bf_{datetime.now(BEIJING_TZ).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(3)}"
+        state = BackfillBatchState(
+            batch_id=batch_id,
+            tenant_id=user.tenant_id,
+            owner_user_id=user.user_id,
+            actor_role=user.role,
+            running=True,
+            cancel_requested=False,
+            started_at=datetime.now(timezone.utc).isoformat(),
+            finished_at=None,
+            current_index=0,
+            current_month=items[0].target_month,
+            current_job_id=items[0].job_id,
+            items=items,
+        )
+        self._backfill_batches[user.tenant_id] = state
+        actor = _ScheduledActor(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            role=user.role,
+        )
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(
+            self._run_backfill_missing_all(state, actor=actor, credentials=credentials)
+        )
+        self._backfill_tasks[user.tenant_id] = task
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            if self._backfill_tasks.get(user.tenant_id) is done_task:
+                self._backfill_tasks.pop(user.tenant_id, None)
+
+        task.add_done_callback(_cleanup)
+        return state.to_dict()
+
+    async def _run_backfill_missing_all(
+        self,
+        state: BackfillBatchState,
+        *,
+        actor: Any,
+        credentials: BulkCredentialsPayload | None,
+    ) -> None:
+        """严格串行逐月补采缺失目录表，上一月跑至终态后才启动下一月，保护 2GB browser-farm 不 OOM。"""
+        try:
+            for idx, item in enumerate(state.items):
+                if state.cancel_requested:
+                    item.status = "cancelled"
+                    item.error = "已由用户中止队列"
+                    item.finished_at = item.finished_at or datetime.now(timezone.utc).isoformat()
+                    continue
+
+                state.current_index = idx
+                state.current_month = item.target_month
+                state.current_job_id = item.job_id
+                item.status = "running"
+                item.started_at = datetime.now(timezone.utc).isoformat()
+
+                try:
+                    job = self.retry_job(
+                        item.job_id,
+                        user=actor,
+                        mode="missing_catalog",
+                        credentials=credentials,
+                        _allow_during_backfill_batch=True,
+                    )
+                except HTTPException as exc:
+                    item.status = "failed"
+                    item.error = str(exc.detail)
+                    item.finished_at = datetime.now(timezone.utc).isoformat()
+                    continue
+                except Exception as exc:
+                    item.status = "failed"
+                    item.error = f"启动补采失败: {type(exc).__name__}"
+                    item.finished_at = datetime.now(timezone.utc).isoformat()
+                    continue
+
+                run_task = self._tasks.get(job.job_id)
+                if run_task is not None:
+                    try:
+                        await asyncio.shield(run_task)
+                    except asyncio.CancelledError:
+                        state.cancel_requested = True
+                        try:
+                            await self.cancel_job(
+                                job.job_id,
+                                tenant_id=actor.tenant_id,
+                                user_id=actor.user_id,
+                                role=actor.role,
+                            )
+                        except Exception:
+                            pass
+                        item.status = "cancelled"
+                        item.error = "已由用户中止队列"
+                        item.finished_at = datetime.now(timezone.utc).isoformat()
+                        for rest in state.items[idx + 1 :]:
+                            if rest.status == "pending":
+                                rest.status = "cancelled"
+                                rest.error = "已由用户中止队列"
+                                rest.finished_at = item.finished_at
+                        raise
+                    except Exception:
+                        pass
+
+                # 取消单月可能排程的延迟自动补采定时器，避免与后续月份串行队列并发冲突
+                self._cancel_auto_retry_timer(job.job_id)
+                if job.auto_retry_scheduled_at is not None:
+                    job.auto_retry_scheduled_at = None
+                    self._write_job_manifest(job)
+
+                item.finished_at = datetime.now(timezone.utc).isoformat()
+                if state.cancel_requested or job.status == "cancelled":
+                    item.status = "cancelled"
+                    item.error = "已由用户中止队列"
+                    for rest in state.items[idx + 1 :]:
+                        if rest.status == "pending":
+                            rest.status = "cancelled"
+                            rest.error = "已由用户中止队列"
+                            rest.finished_at = item.finished_at
+                    break
+                if job.status == "completed" and not job.missing_catalog_keys():
+                    item.status = "completed"
+                    item.error = None
+                else:
+                    missing_set = set(item.missing_keys)
+                    failed_names = [
+                        str(r.get("name") or r.get("report_key") or "")
+                        for r in job.reports
+                        if r.get("report_key") in missing_set and r.get("status") != "success"
+                    ]
+                    item.status = "failed"
+                    item.error = (
+                        job.error
+                        or (
+                            f"补采未全部成功（{'、'.join(failed_names)}）"
+                            if failed_names
+                            else f"作业终态为 {job.status}"
+                        )
+                    )
+        except asyncio.CancelledError:
+            state.cancel_requested = True
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for it in state.items:
+                if it.status in ("pending", "running"):
+                    it.status = "cancelled"
+                    it.error = "已由用户中止队列"
+                    it.finished_at = it.finished_at or now_iso
+            raise
+        finally:
+            state.running = False
+            state.current_month = None
+            state.current_job_id = None
+            state.finished_at = datetime.now(timezone.utc).isoformat()
+
+    def get_backfill_missing_all_status(self, *, user: Any) -> dict[str, Any]:
+        state = self._backfill_batches.get(user.tenant_id)
+        if state is None or (user.role != "ADMIN" and state.owner_user_id != user.user_id):
+            return {
+                "batch_id": None,
+                "tenant_id": user.tenant_id,
+                "owner_user_id": user.user_id,
+                "running": False,
+                "cancel_requested": False,
+                "total": 0,
+                "completed_count": 0,
+                "failed_count": 0,
+                "cancelled_count": 0,
+                "pending_count": 0,
+                "current_month": None,
+                "current_job_id": None,
+                "started_at": None,
+                "finished_at": None,
+                "items": [],
+            }
+        return state.to_dict()
+
+    async def cancel_backfill_missing_all(self, *, user: Any) -> dict[str, Any]:
+        state = self._backfill_batches.get(user.tenant_id)
+        if state is None or not self.has_active_backfill_batch(user.tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="当前没有正在运行的批量补采队列",
+            )
+        if user.role != "ADMIN" and state.owner_user_id != user.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="当前账号无权中止他人的批量补采队列",
+            )
+        state.cancel_requested = True
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for it in state.items:
+            if it.status == "pending":
+                it.status = "cancelled"
+                it.error = "已由用户中止队列"
+                it.finished_at = now_iso
+
+        current_job_id = state.current_job_id
+        if current_job_id:
+            try:
+                await self.cancel_job(
+                    current_job_id,
+                    tenant_id=user.tenant_id,
+                    user_id=user.user_id,
+                    role=user.role,
+                )
+            except HTTPException:
+                pass
+
+        task = self._backfill_tasks.get(user.tenant_id)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("等待中止租户 %s 批量补采队列收尾超时", user.tenant_id)
+        state.running = False
+        state.current_month = None
+        state.current_job_id = None
+        state.finished_at = state.finished_at or datetime.now(timezone.utc).isoformat()
+        return state.to_dict()
+
     def _prepare_job_delete(
         self,
         job_id: str,
@@ -1812,10 +2247,14 @@ class BulkCollectorService:
         delete_files: bool = False,
     ) -> tuple[BulkJob, Path | None, str | None]:
         job = self.get_job(job_id, tenant_id=tenant_id, user_id=user_id, role=role)
-        if job.status in ("queued", "running") or self._has_active_run_task(job.job_id):
+        if (
+            job.status in ("queued", "running")
+            or self._has_active_run_task(job.job_id)
+            or job.job_id in self._active_backfill_job_ids(job.tenant_id)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="采集作业仍在运行中，无法删除，请先中断",
+                detail="采集作业仍在运行或处于补采队列中，无法删除，请先中断",
             )
         # 删除前先取消待触发的自动补采定时器，避免竞态冲突
         job.cancel_requested = True
@@ -2365,9 +2804,12 @@ class BulkCollectorService:
             sched.last_slot_key = slot_key
             sched.last_triggered_at = now_bj.isoformat()
             running = self.find_running_job(sched.tenant_id)
-            if running is not None:
+            if running is not None or self.has_active_backfill_batch(sched.tenant_id):
                 sched.last_status = "skipped_running"
-                sched.last_message = f"检测到运行中作业 {running.job_id}，已跳过定时槽位 {slot_key}"
+                if running is not None:
+                    sched.last_message = f"检测到运行中作业 {running.job_id}，已跳过定时槽位 {slot_key}"
+                else:
+                    sched.last_message = f"检测到批量补采队列运行中，已跳过定时槽位 {slot_key}"
                 try:
                     self._persist_schedule(sched)
                 except Exception:
@@ -2377,7 +2819,7 @@ class BulkCollectorService:
                         "tenant_id": sched.tenant_id,
                         "slot_key": slot_key,
                         "action": "skipped_running",
-                        "running_job_id": running.job_id,
+                        "running_job_id": running.job_id if running is not None else None,
                     }
                 )
                 continue
@@ -2485,6 +2927,28 @@ class BulkCollectorService:
                 await asyncio.wait_for(asyncio.gather(*to_await, return_exceptions=True), timeout=5.0)
             except asyncio.TimeoutError:
                 pass
+        # W35.17：停机时同步取消所有正在运行的批量补采串行队列
+        backfill_tasks = list(self._backfill_tasks.items())
+        self._backfill_tasks.clear()
+        backfill_to_await: list[asyncio.Task[Any]] = []
+        for tid, btask in backfill_tasks:
+            bstate = self._backfill_batches.get(tid)
+            if bstate is not None:
+                bstate.cancel_requested = True
+            if not btask.done():
+                btask.cancel()
+                backfill_to_await.append(btask)
+        if backfill_to_await:
+            try:
+                await asyncio.wait_for(asyncio.gather(*backfill_to_await, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+        for bstate in self._backfill_batches.values():
+            if bstate.running:
+                bstate.running = False
+                bstate.current_month = None
+                bstate.current_job_id = None
+                bstate.finished_at = bstate.finished_at or datetime.now(timezone.utc).isoformat()
         # W35.14：停机时取消并限时等待所有运行中的批量采集作业任务，超时或未收尾者标 cancelled 落盘
         running_tasks = list(self._tasks.items())
         running_to_await: list[asyncio.Task[Any]] = []
@@ -2656,6 +3120,34 @@ def register_bulk_collect_routes(app: Any, ctx: Any) -> BulkCollectorService:
             user_id=user.user_id,
             role=user.role,
         )
+
+    @app.post("/api/v1/bulk-collect/backfill-missing-all")
+    async def start_bulk_collect_backfill_missing_all(
+        request: Request,
+        payload: BulkCollectBackfillAllRequest = Body(default_factory=BulkCollectBackfillAllRequest),
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CREATE)
+        return service.start_backfill_missing_all(
+            user=user,
+            credentials=payload.credentials,
+        )
+
+    @app.get("/api/v1/bulk-collect/backfill-missing-all/status")
+    async def get_bulk_collect_backfill_missing_all_status(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CREATE)
+        return service.get_backfill_missing_all_status(user=user)
+
+    @app.post("/api/v1/bulk-collect/backfill-missing-all/cancel")
+    async def cancel_bulk_collect_backfill_missing_all(
+        request: Request,
+        user=Depends(authenticate_bearer_request),
+    ) -> dict[str, Any]:
+        assert_permission(user, PERM_TASK_CREATE)
+        return await service.cancel_backfill_missing_all(user=user)
 
     @app.post("/api/v1/bulk-collect/jobs/{job_id}/cancel")
     async def cancel_bulk_collect_job(
