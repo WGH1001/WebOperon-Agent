@@ -1309,4 +1309,21 @@
 - **前端月份输入自动补零兼容（`frontend/src/views/BulkCollectView.vue`）**：
   - 新增 `normalizeTargetMonthInput()`，允许用户输入 `YYYY-M`（如 `2026-9`、`2026-1`～`2026-9`）并立即放行提交按钮，在输入框失焦（`@blur`）或点击提交时自动补零为标准 `YYYY-MM`（如 `2026-09`、`2026-01`）发往后端（后端 API 契约仍保持严格 `YYYY-MM`）；非法月份（如 `2026-0`、`2026-13`、`2026/9`）继续拦截禁用提交；
   - 目录回退徽章与副标题同步使用 `DEFAULT_CATALOG_TOTAL = 25`（优先动态展示 `catalog?.total`）。
-- **验收状态（W35.15 全量门禁全绿）**：SQLite 16 核并发全量 **`368 passed, 0 failed, 0 skipped`**（87.13s，含新增 `test_w35_23` 4409 v10 导出与历史 24/24 兼容及 `W14` R1–R10 10/10）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 168 passed`**（11.42s，含 `w35_bulk_collect` 15/15 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，3.19s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
+- **验收状态（W35.15 已入库 `3162feb`）**：SQLite 16 核并发全量 **`368 passed, 0 failed, 0 skipped`**（87.13s，含新增 `test_w35_23` 4409 v10 导出与历史 24/24 兼容及 `W14` R1–R10 10/10）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 168 passed`**（11.42s，含 `w35_bulk_collect` 15/15 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，3.19s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
+
+## 86. W35.16 历史批次通用「一键补采新增表」与列表折叠/按年筛选/多维排序
+
+> 保持 `APP_VERSION = "1.1.3"` 冻结、PG `24` 表不新增/不改表结构、零新依赖、不触碰 W14 冻结安全模块与 `RetailInsight-Agent` 目录；保持 W35.10 只读 `X-API-Key` 6 路由最小权限边界不变（`POST /jobs/{id}/retry` 强制 Bearer JWT）。
+
+- **后端通用「补采新增目录表」能力（`backend/bulk_collector.py`）**：
+  - `BulkJob.missing_catalog_keys()` + `BulkJob.to_dict()` 新增只读字段 `missing_catalog_keys: list[str]`，按 `[spec.report_key for spec in REPORT_CATALOG if spec.report_key not in existing_keys]` 动态计算（后续目录扩展至 26/27 表自动识别）；
+  - `BulkCollectRetryRequest.mode` 扩展为 `Literal["failed_only", "all", "missing_catalog"]`：
+    - `retry_job(..., mode="missing_catalog")` 计算缺失表清单（为空返回 HTTP `409`「当前批次已包含全部最新目录报表」）；
+    - 按原批次 `target_month` / `area_code` / `period_anchor_at` 为缺失表追加 `new_item_state()` 至 `job.reports`，通过 `only_report_keys=missing_keys` 仅采集新增表（不重跑已成功旧表），原地写入同一 `batch_dir` 并原子更新 `manifest.json`（如 24/24 自然升级至 25/25）；
+    - 凭据解析优先级沿用「请求体显式补填 → 作业持久化 `credential_ids` → 租户定时配置账号兜底」，全程归属/租户隔离并拒绝只读 `X-API-Key`（`401`）。
+- **前端折叠展开、年份筛选、多维排序与一键补采按钮（`frontend/src/{types/api.ts,api/bulk_collect.ts,views/BulkCollectView.vue}`）**：
+  - `BulkCollectJob` 补齐 `missing_catalog_keys?: string[]`，`BulkCollectRetryMode` 新增 `'missing_catalog'`，`fetchBulkCollectJobs` 默认拉取上限提升至 `100` 以覆盖多年度历史记录；
+  - 切换或空闲加载历史终态批次时「采集进度」默认折叠 25 表长清单（保留摘要与进度条，点击「展开详情」查看），运行/补采/新发起任务自动保持展开；「最近采集记录」标题栏新增「收起 / 展开」切换按钮；
+  - 「最近采集记录」标题栏新增年份下拉筛选（全部年份 / 按记录自动提取年份）与三态排序切换（默认「目标月份倒序（同月按创建时间倒序）」，可选「采集时间倒序」「目标月份正序」）；
+  - 终态批次 `missing_catalog_keys.length > 0` 时，在进度卡片顶部与历史记录行右侧展示「补采新增表（+N）」按钮，点击调用 `mode: "missing_catalog"` 原地补齐并自动展开跟踪（禁用词 0 命中）。
+- **验收状态（W35.16 全量门禁全绿）**：SQLite 16 核并发全量 **`371 passed, 0 failed, 0 skipped`**（96.98s，含新增 `tests/test_w35_16_backfill_missing_catalog.py` 3/3、`W35*` 51/51、`W14` R1–R10 10/10、`W33` 4/4）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 169 passed`**（16.99s，含 `w35_bulk_collect` 16/16 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.77s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。

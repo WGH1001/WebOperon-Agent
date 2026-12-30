@@ -1140,12 +1140,13 @@ export interface BulkCollectJob {
   auto_retry_scheduled_at?: string | null;
   period_anchor_at?: string | null;
   period_window?: BulkCollectPeriodWindow | null;
+  missing_catalog_keys?: string[];
   archive_ready: boolean;
   manifest_url: string;
   archive_url: string;
 }
 
-export type BulkCollectRetryMode = 'failed_only' | 'all';
+export type BulkCollectRetryMode = 'failed_only' | 'all' | 'missing_catalog';
 
 export interface BulkCollectDeleteResult {
   deleted: boolean;

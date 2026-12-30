@@ -133,7 +133,7 @@ export function createBulkCollectJob(payload: BulkCollectCreatePayload): Promise
   });
 }
 
-export function fetchBulkCollectJobs(limit = 20): Promise<{ jobs: BulkCollectJob[] }> {
+export function fetchBulkCollectJobs(limit = 100): Promise<{ jobs: BulkCollectJob[] }> {
   return requestAuthedJson<{ jobs: BulkCollectJob[] }>(`/api/v1/bulk-collect/jobs?limit=${limit}`);
 }
 

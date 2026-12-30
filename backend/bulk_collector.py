@@ -163,7 +163,7 @@ class BulkCollectCreateRequest(BaseModel):
 class BulkCollectRetryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["failed_only", "all"] = "failed_only"
+    mode: Literal["failed_only", "all", "missing_catalog"] = "failed_only"
     report_keys: list[str] | None = None
     credentials: BulkCredentialsPayload | None = None
 
@@ -515,6 +515,15 @@ class BulkJob:
             return int(self.total_duration_ms)
         return prior + compute_duration_ms(self.started_at or self.created_at, self.finished_at, now=now)
 
+    def missing_catalog_keys(self) -> list[str]:
+        """动态计算当前作业缺失的最新标准目录报表键列表（未来目录扩展自动识别）。"""
+        existing_keys = {
+            str(r.get("report_key") or "").strip()
+            for r in self.reports
+            if isinstance(r, Mapping) and str(r.get("report_key") or "").strip()
+        }
+        return [spec.report_key for spec in REPORT_CATALOG if spec.report_key not in existing_keys]
+
     def to_dict(self) -> dict[str, Any]:
         success = int(self.summary.get("success", 0))
         total = int(self.summary.get("total", len(self.reports)))
@@ -543,6 +552,7 @@ class BulkJob:
             "auto_retry_scheduled_at": self.auto_retry_scheduled_at,
             "period_anchor_at": self.period_anchor_at,
             "period_window": dict(self.period_window) if isinstance(self.period_window, Mapping) else None,
+            "missing_catalog_keys": self.missing_catalog_keys(),
             "archive_ready": success > 0,
             "manifest_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/manifest",
             "archive_url": f"/api/v1/bulk-collect/jobs/{self.job_id}/archive.zip",
@@ -1649,7 +1659,7 @@ class BulkCollectorService:
         job_id: str,
         *,
         user: Any,
-        mode: Literal["failed_only", "all"] = "failed_only",
+        mode: Literal["failed_only", "all", "missing_catalog"] = "failed_only",
         report_keys: Sequence[str] | None = None,
         credentials: BulkCredentialsPayload | None = None,
     ) -> BulkJob:
@@ -1669,6 +1679,15 @@ class BulkCollectorService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"当前租户已有正在运行的批量采集作业（{running_other.job_id}），请等待完成或先中断",
             )
+
+        missing_keys: list[str] = []
+        if mode == "missing_catalog":
+            missing_keys = job.missing_catalog_keys()
+            if not missing_keys:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="当前批次已包含全部最新目录报表",
+                )
 
         # 凭据引用解析优先级：请求体显式补填 -> 作业持久化/内存 credential_ids -> 本租户定时配置账号兜底
         if credentials is not None:
@@ -1696,6 +1715,28 @@ class BulkCollectorService:
         self._validate_credential(ec_id, user.tenant_id, user.role)
 
         resolved_creds = {"bi": bi_id, "pos": pos_id, "ec": ec_id}
+
+        if mode == "missing_catalog":
+            self._cancel_auto_retry_timer(job.job_id)
+            job.auto_retry_scheduled_at = None
+            job.credential_ids = resolved_creds
+            # 为缺失的最新目录表生成初始状态并追加进原作业，仅采集新增表，保留已有成功报表
+            for rk in missing_keys:
+                spec = CATALOG_BY_KEY[rk]
+                job.reports.append(new_item_state(spec, job.target_month, job.area_code))
+            accumulated_ms = job.effective_duration_ms()
+            job.prior_duration_ms = accumulated_ms
+            job.status = "queued"
+            job.started_at = None
+            job.finished_at = None
+            job.total_duration_ms = accumulated_ms
+            job.error = None
+            job.cancel_requested = False
+            job.summary = _compute_summary(job.reports)
+            self._write_job_manifest(job)
+            anchor_dt = _parse_beijing_dt(job.period_anchor_at)
+            self.start_job(job.job_id, job.credential_ids, only_report_keys=missing_keys, now=anchor_dt)
+            return job
 
         if mode == "all" and not report_keys:
             if self._cancel_auto_retry_timer(job.job_id):

@@ -519,7 +519,7 @@ describe('W35 BulkCollectView 一键批量采集', () => {
       expect(wrapper1.find('[data-testid="bulk-job-status"]').text()).toBe('全部完成');
       wrapper1.unmount();
 
-      // 场景 2：无运行中作业且列表非空 -> 自动展示最近一笔作业摘要且支持收起/展开
+      // 场景 2：无运行中作业且列表非空 -> W35.16 自动展示最近一笔作业摘要，明细表默认折叠，点击展开后可见
       vi.clearAllMocks();
       vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
       vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
@@ -528,6 +528,8 @@ describe('W35 BulkCollectView 一键批量采集', () => {
       const wrapper2 = await mountView();
       expect(wrapper2.find('[data-testid="bulk-progress-panel"]').exists()).toBe(true);
       expect(wrapper2.find('[data-testid="bulk-job-status"]').text()).toBe('部分成功');
+      expect(wrapper2.find('[data-testid="bulk-report-table"]').exists()).toBe(false);
+      await wrapper2.find('[data-testid="bulk-toggle-details-btn"]').trigger('click');
       expect(wrapper2.find('[data-testid="bulk-report-table"]').exists()).toBe(true);
       await wrapper2.find('[data-testid="bulk-toggle-details-btn"]').trigger('click');
       expect(wrapper2.find('[data-testid="bulk-report-table"]').exists()).toBe(false);
@@ -1100,11 +1102,14 @@ describe('W35 BulkCollectView 一键批量采集', () => {
       });
 
       const wrapper = await mountView();
-      // 1. scheduler_enabled=false 黄色告警条 + period_window + 第 2 次徽章 + 仅表头无数据行预警
+      // 1. scheduler_enabled=false 黄色告警条 + period_window；历史终态默认折叠，展开后可见第 2 次徽章与仅表头预警
       expect(wrapper.find('[data-testid="bulk-scheduler-disabled-warn"]').text()).toContain(
         'BULK_COLLECT_SCHEDULER_ENABLED=0',
       );
       expect(wrapper.find('[data-testid="bulk-period-window"]').text()).toContain('2026-12-01 ~ 2026-12-28');
+      expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(false);
+      await wrapper.find('[data-testid="bulk-toggle-details-btn"]').trigger('click');
+      expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="bulk-report-attempts-bi_4204_current"]').text()).toContain('第 2 次');
       expect(wrapper.find('[data-testid="bulk-report-warning-bi_4204_current"]').text()).toContain(
         '仅表头无数据行',
@@ -1218,6 +1223,136 @@ describe('W35 BulkCollectView 一键批量采集', () => {
       expect(startBtn.attributes('disabled')).toBeDefined();
     }
     expect(bulkApi.createBulkCollectJob).not.toHaveBeenCalled();
+    expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
+    wrapper.unmount();
+  });
+
+  it('W35.16 supports progress/history collapse, year filter, multi-sort, and one-click missing_catalog backfill', async () => {
+    seedAuth('ADMIN');
+    vi.mocked(bulkApi.fetchBulkCollectCatalog).mockResolvedValue(CATALOG);
+    vi.mocked(bulkApi.fetchBulkCollectCredentialOptions).mockResolvedValue(CRED_OPTIONS);
+
+    const job2025Dec = makeJob({
+      job_id: 'bc_20251231_old24',
+      target_month: '2025-12',
+      created_at: '2025-12-31T08:00:00+00:00',
+      status: 'completed',
+      summary: { total: 24, success: 24, failed: 0, pending: 0 },
+      total: 24,
+      missing_catalog_keys: ['bi_4409_current'],
+    });
+    const job2026NovEarly = makeJob({
+      job_id: 'bc_20261110_early',
+      target_month: '2026-11',
+      created_at: '2026-11-10T02:00:00+00:00',
+      status: 'completed',
+      summary: { total: 25, success: 25, failed: 0, pending: 0 },
+      total: 25,
+      missing_catalog_keys: [],
+    });
+    const job2026NovLate = makeJob({
+      job_id: 'bc_20261125_late',
+      target_month: '2026-11',
+      created_at: '2026-12-29T09:00:00+00:00',
+      status: 'completed',
+      summary: { total: 24, success: 24, failed: 0, pending: 0 },
+      total: 24,
+      missing_catalog_keys: ['bi_4409_current'],
+    });
+    const job2026Dec = makeJob({
+      job_id: 'bc_20261220_cur25',
+      target_month: '2026-12',
+      created_at: '2026-12-20T05:00:00+00:00',
+      status: 'completed',
+      summary: { total: 25, success: 25, failed: 0, pending: 0 },
+      total: 25,
+      missing_catalog_keys: [],
+    });
+
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({
+      jobs: [job2025Dec, job2026NovEarly, job2026NovLate, job2026Dec],
+    });
+
+    const wrapper = await mountView();
+
+    // 1. 默认排序「目标月份倒序（同月按创建时间倒序）」：2026-12 -> 2026-11(late) -> 2026-11(early) -> 2025-12
+    const getRenderedTitles = () =>
+      wrapper.findAll('[data-testid^="bulk-history-title-"]').map((el) => el.text());
+    let titles = getRenderedTitles();
+    expect(titles).toHaveLength(4);
+    expect(titles[0]).toContain('2026-12');
+    expect(titles[1]).toContain('#late');
+    expect(titles[2]).toContain('#early');
+    expect(titles[3]).toContain('2025-12');
+
+    // 默认选中历史终态 job2026Dec 时明细默认折叠，无缺失表不显示「补采新增表」
+    expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-backfill-missing-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-backfill-job-bc_20261220_cur25"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-backfill-job-bc_20261125_late"]').text()).toBe('补采新增表（+1）');
+    expect(wrapper.find('[data-testid="bulk-backfill-job-bc_20251231_old24"]').text()).toBe('补采新增表（+1）');
+
+    // 2. 切换排序：采集时间倒序 -> job2026NovLate (2026-12-29) 排首位
+    await wrapper.find('[data-testid="bulk-history-sort-select"]').setValue('created_desc');
+    titles = getRenderedTitles();
+    expect(titles[0]).toContain('#late');
+    expect(titles[1]).toContain('2026-12');
+    expect(titles[3]).toContain('2025-12');
+
+    // 切换排序：目标月份正序 -> 2025-12 排首位，同月 2026-11 仍按创建时间倒序
+    await wrapper.find('[data-testid="bulk-history-sort-select"]').setValue('month_asc');
+    titles = getRenderedTitles();
+    expect(titles[0]).toContain('2025-12');
+    expect(titles[1]).toContain('#late');
+    expect(titles[2]).toContain('#early');
+    expect(titles[3]).toContain('2026-12');
+
+    // 3. 年份下拉自动提取 2026 / 2025；选 2025 仅留 1 条
+    const yearOpts = wrapper
+      .findAll('[data-testid="bulk-history-year-filter"] option')
+      .map((o) => o.attributes('value'));
+    expect(yearOpts).toEqual(['all', '2026', '2025']);
+    await wrapper.find('[data-testid="bulk-history-year-filter"]').setValue('2025');
+    expect(getRenderedTitles()).toHaveLength(1);
+    expect(getRenderedTitles()[0]).toContain('2025-12');
+    expect(wrapper.find('[data-testid="bulk-history-count"]').text()).toContain('共 1 条');
+    await wrapper.find('[data-testid="bulk-history-year-filter"]').setValue('all');
+
+    // 4. 「最近采集记录」收起 / 展开切换
+    expect(wrapper.find('[data-testid="bulk-history-body"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="bulk-history-toggle-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="bulk-history-body"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-history-toggle-btn"]').text()).toBe('展开');
+    await wrapper.find('[data-testid="bulk-history-toggle-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="bulk-history-body"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="bulk-history-toggle-btn"]').text()).toBe('收起');
+
+    // 5. 切换查看缺失 1 表的历史批次 -> 进度默认折叠、头部出现「补采新增表（+1）」按钮，点击展开后可见明细
+    await wrapper.find('[data-testid="bulk-history-item-0"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-backfill-missing-btn"]').text()).toBe('补采新增表（+1）');
+    await wrapper.find('[data-testid="bulk-toggle-details-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(true);
+
+    // 6. 点击行内「补采新增表（+1）」调用 mode='missing_catalog'；返回升级后的 25/25 并自动展开进度与消除按钮
+    const upgraded25 = makeJob({
+      ...job2025Dec,
+      status: 'completed',
+      summary: { total: 25, success: 25, failed: 0, pending: 0 },
+      total: 25,
+      missing_catalog_keys: [],
+    });
+    vi.mocked(bulkApi.retryBulkCollectJob).mockResolvedValueOnce(upgraded25);
+    vi.mocked(bulkApi.fetchBulkCollectJobs).mockResolvedValue({
+      jobs: [upgraded25, job2026NovEarly, job2026NovLate, job2026Dec],
+    });
+    await wrapper.find('[data-testid="bulk-backfill-job-bc_20251231_old24"]').trigger('click');
+    await flushPromises();
+    expect(bulkApi.retryBulkCollectJob).toHaveBeenCalledWith('bc_20251231_old24', 'missing_catalog');
+    expect(wrapper.find('[data-testid="bulk-report-table"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="bulk-backfill-missing-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="bulk-backfill-job-bc_20251231_old24"]').exists()).toBe(false);
     expect(wrapper.text()).not.toMatch(BANNED_TERM_RE);
     wrapper.unmount();
   });

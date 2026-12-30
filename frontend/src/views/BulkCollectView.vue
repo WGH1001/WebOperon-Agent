@@ -42,8 +42,13 @@ const loading = ref(false);
 const cancelling = ref(false);
 const retrying = ref(false);
 const retryingReportKey = ref('');
+const backfillingJobId = ref('');
 const downloading = ref(false);
 const detailsCollapsed = ref(false);
+const historyCollapsed = ref(false);
+type HistorySortMode = 'month_desc' | 'created_desc' | 'month_asc';
+const historyYearFilter = ref<string>('all');
+const historySort = ref<HistorySortMode>('month_desc');
 const deleteConfirmJob = ref<BulkCollectJob | null>(null);
 const deleteFilesChecked = ref(false);
 const deletingJobId = ref('');
@@ -298,6 +303,88 @@ function hasPendingAutoRetry(job: BulkCollectJob | null | undefined): boolean {
 function shouldPollJob(job: BulkCollectJob | null | undefined): boolean {
   return isJobRunning(job) || hasPendingAutoRetry(job);
 }
+
+function missingCatalogCount(job: BulkCollectJob | null | undefined): number {
+  return Array.isArray(job?.missing_catalog_keys) ? job.missing_catalog_keys.length : 0;
+}
+
+function canBackfillMissing(job: BulkCollectJob | null | undefined): boolean {
+  return Boolean(
+    job &&
+      TERMINAL_JOB.has(job.status) &&
+      missingCatalogCount(job) > 0 &&
+      auth.canCreateTask,
+  );
+}
+
+function extractJobYear(job: BulkCollectJob): string {
+  const m = /^(\d{4})-/.exec(String(job.target_month || '').trim());
+  if (m?.[1]) {
+    return m[1];
+  }
+  const c = /^(\d{4})-/.exec(String(job.created_at || '').trim());
+  return c?.[1] || '';
+}
+
+function parseCreatedAtMs(raw: string | null | undefined): number {
+  if (!raw) {
+    return 0;
+  }
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+const availableHistoryYears = computed(() => {
+  const years = new Set<string>();
+  for (const job of jobs.value) {
+    const y = extractJobYear(job);
+    if (y) {
+      years.add(y);
+    }
+  }
+  return Array.from(years).sort((a, b) => b.localeCompare(a));
+});
+
+watch(availableHistoryYears, (years) => {
+  if (historyYearFilter.value !== 'all' && !years.includes(historyYearFilter.value)) {
+    historyYearFilter.value = 'all';
+  }
+});
+
+const displayedHistoryJobs = computed(() => {
+  const year = historyYearFilter.value;
+  const filtered =
+    year === 'all'
+      ? [...jobs.value]
+      : jobs.value.filter((job) => extractJobYear(job) === year);
+
+  const mode = historySort.value;
+  filtered.sort((a, b) => {
+    const monthA = String(a.target_month || '');
+    const monthB = String(b.target_month || '');
+    const timeA = parseCreatedAtMs(a.created_at);
+    const timeB = parseCreatedAtMs(b.created_at);
+    if (mode === 'created_desc') {
+      if (timeB !== timeA) {
+        return timeB - timeA;
+      }
+      return monthB.localeCompare(monthA);
+    }
+    if (mode === 'month_asc') {
+      const cmp = monthA.localeCompare(monthB);
+      if (cmp !== 0) {
+        return cmp;
+      }
+      return timeB - timeA;
+    }
+    const cmp = monthB.localeCompare(monthA);
+    if (cmp !== 0) {
+      return cmp;
+    }
+    return timeB - timeA;
+  });
+  return filtered;
+});
 
 const isRunning = computed(() => isJobRunning(activeJob.value));
 
@@ -635,6 +722,7 @@ function syncJobIntoHistory(job: BulkCollectJob): void {
       auto_retry_scheduled_at: job.auto_retry_scheduled_at,
       period_anchor_at: job.period_anchor_at,
       period_window: job.period_window,
+      missing_catalog_keys: job.missing_catalog_keys,
       total_duration_ms: job.total_duration_ms,
       started_at: job.started_at,
       finished_at: job.finished_at,
@@ -733,7 +821,9 @@ async function loadInitial(): Promise<void> {
       detailsCollapsed.value = false;
       schedulePoll(running.job_id);
     } else {
-      activeJob.value = jobs.value[0];
+      const latestHistorical = displayedHistoryJobs.value[0] ?? jobs.value[0];
+      activeJob.value = latestHistorical;
+      detailsCollapsed.value = true;
     }
   }
 }
@@ -761,6 +851,7 @@ async function submitJob(): Promise<void> {
       },
     });
     activeJob.value = job;
+    detailsCollapsed.value = false;
     successMsg.value = `已启动 ${job.target_month} 批量采集（共 ${job.total} 份报表）`;
     if (shouldPollJob(job)) {
       schedulePoll(job.job_id);
@@ -775,6 +866,7 @@ async function submitJob(): Promise<void> {
 
 function selectHistoryJob(job: BulkCollectJob): void {
   activeJob.value = job;
+  detailsCollapsed.value = !shouldPollJob(job);
   pollFailureCount = 0;
   pollDisconnected.value = false;
   pollWarningMsg.value = '';
@@ -786,6 +878,10 @@ function selectHistoryJob(job: BulkCollectJob): void {
 
 function toggleDetails(): void {
   detailsCollapsed.value = !detailsCollapsed.value;
+}
+
+function toggleHistoryPanel(): void {
+  historyCollapsed.value = !historyCollapsed.value;
 }
 
 async function handleCancelJob(): Promise<void> {
@@ -823,6 +919,7 @@ async function handleRetryJob(mode: BulkCollectRetryMode): Promise<void> {
   try {
     const nextJob = await retryBulkCollectJob(job.job_id, mode);
     activeJob.value = nextJob;
+    detailsCollapsed.value = false;
     successMsg.value =
       mode === 'failed_only'
         ? `已启动仅重试失败项（作业 ${nextJob.job_id}）`
@@ -835,6 +932,62 @@ async function handleRetryJob(mode: BulkCollectRetryMode): Promise<void> {
     errorMsg.value = err instanceof ApiError ? err.message : '重采启动失败';
   } finally {
     retrying.value = false;
+  }
+}
+
+async function handleBackfillMissing(targetJob?: BulkCollectJob): Promise<void> {
+  const job = targetJob ?? activeJob.value;
+  if (
+    !job ||
+    !canBackfillMissing(job) ||
+    isJobRunning(job) ||
+    retrying.value ||
+    Boolean(backfillingJobId.value)
+  ) {
+    return;
+  }
+  const missingCnt = missingCatalogCount(job);
+  backfillingJobId.value = job.job_id;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    let nextJob: BulkCollectJob;
+    try {
+      nextJob = await retryBulkCollectJob(job.job_id, 'missing_catalog');
+    } catch (firstErr) {
+      const canSupplyCreds = Boolean(form.biCred && form.posCred && form.ecCred);
+      if (
+        firstErr instanceof ApiError &&
+        firstErr.status === 409 &&
+        firstErr.message.includes('托管账号') &&
+        canSupplyCreds
+      ) {
+        nextJob = await retryBulkCollectJob(job.job_id, 'missing_catalog', {
+          credentials: {
+            bi: form.biCred,
+            pos: form.posCred,
+            ec: form.ecCred,
+          },
+        });
+      } else {
+        throw firstErr;
+      }
+    }
+    activeJob.value = nextJob;
+    detailsCollapsed.value = false;
+    pollFailureCount = 0;
+    pollDisconnected.value = false;
+    pollWarningMsg.value = '';
+    syncJobIntoHistory(nextJob);
+    successMsg.value = `已启动补采新增表（+${missingCnt}，作业 ${nextJob.job_id}）`;
+    if (shouldPollJob(nextJob)) {
+      schedulePoll(nextJob.job_id);
+    }
+    await Promise.all([refreshJobs(), refreshSchedule()]);
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : '补采新增表启动失败';
+  } finally {
+    backfillingJobId.value = '';
   }
 }
 
@@ -868,6 +1021,7 @@ async function handleRetrySingleReport(reportKey: string): Promise<void> {
       }
     }
     activeJob.value = nextJob;
+    detailsCollapsed.value = false;
     pollFailureCount = 0;
     pollDisconnected.value = false;
     pollWarningMsg.value = '';
@@ -901,6 +1055,7 @@ async function previewRetentionCleanup(): Promise<void> {
   if (cleanupLoading.value || cleanupExecuting.value) {
     return;
   }
+  historyCollapsed.value = false;
   cleanupLoading.value = true;
   cleanupNoticeMsg.value = '';
   errorMsg.value = '';
@@ -1465,6 +1620,16 @@ onBeforeUnmount(() => {
               {{ cancelling ? '正在取消…' : '取消自动补采' }}
             </button>
             <button
+              v-if="canBackfillMissing(activeJob)"
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="retrying || Boolean(backfillingJobId)"
+              data-testid="bulk-backfill-missing-btn"
+              @click="handleBackfillMissing(activeJob ?? undefined)"
+            >
+              {{ backfillingJobId === activeJob?.job_id ? '正在启动补采…' : `补采新增表（+${missingCatalogCount(activeJob)}）` }}
+            </button>
+            <button
               v-if="hasRetryableItems"
               type="button"
               class="btn btn-primary btn-sm"
@@ -1636,17 +1801,54 @@ onBeforeUnmount(() => {
 
       <section class="panel-card" data-testid="bulk-history-panel">
         <div class="history-header">
-          <h2 class="panel-title">最近采集记录</h2>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="cleanupLoading || cleanupExecuting"
-            data-testid="bulk-cleanup-btn"
-            @click="previewRetentionCleanup"
-          >
-            {{ cleanupLoading ? '正在扫描…' : '清理冗余批次' }}
-          </button>
+          <div class="history-title-wrap">
+            <h2 class="panel-title">最近采集记录</h2>
+            <span class="field-hint" data-testid="bulk-history-count">
+              共 {{ displayedHistoryJobs.length }} 条
+            </span>
+          </div>
+          <div class="history-controls">
+            <select
+              v-model="historyYearFilter"
+              class="select-control select-sm"
+              aria-label="按年份筛选采集记录"
+              data-testid="bulk-history-year-filter"
+            >
+              <option value="all">全部年份</option>
+              <option v-for="yr in availableHistoryYears" :key="yr" :value="yr">
+                {{ yr }} 年
+              </option>
+            </select>
+            <select
+              v-model="historySort"
+              class="select-control select-sm"
+              aria-label="采集记录排序方式"
+              data-testid="bulk-history-sort-select"
+            >
+              <option value="month_desc">目标月份倒序</option>
+              <option value="created_desc">采集时间倒序</option>
+              <option value="month_asc">目标月份正序</option>
+            </select>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="cleanupLoading || cleanupExecuting"
+              data-testid="bulk-cleanup-btn"
+              @click="previewRetentionCleanup"
+            >
+              {{ cleanupLoading ? '正在扫描…' : '清理冗余批次' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-testid="bulk-history-toggle-btn"
+              @click="toggleHistoryPanel"
+            >
+              {{ historyCollapsed ? '展开' : '收起' }}
+            </button>
+          </div>
         </div>
+        <div v-if="!historyCollapsed" data-testid="bulk-history-body">
         <div
           v-if="cleanupNoticeMsg"
           class="cleanup-notice"
@@ -1748,8 +1950,11 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <p v-if="!jobs.length" class="field-hint">暂无采集记录</p>
-        <ul v-else class="job-list">
-          <li v-for="(job, idx) in jobs" :key="job.job_id" class="job-item">
+        <p v-else-if="!displayedHistoryJobs.length" class="field-hint" data-testid="bulk-history-filtered-empty">
+          当前筛选条件下暂无采集记录
+        </p>
+        <ul v-else class="job-list" data-testid="bulk-history-list">
+          <li v-for="(job, idx) in displayedHistoryJobs" :key="job.job_id" class="job-item">
             <button
               type="button"
               class="job-link"
@@ -1777,6 +1982,16 @@ onBeforeUnmount(() => {
               </span>
             </button>
             <button
+              v-if="canBackfillMissing(job)"
+              type="button"
+              class="btn btn-primary btn-sm job-backfill-btn"
+              :disabled="isJobRunning(job) || retrying || Boolean(backfillingJobId) || deletingJobId === job.job_id"
+              :data-testid="`bulk-backfill-job-${job.job_id}`"
+              @click="handleBackfillMissing(job)"
+            >
+              {{ backfillingJobId === job.job_id ? '补采中…' : `补采新增表（+${missingCatalogCount(job)}）` }}
+            </button>
+            <button
               type="button"
               class="btn btn-danger btn-sm job-delete-btn"
               :disabled="isJobRunning(job) || deletingJobId === job.job_id"
@@ -1788,6 +2003,7 @@ onBeforeUnmount(() => {
             </button>
           </li>
         </ul>
+        </div>
       </section>
     </main>
   </div>
@@ -2008,6 +2224,7 @@ onBeforeUnmount(() => {
   padding: 1px 6px;
 }
 
+.job-backfill-btn,
 .job-delete-btn {
   flex-shrink: 0;
 }
@@ -2019,6 +2236,27 @@ onBeforeUnmount(() => {
   gap: 10px;
   margin-bottom: 10px;
   flex-wrap: wrap;
+}
+
+.history-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.history-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.select-sm {
+  height: 30px;
+  padding: 2px 8px;
+  font-size: 12px;
+  width: auto;
+  min-width: 108px;
 }
 
 .history-header .panel-title {
