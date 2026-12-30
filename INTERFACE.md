@@ -1328,7 +1328,7 @@
   - 终态批次 `missing_catalog_keys.length > 0` 时，在进度卡片顶部与历史记录行右侧展示「补采新增表（+N）」按钮，点击调用 `mode: "missing_catalog"` 原地补齐并自动展开跟踪（禁用词 0 命中）。
 - **验收状态（W35.16 已入库 `2349e41`）**：SQLite 16 核并发全量 **`371 passed, 0 failed, 0 skipped`**（96.98s，含新增 `tests/test_w35_16_backfill_missing_catalog.py` 3/3、`W35*` 51/51、`W14` R1–R10 10/10、`W33` 4/4）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 169 passed`**（16.99s，含 `w35_bulk_collect` 16/16 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.3`，2.77s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.3"`。
 
-## 87. V1.1.4 正式发版升号（当前版本）
+## 87. V1.1.4 正式发版升号（已入库 `cb2fc4b`）
 
 > 按 `AGENTS.md` §3.6 单一清单同步递增版本号：`backend/version.py`、`frontend/package.json`（及 `package-lock.json` 顶层与 `packages[""]`）、`docker-compose.yml`、`docker-compose.prod.yml`、`install.sh` 统一为 `1.1.4`（严禁 `:latest` 或 `.env` 变量覆盖 tag）。PG `24` 表不新增/不改表结构，W14 冻结安全模块零改动，W35.10 只读 `X-API-Key` 6 路由最小权限边界不变。
 
@@ -1350,4 +1350,13 @@
     - `GET /api/v1/bulk-collect/backfill-missing-all/status`：返回当前租户批量补采队列状态（`running`/`total`/`completed_count`/`failed_count`/`cancelled_count`/`pending_count`/`current_month`/`current_job_id`/`items`，非发起人 `USER` 隔离返回空态）；
     - `POST /api/v1/bulk-collect/backfill-missing-all/cancel`：中止剩余未开始队列并同时向当前在跑月发送 cancel 信号（非发起人 `USER` 返回 `403`）；`stop_scheduler()` 停机时同步安全取消所有运行中的批量补采队列；`tick_schedules()`、`create_job()`、`retry_job()`、`delete_job()` 与自动保留清理同步纳入队列保护与防重入互斥。
   - 前端 `BulkCollectView.vue` 历史顶栏按 `(target_month, area_code)` 去重展示「一键补采全部缺失月（N 个月）」按钮；队列运行中展示轻量串行进度条（如 `正在顺序补采 3/11：2026-09`）与「中止队列」按钮，支持自动轮询刷新与 `isUnmounted` 卸载清理（禁用词 0 命中）。
-- **验收状态（W35.17 全量门禁全绿）**：SQLite 16 核并发全量 **`374 passed, 0 failed, 0 skipped`**（128.64s，含新增 `tests/test_w35_17_empty_badge_and_batch_backfill.py` 3/3、`W35*` 54/54、`W14` R1–R10 10/10、`W33` 4/4）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（186.76s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 170 passed`**（10.65s，含 `w35_bulk_collect` 17/17 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.4`，10.53s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.4"`。
+- **验收状态（W35.17 已入库 `1149bbf`）**：SQLite 16 核并发全量 **`374 passed, 0 failed, 0 skipped`**（128.64s，含新增 `tests/test_w35_17_empty_badge_and_batch_backfill.py` 3/3、`W35*` 54/54、`W14` R1–R10 10/10、`W33` 4/4）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（186.76s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 170 passed`**（10.65s，含 `w35_bulk_collect` 17/17 与 `w18` 7/7 禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.4`，10.53s）；双 Compose `config --quiet` 均返回 `0`；`BOM=0 CRLF=0 NO_NL=0 CORE_PRINTS=0 BACKEND_PRINTS=0`、`git diff --check` = 0、`APP_VERSION="1.1.4"`。
+
+## 89. V1.1.5 正式发版升号（当前版本）
+
+> 按 `AGENTS.md` §3.6 单一清单同步递增版本号：`backend/version.py`、`frontend/package.json`（及 `package-lock.json` 顶层与 `packages[""]`）、`docker-compose.yml`、`docker-compose.prod.yml`、`install.sh` 统一为 `1.1.5`（严禁 `:latest` 或 `.env` 变量覆盖 tag）。PG `24` 表不新增/不改表结构，W14 冻结安全模块零改动，W35.10 只读 `X-API-Key` 6 路由最小权限边界不变。
+
+- **当前版本**：`APP_VERSION = "1.1.5"`（`GET /health` `"version": "1.1.5"`，镜像 `weboperon-{browser-farm,app,nginx}:1.1.5`）。
+- **核心新增能力**：正式发布 `W35.17`（`1149bbf`）：历史采集记录折叠列表与进度头部外显黄色 `N 表无数据` 预警徽章（悬浮查看具体仅表头无数据表名）；新增原生后端串行队列「一键补采全部缺失月」（`/api/v1/bulk-collect/backfill-missing-all`、`/status`、`/cancel`，强制 Bearer JWT + `PERM_TASK_CREATE`，拒绝只读 `X-API-Key` 返回 `401`），按 `(月份, 区域)` 去重跳过已满表月份、严格逐月串行补齐以保护 2GB `browser-farm` 内存，支持进度追踪与随时中止。
+- **全量发版门禁实测**：SQLite 16 核并发全量 **`374 passed, 0 failed, 0 skipped`**（111.81s）；PG16 实库单进程全量 **`43 passed, 0 failed, 0 skipped`**（153.20s，严格 **`24`** 表）；前端 `vue-tsc --noEmit` 0 错误、`vitest run` **`40 files / 170 passed`**（12.13s，禁用词 0 命中）、`vite build` 通过（`weboperon-cockpit@1.1.5`，8.90s）；双 Compose `config --quiet` 均返回 `0`。
+- **离线部署包**：`weboperon-deploy-1.1.5.tar.gz`（`885.14 MiB` / `928,134,578` 字节，SHA-256 `f54bd9560027cf7f4071c71d3c7ec3212be56a5523082791d8dde10bf62fc05d`），包内 `SHA256SUMS` 12/12 校验通过。
